@@ -1,0 +1,277 @@
+import { describe, expect, it } from 'vitest'
+import { formatExactRaw, formatRawValue, resolveJsonData, tryParseJsonContainer } from './jsonData'
+import { buildSessionTraceTree, buildTraceTree, filterTraceTree, summarizeTraceTree, type DiagnosticRecord, type JournalEvent, type RuntimeRun } from './traceTree'
+
+function makeEvent(partial: Omit<Partial<JournalEvent>, 'data'> & { event_id: string; sequence: string; event_type: string; data?: Record<string, unknown> }): JournalEvent {
+  return {
+    space_id: 'sp_1',
+    session_id: 'se_1',
+    run_id: 'rn_1',
+    schema_version: 1,
+    actor: { kind: 'user', id: 'u-1' },
+    occurred_at: '2026-11-27T10:00:00Z',
+    recorded_at: '2026-11-27T10:00:00Z',
+    content_refs: [],
+    ...partial,
+    data: (partial.data ?? {}) as JournalEvent['data'],
+  }
+}
+
+describe('jsonData helpers', () => {
+  it('parses JSON object and array strings while leaving plain strings untouched', () => {
+    expect(tryParseJsonContainer('{"path":"notes.txt","count":2}')).toEqual({ path: 'notes.txt', count: 2 })
+    expect(tryParseJsonContainer('[1, 2, {"a": true}]')).toEqual([1, 2, { a: true }])
+    expect(tryParseJsonContainer('plain text')).toBeNull()
+    expect(tryParseJsonContainer('"just a quoted string"')).toBeNull()
+    expect(tryParseJsonContainer('{invalid json')).toBeNull()
+  })
+
+  it('resolves JSON strings into structured containers while keeping exact raw text', () => {
+    const raw = '{"a":1,"b":"x"}'
+    const resolved = resolveJsonData(raw)
+    expect(resolved.isJson).toBe(true)
+    if (resolved.isJson) {
+      expect(resolved.value).toEqual({ a: 1, b: 'x' })
+      expect(resolved.rawText).toBe(raw)
+    }
+    expect(formatRawValue(raw)).toBe('{\n  "a": 1,\n  "b": "x"\n}')
+    expect(formatExactRaw(raw)).toBe(raw)
+  })
+})
+
+describe('buildTraceTree', () => {
+  it('nests tool calls, plans, and artifacts under their parent model call and enriches from diagnostics', () => {
+    const events: JournalEvent[] = [
+      makeEvent({ event_id: 'ev-run-start', sequence: '1', event_type: 'run.started' }),
+      makeEvent({
+        event_id: 'ev-ctx-1',
+        sequence: '2',
+        event_type: 'context.projected',
+        data: { id: 'proj-1', epoch: 2, purpose: 'task', prefix_change_reason: 'append' },
+      }),
+      makeEvent({
+        event_id: 'ev-model-start',
+        sequence: '3',
+        event_type: 'model.attempt.started',
+        data: { id: 'att-1', purpose: 'task', projection_event_id: 'ev-ctx-1', message_id: 'msg-1', source: 'ark' },
+      }),
+      makeEvent({
+        event_id: 'ev-model-done',
+        sequence: '4',
+        event_type: 'model.response.completed',
+        causation_event_id: 'ev-model-start',
+        data: {
+          attempt_id: 'att-1',
+          finish_reason: 'tool_calls',
+          usage: { input_tokens: 500, output_tokens: 120, cache_read_tokens: 100 },
+          observation: { duration_ms: 420, first_token_ms: 95, http_status: 200, component: 'ark' },
+          calls: [
+            { id: 'call-1', native_id: 'tc-1', name: 'write_file', arguments: '{"path":"notes.txt","content":"hi"}' },
+            { id: 'call-2', native_id: 'tc-2', name: 'update_plan', arguments: '{"steps":[{"id":"s1","title":"Done","status":"completed"}]}' },
+          ],
+          preview: 'Working on notes.txt',
+        },
+      }),
+      makeEvent({
+        event_id: 'ev-art-1',
+        sequence: '5',
+        event_type: 'artifact.published',
+        data: { id: 'art-1', name: 'notes.txt', path: 'notes.txt', media_type: 'text/plain', call_id: 'call-1' },
+      }),
+      makeEvent({
+        event_id: 'ev-plan-1',
+        sequence: '6',
+        event_type: 'plan.updated',
+        operation_id: 'call-2',
+        causation_event_id: 'ev-model-done',
+        data: { revision: 2, steps: [{ id: 's1', title: 'Done', status: 'completed' }] },
+      }),
+      makeEvent({
+        event_id: 'ev-finish',
+        sequence: '7',
+        event_type: 'run.finished',
+        data: { status: 'succeeded' },
+      }),
+    ]
+
+    const diagnostics: DiagnosticRecord[] = [
+      {
+        seq: 10,
+        type: 'model_step',
+        role: 'assistant',
+        run_id: 'rn_1',
+        step: 1,
+        attempt_id: 'att-1',
+        start_event_id: 'ev-model-start',
+        event_id: 'ev-model-done',
+        purpose: 'task',
+        model: {
+          id: 'doubao-pro',
+          status: 'succeeded',
+          http_status: 200,
+          duration_ms: 420,
+          first_text_ms: 95,
+          finish_reason: 'tool_calls',
+          text: 'Working on notes.txt',
+          reasoning: 'Need to write notes first.',
+          usage: { input_tokens: 500, input_cached_tokens: 100, output_tokens: 120, reasoning_tokens: 0 },
+          tool_calls: [
+            { id: 'tc-1', type: 'function', function: { name: 'write_file', arguments: '{"path":"notes.txt","content":"hi"}' } },
+            { id: 'tc-2', type: 'function', function: { name: 'update_plan', arguments: '{"steps":[]}' } },
+          ],
+        },
+        tools: [
+          { call_id: 'call-1', tool_call_id: 'tc-1', name: 'write_file', status: 'completed', duration_ms: 18, result: { ok: true, data: { bytes: 2 } } },
+          { call_id: 'call-2', tool_call_id: 'tc-2', name: 'update_plan', status: 'completed', duration_ms: 5, result: { ok: true } },
+        ],
+      },
+      {
+        seq: 11,
+        type: 'run_finished',
+        role: 'system',
+        run_id: 'rn_1',
+        status: 'succeeded',
+        duration_ms: 680,
+      },
+    ]
+
+    const tree = buildTraceTree({ events, diagnostics, runID: 'rn_1' })
+    expect(tree).toHaveLength(1)
+    const root = tree[0]
+    expect(root.kind).toBe('run')
+    expect(root.durationMs).toBe(680)
+    expect(root.children.map(c => c.kind)).toEqual(['run', 'context', 'model', 'run'])
+
+    const ctxNode = root.children[1]
+    expect(ctxNode.contextProjectionId).toBe('proj-1')
+    expect(ctxNode.eventType).toBe('context.projected')
+
+    const modelNode = root.children[2]
+    expect(modelNode.title).toBe('大模型调用 #1')
+    expect(modelNode.subtitle).toBe('doubao-pro')
+    expect(modelNode.eventTypes).toEqual(['model.attempt.started', 'model.response.completed'])
+    expect(modelNode.metrics?.inputTokens).toBe(500)
+    expect(modelNode.metrics?.cachedTokens).toBe(100)
+    expect(modelNode.sections.some(s => s.id === 'reasoning')).toBe(true)
+
+    // Tool calls nested under model call
+    expect(modelNode.children).toHaveLength(2)
+    expect(modelNode.children[0].kind).toBe('tool')
+    expect(modelNode.children[0].title).toBe('write_file')
+    expect(modelNode.children[0].durationMs).toBe(18)
+    expect(modelNode.children[0].children.map(c => c.kind)).toEqual(['artifact'])
+
+    expect(modelNode.children[1].title).toBe('update_plan')
+    expect(modelNode.children[1].children.map(c => c.kind)).toEqual(['plan'])
+
+    const summary = summarizeTraceTree(tree)
+    expect(summary.modelCalls).toBe(1)
+    expect(summary.toolCalls).toBe(2)
+    expect(summary.failedNodes).toBe(0)
+  })
+
+  it('filters tree by category while preserving ancestor paths and returning empty when unmatched', () => {
+    const events: JournalEvent[] = [
+      makeEvent({
+        event_id: 'ev-ctx-1',
+        sequence: '1',
+        event_type: 'context.projected',
+        data: { id: 'proj-1', epoch: 1 },
+      }),
+      makeEvent({
+        event_id: 'ev-model-start',
+        sequence: '2',
+        event_type: 'model.attempt.started',
+        data: { id: 'att-1', purpose: 'task' },
+      }),
+      makeEvent({
+        event_id: 'ev-model-done',
+        sequence: '3',
+        event_type: 'model.response.completed',
+        causation_event_id: 'ev-model-start',
+        data: {
+          attempt_id: 'att-1',
+          finish_reason: 'tool_calls',
+          calls: [{ id: 'call-1', name: 'read_file', arguments: '{"path":"a.txt"}' }],
+        },
+      }),
+    ]
+
+    const tree = buildTraceTree({ events, runID: 'rn_1' })
+    const contextOnly = filterTraceTree(tree, 'context.')
+    expect(contextOnly).toHaveLength(1)
+    expect(contextOnly[0].children).toHaveLength(1)
+    expect(contextOnly[0].children[0].kind).toBe('context')
+
+    const toolsOnly = filterTraceTree(tree, 'tool.')
+    expect(toolsOnly).toHaveLength(1)
+    expect(toolsOnly[0].children[0].kind).toBe('model')
+    expect(toolsOnly[0].children[0].children[0].kind).toBe('tool')
+
+    const artifactsOnly = filterTraceTree(tree, 'artifact.')
+    expect(artifactsOnly).toHaveLength(0)
+  })
+
+  it('aggregates multiple runs chronologically with runID tagging and focused run highlight', () => {
+    const makeRun = (id: string, createdAt: string, startedAt: string, finishedAt: string): RuntimeRun => ({
+      id,
+      space_id: 'sp_1',
+      session_id: 'se_1',
+      actor_id: 'u-1',
+      user_event_id: `ue-${id}`,
+      definition_ref: { role: 'definition', ordinal: 0, object_id: 'obj-1', sha256: 'a'.repeat(64) },
+      definition: {
+        version_id: 'v-1', agent_id: 'ag-1', debug: false, platform_version: '1', platform: 'mass',
+        instructions: '', skills: [], tools: [], max_input_tokens: 1000, output_tokens: 100, max_steps: 5, timeout_seconds: 60,
+        model: { id: 'm1', provider: 'ark', model_id: 'doubao-pro', endpoint: '', revision: 1, context_window: 8192, max_output_tokens: 1024, temperature: 0 },
+      },
+      build: 'dev',
+      protocol_profile: 'mass-agui-v1',
+      mapper_version: 1,
+      parser_version: 1,
+      created_at: createdAt,
+      started_at: startedAt,
+      finished_at: finishedAt,
+      heartbeat_at: null,
+      status: 'succeeded',
+      cancel_requested: false,
+      final_response_event_id: '',
+      error: '',
+      snapshot_error: '',
+      workspace_snapshot_committed: true,
+      usage: { input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_write_tokens: 0 },
+    })
+
+    const r1 = makeRun('rn_first', '2026-11-27T10:00:00Z', '2026-11-27T10:00:00.000Z', '2026-11-27T10:00:00.500Z')
+    const r2 = makeRun('rn_second', '2026-11-27T10:01:00Z', '2026-11-27T10:01:00.000Z', '2026-11-27T10:01:00.800Z')
+
+    const tree = buildSessionTraceTree([
+      {
+        run: r2,
+        events: [makeEvent({ event_id: 'ev-2', run_id: r2.id, sequence: '2', event_type: 'context.projected', data: { id: 'proj-2', epoch: 1 } })],
+        diagnostics: [{ seq: 2, type: 'run_accepted', role: 'user', run_id: r2.id, message: { text: '第二轮问题' } }],
+      },
+      {
+        run: r1,
+        events: [makeEvent({ event_id: 'ev-1', run_id: r1.id, sequence: '1', event_type: 'context.projected', data: { id: 'proj-1', epoch: 1 } })],
+        diagnostics: [{ seq: 1, type: 'run_accepted', role: 'user', run_id: r1.id, message: { text: '第一轮问题' } }],
+      },
+    ], r1.id)
+
+    expect(tree).toHaveLength(2)
+    expect(tree[0].runID).toBe('rn_first')
+    expect(tree[0].title).toContain('第 1 轮')
+    expect(tree[0].subtitle).toBe('第一轮问题')
+    expect(tree[0].focused).toBe(true)
+    expect(tree[0].children[0].runID).toBe('rn_first')
+
+    expect(tree[1].runID).toBe('rn_second')
+    expect(tree[1].title).toContain('第 2 轮')
+    expect(tree[1].subtitle).toBe('第二轮问题')
+    expect(tree[1].children[0].runID).toBe('rn_second')
+
+    const summary = summarizeTraceTree(tree)
+    expect(summary.runCount).toBe(2)
+    expect(summary.totalDurationMs).toBe(1300)
+  })
+})

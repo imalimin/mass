@@ -454,7 +454,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     }
     {readOnly && <p className="readonly-replay">测评会话 · 只读回放</p>}
     {showDetails && session.data && <RunDetails space={space} session={session.data} runs={sorted} current={currentRun}
-      chosenRun={chosenRun} onSelect={id => setParams({ run: id })} onClose={closeDetails} />}
+      chosenRun={chosenRun} onClose={closeDetails} />}
   </section>
 }
 
@@ -611,52 +611,46 @@ function RunActivity({ state, showTools }: { state: Schema['UIState'] | null; sh
   </div>
 }
 
-function RunDetails({ space, session, chosenRun, runs, current, onSelect, onClose }: {
+function RunDetails({ space, session, chosenRun, runs, current, onClose }: {
   space: string; session: Schema['RuntimeSession']; chosenRun: string; runs: Run[]; current?: Run
-  onSelect: (run: string) => void; onClose: () => void
+  onClose: () => void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
-  const selected = !chosenRun || chosenRun === current?.id ? current : runs.find(run => run.id === chosenRun)
-  const { input_tokens: input, output_tokens: output, cache_read_tokens: cached } = selected?.usage ?? {}
-  const cacheHitRate = input != null && input > 0 && cached != null && cached <= input
-    ? `${(100 * cached / input).toFixed(1)}%` : '未知'
-  const historical = useRunStream(space, session.id, selected && selected.id !== current?.id ? selected.id : '', 0)
-  const state = historical.state
+  const mergedRuns = runs.map(run => current && run.id === current.id ? current : run)
+  if (current && !mergedRuns.some(run => run.id === current.id)) {
+    mergedRuns.unshift(current)
+  }
   useEffect(() => {
     const node = dialog.current
     node?.showModal()
     return () => node?.close()
   }, [])
-  return <dialog className="run-details-dialog" ref={dialog} aria-labelledby="run-details-heading" onCancel={event => { event.preventDefault(); onClose() }}>
-    <header><h2 id="run-details-heading" className="icon-link"><Icon name="activity" size={23} />运行详情</h2>
-      <button type="button" className="secondary" onClick={onClose}><Icon name="close" />关闭</button>
-    </header>
-    <label>查看运行<select value={selected?.id ?? ''} onChange={event => onSelect(event.target.value)}>
-      {!selected && <option value="" disabled>选择运行</option>}
-      {runs.map(run => <option key={run.id} value={run.id}>{new Date(run.created_at).toLocaleString()} · {statuses[run.status]} · {run.id.slice(0, 8)}</option>)}
-    </select></label>
-    {chosenRun && runs.length > 0 && !selected && <p role="alert">此运行不属于当前会话。</p>}
-    {selected && <>
-      <dl className="run-detail-info">
-        <div><dt>状态</dt><dd>{statuses[selected.status]}{selected.error && ` · ${selected.error}`}</dd></div>
-        <div><dt>版本</dt><CopyableRunID label="版本" value={session.version_id} /></div>
-        <div><dt>文件快照</dt><dd>{selected.workspace_snapshot_committed ? '已提交' : '尚未提交'}</dd></div>
-        <div><dt>Token 用量</dt><dd>输入 {input ?? '未知'} / 输出 {output ?? '未知'} / 缓存读取 {cached ?? '未知'} / 输入缓存命中率 {cacheHitRate}</dd></div>
-      </dl>
-      {historical.error && <p role="alert">{historical.error}</p>}
-      {selected.id !== current?.id && state?.messages.filter(m => m.incomplete && m.text).map(m =>
-        <ChatMessage key={m.id} role="assistant" text={m.text} live={m} space={space} />)}
-      {selected.id !== current?.id && <RunActivity key={selected.id} state={state} showTools />}
-      <Suspense fallback={<p role="status">正在载入 Trace…</p>}><Trace key={selected.id} space={space} runID={selected.id} /></Suspense>
-    </>}
+  return <dialog
+    className="run-details-dialog run-details-drawer"
+    ref={dialog}
+    aria-labelledby="run-details-heading"
+    onCancel={event => { event.preventDefault(); onClose() }}
+    onClick={event => {
+      if (event.target === event.currentTarget) {
+        const rect = event.currentTarget.getBoundingClientRect()
+        if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) {
+          onClose()
+        }
+      }
+    }}
+  >
+    <div className="run-drawer-header">
+      <header>
+        <h2 id="run-details-heading" className="icon-link"><Icon name="activity" size={21} />运行详情</h2>
+        <button type="button" className="secondary" onClick={onClose}><Icon name="close" />关闭</button>
+      </header>
+    </div>
+    <div className="run-drawer-body">
+      <Suspense fallback={<p role="status">正在载入 Trace…</p>}>
+        <Trace key={session.id} space={space} sessionID={session.id} runs={mergedRuns} focusedRunID={chosenRun || undefined} />
+      </Suspense>
+    </div>
   </dialog>
-}
-
-function CopyableRunID({ label, value }: { label: string; value: string }) {
-  return <dd className="run-copy-id">
-    <code>{value}</code>
-    <CopyIDButton label={label} value={value} />
-  </dd>
 }
 
 function CopyIDButton({ label, value, icon = false }: { label: string; value: string; icon?: boolean }) {

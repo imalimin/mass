@@ -586,13 +586,86 @@ select.composer-version:disabled { color: var(--subtle); background: var(--surfa
 .run-details-dialog .trace { margin-top: 16px; }
 .run-details-dialog summary { cursor: pointer; }
 .run-details-dialog pre { max-height: 380px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
-.run-detail-info { display: grid; gap: 9px; font-size: 12.5px; }
-.run-detail-info > div { display: grid; grid-template-columns: 90px minmax(0, 1fr); align-items: baseline; gap: 8px; }
-.run-detail-info dt { color: var(--muted); }
-.run-detail-info dd { margin: 0; overflow-wrap: anywhere; }
-.run-copy-id { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
-.run-copy-id code { min-width: 0; }
-.run-copy-id button { padding: 4px 8px; font-size: 12px; }
+
+/* Right-to-left half-screen slide-over drawer for Run Details */
+.run-details-drawer {
+  inset: 0 0 0 auto;
+  margin: 0;
+  width: 50vw;
+  min-width: min(560px, 100vw);
+  max-width: 100vw;
+  height: 100dvh;
+  max-height: 100dvh;
+  padding: 0;
+  border-left: 1px solid var(--border);
+  border-radius: 16px 0 0 16px;
+  overflow: hidden;
+  background: var(--bg);
+  box-shadow: -16px 0 48px #0008;
+}
+.run-details-drawer[open] {
+  display: flex;
+  flex-direction: column;
+  animation: run-drawer-in .24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.run-details-drawer::backdrop {
+  background: #00000088;
+  animation: run-drawer-backdrop-in .2s ease;
+}
+@keyframes run-drawer-in {
+  from { transform: translateX(100%); opacity: .9; }
+  to { transform: translateX(0); opacity: 1; }
+}
+@keyframes run-drawer-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.run-drawer-header {
+  flex: none;
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.run-drawer-header header {
+  margin-bottom: 0;
+}
+.run-drawer-header h2 {
+  font-size: 18px;
+}
+.run-drawer-header h2 .icon {
+  color: var(--accent-text);
+}
+.run-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px 22px 28px;
+  scrollbar-gutter: stable;
+}
+.run-details-drawer .trace {
+  margin-top: 0;
+}
+
+@media (max-width: 760px) {
+  .run-details-drawer {
+    width: 100vw;
+    min-width: 0;
+    border-left: 0;
+    border-radius: 0;
+  }
+  .run-drawer-header {
+    padding: 14px;
+  }
+  .run-drawer-body {
+    padding: 14px 14px 24px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .run-details-drawer[open],
+  .run-details-drawer::backdrop {
+    animation: none;
+  }
+}
 
 @media (min-width: 1101px) {
   .session-file-layout:has(> .workspace-preview:not([hidden])) {

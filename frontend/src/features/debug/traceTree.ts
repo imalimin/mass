@@ -1,0 +1,1106 @@
+import type { Schema } from '../../lib/api'
+import { isPlainObject, tryParseJsonContainer } from './jsonData'
+
+export type JournalEvent = Schema['JournalEvent']
+export type DiagnosticRecord = Schema['SessionDiagnosticRecord']
+export type RuntimeRun = Schema['RuntimeRun']
+export type ContentRef = JournalEvent['content_refs'][number]
+
+export type TraceNodeKind =
+  | 'run'
+  | 'context'
+  | 'summary'
+  | 'model'
+  | 'tool'
+  | 'artifact'
+  | 'plan'
+  | 'workspace'
+  | 'event'
+
+export type TraceNodeStatus = 'running' | 'succeeded' | 'failed' | 'cancelled' | 'pending' | 'info'
+export type BadgeTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+
+export type TraceBadge = {
+  label: string
+  tone?: BadgeTone
+}
+
+export type TraceDetailSection = {
+  id: string
+  label: string
+  value: unknown
+  kind?: 'json' | 'text' | 'error'
+}
+
+export type TraceMetrics = {
+  inputTokens?: number | null
+  outputTokens?: number | null
+  cachedTokens?: number | null
+  reasoningTokens?: number | null
+  httpStatus?: number | null
+}
+
+export type TraceNode = {
+  id: string
+  kind: TraceNodeKind
+  runID?: string
+  title: string
+  subtitle?: string
+  status: TraceNodeStatus
+  sequence?: string
+  eventType?: string
+  eventTypes: string[]
+  timestamp?: string
+  durationMs?: number | null
+  firstTokenMs?: number | null
+  badges: TraceBadge[]
+  metrics?: TraceMetrics
+  meta: Array<{ label: string; value: string }>
+  sections: TraceDetailSection[]
+  raw: unknown
+  contextProjectionId?: string
+  contentRefs: ContentRef[]
+  children: TraceNode[]
+  defaultExpanded?: boolean
+  focused?: boolean
+}
+
+export type TraceSummary = {
+  runCount: number
+  totalNodes: number
+  modelCalls: number
+  toolCalls: number
+  failedNodes: number
+  totalDurationMs: number | null
+}
+
+export type SessionRunTraceInput = {
+  run: RuntimeRun
+  events: JournalEvent[]
+  diagnostics?: DiagnosticRecord[]
+}
+
+type DiagnosticModelToolCall = {
+  id?: string
+  type?: string
+  function?: { name?: string; arguments?: string }
+}
+
+type DiagnosticTool = {
+  role?: string
+  tool_call_id?: string
+  call_id?: string
+  name?: string
+  status?: string
+  duration_ms?: number | null
+  result?: unknown
+  artifact?: Record<string, unknown>
+  artifact_size?: number
+}
+
+type DiagnosticModel = {
+  id?: string
+  status?: string
+  http_status?: number
+  duration_ms?: number
+  first_text_ms?: number | null
+  finish_reason?: string
+  text?: string
+  reasoning?: string | null
+  tool_calls?: DiagnosticModelToolCall[]
+  usage?: {
+    input_tokens?: number
+    input_cached_tokens?: number
+    output_tokens?: number
+    reasoning_tokens?: number
+  } | null
+  error?: string
+}
+
+type DiagnosticModelStep = DiagnosticRecord & {
+  step?: number
+  attempt_id?: string
+  retry_of?: string
+  purpose?: string
+  started_at?: string
+  start_event_id?: string
+  event_id?: string
+  message_id?: string
+  projection_event_id?: string
+  component?: string
+  context?: unknown
+  model?: DiagnosticModel
+  tools?: DiagnosticTool[]
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return isPlainObject(value) ? value : {}
+}
+
+function asString(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+function asNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function shortID(id: string): string {
+  return id.length > 10 ? id.slice(0, 8) : id
+}
+
+export function formatDurationMs(ms?: number | null): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return ''
+  if (ms < 1000) return `${Math.round(ms)} ms`
+  if (ms < 60000) return `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} s`
+  const minutes = Math.floor(ms / 60000)
+  const seconds = ((ms % 60000) / 1000).toFixed(1)
+  return `${minutes}m ${seconds}s`
+}
+
+function normalizeStatus(status?: string): TraceNodeStatus {
+  switch (status) {
+    case 'succeeded':
+    case 'completed':
+      return 'succeeded'
+    case 'failed':
+    case 'error':
+      return 'failed'
+    case 'cancelled':
+      return 'cancelled'
+    case 'running':
+      return 'running'
+    case 'queued':
+    case 'not_started':
+    case 'pending':
+      return 'pending'
+    default:
+      return 'info'
+  }
+}
+
+function dedupeRefs(refs: ContentRef[]): ContentRef[] {
+  const seen = new Set<string>()
+  const out: ContentRef[] = []
+  for (const ref of refs) {
+    const key = `${ref.role}:${ref.ordinal}:${ref.object_id}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(ref)
+  }
+  return out
+}
+
+function eventMeta(event: JournalEvent): Array<{ label: string; value: string }> {
+  const meta: Array<{ label: string; value: string }> = [
+    { label: '序号', value: event.sequence },
+    { label: '事件 ID', value: event.event_id },
+  ]
+  if (event.causation_event_id) meta.push({ label: '来源事件', value: event.causation_event_id })
+  if (event.operation_id) meta.push({ label: '操作 ID', value: event.operation_id })
+  if (event.occurred_at) meta.push({ label: '时间', value: new Date(event.occurred_at).toLocaleTimeString() })
+  return meta
+}
+
+function extractUsage(rawUsage: unknown): TraceMetrics | undefined {
+  const u = asRecord(rawUsage)
+  const input = asNumber(u.input_tokens)
+  const output = asNumber(u.output_tokens)
+  const cached = asNumber(u.cache_read_tokens) ?? asNumber(u.input_cached_tokens)
+  const reasoning = asNumber(u.reasoning_tokens)
+  if (input === null && output === null && cached === null && reasoning === null) return undefined
+  return { inputTokens: input, outputTokens: output, cachedTokens: cached, reasoningTokens: reasoning }
+}
+
+function phaseLabel(reason: string): string {
+  const map: Record<string, string> = {
+    initial: '冷启动',
+    append: '正常追加',
+    history_compressed: '压缩切换',
+    configuration_changed: '配置切换',
+    summary_generation: '摘要生成',
+    legacy: '历史记录',
+  }
+  return map[reason] ?? reason
+}
+
+function createArtifactNode(event: JournalEvent): TraceNode {
+  const data = asRecord(event.data)
+  const name = asString(data.name) || asString(data.path) || '产物'
+  const mediaType = asString(data.media_type)
+  const badges: TraceBadge[] = []
+  if (mediaType) badges.push({ label: mediaType, tone: 'neutral' })
+  return {
+    id: `event-${event.event_id}`,
+    kind: 'artifact',
+    title: `产物发布 · ${name}`,
+    subtitle: asString(data.path) || undefined,
+    status: 'succeeded',
+    sequence: event.sequence,
+    eventType: event.event_type,
+    eventTypes: [event.event_type],
+    timestamp: event.occurred_at,
+    badges,
+    meta: eventMeta(event),
+    sections: [{ id: 'data', label: '产物详情', value: data, kind: 'json' }],
+    raw: event,
+    contentRefs: event.content_refs,
+    children: [],
+  }
+}
+
+function createPlanNode(event: JournalEvent): TraceNode {
+  const data = asRecord(event.data)
+  const revision = asNumber(data.revision)
+  const steps = Array.isArray(data.steps) ? data.steps : []
+  const completed = steps.filter(step => isPlainObject(step) && (step.status === 'completed' || step.status === 'skipped')).length
+  const badges: TraceBadge[] = []
+  if (revision !== null) badges.push({ label: `修订 ${revision}`, tone: 'accent' })
+  if (steps.length > 0) badges.push({ label: `${completed}/${steps.length}`, tone: completed === steps.length ? 'success' : 'neutral' })
+  return {
+    id: `event-${event.event_id}`,
+    kind: 'plan',
+    title: '任务计划更新',
+    subtitle: steps.length > 0 ? `${steps.length} 个步骤` : undefined,
+    status: 'succeeded',
+    sequence: event.sequence,
+    eventType: event.event_type,
+    eventTypes: [event.event_type],
+    timestamp: event.occurred_at,
+    badges,
+    meta: eventMeta(event),
+    sections: [{ id: 'plan', label: '计划内容', value: data, kind: 'json' }],
+    raw: event,
+    contentRefs: event.content_refs,
+    children: [],
+  }
+}
+
+function createContextNode(event: JournalEvent): TraceNode {
+  const data = asRecord(event.data)
+  const epoch = asNumber(data.epoch)
+  const purpose = asString(data.purpose)
+  const prefixReason = asString(data.prefix_change_reason)
+  const badges: TraceBadge[] = []
+  if (purpose) badges.push({ label: purpose === 'summary' ? '摘要' : '任务', tone: 'accent' })
+  if (epoch !== null) badges.push({ label: `Epoch ${epoch}`, tone: 'neutral' })
+  if (prefixReason) badges.push({ label: phaseLabel(prefixReason), tone: 'neutral' })
+  const isSummary = event.event_type === 'context.summary.created'
+  return {
+    id: `event-${event.event_id}`,
+    kind: isSummary ? 'summary' : 'context',
+    title: isSummary ? '上下文摘要生成' : '上下文投影',
+    subtitle: asString(data.policy) || (asString(data.through_sequence) ? `水位 ${asString(data.through_sequence)}` : undefined),
+    status: 'info',
+    sequence: event.sequence,
+    eventType: event.event_type,
+    eventTypes: [event.event_type],
+    timestamp: event.occurred_at,
+    badges,
+    meta: eventMeta(event),
+    sections: [{ id: 'data', label: isSummary ? '摘要元数据' : '投影元数据', value: data, kind: 'json' }],
+    raw: event,
+    contextProjectionId: event.event_type === 'context.projected' && typeof data.id === 'string' ? data.id : undefined,
+    contentRefs: event.content_refs,
+    children: [],
+  }
+}
+
+function createWorkspaceNode(event: JournalEvent): TraceNode {
+  const data = asRecord(event.data)
+  const failed = event.event_type === 'workspace.snapshot.failed'
+  const restored = event.event_type === 'workspace.restored'
+  const title = failed ? '工作区快照失败' : restored ? '工作区快照恢复' : '工作区快照已创建'
+  const reason = asString(data.reason)
+  const badges: TraceBadge[] = []
+  if (reason) badges.push({ label: reason, tone: failed ? 'danger' : 'neutral' })
+  return {
+    id: `event-${event.event_id}`,
+    kind: 'workspace',
+    title,
+    subtitle: asString(data.id) ? shortID(asString(data.id)) : undefined,
+    status: failed ? 'failed' : 'succeeded',
+    sequence: event.sequence,
+    eventType: event.event_type,
+    eventTypes: [event.event_type],
+    timestamp: event.occurred_at,
+    badges,
+    meta: eventMeta(event),
+    sections: [{ id: 'data', label: '快照详情', value: data, kind: 'json' }],
+    raw: event,
+    contentRefs: event.content_refs,
+    children: [],
+  }
+}
+
+function createGenericEventNode(event: JournalEvent): TraceNode {
+  const data = asRecord(event.data)
+  let status: TraceNodeStatus = 'info'
+  let title = event.event_type
+  const badges: TraceBadge[] = []
+
+  if (event.event_type === 'run.created') {
+    title = '运行已创建'
+  } else if (event.event_type === 'run.started') {
+    title = '运行开始执行'
+    status = 'info'
+  } else if (event.event_type === 'run.cancel.requested') {
+    title = '请求取消运行'
+    status = 'cancelled'
+    badges.push({ label: '取消请求', tone: 'warning' })
+  } else if (event.event_type === 'run.finished') {
+    const finishStatus = asString(data.status)
+    status = normalizeStatus(finishStatus)
+    title = finishStatus === 'succeeded' ? '运行完成' : finishStatus === 'failed' ? '运行失败' : finishStatus === 'cancelled' ? '运行已取消' : '运行结束'
+    if (asString(data.error)) badges.push({ label: asString(data.error), tone: 'danger' })
+    if (asString(data.snapshot_error)) badges.push({ label: `快照: ${asString(data.snapshot_error)}`, tone: 'warning' })
+  } else if (event.event_type === 'operation.reconciled') {
+    const outcome = asString(data.outcome)
+    title = '操作状态对账'
+    status = outcome === 'failed' ? 'failed' : outcome === 'completed' ? 'succeeded' : 'info'
+    if (outcome) badges.push({ label: outcome, tone: outcome === 'failed' ? 'danger' : 'neutral' })
+  }
+
+  return {
+    id: `event-${event.event_id}`,
+    kind: event.event_type.startsWith('run.') ? 'run' : 'event',
+    title,
+    status,
+    sequence: event.sequence,
+    eventType: event.event_type,
+    eventTypes: [event.event_type],
+    timestamp: event.occurred_at,
+    badges,
+    meta: eventMeta(event),
+    sections: [{ id: 'data', label: '事件数据', value: data, kind: 'json' }],
+    raw: event,
+    contentRefs: event.content_refs,
+    children: [],
+  }
+}
+
+function createToolChildEventNode(event: JournalEvent): TraceNode {
+  const data = asRecord(event.data)
+  if (event.event_type === 'artifact.published') return createArtifactNode(event)
+  if (event.event_type === 'plan.updated') return createPlanNode(event)
+  const phase = asString(data.phase)
+  const name = asString(data.name)
+  const label = event.event_type === 'tool.io.recorded'
+    ? `工具 I/O · ${name || phase || event.sequence}`
+    : event.event_type === 'tool.execution.input_resolved'
+      ? `工具输入解析 · ${asString(data.engine) || event.sequence}`
+      : event.event_type
+  const badges: TraceBadge[] = []
+  if (phase) badges.push({ label: phase, tone: phase === 'failed' ? 'danger' : 'neutral' })
+  if (asString(data.side_effect) && asString(data.side_effect) !== 'none') {
+    badges.push({ label: `副作用: ${asString(data.side_effect)}`, tone: asString(data.side_effect) === 'unknown' ? 'danger' : 'warning' })
+  }
+  return {
+    id: `event-${event.event_id}`,
+    kind: 'tool',
+    title: label,
+    status: phase === 'failed' ? 'failed' : 'info',
+    sequence: event.sequence,
+    eventType: event.event_type,
+    eventTypes: [event.event_type],
+    timestamp: event.occurred_at,
+    badges,
+    meta: eventMeta(event),
+    sections: [{ id: 'data', label: '事件数据', value: data, kind: 'json' }],
+    raw: event,
+    contentRefs: event.content_refs,
+    children: [],
+  }
+}
+
+function tagRunID(nodes: TraceNode[], runID: string): TraceNode[] {
+  if (!runID) return nodes
+  return nodes.map(node => ({
+    ...node,
+    runID: node.runID ?? runID,
+    children: tagRunID(node.children, runID),
+  }))
+}
+
+export function buildTraceTree(input: {
+  events: JournalEvent[]
+  diagnostics?: DiagnosticRecord[]
+  run?: RuntimeRun
+  runID?: string
+  runIndex?: number
+  defaultExpanded?: boolean
+  focused?: boolean
+}): TraceNode[] {
+  const events = input.events ?? []
+  const diagnostics = input.diagnostics ?? []
+  const run = input.run
+  const runID = run?.id ?? input.runID ?? events[0]?.run_id ?? ''
+
+  // Index diagnostic model_step records by attempt_id, start_event_id, and event_id
+  const stepByAttempt = new Map<string, DiagnosticModelStep>()
+  const stepByStartEvent = new Map<string, DiagnosticModelStep>()
+  const stepByResponseEvent = new Map<string, DiagnosticModelStep>()
+  const modelSteps: DiagnosticModelStep[] = []
+  let acceptedDiag: DiagnosticRecord | undefined
+  let finishedDiag: DiagnosticRecord | undefined
+
+  for (const record of diagnostics) {
+    if (record.type === 'model_step') {
+      const step = record as DiagnosticModelStep
+      modelSteps.push(step)
+      if (step.attempt_id) stepByAttempt.set(step.attempt_id, step)
+      if (step.start_event_id) stepByStartEvent.set(step.start_event_id, step)
+      if (step.event_id) stepByResponseEvent.set(step.event_id, step)
+    } else if (record.type === 'run_accepted') {
+      acceptedDiag = record
+    } else if (record.type === 'run_finished') {
+      finishedDiag = record
+    }
+  }
+
+  // Index completion events for model attempts
+  const completionByStartEvent = new Map<string, JournalEvent>()
+  const completionByAttemptID = new Map<string, JournalEvent>()
+  const toolEventsByCallID = new Map<string, JournalEvent[]>()
+  const artifactsByCallID = new Map<string, JournalEvent[]>()
+  const plansByCallID = new Map<string, JournalEvent[]>()
+
+  for (const event of events) {
+    const data = asRecord(event.data)
+    if (event.event_type === 'model.response.completed' || event.event_type === 'model.attempt.failed') {
+      if (event.causation_event_id) completionByStartEvent.set(event.causation_event_id, event)
+      const attemptID = asString(data.attempt_id)
+      if (attemptID) completionByAttemptID.set(attemptID, event)
+    } else if (event.event_type.startsWith('tool.')) {
+      const callID = asString(data.call_id) || event.operation_id || ''
+      if (callID) {
+        const list = toolEventsByCallID.get(callID) ?? []
+        list.push(event)
+        toolEventsByCallID.set(callID, list)
+      }
+    } else if (event.event_type === 'artifact.published') {
+      const callID = asString(data.call_id)
+      if (callID) {
+        const list = artifactsByCallID.get(callID) ?? []
+        list.push(event)
+        artifactsByCallID.set(callID, list)
+      }
+    } else if (event.event_type === 'plan.updated') {
+      const callID = event.operation_id ?? ''
+      if (callID) {
+        const list = plansByCallID.get(callID) ?? []
+        list.push(event)
+        plansByCallID.set(callID, list)
+      }
+    }
+  }
+
+  const consumedEvents = new Set<string>()
+  const consumedSteps = new Set<DiagnosticModelStep>()
+  const rootChildren: TraceNode[] = []
+  let modelIndex = 0
+
+  function buildToolNodesForModel(
+    responseEvent: JournalEvent | undefined,
+    diagStep: DiagnosticModelStep | undefined,
+  ): TraceNode[] {
+    const responseData = responseEvent ? asRecord(responseEvent.data) : {}
+    const responseCalls = Array.isArray(responseData.calls) ? responseData.calls.map(asRecord) : []
+    const diagToolCalls = diagStep?.model?.tool_calls ?? []
+    const diagTools = diagStep?.tools ?? []
+
+    // Collect ordered call IDs across response.calls, diag.tools, and tool events caused by responseEvent
+    type ToolBundle = {
+      callID: string
+      nativeCallID?: string
+      name: string
+      argumentsRaw?: unknown
+      diagTool?: DiagnosticTool
+      events: JournalEvent[]
+    }
+    const bundles = new Map<string, ToolBundle>()
+    const order: string[] = []
+
+    const ensureBundle = (key: string, name: string): ToolBundle => {
+      let existing = bundles.get(key)
+      if (!existing) {
+        existing = { callID: key, name, events: [] }
+        bundles.set(key, existing)
+        order.push(key)
+      }
+      if (!existing.name && name) existing.name = name
+      return existing
+    }
+
+    // 1. From model.response.completed calls[]
+    for (const call of responseCalls) {
+      const callID = asString(call.id) || asString(call.native_id)
+      if (!callID) continue
+      const b = ensureBundle(callID, asString(call.name) || 'tool')
+      b.nativeCallID = asString(call.native_id) || b.nativeCallID
+      if (call.arguments !== undefined && call.arguments !== '') {
+        b.argumentsRaw = call.arguments
+      }
+    }
+
+    // 2. From diagnostics model_step.tools[] and model_step.model.tool_calls[]
+    const nativeArgByID = new Map<string, unknown>()
+    for (const tc of diagToolCalls) {
+      if (tc.id && tc.function?.arguments !== undefined) {
+        nativeArgByID.set(tc.id, tc.function.arguments)
+      }
+    }
+    for (let i = 0; i < diagTools.length; i++) {
+      const dt = diagTools[i]
+      const callID = dt.call_id || dt.tool_call_id || `tool-${i + 1}`
+      const b = ensureBundle(callID, dt.name || 'tool')
+      b.diagTool = dt
+      if (dt.tool_call_id) b.nativeCallID = dt.tool_call_id
+      if (b.argumentsRaw === undefined) {
+        const argFromNative = (dt.tool_call_id && nativeArgByID.get(dt.tool_call_id))
+          ?? diagToolCalls[i]?.function?.arguments
+        if (argFromNative !== undefined) b.argumentsRaw = argFromNative
+      }
+    }
+
+    // 3. Attach journal tool.* events matching each callID (or matching responseEvent.event_id)
+    if (responseEvent) {
+      for (const [callID, list] of toolEventsByCallID.entries()) {
+        const belongsToResponse = list.some(ev => asString(asRecord(ev.data).response_event_id) === responseEvent.event_id)
+        if (belongsToResponse) {
+          const firstData = asRecord(list[0].data)
+          const b = ensureBundle(callID, asString(firstData.name) || 'tool')
+          for (const ev of list) {
+            if (!consumedEvents.has(ev.event_id)) {
+              b.events.push(ev)
+              consumedEvents.add(ev.event_id)
+            }
+          }
+        }
+      }
+    }
+
+    for (const callID of order) {
+      const b = bundles.get(callID)!
+      const evList = toolEventsByCallID.get(callID) ?? []
+      for (const ev of evList) {
+        if (!consumedEvents.has(ev.event_id)) {
+          b.events.push(ev)
+          consumedEvents.add(ev.event_id)
+        }
+      }
+    }
+
+    return order.map((callID, idx): TraceNode => {
+      const b = bundles.get(callID)!
+      const completedEv = b.events.find(e => e.event_type === 'tool.execution.completed')
+      const startedEv = b.events.find(e => e.event_type === 'tool.execution.started')
+      const completedData = completedEv ? asRecord(completedEv.data) : {}
+
+      const resultObj = b.diagTool?.result !== undefined
+        ? (tryParseJsonContainer(b.diagTool.result) ?? b.diagTool.result)
+        : undefined
+      const resultRec = asRecord(resultObj)
+
+      const rawStatus = b.diagTool?.status || asString(completedData.status) || (startedEv ? 'running' : 'completed')
+      const status = normalizeStatus(rawStatus)
+      const durationMs = b.diagTool?.duration_ms ?? null
+      const sideEffect = asString(resultRec.side_effect) || asString(completedData.side_effect)
+      const toolError = asString(resultRec.error)
+
+      const badges: TraceBadge[] = []
+      if (toolError) badges.push({ label: toolError, tone: 'danger' })
+      if (sideEffect && sideEffect !== 'none') {
+        badges.push({ label: `副作用: ${sideEffect}`, tone: sideEffect === 'unknown' ? 'danger' : 'warning' })
+      }
+      if (isPlainObject(resultRec.data) && typeof resultRec.data.exit_code === 'number') {
+        badges.push({
+          label: `exit ${resultRec.data.exit_code}`,
+          tone: resultRec.data.exit_code === 0 ? 'success' : 'danger',
+        })
+      }
+
+      const meta: Array<{ label: string; value: string }> = [
+        { label: '工具名称', value: b.name },
+        { label: 'Call ID', value: b.callID },
+      ]
+      if (b.nativeCallID && b.nativeCallID !== b.callID) meta.push({ label: 'Tool Call ID', value: b.nativeCallID })
+      if (durationMs !== null) meta.push({ label: '耗时', value: formatDurationMs(durationMs) })
+      if (sideEffect) meta.push({ label: '副作用', value: sideEffect })
+
+      const sections: TraceDetailSection[] = []
+      if (b.argumentsRaw !== undefined) {
+        sections.push({
+          id: 'arguments',
+          label: '调用参数 (Arguments)',
+          value: b.argumentsRaw,
+          kind: 'json',
+        })
+      }
+      if (b.diagTool?.result !== undefined) {
+        sections.push({
+          id: 'result',
+          label: '执行结果 (Result)',
+          value: b.diagTool.result,
+          kind: 'json',
+        })
+      } else if (asString(completedData.preview)) {
+        sections.push({
+          id: 'preview',
+          label: '结果预览',
+          value: asString(completedData.preview),
+          kind: 'json',
+        })
+      }
+      if (b.diagTool?.artifact) {
+        sections.push({
+          id: 'artifact',
+          label: '生成产物',
+          value: b.diagTool.artifact,
+          kind: 'json',
+        })
+      }
+
+      const children: TraceNode[] = []
+      // Nest sub-events: tool.io.recorded, tool.execution.input_resolved, artifact.published, plan.updated
+      for (const ev of b.events) {
+        if (ev.event_type === 'tool.io.recorded' || ev.event_type === 'tool.execution.input_resolved') {
+          children.push(createToolChildEventNode(ev))
+        }
+      }
+      for (const ev of artifactsByCallID.get(callID) ?? []) {
+        if (!consumedEvents.has(ev.event_id)) {
+          consumedEvents.add(ev.event_id)
+          children.push(createArtifactNode(ev))
+        }
+      }
+      for (const ev of plansByCallID.get(callID) ?? []) {
+        if (!consumedEvents.has(ev.event_id)) {
+          consumedEvents.add(ev.event_id)
+          children.push(createPlanNode(ev))
+        }
+      }
+
+      const eventTypes = b.events.length > 0
+        ? Array.from(new Set(b.events.map(e => e.event_type)))
+        : ['tool.call']
+
+      const contentRefs = dedupeRefs(b.events.flatMap(e => e.content_refs))
+      const rawPayload: Record<string, unknown> = {
+        call_id: b.callID,
+        tool_call_id: b.nativeCallID,
+        name: b.name,
+        status: rawStatus,
+        duration_ms: durationMs,
+      }
+      if (b.argumentsRaw !== undefined) rawPayload.arguments = b.argumentsRaw
+      if (b.diagTool) rawPayload.diagnostic = b.diagTool
+      if (b.events.length > 0) rawPayload.events = b.events
+
+      return {
+        id: `tool-${responseEvent?.event_id ?? diagStep?.seq ?? 's'}-${callID}-${idx}`,
+        kind: 'tool',
+        title: b.name,
+        status,
+        sequence: completedEv?.sequence ?? startedEv?.sequence,
+        eventType: b.events.map(e => e.event_type).join(' · ') || 'tool.call',
+        eventTypes,
+        timestamp: startedEv?.occurred_at ?? completedEv?.occurred_at ?? responseEvent?.occurred_at,
+        durationMs,
+        badges,
+        meta,
+        sections,
+        raw: rawPayload,
+        contentRefs,
+        children,
+        defaultExpanded: children.length > 0,
+      }
+    })
+  }
+
+  function buildModelNode(
+    startEvent: JournalEvent | undefined,
+    endEvent: JournalEvent | undefined,
+    diagStep: DiagnosticModelStep | undefined,
+  ): TraceNode {
+    modelIndex += 1
+    if (startEvent) consumedEvents.add(startEvent.event_id)
+    if (endEvent) consumedEvents.add(endEvent.event_id)
+    if (diagStep) consumedSteps.add(diagStep)
+
+    const startData = startEvent ? asRecord(startEvent.data) : {}
+    const endData = endEvent ? asRecord(endEvent.data) : {}
+    const obs = asRecord(endData.observation)
+    const model = diagStep?.model
+
+    const stepNum = diagStep?.step ?? modelIndex
+    const purpose = diagStep?.purpose || asString(startData.purpose) || 'task'
+    const retryOf = diagStep?.retry_of || asString(startData.retry_of)
+    const attemptID = diagStep?.attempt_id || asString(startData.id) || asString(endData.attempt_id)
+    const modelID = model?.id || run?.definition.model.model_id || ''
+    const finishReason = model?.finish_reason || asString(endData.finish_reason)
+    const modelError = model?.error || asString(endData.error)
+    const httpStatus = model?.http_status ?? asNumber(obs.http_status)
+    const durationMs = model?.duration_ms ?? asNumber(obs.duration_ms)
+    const firstTokenMs = model?.first_text_ms ?? asNumber(obs.first_token_ms)
+
+    const status: TraceNodeStatus = endEvent?.event_type === 'model.attempt.failed' || model?.status === 'failed'
+      ? 'failed'
+      : endEvent?.event_type === 'model.response.completed' || model?.status === 'succeeded'
+        ? 'succeeded'
+        : model?.status
+          ? normalizeStatus(model.status)
+          : 'running'
+
+    const usage = extractUsage(model?.usage ?? endData.usage)
+    const metrics: TraceMetrics | undefined = usage || httpStatus !== null
+      ? { ...usage, httpStatus }
+      : undefined
+
+    const badges: TraceBadge[] = []
+    if (purpose === 'summary') badges.push({ label: '摘要', tone: 'accent' })
+    if (retryOf) badges.push({ label: '重试', tone: 'warning' })
+    if (finishReason) badges.push({ label: finishReason, tone: finishReason === 'tool_calls' ? 'accent' : 'neutral' })
+    if (httpStatus && httpStatus >= 400) badges.push({ label: `HTTP ${httpStatus}`, tone: 'danger' })
+    if (modelError) badges.push({ label: modelError, tone: 'danger' })
+
+    const meta: Array<{ label: string; value: string }> = []
+    if (startEvent) meta.push({ label: '起始序号', value: startEvent.sequence })
+    if (endEvent) meta.push({ label: '完成序号', value: endEvent.sequence })
+    if (modelID) meta.push({ label: '模型', value: modelID })
+    if (attemptID) meta.push({ label: 'Attempt ID', value: attemptID })
+    if (retryOf) meta.push({ label: '重试自', value: retryOf })
+    if (httpStatus) meta.push({ label: 'HTTP 状态', value: String(httpStatus) })
+    if (durationMs !== null) meta.push({ label: '耗时', value: formatDurationMs(durationMs) })
+    if (firstTokenMs !== null) meta.push({ label: '首字延迟', value: formatDurationMs(firstTokenMs) })
+
+    const sections: TraceDetailSection[] = []
+    if (modelError) {
+      sections.push({ id: 'error', label: '调用错误', value: modelError, kind: 'error' })
+    }
+    if (model?.reasoning) {
+      sections.push({ id: 'reasoning', label: '思考过程 (Reasoning)', value: model.reasoning, kind: 'text' })
+    }
+    const outputText = model?.text ?? asString(endData.preview)
+    if (outputText) {
+      sections.push({ id: 'output', label: '模型输出 (Output)', value: outputText, kind: 'json' })
+    }
+    if (model?.tool_calls && model.tool_calls.length > 0) {
+      sections.push({ id: 'tool_calls', label: `工具调用请求 (${model.tool_calls.length})`, value: model.tool_calls, kind: 'json' })
+    } else if (Array.isArray(endData.calls) && endData.calls.length > 0) {
+      sections.push({ id: 'calls', label: `工具调用请求 (${endData.calls.length})`, value: endData.calls, kind: 'json' })
+    }
+    if (endEvent) {
+      sections.push({ id: 'response_event', label: '响应事件数据', value: endData, kind: 'json' })
+    }
+    if (startEvent) {
+      sections.push({ id: 'start_event', label: '启动事件数据', value: startData, kind: 'json' })
+    }
+
+    const eventTypes: string[] = []
+    if (startEvent) eventTypes.push(startEvent.event_type)
+    if (endEvent) eventTypes.push(endEvent.event_type)
+    if (eventTypes.length === 0) eventTypes.push('model.step')
+
+    const contentRefs = dedupeRefs([
+      ...(startEvent?.content_refs ?? []),
+      ...(endEvent?.content_refs ?? []),
+    ])
+
+    const children = buildToolNodesForModel(endEvent, diagStep)
+
+    const rawPayload: Record<string, unknown> = {}
+    if (startEvent) rawPayload.started = startEvent
+    if (endEvent) rawPayload.completed = endEvent
+    if (diagStep) rawPayload.diagnostic = diagStep
+
+    return {
+      id: `model-${startEvent?.event_id ?? endEvent?.event_id ?? diagStep?.seq ?? modelIndex}`,
+      kind: 'model',
+      title: `大模型调用 #${stepNum}`,
+      subtitle: modelID || undefined,
+      status,
+      sequence: startEvent?.sequence ?? endEvent?.sequence,
+      eventType: eventTypes.join(' → '),
+      eventTypes,
+      timestamp: startEvent?.occurred_at ?? diagStep?.started_at ?? endEvent?.occurred_at,
+      durationMs,
+      firstTokenMs,
+      badges,
+      metrics,
+      meta,
+      sections,
+      raw: rawPayload,
+      contentRefs,
+      children,
+      defaultExpanded: true,
+    }
+  }
+
+  // Walk journal events in sequence order and construct tree nodes
+  for (const event of events) {
+    if (consumedEvents.has(event.event_id)) continue
+    const data = asRecord(event.data)
+
+    if (event.event_type === 'model.attempt.started') {
+      const attemptID = asString(data.id)
+      const endEvent = completionByStartEvent.get(event.event_id) ?? (attemptID ? completionByAttemptID.get(attemptID) : undefined)
+      const diagStep = (attemptID ? stepByAttempt.get(attemptID) : undefined)
+        ?? stepByStartEvent.get(event.event_id)
+        ?? (endEvent ? stepByResponseEvent.get(endEvent.event_id) : undefined)
+      rootChildren.push(buildModelNode(event, endEvent, diagStep))
+      continue
+    }
+
+    if (event.event_type === 'model.response.completed' || event.event_type === 'model.attempt.failed') {
+      const attemptID = asString(data.attempt_id)
+      const diagStep = (attemptID ? stepByAttempt.get(attemptID) : undefined) ?? stepByResponseEvent.get(event.event_id)
+      rootChildren.push(buildModelNode(undefined, event, diagStep))
+      continue
+    }
+
+    if (event.event_type === 'context.projected' || event.event_type === 'context.summary.created') {
+      consumedEvents.add(event.event_id)
+      rootChildren.push(createContextNode(event))
+      continue
+    }
+
+    if (event.event_type === 'artifact.published') {
+      consumedEvents.add(event.event_id)
+      rootChildren.push(createArtifactNode(event))
+      continue
+    }
+
+    if (event.event_type === 'plan.updated') {
+      consumedEvents.add(event.event_id)
+      rootChildren.push(createPlanNode(event))
+      continue
+    }
+
+    if (event.event_type.startsWith('workspace.')) {
+      consumedEvents.add(event.event_id)
+      rootChildren.push(createWorkspaceNode(event))
+      continue
+    }
+
+    if (event.event_type.startsWith('tool.')) {
+      consumedEvents.add(event.event_id)
+      rootChildren.push(createToolChildEventNode(event))
+      continue
+    }
+
+    consumedEvents.add(event.event_id)
+    rootChildren.push(createGenericEventNode(event))
+  }
+
+  // Include any diagnostic model_steps not yet represented in the current journal page
+  for (const step of modelSteps) {
+    if (consumedSteps.has(step)) continue
+    rootChildren.push(buildModelNode(undefined, undefined, step))
+  }
+
+  if (rootChildren.length === 0 && !run) return []
+
+  // Build Run root node wrapping the execution tree
+  let totalDurationMs: number | null = null
+  if (finishedDiag && typeof finishedDiag.duration_ms === 'number') {
+    totalDurationMs = finishedDiag.duration_ms
+  } else if (run?.started_at && run.finished_at) {
+    const diff = Date.parse(run.finished_at) - Date.parse(run.started_at)
+    if (Number.isFinite(diff) && diff >= 0) totalDurationMs = diff
+  }
+
+  const acceptedMsg = acceptedDiag ? asRecord(acceptedDiag.message) : {}
+  const promptText = asString(acceptedMsg.text).trim().replace(/\s+/g, ' ')
+  const promptPreview = promptText ? (promptText.length > 44 ? `${promptText.slice(0, 44)}…` : promptText) : ''
+
+  const rootBadges: TraceBadge[] = []
+  if (input.focused) {
+    rootBadges.push({ label: '当前定位', tone: 'accent' })
+  }
+  if (run?.definition.model.model_id) {
+    rootBadges.push({ label: run.definition.model.model_id, tone: 'neutral' })
+  }
+  if (run?.created_at) {
+    rootBadges.push({ label: new Date(run.created_at).toLocaleTimeString(), tone: 'neutral' })
+  }
+  if (run?.error) {
+    rootBadges.push({ label: run.error, tone: 'danger' })
+  }
+
+  const rootMeta: Array<{ label: string; value: string }> = []
+  if (runID) rootMeta.push({ label: 'Run ID', value: runID })
+  if (run?.status) rootMeta.push({ label: '状态', value: run.status })
+  if (totalDurationMs !== null) rootMeta.push({ label: '总耗时', value: formatDurationMs(totalDurationMs) })
+  if (run?.started_at) rootMeta.push({ label: '开始时间', value: new Date(run.started_at).toLocaleString() })
+  if (run?.finished_at) rootMeta.push({ label: '结束时间', value: new Date(run.finished_at).toLocaleString() })
+
+  const rootSections: TraceDetailSection[] = []
+  if (promptText) {
+    rootSections.push({
+      id: 'run-input',
+      label: '本轮输入',
+      value: asString(acceptedMsg.text),
+      kind: 'text',
+    })
+  }
+  if (run) {
+    rootSections.push({
+      id: 'run-summary',
+      label: '运行概览',
+      value: {
+        id: run.id,
+        status: run.status,
+        error: run.error || undefined,
+        snapshot_error: run.snapshot_error || undefined,
+        workspace_snapshot_committed: run.workspace_snapshot_committed,
+        usage: run.usage,
+        model: run.definition.model.model_id,
+      },
+      kind: 'json',
+    })
+  }
+  if (finishedDiag) {
+    rootSections.push({
+      id: 'run-finished-diag',
+      label: '终态诊断记录',
+      value: finishedDiag,
+      kind: 'json',
+    })
+  }
+
+  const runTitle = input.runIndex != null
+    ? `第 ${input.runIndex} 轮 · ${runID ? shortID(runID) : 'Run'}`
+    : runID ? `运行 · ${shortID(runID)}` : '运行 Trace'
+
+  const rootNode: TraceNode = {
+    id: `run-root-${runID || 'current'}`,
+    kind: 'run',
+    runID: runID || undefined,
+    title: runTitle,
+    subtitle: promptPreview || `${rootChildren.length} 个阶段`,
+    status: normalizeStatus(run?.status ?? asString(finishedDiag?.status)),
+    eventType: 'run.trace',
+    eventTypes: ['run.trace'],
+    timestamp: run?.created_at ?? events[0]?.occurred_at,
+    durationMs: totalDurationMs,
+    badges: rootBadges,
+    metrics: run ? extractUsage(run.usage) : undefined,
+    meta: rootMeta,
+    sections: rootSections,
+    raw: { run: run ?? null, diagnostics_count: diagnostics.length, events_count: events.length },
+    contentRefs: [],
+    children: tagRunID(rootChildren, runID),
+    defaultExpanded: input.defaultExpanded ?? true,
+    focused: input.focused,
+  }
+
+  return [rootNode]
+}
+
+export function buildSessionTraceTree(
+  runs: SessionRunTraceInput[],
+  focusedRunID?: string,
+): TraceNode[] {
+  const ordered = [...runs].sort(
+    (a, b) => a.run.created_at.localeCompare(b.run.created_at) || a.run.id.localeCompare(b.run.id),
+  )
+  const total = ordered.length
+  const out: TraceNode[] = []
+  for (let i = 0; i < total; i++) {
+    const item = ordered[i]
+    const isFocused = !!focusedRunID && item.run.id === focusedRunID
+    const isLatest = i === total - 1
+    const defaultExpanded = focusedRunID
+      ? (isFocused || total <= 3)
+      : (total <= 3 || isLatest)
+    const nodes = buildTraceTree({
+      events: item.events,
+      diagnostics: item.diagnostics,
+      run: item.run,
+      runID: item.run.id,
+      runIndex: total > 1 ? i + 1 : undefined,
+      defaultExpanded,
+      focused: isFocused,
+    })
+    out.push(...nodes)
+  }
+  return out
+}
+
+function nodeMatchesCategory(node: TraceNode, category: string): boolean {
+  if (category === 'all') return true
+  if (node.eventType === 'run.trace') return false
+  if (node.eventTypes.some(t => t.startsWith(category))) return true
+  switch (category) {
+    case 'model.':
+      return node.kind === 'model'
+    case 'tool.':
+      return node.kind === 'tool'
+    case 'context.':
+      return node.kind === 'context' || node.kind === 'summary'
+    case 'run.':
+      return node.kind === 'run'
+    case 'artifact.':
+      return node.kind === 'artifact'
+    case 'plan.':
+      return node.kind === 'plan'
+    default:
+      return false
+  }
+}
+
+export function filterTraceTree(nodes: TraceNode[], category: string): TraceNode[] {
+  if (category === 'all') return nodes
+  const out: TraceNode[] = []
+  for (const node of nodes) {
+    const filteredChildren = filterTraceTree(node.children, category)
+    if (nodeMatchesCategory(node, category) || filteredChildren.length > 0) {
+      out.push({
+        ...node,
+        children: filteredChildren,
+        defaultExpanded: true,
+      })
+    }
+  }
+  return out
+}
+
+export function summarizeTraceTree(nodes: TraceNode[]): TraceSummary {
+  let runCount = 0
+  let totalNodes = 0
+  let modelCalls = 0
+  let toolCalls = 0
+  let failedNodes = 0
+  let durationSum = 0
+  let hasDuration = false
+
+  const walk = (list: TraceNode[]) => {
+    for (const node of list) {
+      if (node.eventType === 'run.trace') {
+        runCount += 1
+        if (node.durationMs != null) {
+          durationSum += node.durationMs
+          hasDuration = true
+        }
+      } else {
+        totalNodes += 1
+        if (node.kind === 'model') modelCalls += 1
+        if (node.kind === 'tool' && (node.eventType === 'tool.call' || node.eventTypes.some(t => t.startsWith('tool.execution')))) {
+          toolCalls += 1
+        }
+        if (node.status === 'failed') failedNodes += 1
+      }
+      walk(node.children)
+    }
+  }
+  walk(nodes)
+  return {
+    runCount,
+    totalNodes,
+    modelCalls,
+    toolCalls,
+    failedNodes,
+    totalDurationMs: hasDuration ? durationSum : null,
+  }
+}
