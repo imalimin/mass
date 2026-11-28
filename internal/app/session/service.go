@@ -30,6 +30,7 @@ type Repository interface {
 	RuntimeRun(context.Context, string, string, string) (run.View, error)
 	RuntimeMessages(context.Context, string, string, string, int64, int) ([]run.MessageView, error)
 	CancelRuntimeRun(context.Context, string, string, string) (run.View, error)
+	AnswerRuntimeRun(context.Context, string, string, string, string, string, run.AnswerInput) (run.View, error)
 	RuntimeArtifacts(context.Context, string, string, string) ([]run.Artifact, error)
 	RuntimeArtifact(context.Context, string, string, string) (run.Artifact, error)
 }
@@ -47,21 +48,25 @@ type Service struct {
 	Notify        func()
 }
 type CreateInput struct {
-	AgentSourceSpaceID    string           `json:"agent_source_space_id,omitempty"`
-	Creativity            *run.Creativity  `json:"-"`
-	Hide                  bool             `json:"hide,omitempty"`
-	Key                   string           `json:"idempotency_key"`
-	AgentID               string           `json:"agent_id"`
-	VersionID             string           `json:"version_id"`
-	SourceSnapshotID      string           `json:"source_workspace_snapshot_id"`
-	Title                 string           `json:"title"`
-	ExpectedDraftRevision int64            `json:"expected_draft_revision,omitempty"`
-	ExpectedSkillDrafts   map[string]int64 `json:"-"`
+	AgentSourceSpaceID        string           `json:"agent_source_space_id,omitempty"`
+	Creativity                *run.Creativity  `json:"-"`
+	Hide                      bool             `json:"hide,omitempty"`
+	Interactive               *bool            `json:"interactive,omitempty"`
+	InteractionTimeoutSeconds int              `json:"interaction_timeout_seconds,omitempty"`
+	Key                       string           `json:"idempotency_key"`
+	AgentID                   string           `json:"agent_id"`
+	VersionID                 string           `json:"version_id"`
+	SourceSnapshotID          string           `json:"source_workspace_snapshot_id"`
+	Title                     string           `json:"title"`
+	ExpectedDraftRevision     int64            `json:"expected_draft_revision,omitempty"`
+	ExpectedSkillDrafts       map[string]int64 `json:"-"`
 }
 type SubmitInput struct {
-	Key         string   `json:"idempotency_key"`
-	Text        string   `json:"text"`
-	Attachments []string `json:"attachment_ids,omitempty"`
+	Key                       string   `json:"idempotency_key"`
+	Text                      string   `json:"text"`
+	Attachments               []string `json:"attachment_ids,omitempty"`
+	Interactive               *bool    `json:"interactive,omitempty"`
+	InteractionTimeoutSeconds int      `json:"interaction_timeout_seconds,omitempty"`
 }
 
 var keyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
@@ -96,6 +101,9 @@ func (s *Service) Create(ctx context.Context, actor, space string, in CreateInpu
 		return run.Session{}, identity.ErrInvalid
 	}
 	if !ValidRequestKey(in.Key) || !storage.ValidShortID(in.AgentID) || len(in.Title) > 200 || !utf8.ValidString(in.Title) || (in.VersionID != "" && !draftRequested && !storage.ValidID(in.VersionID)) || (in.SourceSnapshotID != "" && !storage.ValidID(in.SourceSnapshotID)) {
+		return run.Session{}, identity.ErrInvalid
+	}
+	if in.InteractionTimeoutSeconds < 0 || in.InteractionTimeoutSeconds > run.MaxInteractionTimeoutSeconds {
 		return run.Session{}, identity.ErrInvalid
 	}
 	digest := journal.Digest(in)
@@ -258,7 +266,15 @@ func (s *Service) acceptSession(ctx context.Context, actor, space string, in Cre
 	refs = append(refs, defRef)
 	id := storage.NewShortID()
 	title := in.Title
-	event := journal.New(actor, "session.created", "", journal.SessionData{Hide: in.Hide, Creativity: in.Creativity, SourceSnapshotID: in.SourceSnapshotID, DefinitionRef: &defRef, DefinitionID: in.AgentID, VersionID: d.VersionID, VersionLabel: versionLabel, Title: title, AgentSourceSpaceID: in.AgentSourceSpaceID, AgentName: agentName, DraftRevision: draftRevision, DraftSkillPackages: draftPackages}, refs...)
+	interactive := true
+	if in.Interactive != nil {
+		interactive = *in.Interactive
+	}
+	timeoutSec := in.InteractionTimeoutSeconds
+	if timeoutSec == 0 {
+		timeoutSec = run.DefaultInteractionTimeoutSeconds
+	}
+	event := journal.New(actor, "session.created", "", journal.SessionData{Hide: in.Hide, Interactive: interactive, InteractionTimeoutSeconds: timeoutSec, Creativity: in.Creativity, SourceSnapshotID: in.SourceSnapshotID, DefinitionRef: &defRef, DefinitionID: in.AgentID, VersionID: d.VersionID, VersionLabel: versionLabel, Title: title, AgentSourceSpaceID: in.AgentSourceSpaceID, AgentName: agentName, DraftRevision: draftRevision, DraftSkillPackages: draftPackages}, refs...)
 	batch, err := journal.Prepare(actor, journal.Request{SpaceID: space, SessionID: id, AppendKey: uuid.NewString(), Events: []journal.Proposed{event}})
 	if err != nil {
 		return "", err
@@ -305,6 +321,9 @@ func (s *Service) SubmitWorkspaceCleanup(ctx context.Context, actor, space, sess
 
 func (s *Service) submit(ctx context.Context, actor, space, sessionID string, in SubmitInput, workspaceCleanup bool) (run.View, error) {
 	if !keyPattern.MatchString(in.Key) || len(in.Text) > 256<<10 || !utf8.ValidString(in.Text) || strings.TrimSpace(in.Text) == "" {
+		return run.View{}, identity.ErrInvalid
+	}
+	if in.InteractionTimeoutSeconds < 0 || in.InteractionTimeoutSeconds > run.MaxInteractionTimeoutSeconds {
 		return run.View{}, identity.ErrInvalid
 	}
 	if len(in.Attachments) > 16 {
@@ -426,7 +445,21 @@ func (s *Service) submitNewRun(ctx context.Context, actor string, session run.Se
 		// session.created references, rather than duplicated in the bounded event.
 		definition.Skills[i].Resources = nil
 	}
-	snapshot := run.Snapshot{ID: id, SpaceID: space, SessionID: sessionID, ActorID: actor, DefinitionRef: session.DefinitionRef, UserEventID: message.EventID, BaseSnapshotID: session.LatestSnapshotID, Definition: definition, Build: s.Build, Profile: "mass-agui-v1", MapperVersion: 1, ParserVersion: 1, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
+	interactive := session.Interactive
+	if in.Interactive != nil {
+		interactive = *in.Interactive
+	}
+	if workspaceCleanup {
+		interactive = false
+	}
+	timeoutSec := session.InteractionTimeoutSeconds
+	if in.InteractionTimeoutSeconds > 0 {
+		timeoutSec = in.InteractionTimeoutSeconds
+	}
+	if timeoutSec <= 0 {
+		timeoutSec = run.DefaultInteractionTimeoutSeconds
+	}
+	snapshot := run.Snapshot{ID: id, SpaceID: space, SessionID: sessionID, ActorID: actor, DefinitionRef: session.DefinitionRef, UserEventID: message.EventID, BaseSnapshotID: session.LatestSnapshotID, Definition: definition, Build: s.Build, Profile: "mass-agui-v1", MapperVersion: 1, ParserVersion: 1, Interactive: interactive, InteractionTimeoutSeconds: timeoutSec, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
 	snapshot.AgentSourceSpaceID = session.AgentSourceSpaceID
 	snapshot.WorkspaceCleanup = workspaceCleanup
 	created := journal.New(actor, "run.created", id, journal.RunData{Snapshot: &snapshot})
@@ -443,4 +476,35 @@ func (s *Service) submitNewRun(ctx context.Context, actor string, session run.Se
 		s.Notify()
 	}
 	return s.Repo.RuntimeRun(ctx, actor, space, id)
+}
+
+func (s *Service) Answer(ctx context.Context, actor, space, runID string, in run.AnswerInput) (run.View, error) {
+	if !ValidRequestKey(in.Key) || !storage.ValidShortID(space) || (!storage.ValidShortID(runID) && !storage.ValidID(runID)) {
+		return run.View{}, identity.ErrInvalid
+	}
+	if !utf8.ValidString(in.Note) {
+		return run.View{}, identity.ErrInvalid
+	}
+	for _, a := range in.Answers {
+		if !utf8.ValidString(a.QuestionID) || !utf8.ValidString(a.CustomText) || !utf8.ValidString(a.Text) {
+			return run.View{}, identity.ErrInvalid
+		}
+		for _, sel := range a.Selected {
+			if !utf8.ValidString(sel) {
+				return run.View{}, identity.ErrInvalid
+			}
+		}
+	}
+	if err := s.ready(ctx); err != nil {
+		return run.View{}, err
+	}
+	digest := journal.Digest(in)
+	v, err := s.Repo.AnswerRuntimeRun(ctx, actor, space, runID, in.Key, digest, in)
+	if err != nil {
+		return run.View{}, err
+	}
+	if s.Notify != nil {
+		s.Notify()
+	}
+	return v, nil
 }

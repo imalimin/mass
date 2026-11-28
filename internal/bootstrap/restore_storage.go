@@ -69,11 +69,11 @@ func RestoreStorage(ctx context.Context, source, target Config, expectedDatabase
 	}
 	defer lease.Close()
 	var active int
-	if err := store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running')").Scan(&active); err != nil {
+	if err := store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running','waiting_input')").Scan(&active); err != nil {
 		return result, err
 	}
 	if active != 0 {
-		return result, errors.New("restore requires a quiescent backup with no queued or running runs")
+		return result, errors.New("restore requires a quiescent backup with no queued, running, or waiting runs")
 	}
 	rows, err := store.DB.QueryContext(ctx, "SELECT space_id,secret_binding_id,key_id,ciphertext FROM model_configs")
 	if err != nil {

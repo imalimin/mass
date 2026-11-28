@@ -30,14 +30,15 @@ type ToolState struct {
 	ParentMessageID string `json:"parent_message_id,omitempty"`
 }
 type State struct {
-	Plan            *run.Plan      `json:"plan,omitempty"`
-	Status          string         `json:"status"`
-	CancelRequested bool           `json:"cancel_requested"`
-	Messages        []MessageState `json:"messages"`
-	Tools           []ToolState    `json:"tools"`
-	Artifacts       []run.Artifact `json:"artifacts"`
-	Usage           run.Usage      `json:"usage"`
-	Error           string         `json:"error"`
+	Plan               *run.Plan               `json:"plan,omitempty"`
+	PendingInteraction *run.PendingInteraction `json:"pending_interaction,omitempty"`
+	Status             string                  `json:"status"`
+	CancelRequested    bool                    `json:"cancel_requested"`
+	Messages           []MessageState          `json:"messages"`
+	Tools              []ToolState             `json:"tools"`
+	Artifacts          []run.Artifact          `json:"artifacts"`
+	Usage              run.Usage               `json:"usage"`
+	Error              string                  `json:"error"`
 }
 type activeMessage struct {
 	AttemptID string
@@ -169,7 +170,7 @@ func (p *Projector) CatchUp(ctx context.Context, actor, space, runID string) (Ch
 		// Apply in-memory tool states after their declaring model reply and before
 		// any terminal Run frame. These events do not advance the SQL cursor.
 		var tail []journal.Event
-		if n := len(page.Events); n > 0 && page.Events[n-1].Type == "run.finished" {
+		if n := len(page.Events); n > 0 && (page.Events[n-1].Type == "run.finished" || page.Events[n-1].Type == "run.waiting") {
 			tail = page.Events[n-1:]
 			page.Events = page.Events[:n-1]
 		}
@@ -466,12 +467,56 @@ func Map(old Checkpoint, runID string, input []journal.Event) (Checkpoint, []Fra
 			var d journal.ProjectionData
 			journal.Decode(source.Data, &d)
 			custom("mass.context.v1", map[string]any{"projectionId": d.ID, "fingerprint": d.Fingerprint, "epoch": d.Epoch, "purpose": d.Purpose, "prefixChangeReason": d.PrefixChangeReason, "payloadRef": d.ContentID})
+		case "run.waiting":
+			var d journal.WaitingData
+			journal.Decode(source.Data, &d)
+			interaction := d.Interaction
+			cp.State.Status = "waiting_input"
+			cp.State.PendingInteraction = &interaction
+			changed := false
+			for i := range cp.State.Tools {
+				if cp.State.Tools[i].ID == interaction.CallID {
+					if cp.State.Tools[i].Status != "waiting_input" {
+						cp.State.Tools[i].Status = "waiting_input"
+						changed = true
+					}
+				}
+			}
+			if changed {
+				custom("mass.tool.status.v1", map[string]any{"toolCallId": interaction.CallID, "status": "waiting_input"})
+			}
+			custom("mass.interaction.v1", map[string]any{"status": "waiting_input", "interaction": interaction})
+			custom("mass.run.status.v1", map[string]any{"status": "waiting_input"})
+		case "interaction.answered":
+			var d journal.AnsweredData
+			journal.Decode(source.Data, &d)
+			cp.State.Status = "queued"
+			cp.State.PendingInteraction = nil
+			tr := run.BuildInteractionToolResult(d.CallID, d.Status, d.Answers, d.Note)
+			raw, _ := json.Marshal(tr)
+			preview, effect := toolPreview(raw)
+			for i := range cp.State.Tools {
+				t := &cp.State.Tools[i]
+				if t.ID == d.CallID {
+					t.Status = "completed"
+					t.Result = preview
+					if t.Standard && preview != "" {
+						role := "tool"
+						event := events.NewToolCallResultEvent(source.EventID, d.CallID, preview)
+						event.Role = &role
+						emit(event)
+					}
+				}
+			}
+			custom("mass.tool.status.v1", map[string]any{"toolCallId": d.CallID, "status": "completed", "sideEffect": effect})
+			custom("mass.interaction.v1", map[string]any{"status": d.Status, "callId": d.CallID})
+			custom("mass.run.status.v1", map[string]any{"status": "queued"})
 		case "run.finished":
 			var d journal.FinishData
 			journal.Decode(source.Data, &d)
 			for i := range cp.State.Tools {
 				tool := &cp.State.Tools[i]
-				if tool.Status == "running" || tool.Status == "parameters_complete" {
+				if tool.Status == "running" || tool.Status == "parameters_complete" || tool.Status == "waiting_input" {
 					tool.Status = "result_unavailable"
 					custom("mass.tool.status.v1", map[string]any{"toolCallId": tool.ID, "status": tool.Status})
 				}
@@ -487,6 +532,7 @@ func Map(old Checkpoint, runID string, input []journal.Event) (Checkpoint, []Fra
 			}
 			cp.State.Status = d.Status
 			cp.State.Error = d.Error
+			cp.State.PendingInteraction = nil
 			custom("mass.run.status.v1", map[string]any{"status": d.Status, "snapshotError": d.SnapshotError})
 			if d.Status == "succeeded" {
 				emit(events.NewRunFinishedEvent(cp.SessionID, runID))

@@ -214,7 +214,7 @@ func diagnostic(records []json.RawMessage, include func(string) bool) ([]json.Ra
 				delete(value, "native_message")
 				raw, _ = json.Marshal(value)
 			}
-		case RunFinished:
+		case RunWaiting, RunFinished:
 			var value map[string]json.RawMessage
 			if err := json.Unmarshal(raw, &value); err != nil {
 				return nil, err
@@ -222,6 +222,14 @@ func diagnostic(records []json.RawMessage, include func(string) bool) ([]json.Ra
 			present := len(value["workspace_snapshot"]) > 0 && string(value["workspace_snapshot"]) != "null"
 			delete(value, "workspace_snapshot")
 			value["workspace_snapshot_committed"], _ = json.Marshal(present)
+			raw, _ = json.Marshal(value)
+		case InteractionAnswered:
+			var value map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &value); err != nil {
+				return nil, err
+			}
+			delete(value, "request_key")
+			delete(value, "request_digest")
 			raw, _ = json.Marshal(value)
 		case WorkspaceRestored:
 			var value map[string]json.RawMessage

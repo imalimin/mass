@@ -76,7 +76,7 @@ func (r *Recorder) Start(s run.Snapshot, attempt, previous, purpose string, at t
 		r.runs = make(map[string][]*ModelStep)
 	}
 	steps := r.runs[s.ID]
-	step := 1
+	step := s.StepsCompleted + 1
 	if len(steps) > 0 {
 		step = steps[len(steps)-1].Step
 		if previous == "" {

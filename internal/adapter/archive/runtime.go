@@ -74,6 +74,7 @@ type runState struct {
 	finished       bool
 	plan           *run.CleanupPlan
 	final          *sessionlog.Finished
+	answered       map[string]string
 }
 
 type inline struct {
@@ -386,6 +387,22 @@ func (r *Runtime) rehydrate(s *conversation, records []json.RawMessage) error {
 			if err := r.restoreSummary(s, records, d); err != nil {
 				return err
 			}
+		case sessionlog.RunWaiting:
+			var d sessionlog.Waiting
+			if err := json.Unmarshal(raw, &d); err != nil {
+				return err
+			}
+			if err := r.restoreWaiting(s, d); err != nil {
+				return err
+			}
+		case sessionlog.InteractionAnswered:
+			var d sessionlog.Answered
+			if err := json.Unmarshal(raw, &d); err != nil {
+				return err
+			}
+			if err := r.restoreAnswered(s, d); err != nil {
+				return err
+			}
 		case sessionlog.RunFinished:
 			var d sessionlog.Finished
 			if err := json.Unmarshal(raw, &d); err != nil {
@@ -454,9 +471,10 @@ func (r *Runtime) restoreCreated(s *conversation, d sessionlog.Created) {
 	ref.Role = "definition"
 	s.session = run.Session{ID: d.SessionID, SpaceID: d.SpaceID, ActorID: d.ActorID, Title: d.Title, Creativity: d.Creativity, DraftRevision: d.DraftRevision,
 		AgentSourceSpaceID: d.AgentSourceSpaceID, AgentName: d.AgentName,
-		DefinitionID: d.AgentID, VersionID: d.VersionID, VersionLabel: d.VersionLabel, VersionDebug: d.Definition.Debug, DefinitionRef: ref, CreatedAt: d.CreatedAt}
+		DefinitionID: d.AgentID, VersionID: d.VersionID, VersionLabel: d.VersionLabel, VersionDebug: d.Definition.Debug, DefinitionRef: ref,
+		Interactive: d.Interactive, InteractionTimeoutSeconds: d.InteractionTimeoutSeconds, CreatedAt: d.CreatedAt}
 	e := journal.New(d.ActorID, "session.created", "", journal.SessionData{DefinitionRef: &ref, Creativity: d.Creativity,
-		DraftRevision:      d.DraftRevision,
+		DraftRevision: d.DraftRevision, Interactive: d.Interactive, InteractionTimeoutSeconds: d.InteractionTimeoutSeconds,
 		AgentSourceSpaceID: d.AgentSourceSpaceID, AgentName: d.AgentName,
 		DefinitionID: d.AgentID, VersionID: d.VersionID, VersionLabel: d.VersionLabel, Title: d.Title}, ref)
 	e.EventID, e.OccurredAt = d.EventID, d.CreatedAt
@@ -485,14 +503,15 @@ func (r *Runtime) restoreAccepted(s *conversation, d sessionlog.Accepted) {
 	v := run.Snapshot{ID: d.RunID, SpaceID: s.session.SpaceID, SessionID: s.session.ID, ActorID: d.ActorID,
 		AgentSourceSpaceID: s.session.AgentSourceSpaceID,
 		DefinitionRef:      s.session.DefinitionRef, UserEventID: d.UserEventID, WorkspaceCleanup: d.WorkspaceCleanup, Definition: def, Build: d.Execution.Build,
-		Profile: "mass-agui-v1", MapperVersion: 1, ParserVersion: 1, CreatedAt: d.AcceptedAt}
+		Profile: "mass-agui-v1", MapperVersion: 1, ParserVersion: 1,
+		Interactive: d.Interactive, InteractionTimeoutSeconds: d.InteractionTimeoutSeconds, CreatedAt: d.AcceptedAt}
 	if d.BaseSnapshotID != nil {
 		v.BaseSnapshotID = *d.BaseSnapshotID
 	}
 	created := journal.New(d.ActorID, "run.created", d.RunID, journal.RunData{Snapshot: &v})
 	created.EventID, created.CausationID, created.OccurredAt = d.EventID, d.UserEventID, d.AcceptedAt
 	s.append(created)
-	s.runs[d.RunID] = &runState{view: run.View{Snapshot: v, Status: "queued"}, key: d.RequestKey, digest: d.RequestDigest}
+	s.runs[d.RunID] = &runState{view: run.View{Snapshot: v, Status: "queued"}, key: d.RequestKey, digest: d.RequestDigest, answered: map[string]string{}}
 	if s.firstRunID == "" {
 		s.firstRunID = d.RunID
 	}
@@ -514,9 +533,19 @@ func (r *Runtime) restoreStep(s *conversation, d sessionlog.Step) {
 	a := state.view.ActorID
 	if state.view.Status == "queued" {
 		start := journal.New(a, "run.started", d.RunID, journal.StartData{})
-		start.EventID, start.OccurredAt = stable(d.RunID, "started"), d.StartedAt
+		tag := "started"
+		if state.view.StepsCompleted > 0 {
+			tag = fmt.Sprintf("started:%d", d.Step)
+		}
+		start.EventID, start.OccurredAt = stable(d.RunID, tag), d.StartedAt
 		s.append(start)
 		state.view.Status = "running"
+		if state.view.StartedAt == nil {
+			state.view.StartedAt = ptr(d.StartedAt)
+		}
+	}
+	if d.Step > state.view.StepsCompleted {
+		state.view.StepsCompleted = d.Step
 	}
 	if d.Context != nil {
 		v := d.Context
@@ -634,6 +663,95 @@ func (r *Runtime) restoreSummary(s *conversation, records []json.RawMessage, d s
 	e.EventID = d.EventID
 	s.append(e)
 	return nil
+}
+
+func (r *Runtime) restoreWaiting(s *conversation, d sessionlog.Waiting) error {
+	state := s.runs[d.RunID]
+	if state == nil {
+		return storage.ErrIntegrity
+	}
+	v := &state.view
+	if d.WorkspaceSnapshot != nil {
+		spec := d.WorkspaceSnapshot
+		archiveID, manifestID := stable(d.RunID, "archive:wait:"+d.CallID), stable(d.RunID, "manifest:wait:"+d.CallID)
+		ref := r.fileRef(s, archiveID, "workspace.archive", "application/gzip", spec.ArchiveSHA256, spec.ArchiveSize)
+		ref.Key = r.workspaceKey(s, spec.ID)
+		ref.URI = r.Log.Blobs.URI(ref.Key)
+		s.blobs[archiveID] = ref
+		r.remember(s.session.SpaceID, manifestID, "workspace.manifest", spec.Manifest)
+		snapshot := storage.Snapshot{ID: spec.ID, SpaceID: s.session.SpaceID, SessionID: s.session.ID, SourceRunID: d.RunID,
+			BaseSnapshotID: v.BaseSnapshotID, ObjectID: archiveID, ManifestRef: manifestID, SHA256: spec.ArchiveSHA256, URI: ref.URI, FormatVersion: 1}
+		s.snapshots[spec.ID] = snapshot
+		v.WorkspaceSnapshotID, s.session.LatestSnapshotID = spec.ID, spec.ID
+		e := journal.New(v.ActorID, "workspace.snapshot.created", d.RunID, snapshot)
+		e.EventID, e.OccurredAt = stable(d.RunID, "snapshot.event:wait:"+d.CallID), d.Interaction.PausedAt
+		s.append(e)
+	}
+	interaction := d.Interaction
+	v.Status = "waiting_input"
+	v.OwnerID = ""
+	v.PendingInteraction = &interaction
+	if d.StepsCompleted > v.StepsCompleted {
+		v.StepsCompleted = d.StepsCompleted
+	}
+	s.append(waitingEvent(*v, d))
+	s.active = d.RunID
+	return nil
+}
+
+func (r *Runtime) restoreAnswered(s *conversation, d sessionlog.Answered) error {
+	state := s.runs[d.RunID]
+	if state == nil {
+		return storage.ErrIntegrity
+	}
+	r.tools.Store(d.RunID+"/"+d.CallID, trace.Tool{
+		CallID:       d.CallID,
+		NativeCallID: d.ToolCallID,
+		Name:         run.AskUserTool,
+		Status:       "completed",
+		Result:       d.Result,
+	})
+	if d.RequestKey != "" {
+		if state.answered == nil {
+			state.answered = map[string]string{}
+		}
+		state.answered[d.RequestKey] = d.RequestDigest
+	}
+	state.view.Status = "queued"
+	state.view.PendingInteraction = nil
+	state.plan = nil
+	s.append(answeredEvent(state.view, d))
+	s.active = d.RunID
+	return nil
+}
+
+func waitingEvent(v run.View, d sessionlog.Waiting) journal.Proposed {
+	e := journal.New(v.ActorID, "run.waiting", d.RunID, journal.WaitingData{
+		Interaction:    d.Interaction,
+		StepsCompleted: d.StepsCompleted,
+	})
+	e.EventID, e.OccurredAt, e.Actor.Kind = d.EventID, d.Interaction.PausedAt, "system"
+	return e
+}
+
+func answeredEvent(v run.View, d sessionlog.Answered) journal.Proposed {
+	actor := d.ActorID
+	if actor == "" {
+		actor = v.ActorID
+	}
+	e := journal.New(actor, "interaction.answered", d.RunID, journal.AnsweredData{
+		CallID:     d.CallID,
+		ToolCallID: d.ToolCallID,
+		Status:     d.Status,
+		Answers:    d.Answers,
+		Note:       d.Note,
+		AnsweredBy: d.ActorID,
+	})
+	e.EventID, e.OccurredAt = d.EventID, d.AnsweredAt
+	if d.Status == "timed_out" {
+		e.Actor.Kind = "system"
+	}
+	return e
 }
 
 func (r *Runtime) restoreFinished(s *conversation, records []json.RawMessage, d sessionlog.Finished) error {

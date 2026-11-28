@@ -12,8 +12,8 @@ export function reduceEvent(previous: UIState, input: unknown, session: string, 
   if (event.type === 'RUN_STARTED' || event.type === 'RUN_FINISHED') { if (event.threadId !== session || event.runId !== run) throw new Error('stream_scope_mismatch') }
   switch (event.type) {
     case 'RUN_STARTED': state.status = 'queued'; break
-    case 'RUN_FINISHED': state.status = 'succeeded'; break
-    case 'RUN_ERROR': state.status = event.code === 'RUN_CANCELLED' ? 'cancelled' : 'failed'; state.error = event.code === 'RUN_CANCELLED' ? 'run_cancelled' : event.code ?? 'run_failed'; break
+    case 'RUN_FINISHED': state.status = 'succeeded'; delete state.pending_interaction; break
+    case 'RUN_ERROR': state.status = event.code === 'RUN_CANCELLED' ? 'cancelled' : 'failed'; state.error = event.code === 'RUN_CANCELLED' ? 'run_cancelled' : event.code ?? 'run_failed'; delete state.pending_interaction; break
     case 'TEXT_MESSAGE_START': if (state.messages.some(m => m.id === event.messageId)) throw new Error('duplicate_message'); state.messages.push({ id: event.messageId, text: '', closed: false, incomplete: false }); break
     case 'TEXT_MESSAGE_CONTENT': { const m = state.messages.find(m => m.id === event.messageId); if (!m || m.closed) throw new Error('message_not_open'); m.text += event.delta; break }
     case 'TEXT_MESSAGE_END': { const m = state.messages.find(m => m.id === event.messageId); if (!m || m.closed) throw new Error('message_not_open'); m.closed = true; break }
@@ -41,6 +41,15 @@ export function reduceEvent(previous: UIState, input: unknown, session: string, 
           break
         }
         case 'mass.plan.v1': { const plan = v.plan as Schema['RuntimePlan']; if (!plan || !Number.isSafeInteger(plan.revision) || plan.revision < 1 || !Array.isArray(plan.steps) || plan.steps.length > 100 || !plan.steps.every(s => typeof s.id === 'string' && typeof s.title === 'string' && ['pending', 'in_progress', 'completed', 'skipped'].includes(s.status))) throw new Error('invalid_plan'); if (state.plan && plan.revision < state.plan.revision) throw new Error('plan_revision_regressed'); state.plan = plan; break }
+        case 'mass.interaction.v1': {
+          if (v.status === 'waiting_input' && v.interaction && typeof v.interaction === 'object') {
+            state.pending_interaction = v.interaction as Schema['PendingInteraction']
+            state.status = 'waiting_input'
+          } else {
+            delete state.pending_interaction
+          }
+          break
+        }
         case 'mass.artifact.v1': { const a = v.artifact as Schema['RuntimeArtifact']; if (!a || typeof a.id !== 'string' || a.run_id !== run || a.session_id !== session || (space !== undefined && a.space_id !== space) || a.download_url !== `/api/v1/spaces/${a.space_id}/artifacts/${a.id}/download`) throw new Error('invalid_artifact'); if (!state.artifacts.some(x => x.id === a.id)) state.artifacts.push(a); break }
         case 'mass.usage.v1': { const usage = v.usage as Schema['RuntimeUsage']; if (!usage || !['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'].every(k => usage[k as keyof typeof usage] === null || (Number.isSafeInteger(usage[k as keyof typeof usage]) && (usage[k as keyof typeof usage] as number) >= 0))) throw new Error('invalid_usage'); state.usage = usage; break }
       }

@@ -3480,6 +3480,7 @@ paths:
       operationId: cancelRun
       security:
         - SessionCookie: []
+        - BearerAuth: []
       parameters:
         - name: space_id
           in: path
@@ -3494,6 +3495,42 @@ paths:
       responses:
         '200':
           description: Successful operation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeRun'
+        default:
+          description: Request rejected or dependency unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/spaces/{space_id}/runs/{run_id}/answer:
+    post:
+      operationId: answerRun
+      security:
+        - SessionCookie: []
+        - BearerAuth: []
+      parameters:
+        - name: space_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RunAnswerInput'
+      responses:
+        '202':
+          description: Answer accepted and run re-queued.
           content:
             application/json:
               schema:
@@ -5779,9 +5816,16 @@ components:
           enum:
             - queued
             - running
+            - waiting_input
             - succeeded
             - failed
             - cancelled
+        interactive:
+          type: boolean
+        interaction_timeout_seconds:
+          type: integer
+        pending_interaction:
+          $ref: '#/components/schemas/PendingInteraction'
         cancel_requested:
           type: boolean
         final_response_event_id:
@@ -5888,6 +5932,10 @@ components:
         hide:
           type: boolean
           default: false
+        interactive:
+          type: boolean
+        interaction_timeout_seconds:
+          type: integer
         creativity:
           type: object
           additionalProperties: false
@@ -6171,6 +6219,111 @@ components:
           type: string
         plan:
           $ref: '#/components/schemas/RuntimePlan'
+        pending_interaction:
+          $ref: '#/components/schemas/PendingInteraction'
+    InteractionQuestionOption:
+      type: object
+      additionalProperties: false
+      required:
+        - label
+      properties:
+        label:
+          type: string
+        description:
+          type: string
+    InteractionQuestion:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - prompt
+        - type
+        - allow_custom
+        - required
+      properties:
+        id:
+          type: string
+        header:
+          type: string
+        prompt:
+          type: string
+        type:
+          type: string
+          enum:
+            - single_select
+            - multi_select
+            - text
+        options:
+          type: array
+          items:
+            $ref: '#/components/schemas/InteractionQuestionOption'
+        allow_custom:
+          type: boolean
+        required:
+          type: boolean
+    PendingInteraction:
+      type: object
+      additionalProperties: false
+      required:
+        - call_id
+        - questions
+        - paused_at
+        - expires_at
+      properties:
+        call_id:
+          type: string
+        tool_call_id:
+          type: string
+        response_event_id:
+          type: string
+        questions:
+          type: array
+          minItems: 1
+          maxItems: 4
+          items:
+            $ref: '#/components/schemas/InteractionQuestion'
+        paused_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+    InteractionAnswerItem:
+      type: object
+      additionalProperties: false
+      required:
+        - question_id
+      properties:
+        question_id:
+          type: string
+        selected:
+          type: array
+          items:
+            type: string
+        custom_text:
+          type: string
+        text:
+          type: string
+    RunAnswerInput:
+      type: object
+      additionalProperties: false
+      required:
+        - idempotency_key
+      properties:
+        idempotency_key:
+          type: string
+          pattern: ^[A-Za-z0-9._:-]{1,128}$
+        call_id:
+          type: string
+        skipped:
+          type: boolean
+        answers:
+          type: array
+          items:
+            $ref: '#/components/schemas/InteractionAnswerItem'
+        note:
+          type: string
+          maxLength: 16384
     UICheckpoint:
       type: object
       additionalProperties: false
@@ -6267,6 +6420,14 @@ components:
         title:
           type: string
           maxLength: 200
+        interactive:
+          type: boolean
+          description: Enable ask_user interactive pauses. Defaults to true for Web console (Cookie) and false for OpenAPI (Bearer).
+        interaction_timeout_seconds:
+          type: integer
+          minimum: 1
+          maximum: 604800
+          description: Max seconds to wait for ask_user input before auto-resuming with timed_out (default 7200).
     RunSubmitInput:
       type: object
       additionalProperties: false
@@ -6288,6 +6449,12 @@ components:
           items:
             type: string
             format: uuid
+        interactive:
+          type: boolean
+        interaction_timeout_seconds:
+          type: integer
+          minimum: 1
+          maximum: 604800
     SkillResource:
       type: object
       additionalProperties: false

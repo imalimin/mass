@@ -30,7 +30,7 @@ type Control struct {
 }
 
 func New(snapshot run.Snapshot, started time.Time) *Control {
-	return &Control{started: started, deadline: started.Add(time.Duration(snapshot.Definition.TimeoutSeconds) * time.Second), maxCalls: snapshot.Definition.MaxSteps, maxTools: snapshot.Definition.MaxSteps * 16, maxTokens: int64(snapshot.Definition.MaxSteps) * int64(snapshot.Definition.MaxInputTokens+snapshot.Definition.OutputTokens), items: map[string]reservation{}}
+	return &Control{started: started, deadline: started.Add(time.Duration(snapshot.Definition.TimeoutSeconds) * time.Second), maxCalls: snapshot.Definition.MaxSteps, calls: snapshot.StepsCompleted, maxTools: snapshot.Definition.MaxSteps * 16, maxTokens: int64(snapshot.Definition.MaxSteps) * int64(snapshot.Definition.MaxInputTokens+snapshot.Definition.OutputTokens), items: map[string]reservation{}}
 }
 func (c *Control) Check(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {

@@ -164,42 +164,47 @@ type CreativityPublication struct {
 }
 
 type Session struct {
-	DraftRevision      int64       `json:"draft_revision,omitempty"`
-	AgentSourceSpaceID string      `json:"agent_source_space_id,omitempty"`
-	AgentName          string      `json:"agent_name,omitempty"`
-	Hide               bool        `json:"hide"`
-	Creativity         *Creativity `json:"creativity,omitempty"`
-	ID                 string      `json:"id"`
-	SpaceID            string      `json:"space_id"`
-	ActorID            string      `json:"actor_id"`
-	Title              string      `json:"title"`
-	DefinitionID       string      `json:"definition_id"`
-	VersionID          string      `json:"version_id"`
-	VersionLabel       string      `json:"version_label,omitempty"`
-	VersionDebug       bool        `json:"version_debug,omitempty"`
-	DefinitionRef      storage.Ref `json:"definition_ref"`
-	LatestSnapshotID   string      `json:"latest_workspace_snapshot_id"`
-	WorkspaceError     string      `json:"workspace_error"`
-	LastSequence       int64       `json:"last_sequence,string"`
-	CreatedAt          time.Time   `json:"created_at"`
+	DraftRevision             int64       `json:"draft_revision,omitempty"`
+	AgentSourceSpaceID        string      `json:"agent_source_space_id,omitempty"`
+	AgentName                 string      `json:"agent_name,omitempty"`
+	Hide                      bool        `json:"hide"`
+	Creativity                *Creativity `json:"creativity,omitempty"`
+	ID                        string      `json:"id"`
+	SpaceID                   string      `json:"space_id"`
+	ActorID                   string      `json:"actor_id"`
+	Title                     string      `json:"title"`
+	DefinitionID              string      `json:"definition_id"`
+	VersionID                 string      `json:"version_id"`
+	VersionLabel              string      `json:"version_label,omitempty"`
+	VersionDebug              bool        `json:"version_debug,omitempty"`
+	DefinitionRef             storage.Ref `json:"definition_ref"`
+	LatestSnapshotID          string      `json:"latest_workspace_snapshot_id"`
+	WorkspaceError            string      `json:"workspace_error"`
+	LastSequence              int64       `json:"last_sequence,string"`
+	Interactive               bool        `json:"interactive"`
+	InteractionTimeoutSeconds int         `json:"interaction_timeout_seconds,omitempty"`
+	CreatedAt                 time.Time   `json:"created_at"`
 }
 type Snapshot struct {
-	AgentSourceSpaceID string      `json:"agent_source_space_id,omitempty"`
-	ID                 string      `json:"id"`
-	SpaceID            string      `json:"space_id"`
-	SessionID          string      `json:"session_id"`
-	ActorID            string      `json:"actor_id"`
-	DefinitionRef      storage.Ref `json:"definition_ref"`
-	UserEventID        string      `json:"user_event_id"`
-	BaseSnapshotID     string      `json:"base_workspace_snapshot_id"`
-	Definition         Definition  `json:"definition"`
-	Build              string      `json:"build"`
-	Profile            string      `json:"protocol_profile"`
-	MapperVersion      int         `json:"mapper_version"`
-	ParserVersion      int         `json:"parser_version"`
-	CreatedAt          time.Time   `json:"created_at"`
+	AgentSourceSpaceID        string      `json:"agent_source_space_id,omitempty"`
+	ID                        string      `json:"id"`
+	SpaceID                   string      `json:"space_id"`
+	SessionID                 string      `json:"session_id"`
+	ActorID                   string      `json:"actor_id"`
+	DefinitionRef             storage.Ref `json:"definition_ref"`
+	UserEventID               string      `json:"user_event_id"`
+	BaseSnapshotID            string      `json:"base_workspace_snapshot_id"`
+	Definition                Definition  `json:"definition"`
+	Build                     string      `json:"build"`
+	Profile                   string      `json:"protocol_profile"`
+	MapperVersion             int         `json:"mapper_version"`
+	ParserVersion             int         `json:"parser_version"`
+	Interactive               bool        `json:"interactive"`
+	InteractionTimeoutSeconds int         `json:"interaction_timeout_seconds,omitempty"`
+	CreatedAt                 time.Time   `json:"created_at"`
 
 	WorkspaceCleanup bool `json:"workspace_cleanup,omitempty"`
+	StepsCompleted   int  `json:"-"`
 }
 
 func CheckWorkspaceSubmission(workspaceError string, cleanup bool) error {
@@ -220,18 +225,19 @@ type Usage struct {
 }
 type View struct {
 	Snapshot
-	Status               string     `json:"status"`
-	CancelRequested      bool       `json:"cancel_requested"`
-	FinalResponseEventID string     `json:"final_response_event_id"`
-	Error                string     `json:"error"`
-	SnapshotError        string     `json:"snapshot_error"`
-	WorkspaceSnapshotID  string     `json:"workspace_snapshot_id"`
-	StartedAt            *time.Time `json:"started_at"`
-	FinishedAt           *time.Time `json:"finished_at"`
-	HeartbeatAt          *time.Time `json:"heartbeat_at"`
-	TraceUploaded        bool       `json:"-"`
-	OwnerID              string     `json:"-"`
-	Usage                Usage      `json:"usage"`
+	Status               string              `json:"status"`
+	CancelRequested      bool                `json:"cancel_requested"`
+	FinalResponseEventID string              `json:"final_response_event_id"`
+	Error                string              `json:"error"`
+	SnapshotError        string              `json:"snapshot_error"`
+	WorkspaceSnapshotID  string              `json:"workspace_snapshot_id"`
+	PendingInteraction   *PendingInteraction `json:"pending_interaction,omitempty"`
+	StartedAt            *time.Time          `json:"started_at"`
+	FinishedAt           *time.Time          `json:"finished_at"`
+	HeartbeatAt          *time.Time          `json:"heartbeat_at"`
+	TraceUploaded        bool                `json:"-"`
+	OwnerID              string              `json:"-"`
+	Usage                Usage               `json:"usage"`
 }
 type Call struct {
 	ArgumentsSHA256 string `json:"arguments_sha256,omitempty"`
@@ -296,10 +302,12 @@ type Prepared struct {
 	InputTokens   int            `json:"input_tokens"`
 }
 type Outcome struct {
-	FinalResponseEventID string         `json:"final_response_event_id"`
-	Error                string         `json:"error"`
-	Status               string         `json:"status"`
-	FailureDetail        *FailureDetail `json:"failure_detail,omitempty"`
+	FinalResponseEventID string              `json:"final_response_event_id"`
+	Error                string              `json:"error"`
+	Status               string              `json:"status"`
+	FailureDetail        *FailureDetail      `json:"failure_detail,omitempty"`
+	PendingInteraction   *PendingInteraction `json:"pending_interaction,omitempty"`
+	StepsCompleted       int                 `json:"steps_completed,omitempty"`
 }
 type MessageView struct {
 	Attachments   []Attachment `json:"attachments,omitempty"`
@@ -312,16 +320,17 @@ type MessageView struct {
 	Complete      bool         `json:"complete"`
 }
 type ToolResult struct {
-	Plan       *Plan           `json:"-"`
-	DataRef    string          `json:"data_ref,omitempty"`
-	Truncated  bool            `json:"truncated,omitempty"`
-	CallID     string          `json:"call_id"`
-	Status     string          `json:"status"`
-	Data       json.RawMessage `json:"data"`
-	Error      string          `json:"error,omitempty"`
-	SideEffect string          `json:"side_effect"`
-	Complete   bool            `json:"complete"`
-	SourceRefs []storage.Ref   `json:"source_refs"`
+	Plan        *Plan               `json:"-"`
+	Interaction *PendingInteraction `json:"-"`
+	DataRef     string              `json:"data_ref,omitempty"`
+	Truncated   bool                `json:"truncated,omitempty"`
+	CallID      string              `json:"call_id"`
+	Status      string              `json:"status"`
+	Data        json.RawMessage     `json:"data"`
+	Error       string              `json:"error,omitempty"`
+	SideEffect  string              `json:"side_effect"`
+	Complete    bool                `json:"complete"`
+	SourceRefs  []storage.Ref       `json:"source_refs"`
 }
 type Artifact struct {
 	ID        string `json:"id"`
@@ -342,6 +351,14 @@ func CheckTransition(status string, cancelled bool, event, target string, hasSna
 	switch event {
 	case "run.started":
 		if status != "queued" || cancelled {
+			return ErrState
+		}
+	case "run.waiting":
+		if status != "running" || cancelled || !hasSnapshot {
+			return ErrState
+		}
+	case "interaction.answered":
+		if status != "waiting_input" || cancelled {
 			return ErrState
 		}
 	case "run.cancel.requested":

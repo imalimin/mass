@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { parseCheckpoint } from './checkpoint'
 import { reduceEvent, type UIState } from './stream'
 const empty = (): UIState => ({ status: 'queued', cancel_requested: false, messages: [], tools: [], artifacts: [], error: '', usage: { input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null } })
 describe('persisted AG-UI state application', () => {
@@ -44,5 +45,37 @@ describe('persisted AG-UI state application', () => {
     expect(after.plan).toEqual(plan); expect(after.status).toBe('queued'); expect(before.plan).toBeUndefined()
     expect(() => reduceEvent(before, { ...event, value: { ...event.value, runId: 'other' } }, 's', 'r')).toThrow('stream_scope_mismatch')
     expect(() => reduceEvent(before, { ...event, value: { ...event.value, plan: { ...plan, steps: [{ id: 'x', title: 'x', status: 'pretended' }] } } }, 's', 'r')).toThrow('invalid_plan')
+  })
+  it('applies waiting_input interaction events and parses waiting_input checkpoints', () => {
+    const interaction = {
+      call_id: 'ask-1',
+      questions: [{
+        id: 'q1', header: '环境', prompt: '目标环境？', type: 'single_select' as const,
+        options: [{ label: '开发' }, { label: '生产' }], allow_custom: true, required: true,
+      }],
+      paused_at: '2026-11-28T10:00:00Z',
+      expires_at: '2026-11-28T12:00:00Z',
+    }
+    let state = empty()
+    state = reduceEvent(state, {
+      type: 'CUSTOM', name: 'mass.interaction.v1',
+      value: { schemaVersion: 1, threadId: 's', runId: 'r', sourceEventIds: ['e1'], status: 'waiting_input', interaction },
+    }, 's', 'r')
+    expect(state.status).toBe('waiting_input')
+    expect(state.pending_interaction).toEqual(interaction)
+
+    const cp = parseCheckpoint({
+      session_id: 's', cursor: '5', source_sequence: '5',
+      protocol_profile: 'mass-agui-v1', mapper_version: 1, parser_version: 1,
+      closed: false, state,
+    }, 'sp', 's', 'r')
+    expect(cp.state.status).toBe('waiting_input')
+    expect(cp.state.pending_interaction?.call_id).toBe('ask-1')
+
+    state = reduceEvent(state, {
+      type: 'CUSTOM', name: 'mass.interaction.v1',
+      value: { schemaVersion: 1, threadId: 's', runId: 'r', sourceEventIds: ['e2'], status: 'answered', callId: 'ask-1' },
+    }, 's', 'r')
+    expect(state.pending_interaction).toBeUndefined()
   })
 })

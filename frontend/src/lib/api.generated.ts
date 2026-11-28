@@ -910,6 +910,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/spaces/{space_id}/runs/{run_id}/answer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["answerRun"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/spaces/{space_id}/sessions/{session_id}/messages": {
         parameters: {
             query?: never;
@@ -1806,7 +1822,10 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             /** @enum {string} */
-            status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+            status: "queued" | "running" | "waiting_input" | "succeeded" | "failed" | "cancelled";
+            interactive?: boolean;
+            interaction_timeout_seconds?: number;
+            pending_interaction?: components["schemas"]["PendingInteraction"];
             cancel_requested: boolean;
             final_response_event_id: string;
             error: string;
@@ -1856,6 +1875,8 @@ export interface components {
         RuntimeSession: {
             /** @default false */
             hide: boolean;
+            interactive?: boolean;
+            interaction_timeout_seconds?: number;
             creativity?: {
                 target_agent_id?: components["schemas"]["ShortResourceID"];
                 /** Format: uuid */
@@ -1970,6 +1991,44 @@ export interface components {
             usage: components["schemas"]["RuntimeUsage"];
             error: string;
             plan?: components["schemas"]["RuntimePlan"];
+            pending_interaction?: components["schemas"]["PendingInteraction"];
+        };
+        InteractionQuestionOption: {
+            label: string;
+            description?: string;
+        };
+        InteractionQuestion: {
+            id: string;
+            header?: string;
+            prompt: string;
+            /** @enum {string} */
+            type: "single_select" | "multi_select" | "text";
+            options?: components["schemas"]["InteractionQuestionOption"][];
+            allow_custom: boolean;
+            required: boolean;
+        };
+        PendingInteraction: {
+            call_id: string;
+            tool_call_id?: string;
+            response_event_id?: string;
+            questions: components["schemas"]["InteractionQuestion"][];
+            /** Format: date-time */
+            paused_at: string;
+            /** Format: date-time */
+            expires_at: string;
+        };
+        InteractionAnswerItem: {
+            question_id: string;
+            selected?: string[];
+            custom_text?: string;
+            text?: string;
+        };
+        RunAnswerInput: {
+            idempotency_key: string;
+            call_id?: string;
+            skipped?: boolean;
+            answers?: components["schemas"]["InteractionAnswerItem"][];
+            note?: string;
         };
         UICheckpoint: {
             session_id: components["schemas"]["ShortResourceID"];
@@ -2009,11 +2068,17 @@ export interface components {
              */
             expected_draft_revision?: number;
             title?: string;
+            /** @description Enable ask_user interactive pauses. Defaults to true for Web console (Cookie) and false for OpenAPI (Bearer). */
+            interactive?: boolean;
+            /** @description Max seconds to wait for ask_user input before auto-resuming with timed_out (default 7200). */
+            interaction_timeout_seconds?: number;
         };
         RunSubmitInput: {
             idempotency_key: string;
             text: string;
             attachment_ids?: string[];
+            interactive?: boolean;
+            interaction_timeout_seconds?: number;
         };
         SkillResource: {
             path: string;
@@ -6266,6 +6331,42 @@ export interface operations {
         responses: {
             /** @description Successful operation. */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeRun"];
+                };
+            };
+            /** @description Request rejected or dependency unavailable. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    answerRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: components["schemas"]["ShortResourceID"];
+                run_id: components["schemas"]["ShortResourceID"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunAnswerInput"];
+            };
+        };
+        responses: {
+            /** @description Answer accepted and run re-queued. */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };

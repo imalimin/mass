@@ -3,6 +3,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 
 	"github.com/imalimin/mass/internal/diagnostic"
 	"github.com/imalimin/mass/internal/domain/run"
@@ -26,7 +27,7 @@ type Executor struct {
 }
 
 func (e *Executor) Execute(ctx context.Context, s run.Snapshot) (run.Outcome, error) {
-	for step := 0; step < s.Definition.MaxSteps; step++ {
+	for step := s.StepsCompleted; step < s.Definition.MaxSteps; step++ {
 		if err := e.Control.Check(ctx); err != nil {
 			return run.Outcome{}, err
 		}
@@ -44,14 +45,43 @@ func (e *Executor) Execute(ctx context.Context, s run.Snapshot) (run.Outcome, er
 			}
 			return run.Outcome{Status: "succeeded", FinalResponseEventID: reply.ResponseEventID}, nil
 		}
+		var regular, askCalls []run.Call
 		for _, call := range reply.Message.ToolCalls {
-			if err = e.Control.Check(ctx); err != nil {
-				return run.Outcome{}, err
-			}
 			if call.ResponseEventID != reply.ResponseEventID {
 				return run.Outcome{}, run.ErrProtocol
 			}
+			if call.Name == run.AskUserTool {
+				askCalls = append(askCalls, call)
+			} else {
+				regular = append(regular, call)
+			}
+		}
+		for _, call := range regular {
+			if err = e.Control.Check(ctx); err != nil {
+				return run.Outcome{}, err
+			}
 			if err = e.Tools.DispatchAndRecord(ctx, s, call); err != nil {
+				return run.Outcome{}, err
+			}
+		}
+		askCtx := ctx
+		if len(askCalls) > 1 {
+			askCtx = run.WithRejectAskUser(ctx)
+		}
+		for _, call := range askCalls {
+			if err = e.Control.Check(ctx); err != nil {
+				return run.Outcome{}, err
+			}
+			if err = e.Tools.DispatchAndRecord(askCtx, s, call); err != nil {
+				var waitErr *run.WaitingInputError
+				if errors.As(err, &waitErr) {
+					interaction := waitErr.Interaction
+					return run.Outcome{
+						Status:             "waiting_input",
+						PendingInteraction: &interaction,
+						StepsCompleted:     step + 1,
+					}, nil
+				}
 				return run.Outcome{}, err
 			}
 		}

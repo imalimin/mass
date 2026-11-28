@@ -102,7 +102,8 @@ func (s *Service) runCase(t *task, index int) {
 	key := fmt.Sprint(index + 1)
 	p := Progress{Status: "active", RunIDs: []string{}}
 	session, err := call(s, t.writeCtx, func(ctx context.Context) (run.Session, error) {
-		return s.Calls.Create(ctx, e.ActorID, e.SpaceID, sessionapp.CreateInput{Key: fmt.Sprintf("eval.%s.%d.session", e.ID, index+1), AgentID: e.AgentID, VersionID: e.AgentVersionID, Hide: true})
+		nonInteractive := false
+		return s.Calls.Create(ctx, e.ActorID, e.SpaceID, sessionapp.CreateInput{Key: fmt.Sprintf("eval.%s.%d.session", e.ID, index+1), AgentID: e.AgentID, VersionID: e.AgentVersionID, Hide: true, Interactive: &nonInteractive})
 	})
 	if err != nil {
 		s.failed(t, key, p, "create_session", err)

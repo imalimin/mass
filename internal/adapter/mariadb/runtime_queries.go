@@ -215,6 +215,10 @@ func (s *Store) runtimeMessages(ctx context.Context, actor, space, session strin
 	})
 	return
 }
+func (s *Store) AnswerRuntimeRun(_ context.Context, _, _, _, _, _ string, _ run.AnswerInput) (run.View, error) {
+	return run.View{}, run.ErrUnavailable
+}
+
 func (s *Store) CancelRuntimeRun(ctx context.Context, actor, space, id string) (v run.View, err error) {
 	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
 		var session string

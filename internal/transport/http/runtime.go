@@ -160,6 +160,11 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		if err := decodeBody(w, r, &b); err != nil {
 			return err
 		}
+		if b.Interactive == nil {
+			_, hasBearer, _ := parseBearerHeader(r)
+			interactive := !hasBearer
+			b.Interactive = &interactive
+		}
 		v, err := svc.Create(r.Context(), u.ID, r.PathValue("space_id"), b)
 		if err != nil {
 			return err
@@ -319,6 +324,22 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 			runtime.Cancel(v.ID)
 		}
 		writeJSON(w, 200, runtime.runResponse(v))
+		return nil
+	})
+	registerBearer("POST "+base+"/runs/{run_id}/answer", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		space, id := r.PathValue("space_id"), r.PathValue("run_id")
+		if runtime.PeerProxy.ForwardRun(w, r, space, id) {
+			return nil
+		}
+		var b run.AnswerInput
+		if err := decodeCatalog(w, r, &b, 1<<20); err != nil {
+			return err
+		}
+		v, err := svc.Answer(r.Context(), u.ID, space, id, b)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 202, runtime.runResponse(v))
 		return nil
 	})
 	registerBearer("GET "+base+"/sessions/{session_id}/messages", func(w http.ResponseWriter, r *http.Request, u identity.User) error {

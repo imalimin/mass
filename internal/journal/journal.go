@@ -99,18 +99,32 @@ func (j *Journal) ReadRun(ctx context.Context, actor, space, session, runID stri
 }
 
 type SessionData struct {
-	DraftRevision      int64                   `json:"draft_revision,omitempty"`
-	DraftSkillPackages []run.DraftSkillPackage `json:"draft_skill_packages,omitempty"`
-	AgentSourceSpaceID string                  `json:"agent_source_space_id,omitempty"`
-	AgentName          string                  `json:"agent_name,omitempty"`
-	Hide               bool                    `json:"hide,omitempty"`
-	Creativity         *run.Creativity         `json:"creativity,omitempty"`
-	SourceSnapshotID   string                  `json:"source_snapshot_id,omitempty"`
-	DefinitionRef      *storage.Ref            `json:"definition_ref,omitempty"`
-	DefinitionID       string                  `json:"definition_id,omitempty"`
-	VersionID          string                  `json:"version_id,omitempty"`
-	VersionLabel       string                  `json:"version_label,omitempty"`
-	Title              string                  `json:"title,omitempty"`
+	DraftRevision             int64                   `json:"draft_revision,omitempty"`
+	DraftSkillPackages        []run.DraftSkillPackage `json:"draft_skill_packages,omitempty"`
+	AgentSourceSpaceID        string                  `json:"agent_source_space_id,omitempty"`
+	AgentName                 string                  `json:"agent_name,omitempty"`
+	Hide                      bool                    `json:"hide,omitempty"`
+	Interactive               bool                    `json:"interactive,omitempty"`
+	InteractionTimeoutSeconds int                     `json:"interaction_timeout_seconds,omitempty"`
+	Creativity                *run.Creativity         `json:"creativity,omitempty"`
+	SourceSnapshotID          string                  `json:"source_snapshot_id,omitempty"`
+	DefinitionRef             *storage.Ref            `json:"definition_ref,omitempty"`
+	DefinitionID              string                  `json:"definition_id,omitempty"`
+	VersionID                 string                  `json:"version_id,omitempty"`
+	VersionLabel              string                  `json:"version_label,omitempty"`
+	Title                     string                  `json:"title,omitempty"`
+}
+type WaitingData struct {
+	Interaction    run.PendingInteraction `json:"interaction"`
+	StepsCompleted int                    `json:"steps_completed,omitempty"`
+}
+type AnsweredData struct {
+	CallID     string                      `json:"call_id"`
+	ToolCallID string                      `json:"tool_call_id,omitempty"`
+	Status     string                      `json:"status"`
+	Answers    []run.InteractionAnswerItem `json:"answers,omitempty"`
+	Note       string                      `json:"note,omitempty"`
+	AnsweredBy string                      `json:"answered_by,omitempty"`
 }
 type FinishData struct {
 	Status               string             `json:"status"`
@@ -191,6 +205,18 @@ func Validate(e Proposed) error {
 			return storage.ErrSchema
 		}
 		if e.RunID == "" {
+			return storage.ErrSchema
+		}
+	case "run.waiting":
+		var d WaitingData
+		err = Decode(e.Data, &d)
+		if e.RunID == "" || !keyPattern.MatchString(d.Interaction.CallID) || len(d.Interaction.Questions) < 1 || len(d.Interaction.Questions) > 4 || d.Interaction.PausedAt.IsZero() || d.Interaction.ExpiresAt.IsZero() || d.StepsCompleted < 0 {
+			return storage.ErrSchema
+		}
+	case "interaction.answered":
+		var d AnsweredData
+		err = Decode(e.Data, &d)
+		if e.RunID == "" || !keyPattern.MatchString(d.CallID) || (d.Status != "answered" && d.Status != "skipped" && d.Status != "timed_out") {
 			return storage.ErrSchema
 		}
 	case "run.finished":

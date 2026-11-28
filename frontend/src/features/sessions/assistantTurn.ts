@@ -23,7 +23,7 @@ export type AssistantTurnModel = {
   toolCount: number
 }
 
-const isActiveStatus = (status?: string) => status === 'queued' || status === 'running'
+const isActiveStatus = (status?: string) => status === 'queued' || status === 'running' || status === 'waiting_input'
 
 const isCompleteFinalCandidate = (step?: AssistantStep) => Boolean(
   step

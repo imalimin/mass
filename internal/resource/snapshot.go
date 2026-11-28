@@ -176,7 +176,7 @@ func (s *SnapshotStore) commit(ctx context.Context, actor string, r SaveRequest,
 	}
 	events := []journal.Proposed{{EventID: r.EventID, RunID: r.RunID, Type: "workspace.snapshot.created", SchemaVersion: 1, Actor: journal.Actor{Kind: kind, ID: actor}, OccurredAt: r.OccurredAt, Data: raw, Refs: []storage.Ref{{Role: "archive", ObjectID: a.ID, SHA256: a.SHA256}, {Role: "manifest", ObjectID: m.ID, SHA256: m.SHA256}}}}
 	if r.Finish != nil {
-		if r.Finish.Type != "run.finished" || r.Finish.RunID != r.RunID {
+		if (r.Finish.Type != "run.finished" && r.Finish.Type != "run.waiting") || r.Finish.RunID != r.RunID {
 			return v, storage.ErrInvalid
 		}
 		events = append(events, *r.Finish)

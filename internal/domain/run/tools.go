@@ -1,6 +1,10 @@
 package run
 
 import (
+	"context"
+	"encoding/json"
+	"time"
+
 	"github.com/imalimin/mass/internal/domain/storage"
 )
 
@@ -48,6 +52,104 @@ type ToolPolicy struct {
 }
 
 const CommandTool = "run_command"
+const AskUserTool = "ask_user"
+
+const (
+	DefaultInteractionTimeoutSeconds = 7200
+	MaxInteractionTimeoutSeconds     = 604800
+)
+
+type QuestionOption struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+type Question struct {
+	ID          string           `json:"id"`
+	Header      string           `json:"header,omitempty"`
+	Prompt      string           `json:"prompt"`
+	Type        string           `json:"type"`
+	Options     []QuestionOption `json:"options,omitempty"`
+	AllowCustom bool             `json:"allow_custom"`
+	Required    bool             `json:"required"`
+}
+
+type PendingInteraction struct {
+	CallID          string     `json:"call_id"`
+	ToolCallID      string     `json:"tool_call_id,omitempty"`
+	ResponseEventID string     `json:"response_event_id,omitempty"`
+	Questions       []Question `json:"questions"`
+	PausedAt        time.Time  `json:"paused_at"`
+	ExpiresAt       time.Time  `json:"expires_at"`
+}
+
+type InteractionAnswerItem struct {
+	QuestionID string   `json:"question_id"`
+	Selected   []string `json:"selected,omitempty"`
+	CustomText string   `json:"custom_text,omitempty"`
+	Text       string   `json:"text,omitempty"`
+}
+
+type AnswerInput struct {
+	Key     string                  `json:"idempotency_key"`
+	CallID  string                  `json:"call_id,omitempty"`
+	Skipped bool                    `json:"skipped,omitempty"`
+	Answers []InteractionAnswerItem `json:"answers,omitempty"`
+	Note    string                  `json:"note,omitempty"`
+}
+
+type WaitingInputError struct {
+	Interaction PendingInteraction
+}
+
+func (e *WaitingInputError) Error() string { return "waiting_input" }
+
+type rejectAskUserKey struct{}
+
+// WithRejectAskUser marks a step containing multiple ask_user calls so builtin
+// returns a recoverable invalid_tool_input result instead of pausing.
+func WithRejectAskUser(ctx context.Context) context.Context {
+	return context.WithValue(ctx, rejectAskUserKey{}, true)
+}
+
+func RejectAskUser(ctx context.Context) bool {
+	v, _ := ctx.Value(rejectAskUserKey{}).(bool)
+	return v
+}
+
+// BuildInteractionToolResult constructs the deterministic ToolResult backfilled
+// when a waiting_input interaction is answered, skipped, or times out.
+func BuildInteractionToolResult(callID, status string, answers []InteractionAnswerItem, note string) ToolResult {
+	payload := map[string]any{
+		"status": status,
+	}
+	switch status {
+	case "answered":
+		if answers == nil {
+			answers = []InteractionAnswerItem{}
+		}
+		payload["answers"] = answers
+		if note != "" {
+			payload["note"] = note
+		}
+	case "skipped":
+		if note != "" {
+			payload["note"] = note
+		}
+		payload["message"] = "User skipped the questions; proceed with reasonable defaults and clearly state any assumptions."
+	case "timed_out":
+		payload["message"] = "User did not respond before the wait timeout; proceed with reasonable defaults and clearly state any assumptions."
+	}
+	raw, _ := json.Marshal(payload)
+	return ToolResult{
+		CallID:     callID,
+		Status:     "completed",
+		Data:       raw,
+		SideEffect: "none",
+		Complete:   true,
+		SourceRefs: []storage.Ref{},
+	}
+}
 
 // NetworkFailure retains historical code-tool network failure fields when replaying archived tool results.
 type NetworkFailure struct {

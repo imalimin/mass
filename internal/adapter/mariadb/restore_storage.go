@@ -52,11 +52,11 @@ func (s *Store) RelocateStorage(ctx context.Context, expectedDatabase string, ch
 		return result, err
 	}
 	var invalid int
-	if err = s.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running')").Scan(&invalid); err != nil {
+	if err = s.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running','waiting_input')").Scan(&invalid); err != nil {
 		return result, err
 	}
 	if invalid != 0 {
-		return result, errors.New("restore requires a quiescent backup with no queued or running runs")
+		return result, errors.New("restore requires a quiescent backup with no queued, running, or waiting runs")
 	}
 	// Every committed reference counts, including drafts and attachments that
 	// have not yet been accepted by a Run. An unreferenced upload intent is not confirmed content; retain its

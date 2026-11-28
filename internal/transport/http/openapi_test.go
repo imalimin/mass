@@ -219,6 +219,10 @@ func (stubRuntimeRepo) CancelRuntimeRun(_ context.Context, _, space, id string) 
 	return run.View{Snapshot: run.Snapshot{ID: id, SpaceID: space}, CancelRequested: true}, nil
 }
 
+func (stubRuntimeRepo) AnswerRuntimeRun(_ context.Context, _, space, id, _, _ string, _ run.AnswerInput) (run.View, error) {
+	return run.View{Snapshot: run.Snapshot{ID: id, SpaceID: space}, Status: "queued"}, nil
+}
+
 type stubAGUIRepo struct {
 	frames []agui.Frame
 	closed bool

@@ -37,6 +37,17 @@ func stableID(runID, label string) string {
 func SaveForRun(s run.Snapshot, at time.Time, finish *journal.Proposed) SaveRequest {
 	return SaveRequest{SpaceID: s.SpaceID, SessionID: s.SessionID, RunID: s.ID, SnapshotID: stableID(s.ID, "snapshot"), ArchiveID: stableID(s.ID, "archive"), ManifestID: stableID(s.ID, "manifest"), EventID: stableID(s.ID, "snapshot.event"), AppendKey: stableID(s.ID, "finish.batch"), OccurredAt: at, Finish: finish}
 }
+func SaveForWait(s run.Snapshot, callID string, at time.Time, waiting *journal.Proposed) SaveRequest {
+	return SaveRequest{
+		SpaceID: s.SpaceID, SessionID: s.SessionID, RunID: s.ID,
+		SnapshotID: stableID(s.ID, "snapshot:wait:"+callID),
+		ArchiveID:  stableID(s.ID, "archive:wait:"+callID),
+		ManifestID: stableID(s.ID, "manifest:wait:"+callID),
+		EventID:    stableID(s.ID, "snapshot.event:wait:"+callID),
+		AppendKey:  stableID(s.ID, "wait.batch:"+callID),
+		OccurredAt: at, Finish: waiting,
+	}
+}
 func (f *Finisher) Finish(ctx context.Context, s run.Snapshot, plan run.CleanupPlan) error {
 	repo := f.Scope(s)
 	j := &journal.Journal{Repo: repo}
@@ -44,7 +55,7 @@ func (f *Finisher) Finish(ctx context.Context, s run.Snapshot, plan run.CleanupP
 	if err != nil {
 		return err
 	}
-	if run.Terminal(current.Status) {
+	if run.Terminal(current.Status) || (current.Status == "waiting_input" && plan.Outcome.Status == "waiting_input") {
 		return nil
 	}
 	if oldPlan != nil {
@@ -55,6 +66,20 @@ func (f *Finisher) Finish(ctx context.Context, s run.Snapshot, plan run.CleanupP
 	}
 	if current.CancelRequested {
 		plan.Outcome = run.Outcome{Status: "cancelled", Error: "run_cancelled"}
+	}
+	if plan.Outcome.Status == "waiting_input" && plan.Outcome.PendingInteraction != nil {
+		interaction := *plan.Outcome.PendingInteraction
+		if interaction.PausedAt.IsZero() {
+			interaction.PausedAt = plan.At
+		}
+		timeoutSec := s.InteractionTimeoutSeconds
+		if timeoutSec <= 0 {
+			timeoutSec = run.DefaultInteractionTimeoutSeconds
+		}
+		if interaction.ExpiresAt.IsZero() {
+			interaction.ExpiresAt = interaction.PausedAt.Add(time.Duration(timeoutSec) * time.Second)
+		}
+		plan.Outcome.PendingInteraction = &interaction
 	}
 	logCtx := diagnostic.WithRun(ctx, f.DiagnosticLog, s)
 	if plan.Outcome.Error != "" {
@@ -112,6 +137,41 @@ func (f *Finisher) Finish(ctx context.Context, s run.Snapshot, plan run.CleanupP
 			}
 		}
 	}
+	content := *f.Content
+	content.Repo = repo
+	if inline, ok := repo.(InlineContent); ok {
+		content.Inline = inline
+	}
+	snapshots := &SnapshotStore{Repo: repo, Content: &content, Journal: j, Workspaces: f.Workspaces, Timeout: f.Timeout, ActorKind: "system", DiagnosticLog: f.DiagnosticLog}
+	if plan.Outcome.Status == "waiting_input" && plan.Outcome.PendingInteraction != nil {
+		waiting := journal.New(s.ActorID, "run.waiting", s.ID, journal.WaitingData{
+			Interaction:    *plan.Outcome.PendingInteraction,
+			StepsCompleted: plan.Outcome.StepsCompleted,
+		})
+		waiting.EventID = stableID(s.ID, "waiting:"+plan.Outcome.PendingInteraction.CallID)
+		waiting.OccurredAt = plan.At
+		waiting.Actor.Kind = "system"
+		waitReq := SaveForWait(s, plan.Outcome.PendingInteraction.CallID, plan.At, &waiting)
+		waitReq.MissingLocalFiles = plan.MissingLocalFiles
+		if plan.WorkspaceReady {
+			_, err = snapshots.Save(ctx, s.ActorID, waitReq)
+			if err == nil {
+				return nil
+			}
+			if errors.Is(err, run.ErrCancelled) {
+				plan.Outcome = run.Outcome{Status: "cancelled", Error: "run_cancelled"}
+				repo.SavePlan(ctx, plan)
+			} else if errors.Is(err, run.ErrPermission) {
+				plan.Outcome = run.Outcome{Status: "failed", Error: "permission_revoked"}
+				repo.SavePlan(ctx, plan)
+			} else {
+				plan.Outcome = run.Outcome{Status: "failed", Error: "workspace_snapshot_failed"}
+			}
+		} else {
+			plan.Outcome = run.Outcome{Status: "failed", Error: "workspace_snapshot_failed"}
+		}
+		// Fall through to terminal finish if pause snapshot could not be committed.
+	}
 	finish := journal.New(s.ActorID, "run.finished", s.ID, journal.FinishData{
 		Status: plan.Outcome.Status, Error: plan.Outcome.Error, FinalResponseEventID: plan.Outcome.FinalResponseEventID,
 		FailureDetail: plan.Outcome.FailureDetail,
@@ -121,13 +181,7 @@ func (f *Finisher) Finish(ctx context.Context, s run.Snapshot, plan run.CleanupP
 	finish.Actor.Kind = "system"
 	request := SaveForRun(s, plan.At, &finish)
 	request.MissingLocalFiles = plan.MissingLocalFiles
-	content := *f.Content
-	content.Repo = repo
-	if inline, ok := repo.(InlineContent); ok {
-		content.Inline = inline
-	}
-	snapshots := &SnapshotStore{Repo: repo, Content: &content, Journal: j, Workspaces: f.Workspaces, Timeout: f.Timeout, ActorKind: "system", DiagnosticLog: f.DiagnosticLog}
-	if plan.WorkspaceReady {
+	if plan.WorkspaceReady && plan.Outcome.Error != "workspace_snapshot_failed" {
 		_, err = snapshots.Save(ctx, s.ActorID, request)
 		if errors.Is(err, run.ErrCancelled) {
 			plan.Outcome = run.Outcome{Status: "cancelled", Error: "run_cancelled"}

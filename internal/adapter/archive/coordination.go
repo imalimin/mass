@@ -4,15 +4,21 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/imalimin/mass/internal/app/identity"
 	"github.com/imalimin/mass/internal/diagnostic"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/journal"
+	"github.com/imalimin/mass/internal/resource/sessionlog"
+	"github.com/imalimin/mass/internal/resource/trace"
 )
 
 func (r *Runtime) Check(ctx context.Context) error { return r.Lease.Check(ctx) }
@@ -140,7 +146,7 @@ func (r *Runtime) Claim(ctx context.Context, snapshot run.Snapshot) (run.View, e
 		leaseSec = max(1, int(r.Lease.LeaseDuration()/time.Second))
 	}
 	result, err := r.DB.DB.ExecContext(ctx,
-		"UPDATE runs SET status='running',started_at=?,owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='queued'",
+		"UPDATE runs SET status='running',started_at=COALESCE(started_at,?),owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='queued'",
 		now, r.Lease.ID, leaseSec, snapshot.ID,
 	)
 	if err != nil {
@@ -149,7 +155,10 @@ func (r *Runtime) Claim(ctx context.Context, snapshot run.Snapshot) (run.View, e
 	if n, _ := result.RowsAffected(); n != 1 {
 		return run.View{}, run.ErrState
 	}
-	state.view.Status, state.view.StartedAt, state.view.OwnerID = "running", &now, r.Lease.ID
+	state.view.Status, state.view.OwnerID = "running", r.Lease.ID
+	if state.view.StartedAt == nil {
+		state.view.StartedAt = &now
+	}
 	diagnostic.Record(diagnostic.WithRun(ctx, r.DiagnosticLog, snapshot), "info", "run.claimed", "queue_ms=%d", now.Sub(snapshot.CreatedAt).Milliseconds())
 	event := journal.New(snapshot.ActorID, "run.started", snapshot.ID, journal.StartData{OwnerID: r.Lease.ID})
 	event.OccurredAt = now
@@ -252,7 +261,7 @@ func (r *Runtime) CancelRuntimeRun(ctx context.Context, actor, space, id string)
 		}
 		state.view.CancelRequested = true
 		s.append(journal.New(actor, "run.cancel.requested", id, struct{}{}))
-		if dbStatus == "queued" {
+		if dbStatus == "queued" || dbStatus == "waiting_input" {
 			event := journal.New(actor, "run.finished", id, journal.FinishData{Status: "cancelled", Error: "run_cancelled"})
 			if err := r.finish(ctx, s, state, event); err != nil {
 				return err
@@ -262,6 +271,253 @@ func (r *Runtime) CancelRuntimeRun(ctx context.Context, actor, space, id string)
 		return nil
 	})
 	return out, err
+}
+
+func (r *Runtime) AnswerRuntimeRun(ctx context.Context, actor, space, id, key, digest string, input run.AnswerInput) (run.View, error) {
+	if err := r.access(ctx, actor, space); err != nil {
+		return run.View{}, err
+	}
+	actual, session, err := r.locateRun(ctx, id)
+	if err != nil {
+		return run.View{}, err
+	}
+	if actual != space {
+		return run.View{}, identity.ErrNotFound
+	}
+	status := "answered"
+	if input.Skipped {
+		status = "skipped"
+	}
+	return r.resolveWaitingRun(ctx, space, session, id, actor, "user", key, digest, status, input.CallID, input.Answers, input.Note)
+}
+
+func (r *Runtime) ExpireWaitingRuns(ctx context.Context) (int, error) {
+	if r.Lease != nil {
+		if err := r.Check(ctx); err != nil {
+			return 0, err
+		}
+	}
+	rows, err := r.DB.DB.QueryContext(ctx,
+		"SELECT s.space_id,s.id,r.id FROM runs r JOIN sessions s ON s.id=r.session_id WHERE r.status='waiting_input' AND r.wait_expires_at IS NOT NULL AND r.wait_expires_at <= UTC_TIMESTAMP(6) ORDER BY r.wait_expires_at,r.id LIMIT 50",
+	)
+	if err != nil {
+		return 0, err
+	}
+	type locator struct{ space, session, id string }
+	var targets []locator
+	for rows.Next() {
+		var item locator
+		if err = rows.Scan(&item.space, &item.session, &item.id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		targets = append(targets, item)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return 0, err
+	}
+	resumed := 0
+	for _, target := range targets {
+		if ctx.Err() != nil {
+			break
+		}
+		_, err := r.resolveWaitingRun(ctx, target.space, target.session, target.id, "", "system", "", "", "timed_out", "", nil, "")
+		if err != nil {
+			if errors.Is(err, run.ErrState) || errors.Is(err, identity.ErrNotFound) {
+				continue
+			}
+			return resumed, err
+		}
+		resumed++
+	}
+	return resumed, nil
+}
+
+func (r *Runtime) resolveWaitingRun(ctx context.Context, space, session, id, actor, role, key, digest, status, callID string, answers []run.InteractionAnswerItem, note string) (run.View, error) {
+	var out run.View
+	err := r.withSessionLock(ctx, session, func(ctx context.Context) error {
+		s, err := r.lock(ctx, space, session)
+		if err != nil {
+			return err
+		}
+		defer s.Unlock()
+		state := s.runs[id]
+		if state == nil {
+			return identity.ErrNotFound
+		}
+		if key != "" {
+			if prev, exists := state.answered[key]; exists {
+				if prev != digest {
+					return storage.ErrConflict
+				}
+				out = state.view
+				return nil
+			}
+		}
+		if state.view.Status != "waiting_input" || state.view.PendingInteraction == nil || state.view.CancelRequested {
+			return run.ErrState
+		}
+		pending := *state.view.PendingInteraction
+		if callID != "" && callID != pending.CallID {
+			return run.ErrState
+		}
+		cleanNote := strings.TrimSpace(note)
+		if len(cleanNote) > 16384 {
+			return storage.ErrInvalid
+		}
+		var cleanAnswers []run.InteractionAnswerItem
+		switch status {
+		case "answered":
+			var valErr error
+			cleanAnswers, valErr = validateInteractionAnswers(pending.Questions, answers, cleanNote)
+			if valErr != nil {
+				return valErr
+			}
+		case "skipped":
+			cleanAnswers = nil
+		case "timed_out":
+			cleanAnswers = nil
+			cleanNote = ""
+		default:
+			return storage.ErrInvalid
+		}
+		if actor == "" {
+			actor = state.view.ActorID
+		}
+		tr := run.BuildInteractionToolResult(pending.CallID, status, cleanAnswers, cleanNote)
+		rawResult, err := json.Marshal(tr)
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		entry := sessionlog.Answered{
+			Header:        sessionlog.Header{Seq: int64(len(s.records)) + 1, Type: sessionlog.InteractionAnswered, Role: role, RunID: id},
+			EventID:       uuid.NewString(),
+			AnsweredAt:    now,
+			RequestKey:    key,
+			RequestDigest: digest,
+			ActorID:       actor,
+			CallID:        pending.CallID,
+			ToolCallID:    pending.ToolCallID,
+			Status:        status,
+			Answers:       cleanAnswers,
+			Note:          cleanNote,
+			Result:        rawResult,
+		}
+		if err := r.commit(ctx, s, id, entry); err != nil {
+			return err
+		}
+		res, err := r.DB.DB.ExecContext(ctx,
+			"UPDATE runs SET status='queued',wait_expires_at=NULL WHERE id=? AND session_id=? AND status='waiting_input'",
+			id, session,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return run.ErrState
+		}
+		r.tools.Store(id+"/"+pending.CallID, trace.Tool{
+			CallID:       pending.CallID,
+			NativeCallID: pending.ToolCallID,
+			Name:         run.AskUserTool,
+			Status:       "completed",
+			Result:       rawResult,
+		})
+		if key != "" {
+			if state.answered == nil {
+				state.answered = map[string]string{}
+			}
+			state.answered[key] = digest
+		}
+		state.view.Status = "queued"
+		state.view.PendingInteraction = nil
+		state.plan = nil
+		s.append(answeredEvent(state.view, entry))
+		diagnostic.Record(diagnostic.WithRun(ctx, r.DiagnosticLog, state.view.Snapshot), "info", "interaction.resolved", "call_id=%s status=%s", pending.CallID, status)
+		out = state.view
+		return nil
+	})
+	return out, err
+}
+
+func validateInteractionAnswers(questions []run.Question, raw []run.InteractionAnswerItem, note string) ([]run.InteractionAnswerItem, error) {
+	if len(raw) == 0 {
+		if note == "" {
+			return nil, storage.ErrInvalid
+		}
+		return []run.InteractionAnswerItem{}, nil
+	}
+	byID := make(map[string]run.Question, len(questions))
+	for _, q := range questions {
+		byID[q.ID] = q
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]run.InteractionAnswerItem, 0, len(raw))
+	answered := make(map[string]bool, len(raw))
+	for _, item := range raw {
+		q, ok := byID[item.QuestionID]
+		if !ok || seen[item.QuestionID] {
+			return nil, storage.ErrInvalid
+		}
+		seen[item.QuestionID] = true
+		clean := run.InteractionAnswerItem{
+			QuestionID: item.QuestionID,
+			CustomText: strings.TrimSpace(item.CustomText),
+			Text:       strings.TrimSpace(item.Text),
+		}
+		if len(clean.CustomText) > 4096 || len(clean.Text) > 8192 {
+			return nil, storage.ErrInvalid
+		}
+		switch q.Type {
+		case "single_select", "multi_select":
+			if len(item.Selected) > 0 {
+				allowed := make([]string, len(q.Options))
+				for i, opt := range q.Options {
+					allowed[i] = opt.Label
+				}
+				seenSel := map[string]bool{}
+				for _, sel := range item.Selected {
+					if !slices.Contains(allowed, sel) || seenSel[sel] {
+						return nil, storage.ErrInvalid
+					}
+					seenSel[sel] = true
+					clean.Selected = append(clean.Selected, sel)
+				}
+			}
+			if q.Type == "single_select" && len(clean.Selected) > 1 {
+				return nil, storage.ErrInvalid
+			}
+			if clean.CustomText != "" && !q.AllowCustom {
+				return nil, storage.ErrInvalid
+			}
+			if len(clean.Selected) > 0 || clean.CustomText != "" {
+				answered[q.ID] = true
+			}
+		case "text":
+			if len(item.Selected) > 0 {
+				return nil, storage.ErrInvalid
+			}
+			if clean.Text == "" && clean.CustomText != "" {
+				clean.Text = clean.CustomText
+				clean.CustomText = ""
+			}
+			if clean.Text != "" {
+				answered[q.ID] = true
+			}
+		}
+		out = append(out, clean)
+	}
+	if note == "" {
+		for _, q := range questions {
+			if q.Required && !answered[q.ID] {
+				return nil, storage.ErrInvalid
+			}
+		}
+	}
+	return out, nil
 }
 
 func (r *Runtime) BeginWorkspaceMaintenance(ctx context.Context, actor, space, session string) error {
@@ -371,20 +627,46 @@ func (c *cleanup) SnapshotEvent(ctx context.Context, _, space, session, eventID 
 	return snapshotEvent(s, eventID)
 }
 
+func (c *cleanup) validScopedID(ctx context.Context, kind, id string) bool {
+	if id == stable(c.snapshot.ID, kind) {
+		return true
+	}
+	s, err := c.lock(ctx, c.snapshot.SpaceID, c.snapshot.SessionID)
+	if err != nil {
+		return false
+	}
+	defer s.Unlock()
+	state := s.runs[c.snapshot.ID]
+	if state == nil {
+		return false
+	}
+	if state.plan != nil && state.plan.Outcome.PendingInteraction != nil {
+		if id == stable(c.snapshot.ID, kind+":wait:"+state.plan.Outcome.PendingInteraction.CallID) {
+			return true
+		}
+	}
+	if state.view.PendingInteraction != nil {
+		if id == stable(c.snapshot.ID, kind+":wait:"+state.view.PendingInteraction.CallID) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *cleanup) BeginObject(ctx context.Context, actor string, o storage.Object) (storage.Object, error) {
-	if o.SpaceID != c.snapshot.SpaceID || o.ID != stable(c.snapshot.ID, "archive") {
+	if o.SpaceID != c.snapshot.SpaceID || !c.validScopedID(ctx, "archive", o.ID) {
 		return o, storage.ErrInvalid
 	}
 	return c.Objects.BeginObject(ctx, actor, o)
 }
 func (c *cleanup) ReadyObject(ctx context.Context, actor string, o storage.Object) error {
-	if o.SpaceID != c.snapshot.SpaceID || o.ID != stable(c.snapshot.ID, "archive") {
+	if o.SpaceID != c.snapshot.SpaceID || !c.validScopedID(ctx, "archive", o.ID) {
 		return storage.ErrInvalid
 	}
 	return c.Objects.ReadyObject(ctx, actor, o)
 }
 func (c *cleanup) Object(ctx context.Context, _, space, id string, _ bool) (storage.Object, error) {
-	if space != c.snapshot.SpaceID || id != stable(c.snapshot.ID, "archive") {
+	if space != c.snapshot.SpaceID || !c.validScopedID(ctx, "archive", id) {
 		return storage.Object{}, storage.ErrInvalid
 	}
 	if o, ok := c.Objects.get(space, id); ok {
@@ -402,14 +684,14 @@ func (c *cleanup) Object(ctx context.Context, _, space, id string, _ bool) (stor
 }
 
 func (c *cleanup) StoreInline(ctx context.Context, o storage.Object, r []byte) error {
-	if o.SpaceID != c.snapshot.SpaceID || o.ID != stable(c.snapshot.ID, "manifest") {
+	if o.SpaceID != c.snapshot.SpaceID || !c.validScopedID(ctx, "manifest", o.ID) {
 		return storage.ErrInvalid
 	}
 	return c.Runtime.StoreInline(ctx, o, r)
 }
 
-func (c *cleanup) OpenInline(_ context.Context, _, space, id string) (storage.Object, io.ReadCloser, error) {
-	if space != c.snapshot.SpaceID || id != stable(c.snapshot.ID, "manifest") {
+func (c *cleanup) OpenInline(ctx context.Context, _, space, id string) (storage.Object, io.ReadCloser, error) {
+	if space != c.snapshot.SpaceID || !c.validScopedID(ctx, "manifest", id) {
 		return storage.Object{}, nil, storage.ErrInvalid
 	}
 	v, ok := c.inline.Load(space + "/" + id)

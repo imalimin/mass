@@ -97,7 +97,7 @@ func (r *Runtime) AcceptedRunStatus(ctx context.Context, space, session, id stri
 		var status string
 		var started sql.NullTime
 		if err := r.DB.DB.QueryRowContext(ctx, "SELECT status,started_at FROM runs WHERE id=?", id).Scan(&status, &started); err == nil {
-			if status == "running" && v.Status == "queued" {
+			if (status == "running" || status == "waiting_input") && v.Status == "queued" {
 				v.Status = status
 				if started.Valid {
 					v.StartedAt = &started.Time
@@ -167,7 +167,7 @@ func (r *Runtime) RuntimeRuns(ctx context.Context, actor, space, session string,
 		if id == s.active && v.Status == "queued" && r.DB != nil && r.DB.DB != nil {
 			var status string
 			var started sql.NullTime
-			if err := r.DB.DB.QueryRowContext(ctx, "SELECT status,started_at FROM runs WHERE id=?", id).Scan(&status, &started); err == nil && status == "running" {
+			if err := r.DB.DB.QueryRowContext(ctx, "SELECT status,started_at FROM runs WHERE id=?", id).Scan(&status, &started); err == nil && (status == "running" || status == "waiting_input") {
 				v.Status = status
 				if started.Valid {
 					v.StartedAt = &started.Time
@@ -359,19 +359,24 @@ func (r *Runtime) Snapshot(ctx context.Context, actor, space, id string) (storag
 }
 
 func (r *Runtime) RunBaseSnapshot(ctx context.Context, run run.Snapshot) (storage.Snapshot, error) {
-	if run.BaseSnapshotID == "" {
-		return storage.Snapshot{}, nil
-	}
 	session, err := r.memberSession(ctx, run.ActorID, run.SpaceID, run.SessionID)
 	if err != nil {
 		return storage.Snapshot{}, err
 	}
-	snapshot, found := session.snapshots[run.BaseSnapshotID]
+	baseID := run.BaseSnapshotID
+	if state := session.runs[run.ID]; state != nil && state.view.WorkspaceSnapshotID != "" {
+		baseID = state.view.WorkspaceSnapshotID
+	}
+	if baseID == "" {
+		session.Unlock()
+		return storage.Snapshot{}, nil
+	}
+	snapshot, found := session.snapshots[baseID]
 	session.Unlock()
 	if found {
 		return snapshot, nil
 	}
-	return r.lookupSnapshot(ctx, run.SpaceID, run.BaseSnapshotID)
+	return r.lookupSnapshot(ctx, run.SpaceID, baseID)
 }
 
 func (r *Runtime) lookupSnapshot(ctx context.Context, space, id string) (storage.Snapshot, error) {
@@ -415,6 +420,12 @@ func (r *Runtime) SnapshotEvent(ctx context.Context, actor, space, session, even
 }
 
 func snapshotEvent(s *conversation, eventID string) (storage.Snapshot, bool, error) {
+	for i := len(s.events) - 1; i >= 0; i-- {
+		e := s.events[i]
+		if e.EventID == eventID && e.Type == "workspace.snapshot.created" {
+			return fromJSON[storage.Snapshot](e.Data), true, nil
+		}
+	}
 	for _, snapshot := range s.snapshots {
 		if stable(snapshot.SourceRunID, "snapshot.event") == eventID {
 			return snapshot, true, nil

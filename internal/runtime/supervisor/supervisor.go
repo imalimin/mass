@@ -173,7 +173,7 @@ func (s *Supervisor) run(parent context.Context, v run.View) {
 		if err == nil {
 			workspaceReady = true
 			started = time.Now()
-			if v.StartedAt != nil {
+			if v.StartedAt != nil && snapshot.StepsCompleted == 0 {
 				started = *v.StartedAt
 			}
 			var runner Runner

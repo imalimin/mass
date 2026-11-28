@@ -5,6 +5,7 @@ import { agentSessionsPath } from '../../app/routes'
 import { Icon } from '../../components/Icon'
 import { useSnackbar } from '../../components/Snackbar'
 import { list, newRequestKey, request, type Schema } from '../../lib/api'
+import { AskUserCard } from './AskUserCard'
 import { buildAssistantTurn, processSummaryLabel, type AssistantStep } from './assistantTurn'
 import { useRunStream } from './useRunStream'
 
@@ -18,12 +19,13 @@ type Turn = { key: string; runID?: string; user?: Message; assistant: Message[] 
 type DraftMessage = { text: string; files: File[]; key: string; workspaceCleanup?: boolean }
 type SubmittedMessage = { run: Run; text: string; attachments: Attachment[] }
 const cleanupText = '帮我清理当前工作区的非产物中间文件'
-const statuses: Record<string, string> = { queued: '排队中', running: '运行中', succeeded: '已完成', failed: '失败', cancelled: '已取消' }
+const statuses: Record<string, string> = { queued: '排队中', running: '运行中', waiting_input: '等待回复', succeeded: '已完成', failed: '失败', cancelled: '已取消' }
 const toolStatuses: Record<string, string> = {
   parameters: '准备中', parameters_complete: '准备中', not_started: '待执行', running: '运行中',
-  completed: '已完成', failed: '失败', cancelled: '已取消',
+  waiting_input: '等待回复', completed: '已完成', failed: '失败', cancelled: '已取消',
 }
 const isActive = (status?: string) => status === 'queued' || status === 'running'
+const isNonTerminal = (status?: string) => isActive(status) || status === 'waiting_input'
 const atBottom = (viewport: HTMLElement) => viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 56
 const deriveLiveTitle = (state: Schema['UIState'] | null) => {
   if (!state) return ''
@@ -104,15 +106,17 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     queryKey: [...sessionKey, 'run', latest?.id],
     queryFn: ({ signal }) => request<Run>(`${base}/runs/${latest.id}`, 'GET', undefined, signal),
     enabled: ownsSession && !!latest,
-    refetchInterval: q => q.state.error || q.state.data && !isActive(q.state.data.status) ? false : 1500,
+    refetchInterval: q => q.state.error || q.state.data && !isNonTerminal(q.state.data.status) ? false : 1500,
   })
   const stream = useRunStream(space, sessionID, ownsSession ? latest?.id ?? '' : '', generation)
   const currentRun = current.data ?? latest
   const streamStatus = stream.state?.status
-  const status = (currentRun && !isActive(currentRun.status)) || (streamStatus === 'queued' && currentRun?.status === 'running')
+  const status = (currentRun && !isNonTerminal(currentRun.status)) || (streamStatus === 'queued' && currentRun?.status === 'running')
     ? currentRun?.status : streamStatus || currentRun?.status
   const stopRequested = !!(stream.state?.cancel_requested || currentRun?.cancel_requested)
   const busy = isActive(status)
+  const waiting = status === 'waiting_input'
+  const pendingInteraction = waiting ? (stream.state?.pending_interaction ?? currentRun?.pending_interaction) : undefined
   const messages = useInfiniteQuery({
     queryKey: messagesKey,
     initialPageParam: '0',
@@ -123,8 +127,8 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
 
   // Persisted history catches up when a turn starts and when its stream closes.
   const runID = latest?.id
-  const ended = !!status && !busy
-  const settledRun = current.data && !isActive(current.data.status) ? current.data : undefined
+  const ended = !!status && !isNonTerminal(status)
+  const settledRun = current.data && !isNonTerminal(current.data.status) ? current.data : undefined
   const liveTitle = !session.data?.title && !createdSession?.title && sorted.length <= 1 ? deriveLiveTitle(stream.state) : ''
   useEffect(() => {
     if (!settledRun) return
@@ -207,6 +211,45 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
       void client.invalidateQueries({ queryKey: runsKey })
     },
   })
+  const answerKey = useRef<{ sig: string; key: string } | null>(null)
+  const answer = useMutation({
+    mutationFn: (input: {
+      runID: string
+      callID?: string
+      answers?: Schema['InteractionAnswerItem'][]
+      note?: string
+      skipped?: boolean
+      key: string
+      clearComposer?: boolean
+    }) => request<Run>(`${base}/runs/${input.runID}/answer`, 'POST', {
+      idempotency_key: input.key,
+      ...(input.callID ? { call_id: input.callID } : {}),
+      ...(input.answers ? { answers: input.answers } : {}),
+      ...(input.note ? { note: input.note } : {}),
+      ...(input.skipped ? { skipped: true } : {}),
+    }),
+    onSuccess: (run, input) => {
+      answerKey.current = null
+      if (input.clearComposer) {
+        setText('')
+        setFiles([])
+        requestKey.current = null
+      }
+      client.setQueryData([...sessionKey, 'run', run.id], run)
+      client.setQueryData<Run[]>(runsKey, previous => previous?.map(r => r.id === run.id ? run : r))
+      void client.invalidateQueries({ queryKey: runsKey })
+      if (!stream.connected) setGeneration(x => x + 1)
+      composer.current?.focus()
+    },
+  })
+  const submitAnswer = (payload: { answers?: Schema['InteractionAnswerItem'][]; note?: string; skipped?: boolean; clearComposer?: boolean }) => {
+    if (!latest || answer.isPending) return
+    const callID = pendingInteraction?.call_id
+    const sig = JSON.stringify({ runID: latest.id, callID, ...payload })
+    if (answerKey.current?.sig !== sig) answerKey.current = { sig, key: newRequestKey() }
+    jumpToLatest()
+    answer.mutate({ runID: latest.id, callID, key: answerKey.current.key, ...payload })
+  }
   const { showSnackbar } = useSnackbar()
   const workspaceAction = useMutation({
     mutationFn: (action: string) => request(`${sessionURL}/${action}`, 'POST'),
@@ -220,25 +263,31 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     },
   })
   const workspaceActionPending = workspaceAction.isPending || submit.isPending
-  const workspaceBusy = busy || workspaceActionPending
+  const workspaceBusy = busy || waiting || workspaceActionPending
   const committedSnapshotID = currentRun?.workspace_snapshot_committed ? currentRun.workspace_snapshot_id ?? '' : ''
   useLayoutEffect(() => {
     onWorkspaceStateChange?.({ sessionID, busy: workspaceBusy, committedSnapshotID })
   }, [onWorkspaceStateChange, sessionID, workspaceBusy, committedSnapshotID])
 
   const validVersion = !!createdSession || versions.data?.some(version => version.id === versionID)
-  const canSend = (sessionID ? ownsSession && runs.isSuccess && !session.data?.workspace_error : !agent.archived && validVersion)
-    && !busy && !submitBlocked && !submit.isPending && !!text.trim()
+  const canSend = waiting && !!latest
+    ? !submitBlocked && !answer.isPending && !!text.trim()
+    : (sessionID ? ownsSession && runs.isSuccess && !session.data?.workspace_error : !agent.archived && validVersion)
+      && !busy && !submitBlocked && !submit.isPending && !!text.trim()
   const submitMessage = submit.mutate
   useEffect(() => {
-    if (!initialPrompt || initialAttempted.current || !canSend || text !== initialPrompt.text || files.length) return
+    if (!initialPrompt || initialAttempted.current || !canSend || waiting || text !== initialPrompt.text || files.length) return
     initialAttempted.current = true
     const draft = { ...initialPrompt, files }
     requestKey.current = draft
     submitMessage(draft)
-  }, [canSend, files, initialPrompt, submitMessage, text])
+  }, [canSend, files, initialPrompt, submitMessage, text, waiting])
   const send = () => {
     if (!canSend) return
+    if (waiting && latest) {
+      submitAnswer({ note: text.trim(), clearComposer: true })
+      return
+    }
     if (requestKey.current?.text !== text || requestKey.current.files !== files) requestKey.current = { text, files, key: newRequestKey() }
     jumpToLatest()
     submit.mutate(requestKey.current, {
@@ -381,13 +430,27 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
         })}
         {latest && <>
           <RunActivity key={latest.id} state={stream.state} />
+          {!readOnly && waiting && pendingInteraction && (
+            <AskUserCard
+              key={pendingInteraction.call_id}
+              interaction={pendingInteraction}
+              pending={answer.isPending}
+              error={answer.error?.message}
+              onSubmit={payload => submitAnswer(payload)}
+            />
+          )}
           <div className="run-status" data-status={status} data-testid="run-status" role="status">
-            {busy && <span className="working-dot" aria-hidden="true" />}
+            {(busy || waiting) && <span className={`working-dot${waiting ? ' is-waiting' : ''}`} aria-hidden="true" />}
             {status === 'succeeded' && <Icon name="check" size={18} />}
             {status === 'failed' && <Icon name="alert" size={18} />}
             <strong>{statuses[status ?? ''] ?? status}</strong>
-            <span>{busy && stopRequested ? '正在停止，等待文件收尾' : currentRun?.error || stream.state?.error}</span>
+            <span>{busy && stopRequested ? '正在停止，等待文件收尾' : waiting ? '请回答上方问题或在下方输入框回复' : currentRun?.error || stream.state?.error}</span>
             {busy && !stopRequested && !liveMessage && <span>等待回复…</span>}
+            {!readOnly && waiting && (
+              <button type="button" className="text-link run-status-cancel" disabled={cancel.isPending || stopRequested} onClick={() => cancel.mutate(latest.id)}>
+                <Icon name="stop" size={13} />{stopRequested || cancel.isPending ? '正在停止' : '取消本次运行'}
+              </button>
+            )}
           </div>
           {stream.error && <p role="alert" className="stream-error">{stream.error} <button type="button" className="secondary" onClick={() => setGeneration(x => x + 1)}><Icon name="refresh" />重新同步事件</button></p>}
         </>}
@@ -418,8 +481,8 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
           <button className="icon-button" type="button" disabled={submit.isPending} aria-label={`移除附件 ${file.name}`} title={`移除附件 ${file.name}`}
             onClick={() => setFiles(items => items.filter(item => item !== file))}><Icon name="close" size={14} /></button>
         </li>)}</ul>}
-        <textarea ref={composer} aria-label="输入任务" value={text} onChange={event => setText(event.target.value)} readOnly={submit.isPending}
-          maxLength={262144} rows={2} placeholder="输入任务，继续对话…"
+        <textarea ref={composer} aria-label="输入任务" value={text} onChange={event => setText(event.target.value)} readOnly={submit.isPending || answer.isPending}
+          maxLength={262144} rows={2} placeholder={waiting ? '也可以直接在这里输入回复，继续当前任务…' : '输入任务，继续对话…'}
           onKeyDown={event => {
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
               event.preventDefault()
@@ -428,7 +491,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
           }} />
         <div className="composer-tools">
           <div className="composer-options">
-            <input ref={fileInput} type="file" hidden aria-label="添加任务附件" disabled={submit.isPending || files.length >= 16}
+            <input ref={fileInput} type="file" hidden aria-label="添加任务附件" disabled={submit.isPending || waiting || files.length >= 16}
               onChange={event => {
                 const file = event.currentTarget.files?.[0]
                 event.currentTarget.value = ''
@@ -436,8 +499,8 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
                 setFileError(file.size > 8 * 1024 * 1024 ? '附件不能超过 8 MiB' : '')
                 if (file.size <= 8 * 1024 * 1024) setFiles(items => [...items, file])
               }} />
-            <button type="button" className="secondary attach-button" disabled={submit.isPending || files.length >= 16}
-              onClick={() => fileInput.current?.click()} title="添加附件（每个最多 8 MiB）"><Icon name="attach" />附件</button>
+            <button type="button" className="secondary attach-button" disabled={submit.isPending || waiting || files.length >= 16}
+              onClick={() => fileInput.current?.click()} title={waiting ? '回答等待中的问题时不支持添加附件' : '添加附件（每个最多 8 MiB）'}><Icon name="attach" />附件</button>
             {draftRevision ? <span className="composer-version">草稿调试 · r{draftRevision}</span>
               : fixedVersion ? <select className="composer-version" aria-label="当前版本" disabled value={fixedVersion} title={fixedVersion}>
                 <option value={fixedVersion}>{fixedVersionText}</option>
@@ -454,8 +517,8 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
             ? <button type="button" className="stop-button secondary" aria-label="取消运行" disabled={cancel.isPending || stopRequested} onClick={() => cancel.mutate(latest.id)}>
               <Icon name="stop" size={16} />{stopRequested || cancel.isPending ? '正在停止' : '停止'}
             </button>
-            : <button type="submit" className="send-button" aria-label="发送任务" title={submit.isPending ? '正在发送…' : '发送任务'}
-              aria-busy={submit.isPending} disabled={!canSend}><Icon name={submit.isPending ? 'loader' : 'arrowUp'} size={21} className={submit.isPending ? 'icon-spin' : undefined} /></button>}
+            : <button type="submit" className="send-button" aria-label={waiting ? '发送回复' : '发送任务'} title={submit.isPending || answer.isPending ? '正在发送…' : waiting ? '发送回复' : '发送任务'}
+              aria-busy={submit.isPending || answer.isPending} disabled={!canSend}><Icon name={submit.isPending || answer.isPending ? 'loader' : 'arrowUp'} size={21} className={submit.isPending || answer.isPending ? 'icon-spin' : undefined} /></button>}
         </div>
       </form>
       <p className="composer-hint">Enter 发送 · Shift + Enter 换行</p>

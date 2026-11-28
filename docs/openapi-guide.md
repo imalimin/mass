@@ -47,6 +47,7 @@
 | `POST` | `/sessions/{session_id}/attachments` | 上传会话附件 | `201` |
 | `GET` | `/sessions/{session_id}/runs` | 分页读取会话 Runs 列表 | `200` |
 | `POST` | `/sessions/{session_id}/runs` | 提交消息并启动 Run | `202` |
+| `POST` | `/runs/{run_id}/answer` | 回答处于 `waiting_input` 状态的 `ask_user` 提问并恢复执行 | `202` |
 | `POST` | `/runs/{run_id}/cancel` | 取消指定 Run | `200` |
 | `GET` | `/runs/{run_id}/events` | 通过 SSE 订阅增量回复与终态事件 | `200` |
 | `GET` | `/sessions/{session_id}/messages` | 分页读取会话历史消息 | `200` |
@@ -97,6 +98,8 @@ export BEARER_TOKEN="<token>"
 | `version_id` | string | 否 | 省略时使用 Agent 默认正式版本；传 `"latest"` 使用最新草稿；也可指定具体发布版本 UUID |
 | `title` | string | 否 | 会话标题，最长 200 字符；省略时默认使用生成的会话 ID |
 | `hide` | boolean | 否 | 是否在空间会话列表中隐藏该会话 |
+| `interactive` | boolean | 否 | 是否允许 `ask_user` 暂停等待人工回复；Bearer Token 调用默认 `false`（直接返回 `unavailable` 供 Agent 按合理默认继续） |
+| `interaction_timeout_seconds` | integer | 否 | `ask_user` 等待超时秒数（`1–604800`，默认 `7200` 即 2 小时）；超时后自动回填 `timed_out` 恢复执行 |
 
 **示例：**
 
@@ -203,9 +206,33 @@ curl -N -fsS "$MASS_URL/api/v1/spaces/$SPACE_ID/runs/$RUN_ID/events" \
 - `RUN_STARTED`：Run 开始执行
 - `TEXT_MESSAGE_START` / `TEXT_MESSAGE_CONTENT` / `TEXT_MESSAGE_END`：助手文本增量流（增量内容在 `delta` 字段）
 - `TOOL_CALL_START` / `TOOL_CALL_ARGS` / `TOOL_CALL_END` / `TOOL_CALL_RESULT`：工具调用过程
+- `CUSTOM`（`name: "mass.interaction.v1"`）：当 `interactive: true` 且 Agent 调用 `ask_user` 时推送待回答问题列表（Run 进入 `waiting_input`）
 - `RUN_FINISHED` / `RUN_ERROR`：Run 终态事件
 
 > 若在订阅期间 Token 到期或被吊销，服务端会直接关闭受影响的 SSE 连接；已经受理的 Run 仍按原有运行规则继续执行完成。
+
+---
+
+### 3.4.1 回答 `ask_user` 提问（交互模式可选）
+
+`POST /api/v1/spaces/{space_id}/runs/{run_id}/answer`
+
+仅当创建会话或提交 Run 时显式传入 `"interactive": true` 且 Run 处于 `waiting_input` 状态时需要调用；未回答并在 `interaction_timeout_seconds`（默认 7200 秒）到期后，系统会自动回填 `timed_out` 供 Agent 按合理默认继续执行。
+
+```sh
+curl -fsS -X POST "$MASS_URL/api/v1/spaces/$SPACE_ID/runs/$RUN_ID/answer" \
+  -H "Authorization: Bearer $BEARER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "idempotency_key": "ans-20261128-001",
+    "call_id": "<pending_interaction.call_id>",
+    "answers": [
+      { "question_id": "q1", "selected": ["生产环境"] }
+    ]
+  }'
+```
+
+也可传入 `"skipped": true` 让 Agent 自行按合理默认继续，或仅传 `"note": "补充说明"` 作为自由文本回复。返回 `202 Accepted` 且 Run 重新进入 `queued` 继续执行。
 
 ---
 

@@ -11,8 +11,8 @@ import (
 
 func TestAllToolSchemasAndLegacyCompatibility(t *testing.T) {
 	specs := Specs()
-	if len(specs) != 7 {
-		t.Fatalf("expected 7 core tools, got %d", len(specs))
+	if len(specs) != 8 {
+		t.Fatalf("expected 8 core tools, got %d", len(specs))
 	}
 	validSamples := map[string][]map[string]any{
 		run.CommandTool: {
@@ -43,6 +43,28 @@ func TestAllToolSchemasAndLegacyCompatibility(t *testing.T) {
 		"update_plan": {
 			{"steps": []any{map[string]any{"title": "Inspect workspace", "status": "in_progress"}}},
 			{"steps": []any{map[string]any{"id": "step-a", "title": "Inspect workspace", "status": "completed"}}},
+		},
+		run.AskUserTool: {
+			{"questions": []any{
+				map[string]any{
+					"id":     "scope",
+					"header": "范围",
+					"prompt": "目标环境是什么？",
+					"type":   "single_select",
+					"options": []any{
+						map[string]any{"label": "开发环境", "description": "本地或测试环境"},
+						map[string]any{"label": "生产环境"},
+					},
+					"allow_custom": true,
+				},
+			}},
+			{"questions": []any{
+				map[string]any{
+					"prompt":   "请补充 API 域名",
+					"type":     "text",
+					"required": true,
+				},
+			}},
 		},
 	}
 	seen := map[string]bool{}

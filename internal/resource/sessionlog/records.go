@@ -11,15 +11,17 @@ import (
 )
 
 const (
-	SessionCreated    = "session_created"
-	RunAccepted       = "run_accepted"
-	ModelStep         = "model_step"
-	ContextSummary    = "context_summary"
-	RunFinished       = "run_finished"
-	AttachmentAdded   = "attachment_added"
-	WorkspaceRestored = "workspace_restored"
-	PublishPlanned    = "creativity_publish_planned"
-	PublishCompleted  = "creativity_publish_completed"
+	SessionCreated      = "session_created"
+	RunAccepted         = "run_accepted"
+	ModelStep           = "model_step"
+	ContextSummary      = "context_summary"
+	RunWaiting          = "run_waiting"
+	InteractionAnswered = "interaction_answered"
+	RunFinished         = "run_finished"
+	AttachmentAdded     = "attachment_added"
+	WorkspaceRestored   = "workspace_restored"
+	PublishPlanned      = "creativity_publish_planned"
+	PublishCompleted    = "creativity_publish_completed"
 )
 
 type Header struct {
@@ -31,22 +33,24 @@ type Header struct {
 
 type Created struct {
 	Header
-	DraftRevision      int64                   `json:"draft_revision,omitempty"`
-	DraftSkillPackages []run.DraftSkillPackage `json:"draft_skill_packages,omitempty"`
-	AgentSourceSpaceID string                  `json:"agent_source_space_id,omitempty"`
-	AgentName          string                  `json:"agent_name,omitempty"`
-	Creativity         *run.Creativity         `json:"creativity,omitempty"`
-	SchemaVersion      int                     `json:"schema_version"`
-	SessionID          string                  `json:"session_id"`
-	SpaceID            string                  `json:"space_id"`
-	AgentID            string                  `json:"agent_id"`
-	VersionID          string                  `json:"version_id"`
-	VersionLabel       string                  `json:"version_label,omitempty"`
-	ActorID            string                  `json:"actor_id"`
-	Title              string                  `json:"title"`
-	EventID            string                  `json:"event_id"`
-	CreatedAt          time.Time               `json:"created_at"`
-	Definition         Definition              `json:"definition"`
+	DraftRevision             int64                   `json:"draft_revision,omitempty"`
+	DraftSkillPackages        []run.DraftSkillPackage `json:"draft_skill_packages,omitempty"`
+	AgentSourceSpaceID        string                  `json:"agent_source_space_id,omitempty"`
+	AgentName                 string                  `json:"agent_name,omitempty"`
+	Creativity                *run.Creativity         `json:"creativity,omitempty"`
+	SchemaVersion             int                     `json:"schema_version"`
+	SessionID                 string                  `json:"session_id"`
+	SpaceID                   string                  `json:"space_id"`
+	AgentID                   string                  `json:"agent_id"`
+	VersionID                 string                  `json:"version_id"`
+	VersionLabel              string                  `json:"version_label,omitempty"`
+	ActorID                   string                  `json:"actor_id"`
+	Title                     string                  `json:"title"`
+	EventID                   string                  `json:"event_id"`
+	Interactive               bool                    `json:"interactive,omitempty"`
+	InteractionTimeoutSeconds int                     `json:"interaction_timeout_seconds,omitempty"`
+	CreatedAt                 time.Time               `json:"created_at"`
+	Definition                Definition              `json:"definition"`
 }
 
 type Definition struct {
@@ -120,16 +124,18 @@ type Published struct {
 
 type Accepted struct {
 	Header
-	AcceptedAt     time.Time `json:"accepted_at"`
-	RequestKey     string    `json:"request_key"`
-	RequestDigest  string    `json:"request_digest"`
-	ActorID        string    `json:"actor_id"`
-	MessageID      string    `json:"message_id"`
-	UserEventID    string    `json:"user_event_id"`
-	EventID        string    `json:"event_id"`
-	Execution      Execution `json:"execution"`
-	Message        Message   `json:"message"`
-	BaseSnapshotID *string   `json:"base_snapshot_id"`
+	AcceptedAt                time.Time `json:"accepted_at"`
+	RequestKey                string    `json:"request_key"`
+	RequestDigest             string    `json:"request_digest"`
+	ActorID                   string    `json:"actor_id"`
+	MessageID                 string    `json:"message_id"`
+	UserEventID               string    `json:"user_event_id"`
+	EventID                   string    `json:"event_id"`
+	Execution                 Execution `json:"execution"`
+	Message                   Message   `json:"message"`
+	BaseSnapshotID            *string   `json:"base_snapshot_id"`
+	Interactive               bool      `json:"interactive,omitempty"`
+	InteractionTimeoutSeconds int       `json:"interaction_timeout_seconds,omitempty"`
 
 	WorkspaceCleanup bool `json:"workspace_cleanup,omitempty"`
 }
@@ -188,6 +194,31 @@ type WorkspaceSnapshot struct {
 	Manifest      storage.Manifest `json:"manifest"`
 }
 
+type Waiting struct {
+	Header
+	EventID           string                 `json:"event_id"`
+	CallID            string                 `json:"call_id"`
+	StepsCompleted    int                    `json:"steps_completed"`
+	Interaction       run.PendingInteraction `json:"interaction"`
+	SnapshotError     string                 `json:"snapshot_error,omitempty"`
+	WorkspaceSnapshot *WorkspaceSnapshot     `json:"workspace_snapshot"`
+}
+
+type Answered struct {
+	Header
+	EventID       string                      `json:"event_id"`
+	AnsweredAt    time.Time                   `json:"answered_at"`
+	RequestKey    string                      `json:"request_key,omitempty"`
+	RequestDigest string                      `json:"request_digest,omitempty"`
+	ActorID       string                      `json:"actor_id,omitempty"`
+	CallID        string                      `json:"call_id"`
+	ToolCallID    string                      `json:"tool_call_id,omitempty"`
+	Status        string                      `json:"status"`
+	Answers       []run.InteractionAnswerItem `json:"answers,omitempty"`
+	Note          string                      `json:"note,omitempty"`
+	Result        json.RawMessage             `json:"result"`
+}
+
 type Finished struct {
 	Header
 	Status            string             `json:"status"`
@@ -203,9 +234,12 @@ type Finished struct {
 }
 
 func (r Header) valid() bool {
+	if r.Type == InteractionAnswered {
+		return (r.Role == "user" || r.Role == "system") && storage.ValidShortID(r.RunID)
+	}
 	var role string
 	switch r.Type {
-	case SessionCreated, RunFinished, AttachmentAdded, WorkspaceRestored, PublishPlanned, PublishCompleted:
+	case SessionCreated, RunWaiting, RunFinished, AttachmentAdded, WorkspaceRestored, PublishPlanned, PublishCompleted:
 		role = "system"
 	case RunAccepted:
 		role = "user"

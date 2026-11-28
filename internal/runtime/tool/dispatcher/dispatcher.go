@@ -40,7 +40,8 @@ func (d *Dispatcher) DispatchAndRecord(ctx context.Context, s run.Snapshot, call
 	stage := "resolve"
 	toolName := ""
 	defer func() {
-		if ctx.Err() == nil {
+		var waitErr *run.WaitingInputError
+		if ctx.Err() == nil && !errors.As(err, &waitErr) {
 			err = diagnostic.Failure(ctx, "tool.execution_failed", err, "stage=%s tool=%s call_id=%s", stage, toolName, call.ID)
 		}
 	}()
@@ -92,6 +93,10 @@ func (d *Dispatcher) DispatchAndRecord(ctx context.Context, s run.Snapshot, call
 		result, actionErr = d.Handler.Execute(ctx, s, call, args.(map[string]any))
 		ms := time.Since(at).Milliseconds()
 		elapsed = &ms
+	}
+	if actionErr == nil && result.Status == "waiting_input" && result.Interaction != nil {
+		d.Trace.Tool(s.ID, call.ID, "waiting_input", elapsed, nil)
+		return &run.WaitingInputError{Interaction: *result.Interaction}
 	}
 	if actionErr != nil && result.Status == "" {
 		code := "tool_failed"

@@ -332,6 +332,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		lastRecovery := time.Now()
+		lastExpiry := time.Time{}
 		for {
 			ready := saveTraces(ctx)
 			for _, runs := range ready {
@@ -343,6 +344,17 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 				stop()
 				if err != nil && ctx.Err() == nil {
 					logger.Warn("session trace upload pending", "session_id", runs[0].SessionID, "error", err)
+				}
+			}
+			if sessions != nil && time.Since(lastExpiry) >= 5*time.Second {
+				lastExpiry = time.Now()
+				expCtx, stop := context.WithTimeout(ctx, 15*time.Second)
+				resumed, err := sessions.ExpireWaitingRuns(expCtx)
+				stop()
+				if err != nil && ctx.Err() == nil {
+					logger.Warn("waiting run expiry pending", "error", err)
+				} else if resumed > 0 {
+					schedulerService.Notify()
 				}
 			}
 			if sessions != nil && time.Since(lastRecovery) >= 10*time.Second {

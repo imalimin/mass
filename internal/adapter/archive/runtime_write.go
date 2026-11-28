@@ -91,7 +91,8 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 		created := sessionlog.Created{Header: sessionlog.Header{Seq: 1, Type: sessionlog.SessionCreated, Role: "system"},
 			DraftRevision: d.DraftRevision, DraftSkillPackages: d.DraftSkillPackages,
 			AgentSourceSpaceID: d.AgentSourceSpaceID, AgentName: d.AgentName,
-			Creativity:    d.Creativity,
+			Creativity:  d.Creativity,
+			Interactive: d.Interactive, InteractionTimeoutSeconds: d.InteractionTimeoutSeconds,
 			SchemaVersion: 1, SessionID: batch.SessionID, SpaceID: space, AgentID: d.DefinitionID, VersionID: d.VersionID, VersionLabel: d.VersionLabel,
 			CreatedAt: e.OccurredAt, ActorID: actor, Title: d.Title, EventID: e.EventID, Definition: sessionlog.FixedDefinition(fromJSON[run.Definition](raw))}
 		s := newConversation()
@@ -165,7 +166,8 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 		v := d.Snapshot
 		entry := sessionlog.Accepted{Header: sessionlog.Header{Seq: int64(len(s.records)) + 1, Type: sessionlog.RunAccepted, Role: "user", RunID: v.ID},
 			ActorID: actor, EventID: runEvent.EventID, MessageID: message.ID, UserEventID: msgEvent.EventID,
-			AcceptedAt: v.CreatedAt, RequestKey: key, RequestDigest: digest, BaseSnapshotID: orNil(v.BaseSnapshotID), WorkspaceCleanup: v.WorkspaceCleanup,
+			AcceptedAt: v.CreatedAt, RequestKey: key, RequestDigest: digest, BaseSnapshotID: orNil(v.BaseSnapshotID),
+			Interactive: v.Interactive, InteractionTimeoutSeconds: v.InteractionTimeoutSeconds, WorkspaceCleanup: v.WorkspaceCleanup,
 			Message:   sessionlog.Message{Text: string(body), Attachments: message.Attachments},
 			Execution: sessionlog.Execution{Build: v.Build, Model: v.Definition.Model, Tools: v.Definition.Tools, ToolPolicy: v.Definition.ToolPolicy, ModelAttempts: v.Definition.ModelAttempts}}
 		err = r.commit(ctx, s, v.ID, entry)
@@ -261,7 +263,7 @@ func (r *Runtime) AppendEvents(ctx context.Context, actor string, batch journal.
 func batchPersistsSessionLog(batch journal.Batch) bool {
 	for _, p := range batch.Events {
 		switch p.Type {
-		case "run.finished", "workspace.snapshot.created":
+		case "run.finished", "run.waiting", "workspace.snapshot.created":
 			return true
 		case "workspace.restored":
 			if p.RunID == "" {
@@ -364,6 +366,18 @@ func (r *Runtime) appendEventsLocked(ctx context.Context, batch journal.Batch) (
 				}
 				s.session.WorkspaceError = ""
 			}
+		case "run.waiting":
+			state := s.runs[p.RunID]
+			if state == nil {
+				return nil, identity.ErrNotFound
+			}
+			if err := r.pause(ctx, s, state, p); err != nil {
+				return nil, err
+			}
+			if len(s.events) > 0 && s.events[len(s.events)-1].EventID == p.EventID {
+				items = append(items, s.events[len(s.events)-1])
+			}
+			continue
 		case "run.finished":
 			state := s.runs[p.RunID]
 			if state == nil {
@@ -382,7 +396,7 @@ func (r *Runtime) appendEventsLocked(ctx context.Context, batch journal.Batch) (
 	return items, nil
 }
 
-func (r *Runtime) finishedRecords(s *conversation, id string, final journal.Proposed) ([]any, sessionlog.Finished, error) {
+func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID string) ([]any, *int64, int64, error) {
 	steps := r.Recorder.Steps(id)
 	starts := map[string]journal.Event{}
 	replies := map[string]journal.Event{}
@@ -413,14 +427,8 @@ func (r *Runtime) finishedRecords(s *conversation, id string, final journal.Prop
 			contexts[e.EventID] = fromJSON[journal.ProjectionData](e.Data)
 		}
 	}
-	f := fromJSON[journal.FinishData](final.Data)
-	state := s.runs[id]
 	seq := int64(len(s.records))
-	end := sessionlog.Finished{Status: f.Status, StartedAt: state.view.StartedAt, FinishedAt: final.OccurredAt,
-		Error: orNil(f.Error), Failure: f.FailureDetail, EventID: final.EventID, SnapshotError: f.SnapshotError}
-	if end.StartedAt != nil {
-		end.DurationMS = ptr(end.FinishedAt.Sub(*end.StartedAt).Milliseconds())
-	}
+	var finalSeq *int64
 	var batch []any
 	for _, step := range steps {
 		start := starts[step.AttemptID]
@@ -450,7 +458,7 @@ func (r *Runtime) finishedRecords(s *conversation, id string, final journal.Prop
 		if projection, ok := contexts[a.ProjectionEventID]; ok {
 			raw, err := r.inlineBytes(s.session.SpaceID, projection.ContentID)
 			if err != nil {
-				return nil, end, err
+				return nil, nil, seq, err
 			}
 			prepared := fromJSON[run.Prepared](raw)
 			prepared.Messages, prepared.Tools = nil, nil
@@ -468,14 +476,14 @@ func (r *Runtime) finishedRecords(s *conversation, id string, final journal.Prop
 			r.tools.Store(id+"/"+t.CallID, t)
 		}
 		batch = append(batch, row)
-		if reply.EventID == f.FinalResponseEventID {
-			end.FinalModelSeq = ptr(seq)
+		if finalResponseEventID != "" && reply.EventID == finalResponseEventID {
+			finalSeq = ptr(seq)
 		}
 		if e, ok := summaries[reply.EventID]; ok {
 			d := fromJSON[journal.SummaryData](e.Data)
 			raw, err := r.inlineBytes(s.session.SpaceID, d.ContentID)
 			if err != nil {
-				return nil, end, err
+				return nil, nil, seq, err
 			}
 			meta := fromJSON[run.ContextSummary](raw)
 			meta.Text = ""
@@ -485,6 +493,82 @@ func (r *Runtime) finishedRecords(s *conversation, id string, final journal.Prop
 				ModelSeq: modelSeq, CoveredThrough: d.Through, EventID: e.EventID, ContentID: d.ContentID, Metadata: meta})
 		}
 	}
+	return batch, finalSeq, seq, nil
+}
+
+func (r *Runtime) waitingRecords(s *conversation, id string, event journal.Proposed) ([]any, sessionlog.Waiting, error) {
+	w := fromJSON[journal.WaitingData](event.Data)
+	state := s.runs[id]
+	batch, _, seq, err := r.collectStepRecords(s, id, "")
+	if err != nil {
+		return nil, sessionlog.Waiting{}, err
+	}
+	waitRecord := sessionlog.Waiting{
+		Header:         sessionlog.Header{Seq: seq + 1, Type: sessionlog.RunWaiting, Role: "system", RunID: id},
+		EventID:        event.EventID,
+		CallID:         w.Interaction.CallID,
+		StepsCompleted: w.StepsCompleted,
+		Interaction:    w.Interaction,
+	}
+	if state.view.WorkspaceSnapshotID != "" {
+		snap := s.snapshots[state.view.WorkspaceSnapshotID]
+		spec, err := r.snapshotRecord(s, snap)
+		if err != nil {
+			return nil, waitRecord, err
+		}
+		waitRecord.WorkspaceSnapshot = spec
+	}
+	return append(batch, waitRecord), waitRecord, nil
+}
+
+func (r *Runtime) pause(ctx context.Context, s *conversation, state *runState, event journal.Proposed) error {
+	w := fromJSON[journal.WaitingData](event.Data)
+	if state.view.Status == "waiting_input" && state.view.PendingInteraction != nil && state.view.PendingInteraction.CallID == w.Interaction.CallID {
+		return nil
+	}
+	batch, waitRecord, err := r.waitingRecords(s, event.RunID, event)
+	if err != nil {
+		return err
+	}
+	if err := r.commit(ctx, s, waitRecord.RunID, batch...); err != nil {
+		return err
+	}
+	_, err = r.DB.DB.ExecContext(ctx,
+		"UPDATE runs SET status='waiting_input',owner_node_id=NULL,lease_expires_at=NULL,wait_expires_at=? WHERE id=? AND session_id=?",
+		waitRecord.Interaction.ExpiresAt, waitRecord.RunID, s.session.ID,
+	)
+	if err != nil {
+		r.persistFailed(s, waitRecord.RunID, "waiting_index", waitRecord.Seq, err)
+		return err
+	}
+	interaction := waitRecord.Interaction
+	state.view.Status = "waiting_input"
+	state.view.OwnerID = ""
+	state.view.PendingInteraction = &interaction
+	if waitRecord.StepsCompleted > state.view.StepsCompleted {
+		state.view.StepsCompleted = waitRecord.StepsCompleted
+	}
+	if waitRecord.WorkspaceSnapshot != nil {
+		s.session.LatestSnapshotID = waitRecord.WorkspaceSnapshot.ID
+	}
+	s.append(waitingEvent(state.view, waitRecord))
+	r.Recorder.Forget(waitRecord.RunID)
+	return nil
+}
+
+func (r *Runtime) finishedRecords(s *conversation, id string, final journal.Proposed) ([]any, sessionlog.Finished, error) {
+	f := fromJSON[journal.FinishData](final.Data)
+	state := s.runs[id]
+	end := sessionlog.Finished{Status: f.Status, StartedAt: state.view.StartedAt, FinishedAt: final.OccurredAt,
+		Error: orNil(f.Error), Failure: f.FailureDetail, EventID: final.EventID, SnapshotError: f.SnapshotError}
+	if end.StartedAt != nil {
+		end.DurationMS = ptr(end.FinishedAt.Sub(*end.StartedAt).Milliseconds())
+	}
+	batch, finalSeq, seq, err := r.collectStepRecords(s, id, f.FinalResponseEventID)
+	if err != nil {
+		return nil, end, err
+	}
+	end.FinalModelSeq = finalSeq
 	if state.view.WorkspaceSnapshotID != "" {
 		snap := s.snapshots[state.view.WorkspaceSnapshotID]
 		spec, err := r.snapshotRecord(s, snap)
@@ -544,7 +628,7 @@ func (r *Runtime) updateSummary(ctx context.Context, s *conversation, state *run
 	if end.Error != nil {
 		code = *end.Error
 	}
-	_, err := r.DB.DB.ExecContext(ctx, "UPDATE runs SET status=?,error_code=?,started_at=?,finished_at=?,owner_node_id=NULL,lease_expires_at=NULL WHERE id=? AND session_id=?",
+	_, err := r.DB.DB.ExecContext(ctx, "UPDATE runs SET status=?,error_code=?,started_at=?,finished_at=?,owner_node_id=NULL,lease_expires_at=NULL,wait_expires_at=NULL WHERE id=? AND session_id=?",
 		end.Status, code, end.StartedAt, end.FinishedAt, end.RunID, s.session.ID)
 	if err != nil {
 		if !state.summaryFailure {
@@ -567,7 +651,7 @@ func (r *Runtime) updateSummary(ctx context.Context, s *conversation, state *run
 		}
 	}
 	state.summaryFailure = false
-	state.view.Status, state.view.Error, state.view.FinishedAt, state.view.SnapshotError = end.Status, code, ptr(end.FinishedAt), end.SnapshotError
+	state.view.Status, state.view.Error, state.view.FinishedAt, state.view.SnapshotError, state.view.PendingInteraction = end.Status, code, ptr(end.FinishedAt), end.SnapshotError, nil
 	if end.FinalModelSeq != nil {
 		state.view.FinalResponseEventID = fromJSON[sessionlog.Step](s.records[*end.FinalModelSeq-1]).EventID
 	}

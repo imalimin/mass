@@ -96,6 +96,30 @@ func Specs() []run.ToolSpec {
 			}, "title", "status"),
 		},
 	}, "steps")
+	add(run.AskUserTool, "Ask the user 1 to 4 concise clarifying questions (single_select, multi_select, or text) when requirements, scope, or high-impact decisions are genuinely ambiguous. Pauses the run until the user responds or the wait timeout expires (after which you will receive a timed_out result and should continue with reasonable defaults). Never use this for routine confirmations or questions you can answer by inspecting the workspace.", map[string]any{
+		"questions": map[string]any{
+			"type":     "array",
+			"minItems": 1,
+			"maxItems": 4,
+			"items": object(map[string]any{
+				"id":           map[string]any{"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,64}$"},
+				"header":       map[string]any{"type": "string", "minLength": 1, "maxLength": 48},
+				"prompt":       map[string]any{"type": "string", "minLength": 1, "maxLength": 1000},
+				"type":         map[string]any{"type": "string", "enum": []string{"single_select", "multi_select", "text"}},
+				"allow_custom": map[string]any{"type": "boolean"},
+				"required":     map[string]any{"type": "boolean"},
+				"options": map[string]any{
+					"type":     "array",
+					"minItems": 2,
+					"maxItems": 6,
+					"items": object(map[string]any{
+						"label":       map[string]any{"type": "string", "minLength": 1, "maxLength": 120},
+						"description": map[string]any{"type": "string", "maxLength": 300},
+					}, "label"),
+				},
+			}, "prompt", "type"),
+		},
+	}, "questions")
 	return specs
 }
 
