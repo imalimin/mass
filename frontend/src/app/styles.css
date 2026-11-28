@@ -299,6 +299,31 @@ button.icon-button.openapi-copy-icon:enabled:is(:hover, :focus-visible) { backgr
 .openapi-status-revoked { color: var(--danger); }
 .openapi-form { display: grid; gap: 16px; }
 
+.member-table { min-width: 420px; }
+.member-role-column { width: 140px; }
+.member-table :is(th, td):nth-child(3) { padding-inline: 2px; text-align: center; }
+.member-table button.openapi-revoke-action:enabled:is(:hover, :focus-visible) { background: var(--error-bg); color: var(--danger); }
+.member-name-cell { display: inline-flex; align-items: center; gap: 9px; flex-wrap: wrap; min-width: 0; }
+.member-avatar-icon { color: var(--muted); }
+
+.model-table { min-width: 780px; }
+.model-table--readonly { min-width: 660px; }
+.model-name-column { width: 22%; }
+.model-id-column { width: 210px; }
+.model-capacity-column { width: 156px; }
+.model-temp-column { width: 76px; }
+.model-table :is(th, td):nth-child(n+6) { padding-inline: 2px; text-align: center; }
+.model-table button.agent-action:enabled:is(:hover, :focus-visible) { background: var(--accent-soft); color: var(--accent-text); }
+.model-table button.openapi-revoke-action:enabled:is(:hover, :focus-visible) { background: var(--error-bg); color: var(--danger); }
+.model-name-button { padding: 0; border-radius: 4px; background: transparent; color: var(--text); text-align: left; justify-content: flex-start; }
+.model-name-button:enabled:hover { filter: none; color: var(--accent-text); text-decoration: underline; }
+.model-url-value { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12.5px; color: var(--muted); }
+.model-number { font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+.model-form-dialog { width: min(620px, calc(100vw - 36px)); }
+.model-dialog-form { margin-top: 0; gap: 16px; }
+.model-dialog-form .dialog-actions { margin-top: 8px; }
+.model-enabled-toggle { align-self: end; padding-bottom: 10px; }
+
 .openapi-docs-article {
   background: var(--surface);
   border-radius: 14px;

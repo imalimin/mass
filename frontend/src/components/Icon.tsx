@@ -42,6 +42,7 @@ const paths = {
   database: 'M12 3C7 3 4 4.3 4 6v12c0 1.7 3 3 8 3s8-1.3 8-3V6c0-1.7-3-3-8-3Zm0 0c5 0 8 1.3 8 3s-3 3-8 3-8-1.3-8-3 3-3 8-3Zm-8 9c0 1.7 3 3 8 3s8-1.3 8-3',
   terminal: 'm4 17 6-6-6-6m8 14h8',
   eye: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z',
+  edit: 'M12 20h9M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z',
 } as const
 
 export function Icon({ name, size = 18, className }: { name: keyof typeof paths; size?: number; className?: string }) {

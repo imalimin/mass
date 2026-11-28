@@ -27,7 +27,7 @@ export function App() {
   const section = match?.params['*'] ?? ''
   const page = workspaceSections.find(s => s.path === section || s.path !== '' && section.startsWith(s.path + '/'))
   const creativityHome = !!space && !section
-  const workspaceList = !!space && ['agents', 'skills', 'evaluation/datasets', 'evaluation/datasets/new', 'evaluation/experiments', 'openapi', 'openapi/docs'].includes(section)
+  const workspaceList = !!space && ['agents', 'skills', 'evaluation/datasets', 'evaluation/datasets/new', 'evaluation/experiments', 'models', 'members', 'openapi', 'openapi/docs'].includes(section)
   const agentSessionPage = !!useMatch(agentConversationRoute)
   const creativitySessionPage = !!useMatch(creativityConversationRoute)
   const sessionPage = agentSessionPage || creativitySessionPage
