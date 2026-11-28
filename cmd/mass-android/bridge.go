@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/imalimin/mass/internal/adapter/command"
+	"github.com/imalimin/mass/internal/adapter/tos"
 	"github.com/imalimin/mass/internal/bootstrap"
 	httptransport "github.com/imalimin/mass/internal/transport/http"
 	"github.com/imalimin/mass/internal/transport/http/ui"
@@ -41,9 +43,19 @@ type startRequest struct {
 	PublicURL         string            `json:"public_url"`
 	WorkspaceTempRoot string            `json:"workspace_temp_root"`
 	TmpDir            string            `json:"tmp_dir"`
+	NativeLibDir      string            `json:"native_lib_dir"`
+	VMDir             string            `json:"vm_dir"`
+	VMMemoryMB        int               `json:"vm_memory_mb"`
+	VMIdleTimeoutSec  int               `json:"vm_idle_timeout_sec"`
 	TOSPrefix         string            `json:"tos_prefix"`
 	ConfigYAML        string            `json:"config_yaml"`
 	Env               map[string]string `json:"env"`
+}
+
+type vmImageDownloadRequest struct {
+	VMDir     string            `json:"vm_dir"`
+	TOSPrefix string            `json:"tos_prefix"`
+	Env       map[string]string `json:"env"`
 }
 
 type statusResponse struct {
@@ -67,15 +79,17 @@ type serverManager struct {
 	appliedEnvs []string
 	logs        []string
 	sink        func(string)
+	vmImages    *command.AndroidVMImageManager
 }
 
 var defaultManager = newServerManager(nil)
 
 func newServerManager(sink func(string)) *serverManager {
 	return &serverManager{
-		state: stateStopped,
-		mode:  modeFull,
-		sink:  sink,
+		state:    stateStopped,
+		mode:     modeFull,
+		sink:     sink,
+		vmImages: command.NewAndroidVMImageManager(),
 	}
 }
 
@@ -229,6 +243,80 @@ func (m *serverManager) Status() string {
 	return m.statusJSON(true)
 }
 
+func marshalVMStatus(st command.VMImageStatus) string {
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return `{"ok":false,"state":"error","error":"marshal vm status failed"}`
+	}
+	return string(raw)
+}
+
+func (m *serverManager) VMImageStatus(vmDir string) string {
+	return marshalVMStatus(m.vmImages.Status(strings.TrimSpace(vmDir)))
+}
+
+type closableTOSStore struct {
+	*tos.Store
+}
+
+func (c closableTOSStore) Close() error {
+	if c.Store != nil && c.Store.Client != nil {
+		c.Store.Client.Close()
+	}
+	return nil
+}
+
+func (m *serverManager) VMImageDownload(rawJSON string) string {
+	var req vmImageDownloadRequest
+	if err := json.Unmarshal([]byte(rawJSON), &req); err != nil {
+		return marshalVMStatus(command.VMImageStatus{
+			OK:    false,
+			State: "error",
+			Error: fmt.Sprintf("invalid vm download request JSON: %v", err),
+		})
+	}
+	lookup := func(key string) string {
+		if v := strings.TrimSpace(req.Env[key]); v != "" {
+			return v
+		}
+		return strings.TrimSpace(os.Getenv(key))
+	}
+	endpoint := lookup("MASS_TOS_ENDPOINT")
+	region := lookup("MASS_TOS_REGION")
+	bucket := lookup("MASS_TOS_BUCKET")
+	accessKey := lookup("MASS_TOS_ACCESS_KEY")
+	secretKey := lookup("MASS_TOS_SECRET_KEY")
+	if endpoint == "" || region == "" || bucket == "" || accessKey == "" || secretKey == "" {
+		return marshalVMStatus(command.VMImageStatus{
+			OK:    false,
+			State: "error",
+			Error: "TOS credentials (MASS_TOS_ENDPOINT/REGION/BUCKET/ACCESS_KEY/SECRET_KEY) are required to download the Linux VM image",
+		})
+	}
+	store, err := tos.New(endpoint, region, bucket, accessKey, secretKey)
+	if err != nil {
+		return marshalVMStatus(command.VMImageStatus{
+			OK:    false,
+			State: "error",
+			Error: err.Error(),
+		})
+	}
+	prefix := strings.TrimSpace(req.TOSPrefix)
+	if prefix == "" {
+		prefix = "mass/"
+	}
+	m.appendLog(fmt.Sprintf("starting Android Linux VM image download from tos://%s/%sandroid-vm/", bucket, strings.TrimRight(prefix, "/")+"/"))
+	return marshalVMStatus(m.vmImages.StartDownload(strings.TrimSpace(req.VMDir), prefix, closableTOSStore{store}))
+}
+
+func (m *serverManager) VMImageCancel() string {
+	return marshalVMStatus(m.vmImages.CancelDownload())
+}
+
+func (m *serverManager) VMImageDelete(vmDir string) string {
+	return marshalVMStatus(m.vmImages.Delete(strings.TrimSpace(vmDir)))
+}
+
 func (m *serverManager) stopInternal(timeout time.Duration) {
 	m.mu.Lock()
 	cancel := m.cancel
@@ -343,6 +431,18 @@ func buildConfig(req startRequest) (bootstrap.Config, error) {
 	}
 	if strings.TrimSpace(req.TOSPrefix) != "" {
 		cfg.TOS.Prefix = strings.TrimSpace(req.TOSPrefix)
+	}
+	if strings.TrimSpace(req.NativeLibDir) != "" {
+		cfg.Tools.Command.AndroidVM.NativeLibDir = filepath.Clean(req.NativeLibDir)
+	}
+	if strings.TrimSpace(req.VMDir) != "" {
+		cfg.Tools.Command.AndroidVM.VMDir = filepath.Clean(req.VMDir)
+	}
+	if req.VMMemoryMB > 0 {
+		cfg.Tools.Command.AndroidVM.MemoryMB = req.VMMemoryMB
+	}
+	if req.VMIdleTimeoutSec > 0 {
+		cfg.Tools.Command.AndroidVM.IdleTimeout = time.Duration(req.VMIdleTimeoutSec) * time.Second
 	}
 	return cfg, nil
 }

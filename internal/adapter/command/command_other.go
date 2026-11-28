@@ -1,22 +1,19 @@
-//go:build !darwin
+//go:build !darwin && !linux
 
 package command
 
 import (
 	"context"
-	"errors"
+	"fmt"
+	"runtime"
 
 	"github.com/imalimin/mass/internal/resource"
 )
 
-func Execute(ctx context.Context, workspace, name string, args []string, maxOutput int) (resource.CommandOutput, error) {
-	return ExecuteWithEnv(ctx, workspace, name, args, nil, maxOutput)
-}
+type platformState struct{}
 
-func ExecuteWithEnv(context.Context, string, string, []string, []string, int) (resource.CommandOutput, error) {
-	return resource.CommandOutput{}, errors.New("run_command requires the macOS Seatbelt sandbox")
-}
+func (r *Runner) closePlatform() error { return nil }
 
-func ExecuteWithOptions(context.Context, string, string, []string, resource.CommandOptions, int) (resource.CommandOutput, error) {
-	return resource.CommandOutput{}, errors.New("run_command requires the macOS Seatbelt sandbox")
+func (r *Runner) executePlatform(context.Context, string, string, []string, resource.CommandOptions, int) (resource.CommandOutput, error) {
+	return resource.CommandOutput{}, fmt.Errorf("run_command is not supported on %s", runtime.GOOS)
 }

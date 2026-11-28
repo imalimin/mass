@@ -80,6 +80,15 @@ type Config struct {
 			MaxNetworkRequests  int           `yaml:"max_network_requests"`
 			MaxNetworkBodyBytes int           `yaml:"max_network_body_bytes"`
 		} `yaml:"code"`
+		Command struct {
+			LinuxSandbox string `yaml:"linux_sandbox"`
+			AndroidVM    struct {
+				NativeLibDir string        `yaml:"native_lib_dir"`
+				VMDir        string        `yaml:"vm_dir"`
+				MemoryMB     int           `yaml:"memory_mb"`
+				IdleTimeout  time.Duration `yaml:"idle_timeout"`
+			} `yaml:"android_vm"`
+		} `yaml:"command"`
 	} `yaml:"tools"`
 }
 
@@ -189,6 +198,9 @@ func (c Config) ValidateService(getenv func(string) string) error {
 	code := c.Tools.Code
 	if code.Timeout <= 0 || code.MaxConcurrent < 1 || code.MaxSourceBytes < 1 || code.MaxInputBytes < 1 || code.MaxOutputBytes < 1 || code.MaxLogBytes < 1 || code.MaxFileOperations < 1 || code.MaxNetworkRequests < 1 || code.MaxNetworkBodyBytes < 1 {
 		return errors.New("tools.code limits must be positive")
+	}
+	if mode := strings.ToLower(strings.TrimSpace(c.Tools.Command.LinuxSandbox)); mode != "" && mode != "bwrap" && mode != "none" {
+		return errors.New("tools.command.linux_sandbox must be bwrap or none")
 	}
 	refs := []struct{ field, name string }{
 		{"database.dsn_env", c.Database.DSNEnv}, {"tos.endpoint_env", c.TOS.EndpointEnv}, {"tos.region_env", c.TOS.RegionEnv}, {"tos.bucket_env", c.TOS.BucketEnv}, {"tos.access_key_env", c.TOS.AccessKeyEnv}, {"tos.secret_key_env", c.TOS.SecretKeyEnv}, {"secrets.master_key_env", c.Secrets.MasterKeyEnv},

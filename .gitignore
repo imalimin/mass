@@ -43,3 +43,4 @@ bin/
 mass.yaml
 frontend/test-results/
 frontend/playwright-report/
+output/android-vm/

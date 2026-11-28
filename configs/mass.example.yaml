@@ -46,3 +46,5 @@ tools:
     max_file_operations: 100
     max_network_requests: 10
     max_network_body_bytes: 2097152
+  command:
+    linux_sandbox: "bwrap" # bwrap (default) | none (explicit opt-in for containers without user namespaces; also MASS_LINUX_SANDBOX)

@@ -34,9 +34,9 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 type streamingRecorder struct {
-	header http.Header
-	code   int
-	pw     *io.PipeWriter
+	header  http.Header
+	code    int
+	pw      *io.PipeWriter
 	flushed chan struct{}
 }
 

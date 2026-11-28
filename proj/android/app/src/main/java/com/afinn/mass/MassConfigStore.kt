@@ -36,14 +36,35 @@ data class MassConfig(
         return publicUrl
     }
 
-    fun hasFullBackendCredentials(): Boolean {
-        return mariadbDsn.isNotBlank() &&
-            tosEndpoint.isNotBlank() &&
+    fun hasTosCredentials(): Boolean {
+        return tosEndpoint.isNotBlank() &&
             tosRegion.isNotBlank() &&
             tosBucket.isNotBlank() &&
             tosAccessKey.isNotBlank() &&
-            tosSecretKey.isNotBlank() &&
+            tosSecretKey.isNotBlank()
+    }
+
+    fun hasFullBackendCredentials(): Boolean {
+        return mariadbDsn.isNotBlank() &&
+            hasTosCredentials() &&
             masterKey.isNotBlank()
+    }
+
+    fun vmDir(context: Context): File = File(context.filesDir, "mass-vm")
+
+    fun toVmImageDownloadRequestJson(context: Context): String {
+        val env = JSONObject().apply {
+            put("MASS_TOS_ENDPOINT", tosEndpoint.trim())
+            put("MASS_TOS_REGION", tosRegion.trim())
+            put("MASS_TOS_BUCKET", tosBucket.trim())
+            put("MASS_TOS_ACCESS_KEY", tosAccessKey.trim())
+            put("MASS_TOS_SECRET_KEY", tosSecretKey.trim())
+        }
+        return JSONObject().apply {
+            put("vm_dir", vmDir(context).absolutePath)
+            put("tos_prefix", tosPrefix.trim().ifEmpty { "mass/" })
+            put("env", env)
+        }.toString()
     }
 
     fun toStartRequestJson(context: Context): String {
@@ -64,6 +85,10 @@ data class MassConfig(
             put("public_url", publicUrl)
             put("workspace_temp_root", workspaceDir.absolutePath)
             put("tmp_dir", tmpDir.absolutePath)
+            put("native_lib_dir", context.applicationInfo.nativeLibraryDir.orEmpty())
+            put("vm_dir", vmDir(context).absolutePath)
+            put("vm_memory_mb", 512)
+            put("vm_idle_timeout_sec", 600)
             put("tos_prefix", tosPrefix.trim().ifEmpty { "mass/" })
             put("env", env)
         }.toString()

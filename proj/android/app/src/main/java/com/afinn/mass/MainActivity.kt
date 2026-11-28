@@ -39,11 +39,13 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -73,8 +75,10 @@ import androidx.core.content.ContextCompat
 import com.afinn.mass.ui.theme.MassColors
 import com.afinn.mass.ui.theme.MassTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -624,6 +628,122 @@ private fun ConfigScreen(
             }
         }
 
+        val settingsContext = LocalContext.current
+        val settingsScope = rememberCoroutineScope()
+        val vmDirPath = remember(settingsContext) { config.vmDir(settingsContext).absolutePath }
+        val qemuReady = remember(settingsContext) {
+            val libDir = settingsContext.applicationInfo.nativeLibraryDir.orEmpty()
+            libDir.isNotBlank() && File(libDir, "libqemu-system-aarch64.so").isFile
+        }
+        var vmStatus by remember { mutableStateOf(MassBridge.vmImageStatus(vmDirPath)) }
+
+        LaunchedEffect(vmStatus.isActive, vmDirPath) {
+            while (vmStatus.isActive) {
+                delay(500L)
+                vmStatus = withContext(Dispatchers.IO) { MassBridge.vmImageStatus(vmDirPath) }
+            }
+        }
+
+        HorizontalDivider(color = MassColors.Border)
+        Text(
+            text = "Linux 沙箱镜像（ARM64 Alpine VM）",
+            style = MaterialTheme.typography.titleMedium,
+            color = MassColors.Text
+        )
+        Text(
+            text = "本地 run_command 在常驻 Alpine Linux 虚拟机（QEMU TCG）内执行，内置 Python3 / Node.js / Go。镜像从上方配置的火山引擎 TOS（${config.tosPrefix.trim().ifEmpty { "mass/" }}android-vm/）按需下载。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MassColors.Muted
+        )
+        Surface(
+            color = MassColors.Surface,
+            shape = fieldShape,
+            border = BorderStroke(1.dp, MassColors.Border),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val statusSummary = when (vmStatus.state) {
+                    VmImageStatus.STATE_READY -> "已就绪（${vmStatus.version.ifBlank { "v1" }}，${formatBytesMB(vmStatus.totalBytes)}）"
+                    VmImageStatus.STATE_DOWNLOADING -> "下载中（${vmStatus.phase}）${formatBytesMB(vmStatus.downloadedBytes)} / ${formatBytesMB(vmStatus.totalBytes)}"
+                    VmImageStatus.STATE_VERIFYING -> "校验中（${vmStatus.phase}）"
+                    VmImageStatus.STATE_CANCELED -> "已取消（支持断点续传）"
+                    VmImageStatus.STATE_ERROR -> "下载失败：${vmStatus.error}"
+                    else -> "未下载"
+                }
+                Text(
+                    text = "镜像状态：$statusSummary",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (vmStatus.state == VmImageStatus.STATE_ERROR) MassColors.Danger else MassColors.Text
+                )
+                if (!qemuReady) {
+                    Text(
+                        text = "提示：当前 APK 尚未打包 libqemu-system-aarch64.so（请先构建并放入 jniLibs/arm64-v8a/）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MassColors.Muted
+                    )
+                }
+                if (vmStatus.isActive) {
+                    LinearProgressIndicator(
+                        progress = { vmStatus.progressFraction },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (vmStatus.isActive) {
+                        OutlinedButton(
+                            onClick = {
+                                settingsScope.launch {
+                                    vmStatus = withContext(Dispatchers.IO) { MassBridge.vmImageCancel() }
+                                }
+                            },
+                            shape = fieldShape,
+                            border = BorderStroke(1.dp, MassColors.Border),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Danger)
+                        ) {
+                            Text("取消下载")
+                        }
+                    } else {
+                        Button(
+                            enabled = config.hasTosCredentials(),
+                            onClick = {
+                                settingsScope.launch {
+                                    val req = config.toVmImageDownloadRequestJson(settingsContext)
+                                    vmStatus = withContext(Dispatchers.IO) { MassBridge.vmImageDownload(req) }
+                                }
+                            },
+                            shape = fieldShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MassColors.Accent,
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Text(if (vmStatus.isReady) "更新镜像" else "从 TOS 下载镜像")
+                        }
+                        if (vmStatus.isReady || vmStatus.downloadedBytes > 0L) {
+                            OutlinedButton(
+                                onClick = {
+                                    settingsScope.launch {
+                                        vmStatus = withContext(Dispatchers.IO) { MassBridge.vmImageDelete(vmDirPath) }
+                                    }
+                                },
+                                shape = fieldShape,
+                                border = BorderStroke(1.dp, MassColors.Border),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Danger)
+                            ) {
+                                Text("删除镜像")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(6.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -706,4 +826,10 @@ private fun ConfigScreen(
             }
         )
     }
+}
+
+private fun formatBytesMB(bytes: Long): String {
+    if (bytes <= 0L) return "0 MB"
+    val mb = bytes.toDouble() / (1024.0 * 1024.0)
+    return String.format(java.util.Locale.US, "%.1f MB", mb)
 }

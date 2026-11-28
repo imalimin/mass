@@ -54,3 +54,23 @@ func MassStop() *C.char {
 func MassStatus() *C.char {
 	return C.CString(defaultManager.Status())
 }
+
+//export MassVMImageStatus
+func MassVMImageStatus(vmDir *C.char) *C.char {
+	return C.CString(defaultManager.VMImageStatus(C.GoString(vmDir)))
+}
+
+//export MassVMImageDownload
+func MassVMImageDownload(reqJSON *C.char) *C.char {
+	return C.CString(defaultManager.VMImageDownload(C.GoString(reqJSON)))
+}
+
+//export MassVMImageCancel
+func MassVMImageCancel() *C.char {
+	return C.CString(defaultManager.VMImageCancel())
+}
+
+//export MassVMImageDelete
+func MassVMImageDelete(vmDir *C.char) *C.char {
+	return C.CString(defaultManager.VMImageDelete(C.GoString(vmDir)))
+}

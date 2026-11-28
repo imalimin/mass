@@ -101,3 +101,31 @@ func TestServerManagerFullModeValidation(t *testing.T) {
 		t.Fatalf("expected validation error for missing DSN, got %+v", resp)
 	}
 }
+
+func TestServerManagerVMImageStatusAndConfigPropagation(t *testing.T) {
+	mgr := newServerManager(nil)
+	vmDir := filepath.Join(t.TempDir(), "mass-vm")
+	raw := mgr.VMImageStatus(vmDir)
+	if !strings.Contains(raw, `"state":"not_installed"`) {
+		t.Fatalf("unexpected vm status: %s", raw)
+	}
+	cfg, err := buildConfig(startRequest{
+		Mode:              modeFull,
+		Listen:            "127.0.0.1:15336",
+		PublicURL:         "http://127.0.0.1:15336",
+		WorkspaceTempRoot: filepath.Join(t.TempDir(), "ws"),
+		NativeLibDir:      "/data/app/lib/arm64",
+		VMDir:             vmDir,
+		VMMemoryMB:        512,
+		VMIdleTimeoutSec:  600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Tools.Command.AndroidVM.NativeLibDir != "/data/app/lib/arm64" ||
+		cfg.Tools.Command.AndroidVM.VMDir != vmDir ||
+		cfg.Tools.Command.AndroidVM.MemoryMB != 512 ||
+		cfg.Tools.Command.AndroidVM.IdleTimeout != 10*time.Minute {
+		t.Fatalf("unexpected AndroidVM config: %+v", cfg.Tools.Command.AndroidVM)
+	}
+}

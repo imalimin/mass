@@ -36,11 +36,12 @@ import (
 )
 
 type runtimeLifecycle struct {
-	lease      *mariadb.RuntimeLease
-	supervisor *supervisor.Supervisor
-	cancel     context.CancelFunc
-	saveTraces func(context.Context) map[string][]run.View
-	wg         sync.WaitGroup
+	lease         *mariadb.RuntimeLease
+	supervisor    *supervisor.Supervisor
+	commandRunner *command.Runner
+	cancel        context.CancelFunc
+	saveTraces    func(context.Context) map[string][]run.View
+	wg            sync.WaitGroup
 }
 
 func (r *runtimeLifecycle) NodeID() string {
@@ -61,17 +62,26 @@ func (r *runtimeLifecycle) Close(ctx context.Context) error {
 	r.cancel()
 	r.supervisor.Stop()
 	if err := r.supervisor.Wait(ctx); err != nil {
+		if r.commandRunner != nil {
+			_ = r.commandRunner.Close()
+		}
 		return err
 	}
 	done := make(chan struct{})
 	go func() { r.wg.Wait(); close(done) }()
 	select {
 	case <-done:
+		if r.commandRunner != nil {
+			_ = r.commandRunner.Close()
+		}
 		// The supervisor can commit terminal runs after the worker stops.
 		// Save their in-memory steps before releasing the runtime lease.
 		r.saveTraces(ctx)
 		return r.lease.Close()
 	case <-ctx.Done():
+		if r.commandRunner != nil {
+			_ = r.commandRunner.Close()
+		}
 		return ctx.Err()
 	}
 }
@@ -175,6 +185,15 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		Root:               filepath.Join(traceRoot, ".skill-cache"),
 		SharedSkillPackage: catalogue.OpenPublicAgentSkillPackage,
 	}
+	commandRunner := command.NewRunner(command.Config{
+		WorkspaceRoot:       traceRoot,
+		LinuxSandbox:        c.Tools.Command.LinuxSandbox,
+		Logger:              logger,
+		AndroidNativeLibDir: c.Tools.Command.AndroidVM.NativeLibDir,
+		AndroidVMDir:        c.Tools.Command.AndroidVM.VMDir,
+		AndroidVMMemoryMB:   c.Tools.Command.AndroidVM.MemoryMB,
+		AndroidVMIdle:       c.Tools.Command.AndroidVM.IdleTimeout,
+	})
 	supervisorService.NewRunner = func(ctx context.Context, s run.Snapshot, started time.Time, missingLocalFiles []string) (supervisor.Runner, error) {
 		budget := control.New(s, started)
 		budget.DiagnosticContext = ctx
@@ -196,7 +215,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			Workspaces:         workspaces,
 			Content:            runContent,
 			Skills:             skillCache,
-			ExecuteWithOptions: command.ExecuteWithOptions,
+			ExecuteWithOptions: commandRunner.ExecuteWithOptions,
 			Env: func(s run.Snapshot) ([]string, func(), error) {
 				apiURL := localAPIBaseURL(c)
 				if apiURL == "" || auth == nil {
@@ -291,7 +310,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		}
 		return ready
 	}
-	lifecycle = &runtimeLifecycle{lease: lease, supervisor: supervisorService, cancel: cancel, saveTraces: saveTraces}
+	lifecycle = &runtimeLifecycle{lease: lease, supervisor: supervisorService, commandRunner: commandRunner, cancel: cancel, saveTraces: saveTraces}
 	if diagnosticLog != nil {
 		lifecycle.wg.Add(1)
 		go func() {

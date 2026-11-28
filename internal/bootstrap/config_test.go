@@ -206,3 +206,26 @@ func TestRuntimePeerAddrValidationAndFallback(t *testing.T) {
 		t.Fatalf("config peerBaseURL = %q, want http://10.0.1.99:9090", got)
 	}
 }
+
+func TestLinuxSandboxConfigValidation(t *testing.T) {
+	data, err := os.ReadFile("../../configs/mass.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := ParseConfig(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, valid := range []string{"", "bwrap", "none"} {
+		c := base
+		c.Tools.Command.LinuxSandbox = valid
+		if err := c.ValidateService(fixtureEnv); err != nil {
+			t.Fatalf("rejected valid linux_sandbox %q: %v", valid, err)
+		}
+	}
+	c := base
+	c.Tools.Command.LinuxSandbox = "invalid"
+	if err := c.ValidateService(fixtureEnv); err == nil {
+		t.Fatal("accepted invalid linux_sandbox mode")
+	}
+}

@@ -671,7 +671,7 @@ function ConfigBuilder({ space, name, config, disabled, onDirtyChange, onAction 
       <input type="checkbox" disabled={builderDisabled} checked={state.tools.includes(tool)}
         onChange={e => select({ tools: e.target.checked ? [...state.tools, tool] : state.tools.filter(t => t !== tool) })} />{tool}
     </label>)}</div>
-    {state.tools.includes('run_command') && <p className="muted">run_command 在 macOS 沙箱中执行 Shell 命令与 PATH 工具，可读写当前会话目录并联网。</p>}
+    {state.tools.includes('run_command') && <p className="muted">run_command 在隔离沙箱中执行 Shell 命令与 PATH 工具，可读写当前会话目录并联网。</p>}
     <div className="actions">
       <button type="button" disabled={disabled || !canPublish} onClick={() => submit('publish')}>发布版本</button>
       <button type="button" className="secondary" disabled={disabled || !canSave} onClick={() => submit('draft')}>保存草稿</button>

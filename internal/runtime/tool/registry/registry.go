@@ -47,7 +47,7 @@ func Specs() []run.ToolSpec {
 		raw, _ := json.Marshal(object(props, required...))
 		specs = append(specs, run.ToolSpec{Name: name, Version: "1", Description: description, Schema: raw})
 	}
-	add(run.CommandTool, "Run a command in the current session workspace (macOS Seatbelt sandbox). By default command is executed as a shell script via sh -c (supporting pipes, redirects, &&, globs, file management, CLI tools, Python/Node/Go, network access, and read-only bound skills under $MASS_SKILLS_DIR). Optionally pass args to execute an installed binary from PATH directly without a shell.", map[string]any{
+	add(run.CommandTool, "Run a command in the current session workspace (isolated workspace sandbox). By default command is executed as a shell script via sh -c (supporting pipes, redirects, &&, globs, file management, CLI tools, Python/Node/Go, network access, and read-only bound skills under $MASS_SKILLS_DIR). Optionally pass args to execute an installed binary from PATH directly without a shell.", map[string]any{
 		"command": map[string]any{"type": "string", "minLength": 1, "maxLength": 65536},
 		"args":    map[string]any{"type": "array", "items": str()},
 	}, "command")
