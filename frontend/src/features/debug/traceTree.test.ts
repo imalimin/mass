@@ -221,8 +221,23 @@ describe('buildTraceTree', () => {
       user_event_id: `ue-${id}`,
       definition_ref: { role: 'definition', ordinal: 0, object_id: 'obj-1', sha256: 'a'.repeat(64) },
       definition: {
-        version_id: 'v-1', agent_id: 'ag-1', debug: false, platform_version: '1', platform: 'mass',
-        instructions: '', skills: [], tools: [], max_input_tokens: 1000, output_tokens: 100, max_steps: 5, timeout_seconds: 60,
+        version_id: 'v-1', agent_id: 'ag-1', debug: false, platform_version: '1', platform: 'Platform instructions',
+        instructions: '# Agent instructions',
+        skills: [
+          {
+            id: 'sk-1', version_id: 'sv-1', version: 'v1.0.0', sha256: 'b'.repeat(64),
+            markdown: '# Report Skill\nUse weekly template.',
+            resources: [{ path: 'templates/weekly.md', size: 120, sha256: 'c'.repeat(64), media_type: 'text/markdown' }],
+            name: 'report-writer', description: 'Generate weekly reports',
+          } as unknown as RuntimeRun['definition']['skills'][number],
+        ],
+        tools: [
+          {
+            name: 'write_file', version: '1', description: 'Write workspace file',
+            schema: { type: 'object', properties: { path: { type: 'string' } } } as unknown as RuntimeRun['definition']['tools'][number]['schema'],
+          },
+        ],
+        max_input_tokens: 1000, output_tokens: 100, max_steps: 5, timeout_seconds: 60,
         model: { id: 'm1', provider: 'ark', model_id: 'doubao-pro', endpoint: '', revision: 1, context_window: 8192, max_output_tokens: 1024, temperature: 0 },
       },
       build: 'dev',
@@ -258,20 +273,46 @@ describe('buildTraceTree', () => {
       },
     ], r1.id)
 
-    expect(tree).toHaveLength(2)
-    expect(tree[0].runID).toBe('rn_first')
-    expect(tree[0].title).toContain('第 1 轮')
-    expect(tree[0].subtitle).toBe('第一轮问题')
-    expect(tree[0].focused).toBe(true)
-    expect(tree[0].children[0].runID).toBe('rn_first')
+    expect(tree).toHaveLength(3)
 
-    expect(tree[1].runID).toBe('rn_second')
-    expect(tree[1].title).toContain('第 2 轮')
-    expect(tree[1].subtitle).toBe('第二轮问题')
-    expect(tree[1].children[0].runID).toBe('rn_second')
+    // Session config node at top, collapsed by default
+    const configNode = tree[0]
+    expect(configNode.kind).toBe('config')
+    expect(configNode.title).toBe('会话配置')
+    expect(configNode.defaultExpanded).toBe(false)
+    expect(configNode.children.map(c => c.title)).toEqual(['System Prompt', 'Catalog Skills', 'Tools'])
+
+    const promptNode = configNode.children[0]
+    expect(promptNode.kind).toBe('prompt')
+    const assembled = String(promptNode.sections.find(s => s.id === 'assembled-system-prompt')?.value ?? '')
+    expect(assembled).toContain('Platform instructions')
+    expect(assembled).toContain('# Agent instructions')
+    expect(assembled).toContain('<available_skills>')
+    expect(assembled).toContain('report-writer')
+
+    const skillsNode = configNode.children[1]
+    expect(skillsNode.children).toHaveLength(1)
+    expect(skillsNode.children[0].title).toBe('report-writer')
+
+    const toolsNode = configNode.children[2]
+    expect(toolsNode.children).toHaveLength(1)
+    expect(toolsNode.children[0].title).toBe('write_file')
+    expect(toolsNode.children[0].sections.some(s => s.id === 'schema')).toBe(true)
+
+    expect(tree[1].runID).toBe('rn_first')
+    expect(tree[1].title).toContain('第 1 轮')
+    expect(tree[1].subtitle).toBe('第一轮问题')
+    expect(tree[1].focused).toBe(true)
+    expect(tree[1].children[0].runID).toBe('rn_first')
+
+    expect(tree[2].runID).toBe('rn_second')
+    expect(tree[2].title).toContain('第 2 轮')
+    expect(tree[2].subtitle).toBe('第二轮问题')
+    expect(tree[2].children[0].runID).toBe('rn_second')
 
     const summary = summarizeTraceTree(tree)
     expect(summary.runCount).toBe(2)
+    expect(summary.toolCalls).toBe(0)
     expect(summary.totalDurationMs).toBe(1300)
   })
 })

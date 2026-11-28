@@ -171,6 +171,18 @@
   box-shadow: 0 0 0 1px #bf8ee130;
 }
 
+.trace-node-card.kind-config {
+  border-left: 3px solid #9ea7b8;
+}
+
+.trace-node-card.kind-prompt {
+  border-left: 3px solid #a78bfa;
+}
+
+.trace-node-card.kind-skill {
+  border-left: 3px solid #5eead4;
+}
+
 .trace-node-card.kind-model {
   border-left: 3px solid var(--focus);
 }
@@ -276,6 +288,9 @@
   color: var(--muted);
 }
 
+.trace-node-icon.kind-config { background: #2a2d36; color: #c7d0e0; }
+.trace-node-icon.kind-prompt { background: #2d2547; color: #c4b5fd; }
+.trace-node-icon.kind-skill { background: #1a3533; color: #7aece0; }
 .trace-node-icon.kind-run { background: var(--accent-soft); color: var(--accent-text); }
 .trace-node-icon.kind-model { background: #36254a; color: #e2c2ff; }
 .trace-node-icon.kind-tool { background: #3a2f1e; color: var(--warning); }

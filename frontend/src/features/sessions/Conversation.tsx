@@ -647,7 +647,7 @@ function RunDetails({ space, session, chosenRun, runs, current, onClose }: {
     </div>
     <div className="run-drawer-body">
       <Suspense fallback={<p role="status">正在载入 Trace…</p>}>
-        <Trace key={session.id} space={space} sessionID={session.id} runs={mergedRuns} focusedRunID={chosenRun || undefined} />
+        <Trace key={session.id} space={space} sessionID={session.id} session={session} runs={mergedRuns} focusedRunID={chosenRun || undefined} />
       </Suspense>
     </div>
   </dialog>

@@ -7,6 +7,9 @@ export type RuntimeRun = Schema['RuntimeRun']
 export type ContentRef = JournalEvent['content_refs'][number]
 
 export type TraceNodeKind =
+  | 'config'
+  | 'prompt'
+  | 'skill'
   | 'run'
   | 'context'
   | 'summary'
@@ -78,6 +81,12 @@ export type SessionRunTraceInput = {
   run: RuntimeRun
   events: JournalEvent[]
   diagnostics?: DiagnosticRecord[]
+}
+
+export type SessionConfigInput = {
+  session?: Schema['RuntimeSession']
+  sessionCreated?: DiagnosticRecord
+  definition?: Schema['RuntimeDefinition']
 }
 
 type DiagnosticModelToolCall = {
@@ -998,15 +1007,378 @@ export function buildTraceTree(input: {
   return [rootNode]
 }
 
+function skillMountNames(skills: Record<string, unknown>[]): string[] {
+  const used = new Map<string, number>()
+  return skills.map(skill => {
+    const base = asString(skill.name) || asString(skill.id) || asString(skill.version_id) || 'skill'
+    const count = (used.get(base) ?? 0) + 1
+    used.set(base, count)
+    return count === 1 ? base : `${base}-${count}`
+  })
+}
+
+function formatAvailableSkillsBlock(skills: Record<string, unknown>[]): string {
+  if (skills.length === 0) return ''
+  const names = skillMountNames(skills)
+  const lines = [
+    '<available_skills>',
+    "Use read_file to read a skill's SKILL.md or resources on demand, and run_command to execute skill scripts. Bound skill directories are read-only.",
+  ]
+  for (let i = 0; i < skills.length; i++) {
+    const skill = skills[i]
+    const mount = names[i]
+    const version = asString(skill.version)
+    lines.push(`- name=${JSON.stringify(mount)} version=${JSON.stringify(version)} entry="$MASS_SKILLS_DIR/${mount}/SKILL.md"`)
+    const desc = asString(skill.description)
+    if (desc) lines.push(`  description: ${desc}`)
+    const resources = Array.isArray(skill.resources) ? skill.resources.map(asRecord) : []
+    if (resources.length > 0) {
+      lines.push('  resources:')
+      for (const res of resources) {
+        const size = asNumber(res.size) ?? 0
+        lines.push(`  - $MASS_SKILLS_DIR/${mount}/${asString(res.path)} (${size} bytes)`)
+      }
+    }
+  }
+  lines.push('</available_skills>')
+  return lines.join('\n')
+}
+
+export function buildSessionConfigNode(config: SessionConfigInput): TraceNode | null {
+  const def = config.definition
+  const created = config.sessionCreated
+  const createdDef = created ? asRecord(created.definition) : {}
+
+  const platform = def?.platform ?? asString(createdDef.platform)
+  const platformVersion = def?.platform_version ?? asString(createdDef.platform_version)
+  const instructions = def?.instructions ?? asString(createdDef.instructions)
+
+  const rawSkills: Record<string, unknown>[] = def?.skills
+    ? def.skills.map(s => asRecord(s))
+    : Array.isArray(createdDef.skills)
+      ? createdDef.skills.map(s => asRecord(s))
+      : []
+
+  const rawTools: Record<string, unknown>[] = def?.tools
+    ? def.tools.map(t => asRecord(t))
+    : Array.isArray(createdDef.tools)
+      ? createdDef.tools.map(t => (typeof t === 'string' ? { name: t } : asRecord(t)))
+      : []
+
+  if (!platform && !instructions && rawSkills.length === 0 && rawTools.length === 0 && !def && !created) {
+    return null
+  }
+
+  const mountNames = skillMountNames(rawSkills)
+  const skillsBlock = formatAvailableSkillsBlock(rawSkills)
+  const assembledParts = [platform, instructions, skillsBlock].filter(Boolean)
+  const assembledPrompt = assembledParts.join('\n\n')
+
+  // Child 1: System Prompt
+  const promptBadges: TraceBadge[] = []
+  if (platform) promptBadges.push({ label: platformVersion ? `Platform v${platformVersion}` : 'Platform', tone: 'neutral' })
+  if (instructions) promptBadges.push({ label: 'Agent Instructions', tone: 'accent' })
+  if (skillsBlock) promptBadges.push({ label: `+ ${rawSkills.length} Skills 注入`, tone: 'success' })
+
+  const promptSections: TraceDetailSection[] = []
+  if (assembledPrompt) {
+    promptSections.push({
+      id: 'assembled-system-prompt',
+      label: '完整 System Prompt（实际发送）',
+      value: assembledPrompt,
+      kind: 'text',
+    })
+  }
+  if (platform) {
+    promptSections.push({
+      id: 'platform-prompt',
+      label: platformVersion ? `Platform Prompt (v${platformVersion})` : 'Platform Prompt',
+      value: platform,
+      kind: 'text',
+    })
+  }
+  if (instructions) {
+    promptSections.push({
+      id: 'agent-instructions',
+      label: 'Agent Instructions (AGENTS.md)',
+      value: instructions,
+      kind: 'text',
+    })
+  }
+  if (skillsBlock) {
+    promptSections.push({
+      id: 'available-skills-block',
+      label: 'Available Skills 注入块',
+      value: skillsBlock,
+      kind: 'text',
+    })
+  }
+
+  const promptNode: TraceNode = {
+    id: 'session-config-system-prompt',
+    kind: 'prompt',
+    title: 'System Prompt',
+    subtitle: assembledPrompt ? `${assembledPrompt.length} 字符` : '空',
+    status: 'info',
+    eventType: 'session.system_prompt',
+    eventTypes: ['session.system_prompt'],
+    badges: promptBadges,
+    meta: [
+      { label: '总长度', value: `${assembledPrompt.length} 字符` },
+      ...(platformVersion ? [{ label: 'Platform 版本', value: platformVersion }] : []),
+    ],
+    sections: promptSections,
+    raw: {
+      platform_version: platformVersion || undefined,
+      platform,
+      instructions,
+      available_skills_block: skillsBlock || undefined,
+      assembled_system_prompt: assembledPrompt,
+    },
+    contentRefs: [],
+    children: [],
+  }
+
+  // Child 2: Catalog Skills
+  const skillChildren: TraceNode[] = rawSkills.map((skill, idx) => {
+    const mount = mountNames[idx]
+    const skillName = asString(skill.name) || mount
+    const version = asString(skill.version)
+    const description = asString(skill.description)
+    const markdown = asString(skill.markdown)
+    const resources = Array.isArray(skill.resources) ? skill.resources.map(asRecord) : []
+
+    const badges: TraceBadge[] = []
+    if (version) badges.push({ label: version, tone: 'accent' })
+    if (resources.length > 0) badges.push({ label: `${resources.length} 个资源`, tone: 'neutral' })
+
+    const sections: TraceDetailSection[] = []
+    if (description) {
+      sections.push({ id: 'description', label: '描述', value: description, kind: 'text' })
+    }
+    if (markdown) {
+      sections.push({ id: 'markdown', label: 'SKILL.md', value: markdown, kind: 'text' })
+    }
+    if (resources.length > 0) {
+      sections.push({ id: 'resources', label: `附带资源 (${resources.length})`, value: resources, kind: 'json' })
+    }
+    sections.push({
+      id: 'meta',
+      label: 'Skill 元数据',
+      value: {
+        id: asString(skill.id) || undefined,
+        name: skillName,
+        mount_path: `$MASS_SKILLS_DIR/${mount}/SKILL.md`,
+        version: version || undefined,
+        version_id: asString(skill.version_id) || undefined,
+        sha256: asString(skill.sha256) || undefined,
+      },
+      kind: 'json',
+    })
+
+    return {
+      id: `session-config-skill-${asString(skill.id) || asString(skill.version_id) || idx}`,
+      kind: 'skill',
+      title: skillName,
+      subtitle: description ? (description.length > 48 ? `${description.slice(0, 48)}…` : description) : `$MASS_SKILLS_DIR/${mount}`,
+      status: 'info',
+      eventType: 'session.skill',
+      eventTypes: ['session.skill'],
+      badges,
+      meta: [
+        { label: '挂载路径', value: `$MASS_SKILLS_DIR/${mount}/SKILL.md` },
+        ...(asString(skill.id) ? [{ label: 'Skill ID', value: asString(skill.id) }] : []),
+        ...(version ? [{ label: '版本', value: version }] : []),
+      ],
+      sections,
+      raw: skill,
+      contentRefs: [],
+      children: [],
+    }
+  })
+
+  const skillsNode: TraceNode = {
+    id: 'session-config-skills',
+    kind: 'skill',
+    title: 'Catalog Skills',
+    subtitle: rawSkills.length > 0 ? `${rawSkills.length} 个已绑定` : '未绑定 Skill',
+    status: 'info',
+    eventType: 'session.skills',
+    eventTypes: ['session.skills'],
+    badges: rawSkills.length > 0 ? [{ label: `${rawSkills.length} Skills`, tone: 'accent' }] : [],
+    meta: [{ label: '绑定数量', value: String(rawSkills.length) }],
+    sections: rawSkills.length > 0
+      ? [{ id: 'skills-list', label: '已绑定 Skills 摘要', value: rawSkills.map((s, i) => ({ name: asString(s.name) || mountNames[i], version: asString(s.version), id: asString(s.id), resources: Array.isArray(s.resources) ? s.resources.length : 0 })), kind: 'json' }]
+      : [{ id: 'skills-empty', label: 'Catalog Skills', value: '当前会话未绑定任何 Catalog Skill。', kind: 'text' }],
+    raw: rawSkills,
+    contentRefs: [],
+    children: skillChildren,
+    defaultExpanded: false,
+  }
+
+  // Child 3: Tools
+  const toolChildren: TraceNode[] = rawTools.map((tool, idx) => {
+    const name = asString(tool.name) || `tool-${idx + 1}`
+    const version = asString(tool.version)
+    const description = asString(tool.description)
+    const schema = tool.schema
+    const resultSchema = tool.result_schema
+
+    const badges: TraceBadge[] = []
+    if (version) badges.push({ label: `v${version}`, tone: 'neutral' })
+
+    const sections: TraceDetailSection[] = []
+    if (description) {
+      sections.push({ id: 'description', label: '工具说明', value: description, kind: 'text' })
+    }
+    if (schema !== undefined && schema !== null) {
+      sections.push({ id: 'schema', label: '参数 Schema', value: schema, kind: 'json' })
+    }
+    if (resultSchema !== undefined && resultSchema !== null) {
+      sections.push({ id: 'result_schema', label: '返回值 Schema', value: resultSchema, kind: 'json' })
+    }
+
+    return {
+      id: `session-config-tool-${name}-${idx}`,
+      kind: 'tool',
+      title: name,
+      subtitle: description ? (description.length > 48 ? `${description.slice(0, 48)}…` : description) : undefined,
+      status: 'info',
+      eventType: 'session.tool',
+      eventTypes: ['session.tool'],
+      badges,
+      meta: [
+        { label: '工具名称', value: name },
+        ...(version ? [{ label: '版本', value: version }] : []),
+      ],
+      sections,
+      raw: tool,
+      contentRefs: [],
+      children: [],
+    }
+  })
+
+  const toolsSections: TraceDetailSection[] = [
+    {
+      id: 'tools-list',
+      label: `启用工具列表 (${rawTools.length})`,
+      value: rawTools.map(t => ({ name: asString(t.name), version: asString(t.version) || undefined, description: asString(t.description) || undefined })),
+      kind: 'json',
+    },
+  ]
+  if (def?.tool_policy) {
+    toolsSections.push({
+      id: 'tool-policy',
+      label: '工具策略 (Tool Policy)',
+      value: def.tool_policy,
+      kind: 'json',
+    })
+  }
+
+  const toolsNode: TraceNode = {
+    id: 'session-config-tools',
+    kind: 'tool',
+    title: 'Tools',
+    subtitle: rawTools.length > 0 ? `${rawTools.length} 个可用工具` : '未启用工具',
+    status: 'info',
+    eventType: 'session.tools',
+    eventTypes: ['session.tools'],
+    badges: rawTools.length > 0 ? [{ label: `${rawTools.length} Tools`, tone: 'warning' }] : [],
+    meta: [{ label: '工具数量', value: String(rawTools.length) }],
+    sections: toolsSections,
+    raw: { tools: rawTools, tool_policy: def?.tool_policy },
+    contentRefs: [],
+    children: toolChildren,
+    defaultExpanded: false,
+  }
+
+  // Root Session Config node
+  const agentName = config.session?.agent_name || asString(created?.agent_name)
+  const versionLabel = config.session?.draft_revision
+    ? `草稿 r${config.session.draft_revision}`
+    : config.session?.version_label || asString(created?.version_label) || (def?.version_id ? shortID(def.version_id) : '')
+  const modelID = def?.model.model_id || asString(createdDef.model_config_id)
+
+  const configBadges: TraceBadge[] = []
+  if (versionLabel) configBadges.push({ label: versionLabel, tone: 'accent' })
+  if (modelID) configBadges.push({ label: modelID, tone: 'neutral' })
+  configBadges.push({ label: `${rawSkills.length} Skills`, tone: 'neutral' })
+  configBadges.push({ label: `${rawTools.length} Tools`, tone: 'warning' })
+
+  const configMeta: Array<{ label: string; value: string }> = []
+  if (agentName) configMeta.push({ label: 'Agent', value: agentName })
+  if (versionLabel) configMeta.push({ label: '版本', value: versionLabel })
+  if (modelID) configMeta.push({ label: '模型', value: modelID })
+  if (def?.max_input_tokens) configMeta.push({ label: '输入上限', value: `${def.max_input_tokens} tok` })
+  if (def?.max_steps) configMeta.push({ label: '最大步数', value: String(def.max_steps) })
+
+  const configSections: TraceDetailSection[] = []
+  if (def) {
+    configSections.push({
+      id: 'runtime-definition',
+      label: '运行配置摘要',
+      value: {
+        agent_id: def.agent_id,
+        version_id: def.version_id,
+        model: def.model,
+        compression: def.compression,
+        max_input_tokens: def.max_input_tokens,
+        output_tokens: def.output_tokens,
+        max_steps: def.max_steps,
+        timeout_seconds: def.timeout_seconds,
+        tool_policy: def.tool_policy,
+      },
+      kind: 'json',
+    })
+  } else if (created) {
+    configSections.push({
+      id: 'session-created-record',
+      label: '会话创建记录',
+      value: created,
+      kind: 'json',
+    })
+  }
+
+  return {
+    id: 'session-config-root',
+    kind: 'config',
+    title: '会话配置',
+    subtitle: agentName || undefined,
+    status: 'info',
+    eventType: 'session.config',
+    eventTypes: ['session.config', 'session_created'],
+    timestamp: config.session?.created_at ?? asString(created?.created_at),
+    badges: configBadges,
+    meta: configMeta,
+    sections: configSections,
+    raw: { session_created: created ?? null, definition: def ?? null },
+    contentRefs: [],
+    children: [promptNode, skillsNode, toolsNode],
+    defaultExpanded: false,
+  }
+}
+
 export function buildSessionTraceTree(
   runs: SessionRunTraceInput[],
   focusedRunID?: string,
+  config?: SessionConfigInput,
 ): TraceNode[] {
   const ordered = [...runs].sort(
     (a, b) => a.run.created_at.localeCompare(b.run.created_at) || a.run.id.localeCompare(b.run.id),
   )
   const total = ordered.length
   const out: TraceNode[] = []
+
+  const definition = config?.definition ?? ordered[0]?.run.definition
+  const configNode = buildSessionConfigNode({
+    session: config?.session,
+    sessionCreated: config?.sessionCreated,
+    definition,
+  })
+  if (configNode) {
+    out.push(configNode)
+  }
+
   for (let i = 0; i < total; i++) {
     const item = ordered[i]
     const isFocused = !!focusedRunID && item.run.id === focusedRunID
@@ -1077,6 +1449,9 @@ export function summarizeTraceTree(nodes: TraceNode[]): TraceSummary {
 
   const walk = (list: TraceNode[]) => {
     for (const node of list) {
+      if (node.eventType === 'session.config') {
+        continue
+      }
       if (node.eventType === 'run.trace') {
         runCount += 1
         if (node.durationMs != null) {

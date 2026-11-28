@@ -28,6 +28,9 @@ const statusLabels: Record<TraceNodeStatus, string> = {
 
 function nodeIcon(kind: TraceNodeKind): Parameters<typeof Icon>[0]['name'] {
   switch (kind) {
+    case 'config': return 'settings'
+    case 'prompt': return 'bot'
+    case 'skill': return 'layers'
     case 'run': return 'activity'
     case 'model': return 'sparkle'
     case 'tool': return 'wrench'
@@ -68,11 +71,13 @@ async function fetchRunTrace(space: string, runID: string, signal?: AbortSignal)
 export default function Trace({
   space,
   sessionID,
+  session,
   runs,
   focusedRunID,
 }: {
   space: string
   sessionID: string
+  session?: Schema['RuntimeSession']
   runs: Schema['RuntimeRun'][]
   focusedRunID?: string
 }) {
@@ -111,16 +116,21 @@ export default function Trace({
     enabled: !!objectID,
   })
 
-  const diagnosticsByRun = useMemo(() => {
+  const { diagnosticsByRun, sessionCreated } = useMemo(() => {
     const map = new Map<string, DiagnosticRecord[]>()
+    let created: DiagnosticRecord | undefined
     for (const item of diagnostics.data?.items ?? []) {
+      if (item.type === 'session_created') {
+        created = item
+        continue
+      }
       const id = item.run_id
       if (!id) continue
       const list = map.get(id) ?? []
       list.push(item)
       map.set(id, list)
     }
-    return map
+    return { diagnosticsByRun: map, sessionCreated: created }
   }, [diagnostics.data?.items])
 
   const traceDataList = traceQueries.map(q => q.data)
@@ -131,6 +141,7 @@ export default function Trace({
       diagnostics: diagnosticsByRun.get(run.id) ?? [],
     })),
     focusedRunID,
+    { session, sessionCreated },
   )
 
   const summary = summarizeTraceTree(fullTree)
