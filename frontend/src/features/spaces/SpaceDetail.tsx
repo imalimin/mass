@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { FormDialog } from '../../components/FormDialog'
 import { Icon } from '../../components/Icon'
+import { useSnackbar } from '../../components/Snackbar'
 import { WorkspaceListTable, WorkspaceListToolbar } from '../../components/WorkspaceList'
 import { list, request, type Schema } from '../../lib/api'
 
@@ -37,6 +38,7 @@ async function copyText(text: string): Promise<boolean> {
 
 export function Members({ space, user, onLeave }: { space: Space; user: Schema['User']; onLeave: () => void }) {
   const client = useQueryClient()
+  const { showSnackbar } = useSnackbar()
   const base = `/spaces/${space.id}`
   const [adding, setAdding] = useState(false)
   const [removing, setRemoving] = useState<Member | null>(null)
@@ -126,8 +128,9 @@ export function Members({ space, user, onLeave }: { space: Space; user: Schema['
         <AddMemberDialog
           base={base}
           onClose={() => setAdding(false)}
-          onAdded={() => {
+          onAdded={addedName => {
             setAdding(false)
+            showSnackbar({ title: `已添加成员「${addedName}」`, icon: 'check' })
             refresh()
           }}
         />
@@ -142,8 +145,11 @@ export function Members({ space, user, onLeave }: { space: Space; user: Schema['
           onRemoved={removed => {
             setRemoving(null)
             if (removed.id === user.id) {
+              showSnackbar({ title: '已退出空间', detail: space.name, icon: 'logout' })
               client.removeQueries({ queryKey: ['private', space.id] })
               onLeave()
+            } else {
+              showSnackbar({ title: `已移除成员「${removed.username}」`, icon: 'trash' })
             }
             refresh()
           }}
@@ -156,12 +162,12 @@ export function Members({ space, user, onLeave }: { space: Space; user: Schema['
 function AddMemberDialog({ base, onClose, onAdded }: {
   base: string
   onClose: () => void
-  onAdded: () => void
+  onAdded: (username: string) => void
 }) {
   const [username, setUsername] = useState('')
   const add = useMutation({
     mutationFn: () => request(`${base}/members`, 'POST', { username: username.trim() }),
-    onSuccess: onAdded,
+    onSuccess: () => onAdded(username.trim()),
   })
 
   return (
@@ -233,6 +239,7 @@ function RemoveMemberDialog({ base, member, isSelf, onClose, onRemoved }: {
 
 export function Models({ space }: { space: Space }) {
   const client = useQueryClient()
+  const { showSnackbar } = useSnackbar()
   const base = `/spaces/${space.id}`
   const [creating, setCreating] = useState(false)
   const [editing, setEditing] = useState<Model | null>(null)
@@ -246,8 +253,12 @@ export function Models({ space }: { space: Space }) {
 
   const copyModelId = async (rowId: string, modelId: string) => {
     const ok = await copyText(modelId)
-    if (!ok) return
+    if (!ok) {
+      showSnackbar({ title: '复制失败', detail: '请手动复制模型 ID', icon: 'alert', role: 'alert' })
+      return
+    }
     setCopiedId(rowId)
+    showSnackbar({ title: '已复制模型 ID', detail: modelId, icon: 'copy' })
     if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
     copyTimer.current = window.setTimeout(() => {
       setCopiedId(current => current === rowId ? null : current)
@@ -389,8 +400,9 @@ export function Models({ space }: { space: Space }) {
           editing={null}
           capabilities={capabilities.data}
           onClose={() => setCreating(false)}
-          onSaved={() => {
+          onSaved={savedName => {
             setCreating(false)
+            showSnackbar({ title: `已创建模型「${savedName}」`, icon: 'check' })
             refresh()
           }}
         />
@@ -403,8 +415,9 @@ export function Models({ space }: { space: Space }) {
           editing={editing}
           capabilities={capabilities.data}
           onClose={() => setEditing(null)}
-          onSaved={() => {
+          onSaved={savedName => {
             setEditing(null)
+            showSnackbar({ title: `已保存模型「${savedName}」`, icon: 'check' })
             refresh()
           }}
         />
@@ -416,7 +429,9 @@ export function Models({ space }: { space: Space }) {
           model={disabling}
           onClose={() => setDisabling(null)}
           onDisabled={() => {
+            const targetName = disabling.name
             setDisabling(null)
+            showSnackbar({ title: `已停用模型「${targetName}」`, icon: 'ban' })
             refresh()
           }}
         />
@@ -430,7 +445,7 @@ function ModelFormDialog({ base, editing, capabilities, onClose, onSaved }: {
   editing: Model | null
   capabilities: Schema['ModelCapabilities']
   onClose: () => void
-  onSaved: () => void
+  onSaved: (name: string) => void
 }) {
   const [name, setName] = useState(editing?.name ?? '')
   const [modelID, setModelID] = useState(editing?.model_id ?? '')
@@ -460,7 +475,7 @@ function ModelFormDialog({ base, editing, capabilities, onClose, onSaved }: {
     ),
     onSuccess: () => {
       setAPIKey('')
-      onSaved()
+      onSaved(name.trim() || modelID)
     },
   })
 

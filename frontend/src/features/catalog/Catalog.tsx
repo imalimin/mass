@@ -2,6 +2,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import { agentSessionsPath, creativitySessionPath } from '../../app/routes'
 import { FormDialog } from '../../components/FormDialog'
 import { Icon } from '../../components/Icon'
+import { useSnackbar } from '../../components/Snackbar'
 import { WorkspaceListTable, WorkspaceListToolbar } from '../../components/WorkspaceList'
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -45,6 +46,7 @@ const parseConfig = (value: string) => {
 }
 export function Catalog({ space, kind }: { space: Schema['Space']; kind: Kind }) {
   const { definitionId: selected = '' } = useParams(), navigate = useNavigate()
+  const { showSnackbar } = useSnackbar()
   const [name, setName] = useState('')
   const [creating, setCreating] = useState(false)
   const [copiedId, setCopiedId] = useState<string | null>(null)
@@ -80,10 +82,13 @@ export function Catalog({ space, kind }: { space: Schema['Space']; kind: Kind })
     }
     if (copied) {
       setCopiedId(id)
+      showSnackbar({ title: '已复制 Agent ID', detail: id, icon: 'copy' })
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
       copyTimer.current = window.setTimeout(() => {
         setCopiedId(current => current === id ? null : current)
       }, 2000)
+    } else {
+      showSnackbar({ title: '复制失败', detail: '请手动复制 Agent ID', icon: 'alert', role: 'alert' })
     }
   }
   const client = useQueryClient(), base = `/spaces/${space.id}/${kind}s`
@@ -121,16 +126,29 @@ export function Catalog({ space, kind }: { space: Schema['Space']; kind: Kind })
   const query = useQuery({ queryKey: ['private', space.id, kind, 'list'], queryFn: ({ signal }) => list<Schema['Definition']>(base, signal), enabled: !selected, refetchInterval: q => q.state.error ? false : 5000 })
   const refresh = () => { void client.invalidateQueries({ queryKey: ['private', space.id] }) }
   const select = (id: string) => navigate(`${base}/${id}`)
-  const create = useMutation({ mutationFn: () => request<Draft>(base, 'POST', { name }), onSuccess: d => { setCreating(false); select(d.id); setName(''); refresh() } })
+  const isAgent = kind === 'agent', kindLabel = isAgent ? 'Agent' : 'Skill'
+  const create = useMutation({
+    mutationFn: () => request<Draft>(base, 'POST', { name }),
+    onSuccess: d => {
+      setCreating(false)
+      showSnackbar({ title: `已创建 ${kindLabel}「${d.name}」`, icon: 'check' })
+      select(d.id)
+      setName('')
+      refresh()
+    },
+  })
   const importSkill = useMutation({
     mutationFn: (file: File) => request<Draft>(`${base}/import?${new URLSearchParams({ filename: file.name })}`, 'POST', new Blob([file], { type: 'application/zip' })),
-    onSuccess: d => { select(d.id); refresh() },
+    onSuccess: d => {
+      showSnackbar({ title: `已导入 Skill「${d.name}」`, icon: 'check' })
+      select(d.id)
+      refresh()
+    },
   })
   const iterationNotice = <>
     {kind === 'agent' && availability.data && !availability.data.available && <p className="muted">创作 Agent 暂不可用，无法开始创意迭代。</p>}
     {(iterate.error || availability.error) && <p role="alert">{(iterate.error || availability.error)?.message}</p>}
   </>
-  const isAgent = kind === 'agent', kindLabel = isAgent ? 'Agent' : 'Skill'
   const columns = isAgent ? ['名称', 'ID', '最新版本', '更新日期', '迭代', '对话', '操作'] : ['名称', '最新版本', '更新时间', '操作']
   if (!selected) return <section aria-label={`${kindLabel}s`}>
     <WorkspaceListToolbar space={space} name={`${kindLabel}s`}>
@@ -177,9 +195,9 @@ export function Catalog({ space, kind }: { space: Schema['Space']; kind: Kind })
       pending={create.isPending} error={create.error}
       submit={() => create.mutate()} close={() => { setCreating(false); setName(''); create.reset() }} />}
     {deleteSkill && <DeleteSkillDialog key={deleteSkill.id} space={space.id} base={base} skill={deleteSkill}
-      onClose={() => setDeleteSkill(null)} onDeleted={() => { setDeleteSkill(null); refresh() }} />}
+      onClose={() => setDeleteSkill(null)} onDeleted={() => { showSnackbar({ title: `已删除 Skill「${deleteSkill.name}」`, icon: 'trash' }); setDeleteSkill(null); refresh() }} />}
     {deleteAgent && <DeleteAgentDialog base={base} agent={deleteAgent}
-      onClose={() => setDeleteAgent(null)} onDeleted={() => { setDeleteAgent(null); refresh() }} />}
+      onClose={() => setDeleteAgent(null)} onDeleted={() => { showSnackbar({ title: `已删除 Agent「${deleteAgent.name}」`, icon: 'trash' }); setDeleteAgent(null); refresh() }} />}
   </section>
   if (isAgent) return <AgentEditor
     key={`agent-${selected}`}
@@ -382,7 +400,8 @@ function DefinitionEditor(props: { space: string; kind: Kind; id: string; onCopi
 }
 function EditorForm({ space, kind, id, initial, refresh, onCopied }: { space: string; kind: Kind; id: string; initial: Draft; refresh: () => void; onCopied: (id: string) => void }) {
   const base = `/spaces/${space}/${kind}s/${id}`
-  const [draft, setDraft] = useState(initial), [doc, setDoc] = useState<Doc>(initial.document), [notice, setNotice] = useState('')
+  const { showSnackbar } = useSnackbar()
+  const [draft, setDraft] = useState(initial), [doc, setDoc] = useState<Doc>(initial.document)
   const [conflict, setConflict] = useState<Draft | null>(null), [copyName, setCopyName] = useState(''), [versionID, setVersionID] = useState(''), [fromID, setFromID] = useState('')
   const uploadInput = useRef<HTMLInputElement>(null)
   const [file, setFile] = useState<File | null>(null), [path, setPath] = useState<string | null>(null), [preview, setPreview] = useState(false)
@@ -434,9 +453,10 @@ function EditorForm({ space, kind, id, initial, refresh, onCopied }: { space: st
         acceptResourceChange(d)
         setActivePath(directory)
         setPath(null)
+        showSnackbar({ title: '已新建目录', detail: directory, icon: 'check' })
       } else {
         accept(d)
-        setNotice('草稿已保存')
+        showSnackbar({ title: '草稿已保存', detail: `草稿 r${d.revision} 已更新`, icon: 'check' })
       }
     },
     onError: failed,
@@ -447,24 +467,44 @@ function EditorForm({ space, kind, id, initial, refresh, onCopied }: { space: st
       if (kind === 'agent' && (documentChanged || (configJSON ?? doc.config_yaml) !== doc.config_yaml)) {
         const saved = await saveDocument({ ...doc, config_yaml: configJSON ?? doc.config_yaml })
         accept(saved)
-        setNotice('草稿已保存')
         revision = saved.revision
       }
       return request<Version>(`${base}/${debug ? 'debug-snapshots' : 'versions'}`, 'POST', { expected_revision: revision })
     },
-    onSuccess: v => { refresh(); setVersionID(v.id); setNotice(v.debug ? '调试快照已固定，可在会话与运行中选择它。' : `已发布 ${v.label}`) },
+    onSuccess: v => {
+      refresh()
+      setVersionID(v.id)
+      showSnackbar({
+        title: v.debug ? '调试快照已固定' : `已发布 ${v.label}`,
+        detail: v.debug ? '可在会话与运行中选择它' : '新版本已固定并可供引用',
+        icon: 'rocket',
+      })
+    },
     onError: failed,
   })
-  const mutateState = useMutation({ mutationFn: ({ suffix, body }: { suffix: string; body: unknown }) => request(`${base}/${suffix}`, 'PUT', body), onSuccess: async () => { accept(await request<Draft>(`${base}/draft`)); setNotice('状态已更新') } })
+  const mutateState = useMutation({
+    mutationFn: ({ suffix, body }: { suffix: string; body: unknown }) => request(`${base}/${suffix}`, 'PUT', body),
+    onSuccess: async () => {
+      accept(await request<Draft>(`${base}/draft`))
+      showSnackbar({ title: '状态已更新', icon: 'check' })
+    },
+  })
   const visibility = useMutation({
     mutationFn: (value: Schema['AgentVisibility']) => request<Schema['Definition']>(`${base}/visibility`, 'PUT', { visibility: value }),
     onSuccess: definition => {
       setDraft(current => ({ ...current, visibility: definition.visibility }))
-      setNotice('权限范围已更新')
+      showSnackbar({ title: '权限范围已更新', icon: 'check' })
       refresh()
     },
   })
-  const copy = useMutation({ mutationFn: () => request<Draft>(`${base}/copy`, 'POST', { name: copyName }), onSuccess: d => { refresh(); onCopied(d.id) } })
+  const copy = useMutation({
+    mutationFn: () => request<Draft>(`${base}/copy`, 'POST', { name: copyName }),
+    onSuccess: d => {
+      showSnackbar({ title: `已复制为「${d.name}」`, icon: 'copy' })
+      refresh()
+      onCopied(d.id)
+    },
+  })
   const upload = useMutation({
     mutationFn: async ({ target, bytes, edited, creating }: { target: string; bytes: Blob; edited?: Asset; creating?: boolean }) => {
       if (creating && draft.document.assets?.some(asset => asset.path.toLowerCase() === target.toLowerCase())) {
@@ -483,19 +523,19 @@ function EditorForm({ space, kind, id, initial, refresh, onCopied }: { space: st
       if (edited) {
         acceptResourceChange(d, target)
         changeResource(edited.path, undefined)
-        setNotice('文件已保存')
+        showSnackbar({ title: '文件已保存', detail: target, icon: 'check' })
       } else if (creating) {
         acceptResourceChange(d, target)
         setActivePath(target)
         setPath(null)
-        setNotice('已新建文件')
+        showSnackbar({ title: '已新建文件', detail: target, icon: 'check' })
       } else {
         accept(d)
         setFile(null)
         if (uploadInput.current) uploadInput.current.value = ''
         setActivePath(target)
         setPath(null)
-        setNotice('资源已上传并保存到草稿')
+        showSnackbar({ title: '资源已上传并保存到草稿', detail: target, icon: 'check' })
       }
     },
     onError: failed,
@@ -563,7 +603,7 @@ function EditorForm({ space, kind, id, initial, refresh, onCopied }: { space: st
     </div>}
     {diff.data && <Suspense fallback={<p>载入版本差异…</p>}><CodeEditor key={`${fromID}-${versionID}`} label="版本差异" language="yaml" original={JSON.stringify(diff.data.from.bundle, null, 2)} value={JSON.stringify(diff.data.to.bundle, null, 2)} /></Suspense>}
     <div className="inline-form"><label>复制为新名称<input value={copyName} onChange={e => setCopyName(e.target.value)} /></label><button className="secondary" disabled={copy.isPending || changed || !copyName} onClick={() => copy.mutate()}>复制定义</button><button className="secondary" disabled={pending || changed} onClick={() => mutateState.mutate({ suffix: 'archive', body: { archived: !draft.archived } })}>{draft.archived ? '恢复定义' : '归档定义'}</button></div>
-    {notice && <p role="status">{notice}</p>}{[kind === 'agent' && save.error, publish.error, mutateState.error, copy.error, versions.error, snapshots.error, detail.error, references.error, diff.error].filter(Boolean).map((e, i) => <p role="alert" key={i}>{errorText(e)}</p>)}
+    {[kind === 'agent' && save.error, publish.error, mutateState.error, copy.error, versions.error, snapshots.error, detail.error, references.error, diff.error].filter(Boolean).map((e, i) => <p role="alert" key={i}>{errorText(e)}</p>)}
   </div>
 }
 function ConfigBuilder({ space, name, config, disabled, onDirtyChange, onAction }: {

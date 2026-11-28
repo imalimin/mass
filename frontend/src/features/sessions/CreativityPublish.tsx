@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient, type MutationKey } from '@tansta
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { agentSessionsPath } from '../../app/routes'
 import { Icon } from '../../components/Icon'
+import { useSnackbar } from '../../components/Snackbar'
 import { APIError, list, newRequestKey, request, type Schema } from '../../lib/api'
 
 type PublishManifest = Schema['CreativityPublishManifest']
@@ -150,6 +151,7 @@ function PublishDialog({ space, sessionID, selected, available, close, mutationK
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const client = useQueryClient()
+  const { showSnackbar } = useSnackbar()
   const url = `/spaces/${space}/creativity/sessions/${sessionID}/publish`
   const [modelID, setModelID] = useState('')
   const preview = useQuery({
@@ -164,6 +166,9 @@ function PublishDialog({ space, sessionID, selected, available, close, mutationK
     mutationFn: (choice: string) => request<PublishManifest>(url, 'POST', {
       workspace_snapshot_id: selected, ...(choice ? { model_id: choice } : {}),
     }),
+    onSuccess: () => {
+      showSnackbar({ title: '发布完成', detail: 'Agent 与关联 Skills 已发布，可在管理页查看', icon: 'rocket' })
+    },
     onSettled: (data, error) => {
       if (!data && !publishResult(error)) return
       void client.invalidateQueries({ queryKey: ['private', space, 'agent', 'list'] })

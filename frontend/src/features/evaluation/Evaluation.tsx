@@ -4,6 +4,7 @@ import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams, use
 import { agentSessionsPath, spacePath } from '../../app/routes'
 import { FormDialog } from '../../components/FormDialog'
 import { Icon } from '../../components/Icon'
+import { useSnackbar } from '../../components/Snackbar'
 import { WorkspaceListTable, WorkspaceListToolbar } from '../../components/WorkspaceList'
 import { list, request, type Schema } from '../../lib/api'
 import './evaluation.css'
@@ -62,7 +63,7 @@ function Datasets({ workspace, creating }: { workspace: Schema['Space']; creatin
   </section>
 }
 function DatasetEditor({ space }: { space: string }) {
-  const { datasetId = 'new' } = useParams(), [params, setParams] = useSearchParams(), navigate = useNavigate(), client = useQueryClient()
+  const { datasetId = 'new' } = useParams(), [params, setParams] = useSearchParams(), navigate = useNavigate(), client = useQueryClient(), { showSnackbar } = useSnackbar()
   const fresh = datasetId === 'new', version = params.get('version'), base = `/spaces/${space}/evaluation/datasets`
   const [draft, setDraft] = useState<DatasetInput>({ name: '', cases: [newCase()] }), [history, setHistory] = useState('')
   const dataset = useQuery({ queryKey: ['private', space, 'evaluation', 'dataset', datasetId, version], enabled: !fresh,
@@ -71,7 +72,12 @@ function DatasetEditor({ space }: { space: string }) {
   const save = useMutation({ mutationFn: async () => {
     if (new TextEncoder().encode(JSON.stringify(draft)).length > 1024 * 1024) throw new Error('整份评测集不能超过 1 MiB，请减少输入内容。')
     return request<Dataset>(fresh ? base : `${base}/${datasetId}/versions`, 'POST', draft)
-  }, onSuccess: d => { client.setQueryData(['private', space, 'evaluation', 'dataset', d.id, null], d); void client.invalidateQueries({ queryKey: ['private', space, 'evaluation', 'datasets'] }); navigate(spacePath(space, `evaluation/datasets/${d.id}`)); } })
+  }, onSuccess: d => {
+    client.setQueryData(['private', space, 'evaluation', 'dataset', d.id, null], d)
+    void client.invalidateQueries({ queryKey: ['private', space, 'evaluation', 'datasets'] })
+    showSnackbar({ title: fresh ? '已创建评测集 v1' : `已保存评测集 v${d.version}`, detail: d.name, icon: 'check' })
+    navigate(spacePath(space, `evaluation/datasets/${d.id}`))
+  } })
   const readOnly = !fresh && !!version, disabled = readOnly || save.isPending
   const editCase = (index: number, c: Case) => setDraft(previous => ({ ...previous, cases: previous.cases.map((v, i) => i === index ? c : v) }))
   if (!fresh && dataset.isPending) return <p role="status">正在读取评测集…</p>
@@ -111,7 +117,7 @@ function DatasetEditor({ space }: { space: string }) {
 }
 function Experiments({ workspace }: { workspace: Schema['Space'] }) {
   const space = workspace.id, base = `/spaces/${space}/evaluation`, path = spacePath(space, 'evaluation/experiments')
-  const client = useQueryClient(), navigate = useNavigate(), [creating, setCreating] = useState(false)
+  const client = useQueryClient(), navigate = useNavigate(), { showSnackbar } = useSnackbar(), [creating, setCreating] = useState(false)
   const datasets = useQuery({ queryKey: ['private', space, 'evaluation', 'datasets'], queryFn: ({ signal }) => list<Dataset>(`${base}/datasets`, signal), enabled: creating })
   const agents = useQuery({ queryKey: ['private', space, 'evaluation', 'agents'], queryFn: ({ signal }) => list<Schema['Definition']>(`/spaces/${space}/agents`, signal), enabled: creating })
   const experiments = useQuery({ queryKey: ['private', space, 'evaluation', 'experiments'], queryFn: ({ signal }) => list<Experiment>(`${base}/experiments`, signal), refetchInterval: q => q.state.error ? false : 3000 })
@@ -136,6 +142,7 @@ function Experiments({ workspace }: { workspace: Schema['Space'] }) {
     onSuccess: experiment => {
       requestKey.current = null
       void client.invalidateQueries({ queryKey: ['private', space, 'evaluation', 'experiments'] })
+      showSnackbar({ title: '已发起评测实验', detail: experiment.id, icon: 'rocket' })
       navigate(`${path}/${experiment.id}`)
     },
   })

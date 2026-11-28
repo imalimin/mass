@@ -7,6 +7,7 @@ import remarkGfm from 'remark-gfm'
 import { agentSessionsPath, spacePath } from '../../app/routes'
 import { FormDialog } from '../../components/FormDialog'
 import { Icon } from '../../components/Icon'
+import { useSnackbar } from '../../components/Snackbar'
 import { APIError, list, request, type Schema } from '../../lib/api'
 import './agentEditor.css'
 
@@ -156,11 +157,11 @@ function AgentEditorStudio({
   refresh: () => void
 }) {
   const base = `/spaces/${space.id}/agents/${id}`
+  const { showSnackbar } = useSnackbar()
   const [draft, setDraft] = useState(initial)
   const [doc, setDoc] = useState<Doc>(initial.document)
   const [activeTab, setActiveTab] = useState<StudioTab>('config')
   const [promptMode, setPromptMode] = useState<'edit' | 'preview'>('edit')
-  const [notice, setNotice] = useState('')
   const [conflict, setConflict] = useState<Draft | null>(null)
   const [versionID, setVersionID] = useState('')
   const [fromID, setFromID] = useState('')
@@ -169,6 +170,20 @@ function AgentEditorStudio({
   const [copyDialogOpen, setCopyDialogOpen] = useState(false)
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
   const [copiedAgentId, setCopiedAgentId] = useState(false)
+
+  const showNotice = (
+    title: string,
+    options?: { detail?: string; icon?: 'check' | 'rocket'; showVersionsAction?: boolean },
+  ) => {
+    showSnackbar({
+      title,
+      detail: options?.detail,
+      icon: options?.icon ?? 'check',
+      action: options?.showVersionsAction && activeTab !== 'versions'
+        ? { label: '查看版本 →', onClick: () => setActiveTab('versions') }
+        : undefined,
+    })
+  }
 
   const models = useQuery({
     queryKey: ['private', space.id, 'catalog-models'],
@@ -345,7 +360,7 @@ function AgentEditorStudio({
     mutationFn: (configJSON: string) => saveDocument({ ...doc, config_yaml: configJSON }),
     onSuccess: next => {
       accept(next)
-      setNotice('草稿已保存')
+      showNotice('草稿已保存', { detail: `草稿 r${next.revision} 已更新` })
     },
     onError: handleError,
   })
@@ -363,7 +378,14 @@ function AgentEditorStudio({
     onSuccess: v => {
       refresh()
       setVersionID(v.id)
-      setNotice(v.debug ? `调试快照 ${v.id.slice(0, 8)} 已创建，可在「版本与差异」或会话中调试。` : `已发布版本 ${v.label}`)
+      showNotice(
+        v.debug ? `调试快照 ${v.id.slice(0, 8)} 已创建` : `已发布版本 ${v.label}`,
+        {
+          detail: v.debug ? '快照已固定，可在「版本与差异」或会话中调试' : '版本已固定，可立即查看或发起调试',
+          icon: 'rocket',
+          showVersionsAction: true,
+        },
+      )
     },
     onError: handleError,
   })
@@ -372,7 +394,7 @@ function AgentEditorStudio({
     mutationFn: ({ suffix, body }: { suffix: string; body: unknown }) => request(`${base}/${suffix}`, 'PUT', body),
     onSuccess: async () => {
       accept(await request<Draft>(`${base}/draft`))
-      setNotice('状态已更新')
+      showNotice('状态已更新')
     },
   })
 
@@ -380,7 +402,7 @@ function AgentEditorStudio({
     mutationFn: (value: Schema['AgentVisibility']) => request<Schema['Definition']>(`${base}/visibility`, 'PUT', { visibility: value }),
     onSuccess: def => {
       setDraft(current => ({ ...current, visibility: def.visibility }))
-      setNotice('访问权限已更新')
+      showNotice('访问权限已更新', { detail: def.visibility === 'public' ? '已设为公开，其他空间可使用默认发布版本' : '已设为仅空间内可见' })
       refresh()
     },
   })
@@ -546,7 +568,10 @@ function AgentEditorStudio({
             onClick={async () => {
               if (await copyText(id)) {
                 setCopiedAgentId(true)
+                showSnackbar({ title: '已复制 Agent ID', detail: id, icon: 'copy' })
                 window.setTimeout(() => setCopiedAgentId(false), 1800)
+              } else {
+                showSnackbar({ title: '复制失败', detail: '请手动复制 Agent ID', icon: 'alert', role: 'alert' })
               }
             }}
           >
@@ -555,19 +580,8 @@ function AgentEditorStudio({
         </div>
       </div>
 
-      {/* Banners: Notices, Errors, Conflicts */}
+      {/* Banners: Errors & Conflicts */}
       <div className="agent-studio-banners">
-        {notice && (
-          <div className="agent-notice-bar" role="status">
-            <span>{notice}</span>
-            <div className="agent-notice-actions">
-              {versionID && activeTab !== 'versions' && (
-                <button type="button" className="secondary" onClick={() => setActiveTab('versions')}>查看版本</button>
-              )}
-              <button type="button" className="secondary" onClick={() => setNotice('')}>关闭</button>
-            </div>
-          </div>
-        )}
         {!configValid && (
           <div className="agent-notice-bar is-error" role="alert">
             <span>Agent 配置必须是有效的 JSON 对象，请在「高级配置 (agent.json)」中修复。</span>
@@ -1104,6 +1118,7 @@ function AgentEditorStudio({
           onClose={() => setCopyDialogOpen(false)}
           onCopied={newId => {
             setCopyDialogOpen(false)
+            showSnackbar({ title: '已复制 Agent', detail: '已打开新 Agent 编辑页', icon: 'copy' })
             refresh()
             onCopied(newId)
           }}
@@ -1118,6 +1133,7 @@ function AgentEditorStudio({
           onClose={() => setDeleteDialogOpen(false)}
           onDeleted={() => {
             setDeleteDialogOpen(false)
+            showSnackbar({ title: `已删除 Agent「${draft.name}」`, icon: 'trash' })
             refresh()
             onDeleted()
           }}

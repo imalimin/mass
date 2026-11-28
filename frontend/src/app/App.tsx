@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useMatch, useNavigate } from 'react-router-dom'
 import { APIError, list, request, type Schema } from '../lib/api'
 import { Icon } from '../components/Icon'
+import { useSnackbar } from '../components/Snackbar'
 import { SessionWorkspace, LegacySession } from '../features/sessions/Sessions'
 import { CreativityConversation, CreativityHome } from '../features/sessions/Creativity'
 import { Catalog } from '../features/catalog/Catalog'
@@ -19,8 +20,9 @@ const creativityConversationRoute = '/spaces/:spaceId/creativity/sessions/:sessi
 
 export function App() {
   const client = useQueryClient(), navigate = useNavigate(), location = useLocation()
+  const { showSnackbar, dismissSnackbar } = useSnackbar()
   const match = useMatch('/spaces/:spaceId/*'), spaceID = match?.params.spaceId
-  const [notice, setNotice] = useState(''), lastSpace = useRef<string | null>(null)
+  const lastSpace = useRef<string | null>(null)
   const me = useQuery({ queryKey: ['me'], queryFn: ({ signal }) => request<Schema['User']>('/auth/me', 'GET', undefined, signal), retry: false, refetchInterval: q => q.state.error ? false : 30000 })
   const spaces = useQuery({ queryKey: ['spaces'], queryFn: ({ signal }) => list<Schema['Space']>('/spaces', signal), enabled: me.isSuccess, select: sortSpacesByCreation, refetchInterval: q => q.state.error ? false : 5000 })
   const space = spaces.data?.find(s => s.id === spaceID)
@@ -45,26 +47,26 @@ export function App() {
   }, [location.pathname, space, page, sessionPage])
   useEffect(() => {
     const expireSession = () => {
-      setNotice('登录已失效，请重新登录。')
+      showSnackbar({ title: '登录已失效，请重新登录。', icon: 'alert', role: 'alert', durationMs: 6000 })
       void client.resetQueries({ queryKey: ['me'] })
       navigate(workspaceHomePath)
     }
     window.addEventListener('mass-session-expired', expireSession)
     return () => window.removeEventListener('mass-session-expired', expireSession)
-  }, [client, navigate])
+  }, [client, navigate, showSnackbar])
   useEffect(() => { if (me.error instanceof APIError && me.error.status === 401) { void client.cancelQueries({ queryKey: ['private'] }); client.removeQueries({ queryKey: ['private'] }); client.removeQueries({ queryKey: ['spaces'] }) } }, [me.error, client])
   useEffect(() => {
     if (space) { lastSpace.current = space.id; return }
     if (spaceID && spaces.isSuccess && lastSpace.current === spaceID) {
       lastSpace.current = null
-      setNotice('空间访问权限已失效，已关闭当前空间。')
+      showSnackbar({ title: '空间访问权限已失效，已关闭当前空间。', icon: 'alert', role: 'alert', durationMs: 6000 })
       navigate(workspaceHomePath, { replace: true })
     } else if (!spaceID || lastSpace.current !== spaceID) lastSpace.current = null
-  }, [space, spaceID, spaces.isSuccess, navigate])
+  }, [space, spaceID, spaces.isSuccess, navigate, showSnackbar])
   const logout = useMutation({ mutationFn: () => request('/auth/logout', 'POST'), onSuccess: async () => { await client.cancelQueries(); client.clear(); navigate('/login') } })
   if (me.isPending) return <div className="loading" role="status">正在读取登录状态…</div>
   if (me.isError) {
-    if (me.error instanceof APIError && me.error.status === 401) return <Login onSuccess={() => { setNotice(''); void client.invalidateQueries({ queryKey: ['me'] }) }} />
+    if (me.error instanceof APIError && me.error.status === 401) return <Login onSuccess={() => { dismissSnackbar(); void client.invalidateQueries({ queryKey: ['me'] }) }} />
     return <div className="login-card"><h1>暂时无法连接服务</h1><p role="alert">{me.error.message}</p><button onClick={() => { void me.refetch() }}>重试</button></div>
   }
   if (sessionPage) return <main id="main-content" className="agent-conversation-page">
@@ -100,7 +102,7 @@ export function App() {
         </header>
         <p className="intro">{space ? page?.description : '在空间中协作，使用 Agent 开始任务。'}</p>
       </>}
-      {notice && <div role="alert" className="error">{notice}<button onClick={() => setNotice('')}>关闭</button></div>}{logout.error && <p role="alert">{logout.error.message}</p>}
+      {logout.error && <p role="alert">{logout.error.message}</p>}
       <Routes><Route path="/" element={<Navigate to="/spaces" replace />} /><Route path="/login" element={<Navigate to="/spaces" replace />} />
         <Route path="/spaces" element={<SpacesLanding spaces={spaces.data} pending={spaces.isPending} error={spaces.error} />} />
         <Route path="/spaces/:spaceId/*" element={<SpaceWorkspace user={me.data} space={space} pending={spaces.isPending} error={spaces.error} />} />
@@ -148,7 +150,7 @@ function SpacesLanding(props: { spaces?: Schema['Space'][]; pending: boolean; er
   return <section className="empty-state"><h2>还没有空间</h2><p>点击昵称右侧的设置，创建第一个空间，开始协作与任务。</p></section>
 }
 function CreateSpaceDialog({ onClose }: { onClose: () => void }) {
-  const client = useQueryClient(), navigate = useNavigate(), dialog = useRef<HTMLDialogElement>(null), abort = useRef<AbortController | null>(null)
+  const client = useQueryClient(), navigate = useNavigate(), { showSnackbar } = useSnackbar(), dialog = useRef<HTMLDialogElement>(null), abort = useRef<AbortController | null>(null)
   const [name, setName] = useState('')
   const close = () => { dialog.current?.close(); onClose() }
   useEffect(() => {
@@ -159,7 +161,7 @@ function CreateSpaceDialog({ onClose }: { onClose: () => void }) {
   const create = useMutation({ mutationFn: () => request<Schema['Space']>('/spaces', 'POST', { name: name.trim() }, abort.current?.signal), onSuccess: space => {
     if (abort.current?.signal.aborted) return
     client.setQueryData<Schema['Space'][]>(['spaces'], previous => [...(previous ?? []).filter(s => s.id !== space.id), space])
-    void client.invalidateQueries({ queryKey: ['spaces'] }); navigate(spacePath(space.id)); close()
+    void client.invalidateQueries({ queryKey: ['spaces'] }); showSnackbar({ title: `已创建空间「${space.name}」`, icon: 'check' }); navigate(spacePath(space.id)); close()
   } })
   return <dialog className="create-space-dialog" ref={dialog} aria-labelledby="create-space-title" onCancel={event => { event.preventDefault(); if (!create.isPending) close() }} onClick={event => { if (event.target === event.currentTarget && !create.isPending) { const rect = event.currentTarget.getBoundingClientRect(); if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) close() } }}>
     <form onSubmit={event => { event.preventDefault(); if (!create.isPending && name.trim()) create.mutate() }}>

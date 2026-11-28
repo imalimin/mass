@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { spacePath } from '../../app/routes'
 import { FormDialog } from '../../components/FormDialog'
 import { Icon } from '../../components/Icon'
+import { useSnackbar } from '../../components/Snackbar'
 import { WorkspaceListTable, WorkspaceListToolbar } from '../../components/WorkspaceList'
 import { list, request, type Schema } from '../../lib/api'
 import {
@@ -49,6 +50,7 @@ export function OpenAPI({ space }: { space: Space }) {
 
 function OwnerOpenAPI({ space }: { space: Space }) {
   const client = useQueryClient()
+  const { showSnackbar } = useSnackbar()
   const base = `/spaces/${space.id}/openapi/tokens`
   const queryKey = ['private', space.id, 'openapi-tokens'] as const
 
@@ -57,7 +59,6 @@ function OwnerOpenAPI({ space }: { space: Space }) {
   const [revoking, setRevoking] = useState<OpenAPIToken | null>(null)
   const [revealed, setRevealed] = useState<{ id: string; name: string; token: string; copied: boolean } | null>(null)
   const [copiedId, setCopiedId] = useState<string | null>(null)
-  const [notice, setNotice] = useState('')
   const [copyError, setCopyError] = useState('')
   const copyTimer = useRef<number | null>(null)
 
@@ -91,14 +92,19 @@ function OwnerOpenAPI({ space }: { space: Space }) {
     },
     onMutate: () => {
       setCopyError('')
-      setNotice('')
     },
     onSuccess: result => {
       if (result.copied) {
         markCopied(result.id)
+        showSnackbar({ title: `已复制「${result.name}」的 Token`, icon: 'copy' })
       } else {
         setRevealed({ id: result.id, name: result.name, token: result.token, copied: false })
-        setNotice(`浏览器未授权自动写入剪贴板，请手动复制「${result.name}」的 Token。`)
+        showSnackbar({
+          title: `请手动复制「${result.name}」的 Token`,
+          detail: '浏览器未授权自动写入剪贴板，已在页面上方展开原文',
+          icon: 'alert',
+          role: 'alert',
+        })
       }
     },
     onError: error => {
@@ -113,9 +119,9 @@ function OwnerOpenAPI({ space }: { space: Space }) {
     setRevealed({ ...revealed, copied })
     if (copied) {
       markCopied(revealed.id)
-      setNotice('')
+      showSnackbar({ title: `已复制「${revealed.name}」的 Token`, icon: 'copy' })
     } else {
-      setNotice('自动复制失败，请手动选中 Token 复制。')
+      showSnackbar({ title: '自动复制失败', detail: '请手动选中 Token 复制', icon: 'alert', role: 'alert' })
     }
   }
 
@@ -125,12 +131,11 @@ function OwnerOpenAPI({ space }: { space: Space }) {
         <Link className="secondary-link" to={spacePath(space.id, 'openapi/docs')}>
           <Icon name="file" size={16} />文档
         </Link>
-        <button type="button" onClick={() => { setNotice(''); setCopyError(''); setCreating(true) }}>
+        <button type="button" onClick={() => { setCopyError(''); setCreating(true) }}>
           <Icon name="plus" />创建 Token
         </button>
       </WorkspaceListToolbar>
 
-      {notice && <p className="openapi-notice" role="status">{notice}</p>}
       {copyError && <p role="alert">{copyError}</p>}
       {tokens.error && <p role="alert">{tokens.error.message}</p>}
 
@@ -208,7 +213,7 @@ function OwnerOpenAPI({ space }: { space: Space }) {
                       className="icon-button agent-action"
                       aria-label={`续期 ${token.name}`}
                       title="续期"
-                      onClick={() => { setNotice(''); setCopyError(''); setRenewing(token) }}
+                      onClick={() => { setCopyError(''); setRenewing(token) }}
                     >
                       <Icon name="refresh" size={18} />
                     </button>
@@ -223,7 +228,7 @@ function OwnerOpenAPI({ space }: { space: Space }) {
                       className="icon-button agent-action openapi-revoke-action"
                       aria-label={`吊销 ${token.name}`}
                       title="吊销"
-                      onClick={() => { setNotice(''); setCopyError(''); setRevoking(token) }}
+                      onClick={() => { setCopyError(''); setRevoking(token) }}
                     >
                       <Icon name="ban" size={18} />
                     </button>
@@ -244,7 +249,7 @@ function OwnerOpenAPI({ space }: { space: Space }) {
           onCreated={created => {
             setCreating(false)
             setRevealed({ id: created.id, name: created.name, token: created.token, copied: false })
-            setNotice(`已创建「${created.name}」，可立即复制 Token。`)
+            showSnackbar({ title: `已创建「${created.name}」`, detail: '可立即复制 Token 原文', icon: 'key' })
             refresh()
           }}
         />
@@ -257,7 +262,11 @@ function OwnerOpenAPI({ space }: { space: Space }) {
           onClose={() => setRenewing(null)}
           onRenewed={updated => {
             setRenewing(null)
-            setNotice(`已将「${updated.name}」续期至 ${formatLocalDateTime(updated.expires_at)}。`)
+            showSnackbar({
+              title: `已续期「${updated.name}」`,
+              detail: `到期时间延长至 ${formatLocalDateTime(updated.expires_at)}`,
+              icon: 'refresh',
+            })
             refresh()
           }}
         />
@@ -271,7 +280,7 @@ function OwnerOpenAPI({ space }: { space: Space }) {
           onRevoked={target => {
             setRevoking(null)
             setRevealed(current => current?.id === target.id ? null : current)
-            setNotice(`已吊销「${target.name}」。`)
+            showSnackbar({ title: `已吊销「${target.name}」`, icon: 'ban' })
             refresh()
           }}
         />

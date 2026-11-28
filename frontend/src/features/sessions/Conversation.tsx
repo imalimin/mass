@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { agentSessionsPath } from '../../app/routes'
 import { Icon } from '../../components/Icon'
+import { useSnackbar } from '../../components/Snackbar'
 import { list, newRequestKey, request, type Schema } from '../../lib/api'
 import { buildAssistantTurn, processSummaryLabel, type AssistantStep } from './assistantTurn'
 import { useRunStream } from './useRunStream'
@@ -206,9 +207,17 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
       void client.invalidateQueries({ queryKey: runsKey })
     },
   })
+  const { showSnackbar } = useSnackbar()
   const workspaceAction = useMutation({
     mutationFn: (action: string) => request(`${sessionURL}/${action}`, 'POST'),
-    onSuccess: () => { void client.invalidateQueries({ queryKey: sessionKey }); void client.invalidateQueries({ queryKey: ['private', space, 'sessions'] }) },
+    onSuccess: (_data, action) => {
+      void client.invalidateQueries({ queryKey: sessionKey })
+      void client.invalidateQueries({ queryKey: ['private', space, 'sessions'] })
+      showSnackbar({
+        title: action.includes('restore') ? '已恢复最近已提交快照' : '工作区快照已重试保存',
+        icon: 'check',
+      })
+    },
   })
   const workspaceActionPending = workspaceAction.isPending || submit.isPending
   const workspaceBusy = busy || workspaceActionPending
@@ -654,21 +663,18 @@ function RunDetails({ space, session, chosenRun, runs, current, onClose }: {
 }
 
 function CopyIDButton({ label, value, icon = false }: { label: string; value: string; icon?: boolean }) {
-  const [feedback, setFeedback] = useState('')
+  const { showSnackbar } = useSnackbar()
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(value)
-      setFeedback('已复制')
+      showSnackbar({ title: `已复制${label} ID`, detail: value, icon: 'copy' })
     } catch {
-      setFeedback('复制失败')
+      showSnackbar({ title: '复制失败', detail: `请手动复制${label} ID`, icon: 'alert', role: 'alert' })
     }
   }
   const title = `复制${label} ID`
-  return <>
-    <button type="button" className={icon ? 'icon-button conversation-copy-id' : 'secondary'}
-      aria-label={title} title={icon ? title : undefined} onClick={copy}>
-      <Icon name="copy" size={17} />{!icon && '复制'}
-    </button>
-    <span className="muted" role="status">{feedback}</span>
-  </>
+  return <button type="button" className={icon ? 'icon-button conversation-copy-id' : 'secondary'}
+    aria-label={title} title={icon ? title : undefined} onClick={copy}>
+    <Icon name="copy" size={17} />{!icon && '复制'}
+  </button>
 }
