@@ -28,6 +28,7 @@ export function App() {
   const page = workspaceSections.find(s => s.path === section || s.path !== '' && section.startsWith(s.path + '/'))
   const creativityHome = !!space && !section
   const workspaceList = !!space && ['agents', 'skills', 'evaluation/datasets', 'evaluation/datasets/new', 'evaluation/experiments', 'models', 'members', 'openapi', 'openapi/docs'].includes(section)
+  const agentStudio = !!space && section.startsWith('agents/')
   const agentSessionPage = !!useMatch(agentConversationRoute)
   const creativitySessionPage = !!useMatch(creativityConversationRoute)
   const sessionPage = agentSessionPage || creativitySessionPage
@@ -91,8 +92,8 @@ export function App() {
     <WorkspacePicker spaces={spaces.data} current={space} pending={spaces.isPending} />
     {space && <nav aria-label="空间导航">{['工作空间', '定义与资源', '评测', '空间管理'].map(group => <div key={group}><div className="nav-caption">{group}</div>{workspaceSections.filter(s => s.group === group && (!('ownerOnly' in s) || !s.ownerOnly || space.is_owner)).map(s => <NavLink key={s.path} to={spacePath(space.id, s.path)} end={!s.path}><Icon name={s.icon} />{s.label}</NavLink>)}</div>)}</nav>}
     <AccountSettings username={me.data.username} pending={logout.isPending} onLogout={() => logout.mutate()} /></aside>
-    <main id="main-content" className={creativityHome ? 'creativity-main' : workspaceList ? 'workspace-list-main' : undefined}>
-      {!creativityHome && !workspaceList && <>
+    <main id="main-content" className={creativityHome ? 'creativity-main' : agentStudio ? 'agent-studio-main' : workspaceList ? 'workspace-list-main' : undefined}>
+      {!creativityHome && !workspaceList && !agentStudio && <>
         <nav className="breadcrumbs" aria-label="面包屑"><Link to={space ? spacePath(space.id) : workspaceHomePath}>{space?.name ?? '工作台'}</Link>{space && section && <><span aria-hidden="true">/</span><span aria-current="page">{page?.label ?? '页面未找到'}</span></>}</nav>
         <header><div><div className="eyebrow">{space ? space.name : 'WORKSPACE'}</div><h1>{space ? page?.label ?? '页面未找到' : '工作台'}</h1></div>
           <span className="service-status">已连接 MASS 服务</span>
@@ -104,7 +105,7 @@ export function App() {
         <Route path="/spaces" element={<SpacesLanding spaces={spaces.data} pending={spaces.isPending} error={spaces.error} />} />
         <Route path="/spaces/:spaceId/*" element={<SpaceWorkspace user={me.data} space={space} pending={spaces.isPending} error={spaces.error} />} />
         <Route path="*" element={<NotFound />} /></Routes>
-      {!creativityHome && !workspaceList && <footer>会话固定定义版本，运行记录与文件快照持续保存。</footer>}
+      {!creativityHome && !workspaceList && !agentStudio && <footer>会话固定定义版本，运行记录与文件快照持续保存。</footer>}
     </main></div>
 }
 function AccountSettings({ username, pending, onLogout }: { username: string; pending: boolean; onLogout: () => void }) {

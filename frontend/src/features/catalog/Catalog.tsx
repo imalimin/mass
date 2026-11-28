@@ -9,6 +9,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { APIError, list, newRequestKey, request, type Schema } from '../../lib/api'
+import { AgentEditor } from './AgentEditor'
 import { SkillWorkspace, assetPayload, maxResourceBytes, resourceParent, skillDocument } from './SkillWorkspace'
 const CodeEditor = lazy(() => import('./CodeEditor'))
 type Kind = 'agent' | 'skill'
@@ -16,8 +17,8 @@ type Asset = Schema['DefinitionAsset']
 type Draft = Schema['DefinitionDraft']; type Doc = Schema['DefinitionDocument']; type Version = Schema['DefinitionVersion']
 type ConfigAction = 'draft' | 'publish' | 'debug'
 const agentLimits = {
-  max_steps: { label: '最大步数', max: 1000, initial: 30 },
-  timeout_seconds: { label: '运行超时（秒）', max: 86400, initial: 300 },
+  max_steps: { label: '最大步数', max: 1000, initial: 200 },
+  timeout_seconds: { label: '运行超时（秒）', max: 86400, initial: 7200 },
 } as const
 type Limit = keyof typeof agentLimits
 const limitFields = Object.keys(agentLimits) as Limit[]
@@ -180,10 +181,20 @@ export function Catalog({ space, kind }: { space: Schema['Space']; kind: Kind })
     {deleteAgent && <DeleteAgentDialog base={base} agent={deleteAgent}
       onClose={() => setDeleteAgent(null)} onDeleted={() => { setDeleteAgent(null); refresh() }} />}
   </section>
+  if (isAgent) return <AgentEditor
+    key={`agent-${selected}`}
+    space={space}
+    id={selected}
+    onCopied={select}
+    onDeleted={() => navigate(base)}
+    onIterate={() => iterate.mutate(selected)}
+    iteratePending={iterate.isPending && iterate.variables === selected}
+    iterateAvailable={!!availability.data?.available}
+    refresh={refresh}
+  />
   return <section className="panel catalog">
     {iterationNotice}
     <Link className="text-link back-link icon-link" to={base}><Icon name="arrowLeft" />返回 {kindLabel}s 列表</Link>
-    {isAgent && iterationButton(selected)}
     <DefinitionEditor key={`${kind}-${selected}`} space={space.id} kind={kind} id={selected} onCopied={select} refresh={refresh} />
   </section>
 }
