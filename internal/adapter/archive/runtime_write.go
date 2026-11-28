@@ -436,7 +436,11 @@ func (r *Runtime) finishedRecords(s *conversation, id string, final journal.Prop
 			Model: step.Model, Tools: []sessionlog.Tool{}}
 		var observation *run.ModelObservation
 		if reply.Type == "model.response.completed" {
-			observation = fromJSON[journal.ResponseData](reply.Data).Observation
+			resp := fromJSON[journal.ResponseData](reply.Data)
+			observation = resp.Observation
+			if raw, err := r.inlineBytes(s.session.SpaceID, resp.ContentID); err == nil {
+				row.NativeMessage = fromJSON[run.Reply](raw).Message.Native
+			}
 		} else {
 			observation = fromJSON[journal.AttemptFailedData](reply.Data).Observation
 		}

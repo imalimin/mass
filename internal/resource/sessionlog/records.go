@@ -144,19 +144,20 @@ type Execution struct {
 
 type Step struct {
 	Header
-	Step              int           `json:"step"`
-	AttemptID         string        `json:"attempt_id"`
-	RetryOf           string        `json:"retry_of,omitempty"`
-	Purpose           string        `json:"purpose"`
-	StartedAt         time.Time     `json:"started_at"`
-	StartID           string        `json:"start_event_id"`
-	EventID           string        `json:"event_id"`
-	MessageID         string        `json:"message_id"`
-	ProjectionEventID string        `json:"projection_event_id"`
-	Component         string        `json:"component,omitempty"`
-	Context           *run.Prepared `json:"context,omitempty"`
-	Model             trace.Model   `json:"model"`
-	Tools             []Tool        `json:"tools"`
+	Step              int             `json:"step"`
+	AttemptID         string          `json:"attempt_id"`
+	RetryOf           string          `json:"retry_of,omitempty"`
+	Purpose           string          `json:"purpose"`
+	StartedAt         time.Time       `json:"started_at"`
+	StartID           string          `json:"start_event_id"`
+	EventID           string          `json:"event_id"`
+	MessageID         string          `json:"message_id"`
+	ProjectionEventID string          `json:"projection_event_id"`
+	Component         string          `json:"component,omitempty"`
+	Context           *run.Prepared   `json:"context,omitempty"`
+	NativeMessage     json.RawMessage `json:"native_message,omitempty"`
+	Model             trace.Model     `json:"model"`
+	Tools             []Tool          `json:"tools"`
 }
 
 type Tool struct {

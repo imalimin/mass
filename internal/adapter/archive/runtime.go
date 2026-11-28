@@ -546,16 +546,19 @@ func (r *Runtime) restoreStep(s *conversation, d sessionlog.Step) {
 		s.append(e)
 		return
 	}
+	var messageCalls []run.Call
 	calls := []run.Call{}
 	for i, call := range d.Model.ToolCalls {
 		if i >= len(d.Tools) {
 			break
 		}
 		tool := d.Tools[i]
+		messageCalls = append(messageCalls, run.Call{ID: tool.CallID, NativeID: call.ID, Name: call.Function.Name,
+			Arguments: call.Function.Arguments, ResponseEventID: d.EventID})
 		calls = append(calls, run.Call{ID: tool.CallID, NativeID: call.ID, Name: call.Function.Name,
 			Arguments: call.Function.Arguments, ArgumentsSHA256: journal.Digest(call.Function.Arguments), ResponseEventID: d.EventID})
 	}
-	reply := run.Reply{MessageID: d.MessageID, Message: run.Message{Role: "assistant", Content: d.Model.Text, ToolCalls: calls},
+	reply := run.Reply{MessageID: d.MessageID, Message: run.Message{Role: "assistant", Content: d.Model.Text, ToolCalls: messageCalls, Native: d.NativeMessage},
 		FinishReason: d.Model.FinishReason, Usage: usage, Observation: observation, ResponseEventID: d.EventID, Source: "ark"}
 	ref := r.remember(s.session.SpaceID, stable(d.EventID, "response"), "model.response", reply)
 	ref.Role = "response"

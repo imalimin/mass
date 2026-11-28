@@ -482,6 +482,10 @@ func (r *Runtime) ToolState(id, call string) trace.Tool {
 	return r.Recorder.ToolState(id, call)
 }
 
+func (r *Runtime) ToolResult(id, call string) json.RawMessage {
+	return r.ToolState(id, call).Result
+}
+
 func (r *Runtime) ResponseText(ctx context.Context, actor, space, id string) (string, error) {
 	if err := r.access(ctx, actor, space); err != nil {
 		return "", err

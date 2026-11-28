@@ -291,22 +291,6 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 			if purposes[d.AttemptID] != "task" {
 				return result, storage.ErrIntegrity
 			}
-			if e.RunID != s.ID && d.FinishReason == "tool_calls" {
-				// Prior runs contribute their conversation replies. Their
-				// intermediate tool groups belong to the diagnostic archive.
-				if len(d.Calls) != 0 {
-					hasHistoricalResults := true
-					for _, call := range d.Calls {
-						if _, ok := results[call.ID]; !ok {
-							hasHistoricalResults = false
-							break
-						}
-					}
-					if !hasHistoricalResults {
-						continue
-					}
-				}
-			}
 			var reply run.Reply
 			if err := p.readJSON(ctx, s, d.ContentID, &reply); err != nil {
 				return result, err
@@ -331,8 +315,8 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 						return result, err
 					}
 					sources = append(sources, terminal)
-				} else if e.RunID == s.ID && p.ToolResult != nil {
-					raw = p.ToolResult(s.ID, call.ID)
+				} else if p.ToolResult != nil {
+					raw = p.ToolResult(e.RunID, call.ID)
 				}
 				if len(raw) == 0 {
 					missing = true

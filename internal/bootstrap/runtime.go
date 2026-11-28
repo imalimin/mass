@@ -139,8 +139,10 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		sessions.Recorder = recorder
 	}
 	toolState := recorder.ToolState
+	toolResult := recorder.ToolResult
 	if sessions != nil {
 		toolState = sessions.ToolState
+		toolResult = sessions.ToolResult
 	}
 	var archive *trace.Archive
 	if sessions == nil {
@@ -202,7 +204,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			runJournal, runContent = sessions.RunServices(s, content)
 		}
 		contextPlanner := &planner.Planner{Journal: runJournal, Content: runContent, Projector: &projector.Projector{
-			Content: runContent, ToolResult: recorder.ToolResult, MissingLocalFiles: missingLocalFiles,
+			Content: runContent, ToolResult: toolResult, MissingLocalFiles: missingLocalFiles,
 		}, Tools: registryService}
 		var credentials modelgateway.Credentials = auth
 		if s.AgentSourceSpaceID != "" {

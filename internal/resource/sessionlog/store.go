@@ -205,6 +205,15 @@ func diagnostic(records []json.RawMessage, include func(string) bool) ([]json.Ra
 			delete(value, "request_digest")
 			delete(value, "base_snapshot_id")
 			raw, _ = json.Marshal(value)
+		case ModelStep:
+			var value map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &value); err != nil {
+				return nil, err
+			}
+			if _, ok := value["native_message"]; ok {
+				delete(value, "native_message")
+				raw, _ = json.Marshal(value)
+			}
 		case RunFinished:
 			var value map[string]json.RawMessage
 			if err := json.Unmarshal(raw, &value); err != nil {
