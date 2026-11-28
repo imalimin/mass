@@ -11,8 +11,8 @@ import (
 
 func TestAllToolSchemasAndLegacyCompatibility(t *testing.T) {
 	specs := Specs()
-	if len(specs) != 5 {
-		t.Fatalf("expected 5 core tools, got %d", len(specs))
+	if len(specs) != 7 {
+		t.Fatalf("expected 7 core tools, got %d", len(specs))
 	}
 	validSamples := map[string][]map[string]any{
 		run.CommandTool: {
@@ -29,6 +29,16 @@ func TestAllToolSchemasAndLegacyCompatibility(t *testing.T) {
 		},
 		"edit_file": {
 			{"path": "notes.txt", "edits": []any{map[string]any{"old_text": "a", "new_text": "b"}}},
+		},
+		"glob": {
+			{"pattern": "**/*.go"},
+			{"pattern": "*.md", "path": "docs", "limit": 50},
+			{"pattern": "**/*", "path": "$MASS_SKILLS_DIR/rules"},
+		},
+		"grep": {
+			{"pattern": "func\\s+Main"},
+			{"pattern": "TODO", "path": "src", "include": "*.go", "case_sensitive": false, "literal": true, "context_lines": 2, "limit": 50},
+			{"pattern": "rules", "path": "$MASS_SKILLS_DIR/rules/SKILL.md"},
 		},
 		"update_plan": {
 			{"steps": []any{map[string]any{"title": "Inspect workspace", "status": "in_progress"}}},

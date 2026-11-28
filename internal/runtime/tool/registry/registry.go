@@ -71,6 +71,20 @@ func Specs() []run.ToolSpec {
 			}, "old_text", "new_text"),
 		},
 	}, "path", "edits")
+	add("glob", "Find files matching a glob pattern (supports *, ?, [...], and recursive **) in the session workspace or a read-only bound skill directory ($MASS_SKILLS_DIR/<skill>).", map[string]any{
+		"pattern": map[string]any{"type": "string", "minLength": 1, "maxLength": 512},
+		"path":    path,
+		"limit":   integer(1, 500),
+	}, "pattern")
+	add("grep", "Search UTF-8 file contents by regular expression (RE2) or literal text in the session workspace or a read-only bound skill ($MASS_SKILLS_DIR/<skill>), returning matching file paths, line numbers, and lines.", map[string]any{
+		"pattern":        map[string]any{"type": "string", "minLength": 1, "maxLength": 512},
+		"path":           path,
+		"include":        map[string]any{"type": "string", "minLength": 1, "maxLength": 256},
+		"case_sensitive": map[string]any{"type": "boolean"},
+		"literal":        map[string]any{"type": "boolean"},
+		"context_lines":  integer(0, 5),
+		"limit":          integer(1, 500),
+	}, "pattern")
 	add("update_plan", "Replace the current Run's progress plan shown in the UI. Pass the full ordered steps list (at most one step with status 'in_progress').", map[string]any{
 		"steps": map[string]any{
 			"type":     "array",

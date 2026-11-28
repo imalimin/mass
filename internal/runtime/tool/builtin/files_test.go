@@ -70,3 +70,60 @@ func TestRunCommandShellDefaultAndExplicitArgs(t *testing.T) {
 		t.Fatalf("expected ErrInvalid for slash command with args, got %v", err)
 	}
 }
+
+type stubFiles struct {
+	gotGlob resource.GlobInput
+	gotGrep resource.GrepInput
+}
+
+func (s *stubFiles) Read(context.Context, run.Snapshot, resource.ReadFileInput) (run.ToolResult, error) {
+	return run.ToolResult{Status: "completed"}, nil
+}
+func (s *stubFiles) Write(context.Context, run.Snapshot, resource.WriteFileInput) (run.ToolResult, error) {
+	return run.ToolResult{Status: "completed"}, nil
+}
+func (s *stubFiles) Edit(context.Context, run.Snapshot, resource.EditInput) (run.ToolResult, error) {
+	return run.ToolResult{Status: "completed"}, nil
+}
+func (s *stubFiles) Glob(_ context.Context, _ run.Snapshot, in resource.GlobInput) (run.ToolResult, error) {
+	s.gotGlob = in
+	return run.ToolResult{Status: "completed"}, nil
+}
+func (s *stubFiles) Grep(_ context.Context, _ run.Snapshot, in resource.GrepInput) (run.ToolResult, error) {
+	s.gotGrep = in
+	return run.ToolResult{Status: "completed"}, nil
+}
+
+func TestBuiltinDispatchesGlobAndGrep(t *testing.T) {
+	files := &stubFiles{}
+	h := &Handler{Files: files}
+	snap := run.Snapshot{}
+
+	if res, err := h.Execute(context.Background(), snap, run.Call{ID: "g1", Name: "glob"}, map[string]any{
+		"pattern": "**/*.go",
+		"path":    "internal",
+		"limit":   float64(25),
+	}); err != nil || res.Status != "completed" {
+		t.Fatalf("glob dispatch failed: err=%v res=%+v", err, res)
+	}
+	if files.gotGlob.Pattern != "**/*.go" || files.gotGlob.Path != "internal" || files.gotGlob.Limit != 25 {
+		t.Fatalf("unexpected glob input: %+v", files.gotGlob)
+	}
+
+	if res, err := h.Execute(context.Background(), snap, run.Call{ID: "g2", Name: "grep"}, map[string]any{
+		"pattern":        "TODO",
+		"path":           "src",
+		"include":        "*.ts",
+		"case_sensitive": false,
+		"literal":        true,
+		"context_lines":  float64(2),
+		"limit":          float64(40),
+	}); err != nil || res.Status != "completed" {
+		t.Fatalf("grep dispatch failed: err=%v res=%+v", err, res)
+	}
+	if files.gotGrep.Pattern != "TODO" || files.gotGrep.Path != "src" || files.gotGrep.Include != "*.ts" ||
+		files.gotGrep.CaseSensitive == nil || *files.gotGrep.CaseSensitive != false ||
+		!files.gotGrep.Literal || files.gotGrep.ContextLines != 2 || files.gotGrep.Limit != 40 {
+		t.Fatalf("unexpected grep input: %+v", files.gotGrep)
+	}
+}

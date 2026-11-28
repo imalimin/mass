@@ -15,6 +15,8 @@ type Files interface {
 	Read(context.Context, run.Snapshot, resource.ReadFileInput) (run.ToolResult, error)
 	Write(context.Context, run.Snapshot, resource.WriteFileInput) (run.ToolResult, error)
 	Edit(context.Context, run.Snapshot, resource.EditInput) (run.ToolResult, error)
+	Glob(context.Context, run.Snapshot, resource.GlobInput) (run.ToolResult, error)
+	Grep(context.Context, run.Snapshot, resource.GrepInput) (run.ToolResult, error)
 }
 
 type Handler struct {
@@ -72,6 +74,39 @@ func (h *Handler) Execute(ctx context.Context, s run.Snapshot, call run.Call, ar
 			edits = append(edits, resource.Edit{Old: e["old_text"].(string), New: e["new_text"].(string)})
 		}
 		result, err = h.Files.Edit(ctx, s, resource.EditInput{Path: text("path"), Edits: edits})
+	case "glob":
+		limit := 0
+		if n, ok := args["limit"].(float64); ok {
+			limit = int(n)
+		}
+		result, err = h.Files.Glob(ctx, s, resource.GlobInput{
+			Pattern: text("pattern"),
+			Path:    text("path"),
+			Limit:   limit,
+		})
+	case "grep":
+		var caseSensitive *bool
+		if b, ok := args["case_sensitive"].(bool); ok {
+			caseSensitive = &b
+		}
+		literal, _ := args["literal"].(bool)
+		contextLines := 0
+		if n, ok := args["context_lines"].(float64); ok {
+			contextLines = int(n)
+		}
+		limit := 0
+		if n, ok := args["limit"].(float64); ok {
+			limit = int(n)
+		}
+		result, err = h.Files.Grep(ctx, s, resource.GrepInput{
+			Pattern:       text("pattern"),
+			Path:          text("path"),
+			Include:       text("include"),
+			CaseSensitive: caseSensitive,
+			Literal:       literal,
+			ContextLines:  contextLines,
+			Limit:         limit,
+		})
 	case "update_plan":
 		steps := []run.PlanStep{}
 		for _, raw := range args["steps"].([]any) {

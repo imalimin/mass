@@ -33,6 +33,8 @@ const toolCatalog = [
   { id: 'read_file', desc: '读取工作区与 Skill 文件' },
   { id: 'write_file', desc: '创建或覆盖工作区文件' },
   { id: 'edit_file', desc: '局部精准替换文件内容' },
+  { id: 'glob', desc: '按通配模式查找工作区与 Skill 文件' },
+  { id: 'grep', desc: '按正则或关键字搜索文件内容' },
   { id: 'update_plan', desc: '维护与展示任务执行计划' },
   { id: 'run_command', desc: '在隔离沙箱中执行 Shell 命令与脚本', wide: true },
 ] as const
