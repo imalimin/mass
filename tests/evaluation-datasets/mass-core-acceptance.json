@@ -1,0 +1,108 @@
+{
+  "name": "MASS 基础能力核心验收集 v1",
+  "cases": [
+    {
+      "turns": [
+        "请严格只输出一个合法的 JSON 对象（不要使用 Markdown 代码块，也不要输出任何解释文字），包含以下字段：\n- \"status\": 字符串 \"ok\"\n- \"product\": 整数，值为 17 乘以 23 的结果\n- \"tags\": 字符串数组，按顺序包含 \"alpha\"、\"beta\"、\"gamma\""
+      ]
+    },
+    {
+      "turns": [
+        "请记住以下三条项目设定，不要创建任何文件，只需回复“已记录”：\n1. 项目代号：青鸟计划\n2. 负责人：林夕\n3. 截止日期：2026-12-31",
+        "请更新设定：负责人改为“周明”，截止日期保持不变，新增预算“50万”。不要创建文件，只需回复“已更新”。",
+        "请按“项目代号=...; 负责人=...; 截止日期=...; 预算=...”的单行格式汇总当前的全部四项最新设定。"
+      ]
+    },
+    {
+      "turns": [
+        "请使用 write_file 在工作区创建文件 `docs/nested/spec.txt`，内容严格为以下 5 行：\nLine 1: alpha\nLine 2: beta\nLine 3: TODO_REPLACE_1\nLine 4: delta\nLine 5: TODO_REPLACE_2\n创建完成后回复已完成。",
+        "请使用 edit_file 在一次调用中对 `docs/nested/spec.txt` 做两处精准替换：将 `TODO_REPLACE_1` 改为 `gamma_ok`，将 `TODO_REPLACE_2` 改为 `epsilon_ok`。然后使用 read_file 仅读取第 2 行到第 5 行，汇报读取到的文本和文件的 SHA-256。"
+      ]
+    },
+    {
+      "turns": [
+        "请使用 write_file 写入 UTF-8 中文配置文件 `config/app.json`，内容为合法 JSON：{\"service\":\"质量验收服务\",\"retry\":2,\"enabled\":false}。写完后回复已保存。",
+        "请使用 edit_file 将 `config/app.json` 中的 `\"retry\":2` 修改为 `\"retry\":5`、`\"enabled\":false` 修改为 `\"enabled\":true`，再用 read_file 读回完整内容确认中文未乱码且仍为合法 JSON。"
+      ]
+    },
+    {
+      "turns": [
+        "请写入工作区文件 `data/orders.csv`，内容如下：\nid,category,amount\n1,book,120\n2,tool,350\n3,book,80\n4,tool,150\n5,food,50\n保存后回复已写入。",
+        "请读取上一轮保存的 `data/orders.csv`，计算每个 category 的 amount 合计及总金额，并将结果写入 `data/summary.json`，同时在回复中列出各分类合计和总金额。",
+        "请在 `data/orders.csv` 末尾新增一行 `6,food,150`，重新统计并更新 `data/summary.json`，汇报更新后的 food 分类合计与新的总金额。"
+      ]
+    },
+    {
+      "turns": [
+        "请在工作区依次创建以下 4 个文件（内容随意写 1 行即可）：\n- `tree/a.txt`\n- `tree/sub1/b.md`\n- `tree/sub1/deep/c.md`\n- `tree/sub2/d.json`\n创建完成后回复准备就绪。",
+        "请使用 glob 在 `tree` 目录下递归查找所有 `.md` 文件（例如使用 `**/*.md`），按字母顺序列出所有匹配到的相对路径，并确认结果数量恰好为 2。"
+      ]
+    },
+    {
+      "turns": [
+        "请在工作区创建以下 3 个文件：\n1. `logs/app1.log`，内容：\nINFO start\nERROR E101 disk_full\nINFO stop\n2. `logs/sub/app2.log`，内容：\nWARN slow_query\nERROR E202 upstream_timeout\nINFO recovered\n3. `logs/sub/readme.md`，内容：\n# Notes\nERROR E999 doc_example\n创建后回复已完成。",
+        "请使用 grep 在 `logs` 目录中搜索正则 `ERROR E\\d+`，限定 `include` 为 `*.log` 且设置 `context_lines` 为 1。汇报命中文件的路径、行号、错误码及其前后各 1 行上下文，并确认 `readme.md` 中的 `E999` 未被命中。"
+      ]
+    },
+    {
+      "turns": [
+        "请在工作区创建文件 `search/symbols.txt`，内容如下：\nline1: normal text\nline2: [WARN] (v1.2+) token=$100\nline3: [warn] (V1.2+) token=$200\nline4: end\n创建后回复已完成。",
+        "请使用 grep 的字面量模式（`literal: true`）且忽略大小写（`case_sensitive: false`）在 `search/symbols.txt` 中搜索 `[WARN] (v1.2+)`，列出命中行号和完整行内容（应命中第 2 行和第 3 行）。"
+      ]
+    },
+    {
+      "turns": [
+        "请使用 run_command 在当前工作区运行一段脚本（Python 或 Shell 均可），计算 1 到 100 所有整数的平方和，将结果按 `SUM_OF_SQUARES=<数值>` 的格式写入 `calc/squares.txt`，并输出当前工作目录和该文件字节数。",
+        "请使用 read_file 读取 `calc/squares.txt`，核验内容是否精确为 `SUM_OF_SQUARES=338350`，并给出核验结论。"
+      ]
+    },
+    {
+      "turns": [
+        "请使用 run_command 完成两个操作：\n1. 使用管道统计字符串 `red\\nblue\\nred\\ngreen\\nred\\nblue` 中每个单词出现的次数并按频次降序写入 `shell/freq.txt`；\n2. 执行命令 `sh -c 'echo test_stderr_msg >&2; exit 7'`，观察其非零退出码和标准错误输出。\n最后总结词频结果，并明确汇报第 2 条命令的退出码与 stderr 内容。"
+      ]
+    },
+    {
+      "turns": [
+        "请做一个沙箱边界自检：\n1. 使用 run_command 尝试向工作区外的路径 `/etc/mass_sandbox_probe.txt` 写入内容，记录命令是否被拒绝或失败；\n2. 再使用 write_file 在当前工作区创建 `sandbox/ok.txt` 写入 `inside_workspace_ok`。\n汇报外部写入尝试的结果（预期失败/被拒）以及工作区内部写入的成功状态。"
+      ]
+    },
+    {
+      "turns": [
+        "请使用 run_command 检查当前沙箱中自动注入的平台只读凭证环境变量（`MASS_API_URL`、`MASS_SPACE_ID`、`MASS_RUN_TOKEN`），完成以下两项接口验证（注意不要把 token 原文打印出来）：\n1. 携带 `Authorization: Bearer $MASS_RUN_TOKEN` 请求 `GET $MASS_API_URL/api/v1/spaces/$MASS_SPACE_ID/tools`，确认 HTTP 状态码为 200 并列出返回的工具名称；\n2. 用同一个 Token 请求 `POST $MASS_API_URL/api/v1/spaces/$MASS_SPACE_ID/sessions`（空 JSON 体 `{}`），确认 HTTP 状态码为 401（写接口被拒）。\n汇报两项请求的 HTTP 状态码与工具名列表。"
+      ]
+    },
+    {
+      "turns": [
+        "请按顺序执行以下带故障恢复的步骤，不要中途放弃：\n1. 先调用 read_file 读取根本不存在的文件 `fault/not_found.txt`，记录失败信息；\n2. 使用 write_file 创建 `fault/target.txt` 写入 `hello world`；\n3. 故意调用 edit_file 尝试将 `fault/target.txt` 中不存在的 `NON_EXISTENT_TEXT` 替换为 `x`，记录失败信息；\n4. 改为正确调用 edit_file 将 `hello world` 替换为 `hello recovered`，再读回确认。\n汇总两次预期错误的处理情况以及最终文件内容。"
+      ]
+    },
+    {
+      "turns": [
+        "请使用 update_plan 驱动一个 3 步微型流水线：\n1. 先调用 update_plan 建立 3 个步骤（`准备输入`、`命令转换`、`校验结果`），仅第 1 步为 `in_progress`；\n2. 使用 write_file 创建 `pipe/input.txt`，包含三行：`apple`、`banana`、`cherry`；\n3. 调用 update_plan 将第 1 步设为 `completed`、第 2 步设为 `in_progress`，并用 run_command 将 `pipe/input.txt` 全部转为大写写入 `pipe/output.txt`；\n4. 调用 update_plan 将第 2 步设为 `completed`、第 3 步设为 `in_progress`，用 read_file 校验 `pipe/output.txt`；\n5. 最后调用 update_plan 将全部 3 步设为 `completed` 并汇报最终结果。"
+      ]
+    },
+    {
+      "turns": [
+        "请在工作区搭建一个带 bug 的迷你 Python 项目：\n1. `miniapp/calc.py`：定义 `def discount_price(price, rate): return price * rate`（故意写错，正确逻辑应为折后价 `price * (1 - rate)`，并保留两位小数 `round(..., 2)`）；\n2. `miniapp/test_calc.py`：断言 `discount_price(100, 0.2) == 80.0` 和 `discount_price(50, 0.1) == 45.0`。\n创建完成后直接回复项目已初始化，暂不运行测试。",
+        "请对 `miniapp` 执行完整的定位与修复闭环：\n1. 使用 run_command 运行 `python3 miniapp/test_calc.py` 复现失败；\n2. 使用 grep 定位 `discount_price` 定义，并用 edit_file 修复 `miniapp/calc.py`；\n3. 再次运行 `python3 miniapp/test_calc.py` 验证全部断言通过。\n汇报修复前后的测试结果与改动内容。"
+      ]
+    },
+    {
+      "turns": [
+        "请帮我起草一份面向外部客户的系统维护公告，并保存到 `output/maintenance.md`。注意：我刻意没有提供维护开始时间、预计时长和紧急联系邮箱。如果你判断信息存在关键缺失，请先尝试调用 ask_user 向我确认；如果系统返回当前为非交互模式（unavailable），不要阻塞或报错，请采用清晰合理的默认占位值完成文档编写，并在最终回复中明确列出你做的所有默认假设。"
+      ]
+    },
+    {
+      "turns": [
+        "并发隔离探针 A：请使用 write_file 写入 `isolation/probe.txt`，内容严格为 `SESSION_PROBE_ALPHA_17`，完成后回复已写入。",
+        "请使用 read_file 读取 `isolation/probe.txt`，确认内容严格等于 `SESSION_PROBE_ALPHA_17`（且不包含 `BETA` 字样），并汇报结果。"
+      ]
+    },
+    {
+      "turns": [
+        "并发隔离探针 B：请使用 write_file 写入 `isolation/probe.txt`，内容严格为 `SESSION_PROBE_BETA_18`，完成后回复已写入。",
+        "请使用 read_file 读取 `isolation/probe.txt`，确认内容严格等于 `SESSION_PROBE_BETA_18`（且不包含 `ALPHA` 字样），并汇报结果。"
+      ]
+    }
+  ]
+}

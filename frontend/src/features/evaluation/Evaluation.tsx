@@ -7,16 +7,15 @@ import { Icon } from '../../components/Icon'
 import { useSnackbar } from '../../components/Snackbar'
 import { WorkspaceListTable, WorkspaceListToolbar } from '../../components/WorkspaceList'
 import { list, request, type Schema } from '../../lib/api'
+import { DatasetEditor } from './DatasetEditor'
+import { parseImportedDatasetFile } from './datasetImport'
 import './evaluation.css'
 
 type Dataset = Schema['EvaluationDataset']
-type DatasetInput = Schema['EvaluationDatasetInput']
 type Case = Schema['EvaluationCase']
 type Experiment = Schema['EvaluationExperiment']
 type Progress = Schema['EvaluationProgress']
 const labels: Record<string, string> = { queued: '排队中', running: '执行中', completed: '已结束', interrupted: '已中断', pending: '待执行', active: '执行中', succeeded: '成功', failed: '失败', unavailable: '进度已丢失' }
-const newTurn = () => ({ content: [{ type: 'text' as const, text: '' }] })
-const newCase = (): Case => ({ turns: [newTurn()] })
 const newRequestKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
 const maxPersistedConcurrency = 65_535
 const evaluationDateTime = new Intl.DateTimeFormat('sv-SE', {
@@ -26,30 +25,73 @@ const evaluationDateTime = new Intl.DateTimeFormat('sv-SE', {
 const successRate = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 })
 const countTurns = (cases?: Case[]) => (cases ?? []).reduce((n, c) => n + c.turns.length, 0)
 const errorText = (error: unknown) => error instanceof Error ? error.message : ''
-const caseText = (c: Case, turn: number) => c.turns[turn].content.map(part => part.type === 'text' ? part.text : '').join('')
-function move<T>(items: T[], index: number, delta: number): T[] {
-  const next = [...items]; [next[index], next[index + delta]] = [next[index + delta], next[index]]; return next
-}
 export function Evaluation({ workspace }: { workspace: Schema['Space'] }) {
   const location = useLocation(), space = workspace.id
   return <div className="evaluation-workspace">
     <Routes><Route index element={<Navigate to="datasets" replace />} /><Route path="datasets" element={<Datasets workspace={workspace} />} />
-      <Route path="datasets/new" element={<Datasets workspace={workspace} creating />} />
+      <Route path="datasets/new" element={<DatasetEditor key={space + '/new'} space={space} />} />
       <Route path="datasets/:datasetId" element={<DatasetEditor key={space + location.pathname} space={space} />} />
       <Route path="experiments" element={<Experiments workspace={workspace} />} />
       <Route path="experiments/:experimentId" element={<ExperimentDetail space={space} />} />
       <Route path="*" element={<p>测评页面不存在。</p>} /></Routes>
   </div>
 }
-function Datasets({ workspace, creating }: { workspace: Schema['Space']; creating?: boolean }) {
+function Datasets({ workspace }: { workspace: Schema['Space'] }) {
   const space = workspace.id, base = `/spaces/${space}/evaluation`, path = spacePath(space, 'evaluation/datasets')
+  const client = useQueryClient(), navigate = useNavigate(), { showSnackbar } = useSnackbar()
+  const importInput = useRef<HTMLInputElement>(null)
   const datasets = useQuery({ queryKey: ['private', space, 'evaluation', 'datasets'], queryFn: ({ signal }) => list<Dataset>(`${base}/datasets`, signal) })
+  const importDataset = useMutation({
+    mutationFn: async (file: File) => {
+      if (file.size > 2 * 1024 * 1024) throw new Error('JSON 文件不能超过 2 MB。')
+      const raw = await file.text()
+      const parsed = parseImportedDatasetFile(file.name, raw)
+      if (parsed.error || !parsed.input) throw new Error(parsed.error || '无法解析评测集 JSON 文件。')
+      return request<Dataset>(`${base}/datasets`, 'POST', parsed.input)
+    },
+    onSuccess: created => {
+      client.setQueryData(['private', space, 'evaluation', 'dataset', created.id, null], created)
+      void client.invalidateQueries({ queryKey: ['private', space, 'evaluation', 'datasets'] })
+      showSnackbar({
+        title: `已导入评测集「${created.name}」v1`,
+        detail: `${created.case_count} 条用例`,
+        icon: 'check',
+      })
+      navigate(`${path}/${created.id}`)
+    },
+    onError: error => {
+      showSnackbar({
+        title: '导入评测集失败',
+        detail: errorText(error),
+        icon: 'alert',
+        role: 'alert',
+        durationMs: 6000,
+      })
+    },
+  })
   return <section aria-label="评测集">
     <WorkspaceListToolbar space={workspace} name="评测集">
+      <button type="button" className="secondary" disabled={importDataset.isPending} onClick={() => importInput.current?.click()}>
+        <Icon name={importDataset.isPending ? 'loader' : 'upload'} className={importDataset.isPending ? 'icon-spin' : undefined} />
+        {importDataset.isPending ? '正在导入…' : '导入 JSON'}
+      </button>
       <Link className="primary-link" to={`${path}/new`}><Icon name="plus" />新建评测集</Link>
     </WorkspaceListToolbar>
-    {datasets.isPending && <p role="status">正在读取评测集…</p>}{datasets.error && <p role="alert">{datasets.error.message}</p>}
-    {datasets.data?.length === 0 && <p className="muted">创建第一份评测集，添加用例及每轮用户输入。</p>}
+    <input
+      ref={importInput}
+      type="file"
+      accept=".json,.jsonl,application/json"
+      aria-label="评测集 JSON 文件"
+      hidden
+      onChange={event => {
+        const file = event.currentTarget.files?.[0]
+        event.currentTarget.value = ''
+        if (file) importDataset.mutate(file)
+      }}
+    />
+    {datasets.isPending && <p role="status">正在读取评测集…</p>}
+    {[datasets.error, importDataset.error].filter(Boolean).map((error, i) => <p role="alert" key={i}>{errorText(error)}</p>)}
+    {datasets.data?.length === 0 && <p className="muted">创建第一份评测集，或直接点击右上角「导入 JSON」从文件导入。</p>}
     {!!datasets.data?.length && <WorkspaceListTable label="评测集列表" className="dataset-list-table"
       columns={['名称', '当前版本', '用例数', '保存时间']}>
       {datasets.data.map(d => <tr key={d.id}>
@@ -59,69 +101,24 @@ function Datasets({ workspace, creating }: { workspace: Schema['Space']; creatin
         <td><time dateTime={d.saved_at}>{evaluationDateTime.format(new Date(d.saved_at))}</time></td>
       </tr>)}
     </WorkspaceListTable>}
-    {creating && <DatasetEditor space={space} />}
-  </section>
-}
-function DatasetEditor({ space }: { space: string }) {
-  const { datasetId = 'new' } = useParams(), [params, setParams] = useSearchParams(), navigate = useNavigate(), client = useQueryClient(), { showSnackbar } = useSnackbar()
-  const fresh = datasetId === 'new', version = params.get('version'), base = `/spaces/${space}/evaluation/datasets`
-  const [draft, setDraft] = useState<DatasetInput>({ name: '', cases: [newCase()] }), [history, setHistory] = useState('')
-  const dataset = useQuery({ queryKey: ['private', space, 'evaluation', 'dataset', datasetId, version], enabled: !fresh,
-    queryFn: ({ signal }) => request<Dataset>(`${base}/${datasetId}${version ? `/versions/${encodeURIComponent(version)}` : ''}`, 'GET', undefined, signal) })
-  useEffect(() => { if (dataset.data) { setDraft({ name: dataset.data.name, cases: dataset.data.cases ?? [] }); setHistory(String(dataset.data.version)) } }, [dataset.data])
-  const save = useMutation({ mutationFn: async () => {
-    if (new TextEncoder().encode(JSON.stringify(draft)).length > 1024 * 1024) throw new Error('整份评测集不能超过 1 MiB，请减少输入内容。')
-    return request<Dataset>(fresh ? base : `${base}/${datasetId}/versions`, 'POST', draft)
-  }, onSuccess: d => {
-    client.setQueryData(['private', space, 'evaluation', 'dataset', d.id, null], d)
-    void client.invalidateQueries({ queryKey: ['private', space, 'evaluation', 'datasets'] })
-    showSnackbar({ title: fresh ? '已创建评测集 v1' : `已保存评测集 v${d.version}`, detail: d.name, icon: 'check' })
-    navigate(spacePath(space, `evaluation/datasets/${d.id}`))
-  } })
-  const readOnly = !fresh && !!version, disabled = readOnly || save.isPending
-  const editCase = (index: number, c: Case) => setDraft(previous => ({ ...previous, cases: previous.cases.map((v, i) => i === index ? c : v) }))
-  if (!fresh && dataset.isPending) return <p role="status">正在读取评测集…</p>
-  if (dataset.error) return <p role="alert">{dataset.error.message}</p>
-  const listPath = spacePath(space, 'evaluation/datasets')
-  const form = (dismiss?: () => void) => <form onSubmit={e => { e.preventDefault(); if (!disabled) save.mutate() }}>
-    <fieldset disabled={disabled}>
-      <label>评测集名称<input required autoFocus={fresh} maxLength={100} value={draft.name} onChange={e => setDraft(previous => ({ ...previous, name: e.target.value }))} /></label>
-      <p>{draft.cases.length} 条用例 · {countTurns(draft.cases)} 轮输入</p>
-      {draft.cases.map((c, index) => <section className="evaluation-case" key={index}><div className="evaluation-toolbar"><h3>用例 {index + 1}</h3><div className="actions">
-        <button type="button" className="secondary" aria-label={`上移用例 ${index + 1}`} disabled={index === 0} onClick={() => setDraft(p => ({ ...p, cases: move(p.cases, index, -1) }))}>↑</button>
-        <button type="button" className="secondary" aria-label={`下移用例 ${index + 1}`} disabled={index === draft.cases.length - 1} onClick={() => setDraft(p => ({ ...p, cases: move(p.cases, index, 1) }))}>↓</button>
-        <button type="button" className="secondary" onClick={() => setDraft(p => ({ ...p, cases: p.cases.filter((_, i) => i !== index) }))}>移除用例</button></div></div>
-        {c.turns.map((_, turn) => <div className="evaluation-turn" key={turn}><label>第 {turn + 1} 轮用户输入<textarea aria-label={`第 ${turn + 1} 轮用户输入`} required rows={3} maxLength={262144} value={caseText(c, turn)} onChange={e => editCase(index, { turns: c.turns.map((v, i) => i === turn ? { content: [{ type: 'text', text: e.target.value }] } : v) })} /></label>
-          <div className="actions"><button type="button" className="secondary" disabled title="暂不支持图片输入">图片（暂不支持）</button><button type="button" className="secondary" disabled title="暂不支持视频输入">视频（暂不支持）</button>
-            <button type="button" className="secondary" disabled={turn === 0} aria-label={`上移用例 ${index + 1} 第 ${turn + 1} 轮`} onClick={() => editCase(index, { turns: move(c.turns, turn, -1) })}>↑</button>
-            <button type="button" className="secondary" disabled={turn === c.turns.length - 1} aria-label={`下移用例 ${index + 1} 第 ${turn + 1} 轮`} onClick={() => editCase(index, { turns: move(c.turns, turn, 1) })}>↓</button>
-            <button type="button" className="secondary" disabled={c.turns.length === 1} onClick={() => editCase(index, { turns: c.turns.filter((_, i) => i !== turn) })}>移除本轮</button></div>
-        </div>)}
-        <button type="button" className="secondary" disabled={c.turns.length >= 10} onClick={() => editCase(index, { turns: [...c.turns, newTurn()] })}>添加一轮</button>
-      </section>)}
-      <div className={fresh ? 'evaluation-create-actions' : 'actions'}>
-        <button type="button" className="secondary" disabled={draft.cases.length >= 100} onClick={() => setDraft(p => ({ ...p, cases: [...p.cases, newCase()] }))}><Icon name="plus" />添加用例</button>
-        {dismiss && <button type="button" className="secondary" onClick={dismiss}><Icon name="close" />取消</button>}
-        <button disabled={!draft.name.trim()}><Icon name={fresh ? 'plus' : 'check'} />{save.isPending ? '正在保存…' : fresh ? '创建 v1' : '保存新版本'}</button>
-      </div>
-    </fieldset>{save.error && <p role="alert">{save.error.message}</p>}
-  </form>
-  if (fresh) return <FormDialog title="新建评测集" pending={save.isPending} className="dataset-form-dialog"
-    close={() => navigate(listPath, { replace: true })}>{form}</FormDialog>
-  return <section className="panel"><div className="evaluation-toolbar"><h2>{`${readOnly ? '查看' : '编辑'}评测集 · v${dataset.data?.version}`}</h2><Link to={listPath}>返回列表</Link></div>
-    <p className="muted">每条用例单独开始会话，同一用例的多轮输入依次发送。保存会生成新版本，已有版本保持不变。</p>
-    <div className="evaluation-toolbar"><label>历史版本<input aria-label="历史版本号" type="number" min="1" value={history} onChange={e => setHistory(e.target.value)} /></label>
-      <button className="secondary" disabled={!/^[1-9][0-9]*$/.test(history)} onClick={() => setParams({ version: history })}>查看版本</button>{readOnly && <button className="secondary" onClick={() => setParams({})}>编辑当前版本</button>}</div>
-    {form()}
   </section>
 }
 function Experiments({ workspace }: { workspace: Schema['Space'] }) {
   const space = workspace.id, base = `/spaces/${space}/evaluation`, path = spacePath(space, 'evaluation/experiments')
-  const client = useQueryClient(), navigate = useNavigate(), { showSnackbar } = useSnackbar(), [creating, setCreating] = useState(false)
+  const [searchParams, setSearchParams] = useSearchParams()
+  const preselectedDataset = searchParams.get('dataset') ?? ''
+  const client = useQueryClient(), navigate = useNavigate(), { showSnackbar } = useSnackbar()
+  const [creating, setCreating] = useState(!!preselectedDataset)
+  const [datasetID, setDatasetID] = useState(preselectedDataset), [agentID, setAgentID] = useState(''), [versionID, setVersionID] = useState(''), [concurrency, setConcurrency] = useState('1')
+  useEffect(() => {
+    if (!preselectedDataset) return
+    setDatasetID(preselectedDataset)
+    setCreating(true)
+    setSearchParams({}, { replace: true })
+  }, [preselectedDataset, setSearchParams])
   const datasets = useQuery({ queryKey: ['private', space, 'evaluation', 'datasets'], queryFn: ({ signal }) => list<Dataset>(`${base}/datasets`, signal), enabled: creating })
   const agents = useQuery({ queryKey: ['private', space, 'evaluation', 'agents'], queryFn: ({ signal }) => list<Schema['Definition']>(`/spaces/${space}/agents`, signal), enabled: creating })
   const experiments = useQuery({ queryKey: ['private', space, 'evaluation', 'experiments'], queryFn: ({ signal }) => list<Experiment>(`${base}/experiments`, signal), refetchInterval: q => q.state.error ? false : 3000 })
-  const [datasetID, setDatasetID] = useState(''), [agentID, setAgentID] = useState(''), [versionID, setVersionID] = useState(''), [concurrency, setConcurrency] = useState('1')
   const versions = useQuery({ queryKey: ['private', space, 'evaluation', 'versions', agentID], queryFn: ({ signal }) => list<Schema['DefinitionVersion']>(`/spaces/${space}/agents/${agentID}/versions`, signal), enabled: creating && !!agentID })
   const selected = datasets.data?.find(d => d.id === datasetID)
   const preview = useQuery({ queryKey: ['private', space, 'evaluation', 'dataset', datasetID, null], queryFn: ({ signal }) => request<Dataset>(`${base}/datasets/${datasetID}`, 'GET', undefined, signal), enabled: creating && !!datasetID })

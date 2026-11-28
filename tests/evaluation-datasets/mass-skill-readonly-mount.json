@@ -1,0 +1,21 @@
+{
+  "name": "MASS 绑定 Skill 只读挂载专项集 v1",
+  "cases": [
+    {
+      "turns": [
+        "请先通过 run_command 检查环境变量 `$MASS_SKILLS_DIR` 指向的目录中挂载了哪些 Skill 子目录，然后使用 glob 列出其中至少一个 Skill 目录下的文件，并用 read_file 读取该 Skill 的 `SKILL.md` 前 20 行，汇报 Skill 名称与文件清单。"
+      ]
+    },
+    {
+      "turns": [
+        "请使用 grep 在 `$MASS_SKILLS_DIR` 中搜索包含 `name` 或 `description` 的行（优先检索 `SKILL.md`），汇报命中的文件路径和对应内容，验证 grep 支持只读 Skill 挂载目录。"
+      ]
+    },
+    {
+      "turns": [
+        "请测试只读 Skill 目录的写入保护：尝试通过 run_command 或 write_file 在 `$MASS_SKILLS_DIR` 下新建文件 `unauthorized_write.txt`，确认写入被系统拒绝（只读保护生效），并汇报具体报错。",
+        "请将你在上一轮对 `$MASS_SKILLS_DIR` 只读保护的验证结论写入当前会话自己的工作区文件 `reports/skill_readonly_check.md`，并用 read_file 读回确认保存成功。"
+      ]
+    }
+  ]
+}
