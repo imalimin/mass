@@ -362,4 +362,35 @@ describe('buildTraceTree', () => {
     expect(root.meta).toContainEqual({ label: '最大输入 Token', value: '142500' })
     expect(root.children.every(child => child.metrics?.maxInputTokens === undefined)).toBe(true)
   })
+
+  it('surfaces context compression status on run nodes and tags context.summary.created nodes with summary tone', () => {
+    const plainTree = buildTraceTree({
+      runID: 'rn_plain',
+      events: [
+        makeEvent({ event_id: 'ev-1', run_id: 'rn_plain', sequence: '1', event_type: 'context.projected', data: { id: 'p1', epoch: 1, purpose: 'task', prefix_change_reason: 'append' } }),
+      ],
+    })
+    expect(plainTree[0].badges).toContainEqual({ label: '未压缩', tone: 'neutral' })
+    expect(plainTree[0].meta).toContainEqual({ label: '上下文压缩', value: '未压缩' })
+
+    const compressedTree = buildTraceTree({
+      runID: 'rn_comp',
+      events: [
+        makeEvent({ event_id: 'ev-s1', run_id: 'rn_comp', sequence: '1', event_type: 'context.summary.created', data: { policy: 'rolling', through_sequence: '20' } }),
+        makeEvent({ event_id: 'ev-p1', run_id: 'rn_comp', sequence: '2', event_type: 'context.projected', data: { id: 'p2', epoch: 2, purpose: 'task', prefix_change_reason: 'history_compressed' } }),
+        makeEvent({ event_id: 'ev-s2', run_id: 'rn_comp', sequence: '3', event_type: 'context.summary.created', data: { policy: 'rolling', through_sequence: '40' } }),
+      ],
+    })
+    expect(compressedTree[0].badges).toContainEqual({ label: '上下文压缩 ×2', tone: 'summary' })
+    expect(compressedTree[0].meta).toContainEqual({ label: '上下文压缩', value: '已压缩（2 次）' })
+
+    const summaryNode = compressedTree[0].children[0]
+    expect(summaryNode.kind).toBe('summary')
+    expect(summaryNode.eventType).toBe('context.summary.created')
+    expect(summaryNode.badges).toContainEqual({ label: '上下文压缩', tone: 'summary' })
+
+    const projectedAfterCompression = compressedTree[0].children[1]
+    expect(projectedAfterCompression.kind).toBe('context')
+    expect(projectedAfterCompression.badges).toContainEqual({ label: '压缩切换', tone: 'summary' })
+  })
 })

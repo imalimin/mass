@@ -323,14 +323,55 @@ function TraceTreeBranch({
             aria-expanded={inspected}
             onClick={() => setInspected(v => !v)}
           >
-            <div className="trace-node-main">
-              <span className={`trace-node-icon kind-${node.kind}`} aria-hidden="true">
-                <Icon name={nodeIcon(node.kind)} size={16} />
-              </span>
-              <div className="trace-node-text">
-                <div className="trace-node-titleline">
+            <span className={`trace-node-icon kind-${node.kind}`} aria-hidden="true">
+              <Icon name={nodeIcon(node.kind)} size={16} />
+            </span>
+
+            <div className="trace-node-body">
+              <div className="trace-node-head">
+                <div className="trace-node-head-left">
                   <span className="trace-node-title">{node.title}</span>
-                  {node.subtitle && <span className="trace-node-subtitle">{node.subtitle}</span>}
+                  {node.subtitle && node.eventType !== 'run.trace' && (
+                    <span className="trace-node-subtitle" title={node.subtitle}>{node.subtitle}</span>
+                  )}
+                </div>
+
+                <div className="trace-node-right">
+                  <div className="trace-telemetry-row">
+                    {node.metrics?.inputTokens != null && (
+                      <span className="trace-metric-pill" title={node.eventType === 'run.trace' ? '累计输入 Token' : '输入 Token'}>
+                        ↑ {node.metrics.inputTokens}
+                      </span>
+                    )}
+                    {node.metrics?.maxInputTokens != null && (
+                      <span className="trace-metric-pill is-peak" title="本轮单次最大输入 Token">
+                        max ↑ {node.metrics.maxInputTokens}
+                      </span>
+                    )}
+                    {node.metrics?.outputTokens != null && (
+                      <span className="trace-metric-pill" title="输出 Token">↓ {node.metrics.outputTokens}</span>
+                    )}
+                    {node.metrics?.cachedTokens != null && node.metrics.cachedTokens > 0 && (
+                      <span className="trace-metric-pill is-cache" title="缓存读取 Token">⚡ {node.metrics.cachedTokens}</span>
+                    )}
+                    {node.durationMs != null && (
+                      <span className="trace-metric-pill" title="耗时">{formatDurationMs(node.durationMs)}</span>
+                    )}
+                    <Icon
+                      name="chevron"
+                      size={14}
+                      className={inspected ? 'trace-inspect-chevron is-open' : 'trace-inspect-chevron'}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {node.subtitle && node.eventType === 'run.trace' && (
+                <div className="trace-node-prompt" title={node.subtitle}>{node.subtitle}</div>
+              )}
+
+              {(node.status !== 'info' || node.badges.length > 0 || (hasChildren && !branchExpanded)) && (
+                <div className="trace-node-badges">
                   {node.status !== 'info' && (
                     <span className={`trace-status-pill is-${node.status}`}>{statusLabels[node.status]}</span>
                   )}
@@ -343,45 +384,17 @@ function TraceTreeBranch({
                     <span className="trace-badge tone-neutral">{node.children.length} 个子节点</span>
                   )}
                 </div>
-                <div className="trace-node-subline">
-                  {node.sequence && <span className="trace-seq">#{node.sequence}</span>}
-                  {node.eventType && <span className="trace-event-type">{node.eventType}</span>}
-                </div>
-              </div>
-            </div>
-
-            <div className="trace-node-right">
-              <div className="trace-telemetry-row">
-                {node.metrics?.inputTokens != null && (
-                  <span className="trace-metric-pill" title={node.eventType === 'run.trace' ? '累计输入 Token' : '输入 Token'}>
-                    ↑ {node.metrics.inputTokens}
-                  </span>
-                )}
-                {node.metrics?.maxInputTokens != null && (
-                  <span className="trace-metric-pill is-peak" title="本轮单次最大输入 Token">
-                    max ↑ {node.metrics.maxInputTokens}
-                  </span>
-                )}
-                {node.metrics?.outputTokens != null && (
-                  <span className="trace-metric-pill" title="输出 Token">↓ {node.metrics.outputTokens}</span>
-                )}
-                {node.metrics?.cachedTokens != null && node.metrics.cachedTokens > 0 && (
-                  <span className="trace-metric-pill is-cache" title="缓存读取 Token">⚡ {node.metrics.cachedTokens}</span>
-                )}
-                {node.durationMs != null && (
-                  <span className="trace-metric-pill" title="耗时">{formatDurationMs(node.durationMs)}</span>
-                )}
-                <Icon
-                  name="chevron"
-                  size={14}
-                  className={inspected ? 'trace-inspect-chevron is-open' : 'trace-inspect-chevron'}
-                />
-              </div>
-              {durationRatio !== null && node.eventType !== 'run.trace' && (
-                <div className="trace-duration-bar" aria-hidden="true">
-                  <div className="trace-duration-fill" style={{ width: `${durationRatio}%` }} />
-                </div>
               )}
+
+              <div className="trace-node-subline">
+                {node.sequence && <span className="trace-seq">#{node.sequence}</span>}
+                {node.eventType && <span className="trace-event-type">{node.eventType}</span>}
+                {durationRatio !== null && node.eventType !== 'run.trace' && (
+                  <div className="trace-duration-bar" aria-hidden="true">
+                    <div className="trace-duration-fill" style={{ width: `${durationRatio}%` }} />
+                  </div>
+                )}
+              </div>
             </div>
           </button>
         </div>

@@ -21,7 +21,7 @@ export type TraceNodeKind =
   | 'event'
 
 export type TraceNodeStatus = 'running' | 'succeeded' | 'failed' | 'cancelled' | 'pending' | 'info'
-export type BadgeTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+export type BadgeTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger' | 'summary'
 
 export type TraceBadge = {
   label: string
@@ -306,11 +306,12 @@ function createContextNode(event: JournalEvent): TraceNode {
   const epoch = asNumber(data.epoch)
   const purpose = asString(data.purpose)
   const prefixReason = asString(data.prefix_change_reason)
+  const isSummary = event.event_type === 'context.summary.created'
   const badges: TraceBadge[] = []
+  if (isSummary) badges.push({ label: '上下文压缩', tone: 'summary' })
   if (purpose) badges.push({ label: purpose === 'summary' ? '摘要' : '任务', tone: 'accent' })
   if (epoch !== null) badges.push({ label: `Epoch ${epoch}`, tone: 'neutral' })
-  if (prefixReason) badges.push({ label: phaseLabel(prefixReason), tone: 'neutral' })
-  const isSummary = event.event_type === 'context.summary.created'
+  if (prefixReason) badges.push({ label: phaseLabel(prefixReason), tone: prefixReason === 'history_compressed' ? 'summary' : 'neutral' })
   return {
     id: `event-${event.event_id}`,
     kind: isSummary ? 'summary' : 'context',
@@ -937,11 +938,25 @@ export function buildTraceTree(input: {
 
   const acceptedMsg = acceptedDiag ? asRecord(acceptedDiag.message) : {}
   const promptText = asString(acceptedMsg.text).trim().replace(/\s+/g, ' ')
-  const promptPreview = promptText ? (promptText.length > 44 ? `${promptText.slice(0, 44)}…` : promptText) : ''
+  const promptPreview = promptText ? (promptText.length > 300 ? `${promptText.slice(0, 300)}…` : promptText) : ''
+
+  const summaryCreatedCount = events.filter(e => e.event_type === 'context.summary.created').length
+  const hasHistoryCompressed = events.some(
+    e => e.event_type === 'context.projected' && asString(asRecord(e.data).prefix_change_reason) === 'history_compressed',
+  )
+  const hasContextCompression = summaryCreatedCount > 0 || hasHistoryCompressed
 
   const rootBadges: TraceBadge[] = []
   if (input.focused) {
     rootBadges.push({ label: '当前定位', tone: 'accent' })
+  }
+  if (hasContextCompression) {
+    rootBadges.push({
+      label: summaryCreatedCount > 1 ? `上下文压缩 ×${summaryCreatedCount}` : '上下文压缩',
+      tone: 'summary',
+    })
+  } else if (events.length > 0) {
+    rootBadges.push({ label: '未压缩', tone: 'neutral' })
   }
   if (run?.definition.model.model_id) {
     rootBadges.push({ label: run.definition.model.model_id, tone: 'neutral' })
@@ -963,6 +978,11 @@ export function buildTraceTree(input: {
   const rootMeta: Array<{ label: string; value: string }> = []
   if (runID) rootMeta.push({ label: 'Run ID', value: runID })
   if (run?.status) rootMeta.push({ label: '状态', value: run.status })
+  if (hasContextCompression) {
+    rootMeta.push({ label: '上下文压缩', value: summaryCreatedCount > 0 ? `已压缩（${summaryCreatedCount} 次）` : '已压缩' })
+  } else if (events.length > 0) {
+    rootMeta.push({ label: '上下文压缩', value: '未压缩' })
+  }
   if (totalDurationMs !== null) rootMeta.push({ label: '总耗时', value: formatDurationMs(totalDurationMs) })
   if (maxInputTokens !== null) rootMeta.push({ label: '最大输入 Token', value: String(maxInputTokens) })
   if (run?.started_at) rootMeta.push({ label: '开始时间', value: new Date(run.started_at).toLocaleString() })

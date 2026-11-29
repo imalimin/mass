@@ -1,6 +1,7 @@
 /* Graphical Trace Tree & Structured JSON Viewer */
 .trace-panel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   min-width: 0;
   margin-top: 0;
@@ -191,9 +192,22 @@
   border-left: 3px solid var(--warning);
 }
 
-.trace-node-card.kind-context,
-.trace-node-card.kind-summary {
+.trace-node-card.kind-context {
   border-left: 3px solid #7ec8e3;
+}
+
+.trace-node-card.kind-summary {
+  border-color: #2dd4bf48;
+  border-left: 3px solid #2dd4bf;
+  background: #182727;
+}
+
+.trace-node-card.kind-summary:hover {
+  border-color: #2dd4bf80;
+}
+
+.trace-node-card.kind-summary .trace-node-title {
+  color: #ccfbf1;
 }
 
 .trace-node-card.kind-plan {
@@ -243,18 +257,18 @@
 }
 
 .trace-node-trigger {
-  flex: 1;
+  flex: 1 1 0;
+  width: 0;
   min-width: 0;
   display: flex;
   align-items: flex-start;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px 12px;
+  gap: 10px;
   padding: 10px 12px;
   border-radius: 0;
   background: transparent;
   color: var(--text);
   text-align: left;
+  overflow: hidden;
 }
 
 .trace-node-trigger:enabled:hover {
@@ -267,12 +281,30 @@
   outline-offset: -2px;
 }
 
-.trace-node-main {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
+.trace-node-body {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  overflow: hidden;
+}
+
+.trace-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+}
+
+.trace-node-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .trace-node-icon {
@@ -294,32 +326,18 @@
 .trace-node-icon.kind-run { background: var(--accent-soft); color: var(--accent-text); }
 .trace-node-icon.kind-model { background: #36254a; color: #e2c2ff; }
 .trace-node-icon.kind-tool { background: #3a2f1e; color: var(--warning); }
-.trace-node-icon.kind-context,
-.trace-node-icon.kind-summary { background: #1e313d; color: #8fd3ef; }
+.trace-node-icon.kind-context { background: #1e313d; color: #8fd3ef; }
+.trace-node-icon.kind-summary { background: #133936; color: #5eead4; }
 .trace-node-icon.kind-plan { background: #1f3526; color: var(--success); }
 .trace-node-icon.kind-artifact { background: #3b2334; color: #f4b2d5; }
 .trace-node-icon.kind-workspace { background: #2c2b30; color: #c7c4cc; }
-
-.trace-node-text {
-  min-width: 0;
-  flex: 1;
-  display: grid;
-  gap: 4px;
-}
-
-.trace-node-titleline {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
-}
 
 .trace-node-title {
   font-size: 13px;
   font-weight: 600;
   color: var(--text);
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  flex: none;
 }
 
 .trace-node-card.kind-tool .trace-node-title {
@@ -333,7 +351,33 @@
   padding: 1px 6px;
   border-radius: 5px;
   background: #ffffff0a;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.trace-node-prompt {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #ffffff0a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trace-node-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
 }
 
 .trace-node-subline {
@@ -343,6 +387,10 @@
   gap: 6px;
   font-size: 11px;
   color: var(--subtle);
+}
+
+.trace-node-subline .trace-duration-bar {
+  margin-left: auto;
 }
 
 .trace-event-type {
@@ -397,6 +445,7 @@
 .trace-badge.tone-success { background: #a5d2af22; color: var(--success); }
 .trace-badge.tone-warning { background: #edbc8022; color: var(--warning); }
 .trace-badge.tone-danger { background: var(--error-bg); color: var(--danger); }
+.trace-badge.tone-summary { background: #2dd4bf20; color: #5eead4; border: 1px solid #2dd4bf38; }
 
 .trace-node-right {
   flex: none;
@@ -877,13 +926,12 @@
     width: 9px;
   }
   .trace-node-trigger {
-    flex-direction: column;
-    gap: 6px;
+    gap: 8px;
     padding: 9px 10px;
   }
   .trace-node-right {
     align-items: flex-start;
-    margin-left: 40px;
+    margin-left: 0;
   }
   .trace-telemetry-row {
     justify-content: flex-start;
