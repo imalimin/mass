@@ -37,6 +37,7 @@ export type TraceDetailSection = {
 
 export type TraceMetrics = {
   inputTokens?: number | null
+  maxInputTokens?: number | null
   outputTokens?: number | null
   cachedTokens?: number | null
   reasoningTokens?: number | null
@@ -219,6 +220,21 @@ function extractUsage(rawUsage: unknown): TraceMetrics | undefined {
   const reasoning = asNumber(u.reasoning_tokens)
   if (input === null && output === null && cached === null && reasoning === null) return undefined
   return { inputTokens: input, outputTokens: output, cachedTokens: cached, reasoningTokens: reasoning }
+}
+
+function findMaxInputTokens(nodes: TraceNode[]): number | null {
+  let max: number | null = null
+  const walk = (list: TraceNode[]) => {
+    for (const node of list) {
+      const value = node.metrics?.inputTokens
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        max = max === null ? value : Math.max(max, value)
+      }
+      if (node.children.length > 0) walk(node.children)
+    }
+  }
+  walk(nodes)
+  return max
 }
 
 function phaseLabel(reason: string): string {
@@ -937,10 +953,18 @@ export function buildTraceTree(input: {
     rootBadges.push({ label: run.error, tone: 'danger' })
   }
 
+  const baseMetrics = run ? extractUsage(run.usage) : undefined
+  const maxInputTokens = findMaxInputTokens(rootChildren)
+  const rootMetrics: TraceMetrics | undefined =
+    baseMetrics || maxInputTokens !== null
+      ? { ...baseMetrics, ...(maxInputTokens !== null ? { maxInputTokens } : {}) }
+      : undefined
+
   const rootMeta: Array<{ label: string; value: string }> = []
   if (runID) rootMeta.push({ label: 'Run ID', value: runID })
   if (run?.status) rootMeta.push({ label: '状态', value: run.status })
   if (totalDurationMs !== null) rootMeta.push({ label: '总耗时', value: formatDurationMs(totalDurationMs) })
+  if (maxInputTokens !== null) rootMeta.push({ label: '最大输入 Token', value: String(maxInputTokens) })
   if (run?.started_at) rootMeta.push({ label: '开始时间', value: new Date(run.started_at).toLocaleString() })
   if (run?.finished_at) rootMeta.push({ label: '结束时间', value: new Date(run.finished_at).toLocaleString() })
 
@@ -994,7 +1018,7 @@ export function buildTraceTree(input: {
     timestamp: run?.created_at ?? events[0]?.occurred_at,
     durationMs: totalDurationMs,
     badges: rootBadges,
-    metrics: run ? extractUsage(run.usage) : undefined,
+    metrics: rootMetrics,
     meta: rootMeta,
     sections: rootSections,
     raw: { run: run ?? null, diagnostics_count: diagnostics.length, events_count: events.length },

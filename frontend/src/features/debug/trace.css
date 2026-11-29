@@ -428,6 +428,11 @@
   white-space: nowrap;
 }
 
+.trace-metric-pill.is-peak {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
 .trace-metric-pill.is-cache {
   color: var(--success);
   background: #a5d2af18;

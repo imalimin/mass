@@ -315,4 +315,51 @@ describe('buildTraceTree', () => {
     expect(summary.toolCalls).toBe(0)
     expect(summary.totalDurationMs).toBe(1300)
   })
+
+  it('exposes the maximum per-step input tokens on each run node', () => {
+    const events: JournalEvent[] = [
+      makeEvent({ event_id: 'ev-m1-start', sequence: '1', event_type: 'model.attempt.started', data: { id: 'att-1', purpose: 'task' } }),
+      makeEvent({
+        event_id: 'ev-m1-done',
+        sequence: '2',
+        event_type: 'model.response.completed',
+        causation_event_id: 'ev-m1-start',
+        data: { attempt_id: 'att-1', usage: { input_tokens: 90000, output_tokens: 400 } },
+      }),
+      makeEvent({ event_id: 'ev-m2-start', sequence: '3', event_type: 'model.attempt.started', data: { id: 'att-2', purpose: 'task' } }),
+      makeEvent({
+        event_id: 'ev-m2-done',
+        sequence: '4',
+        event_type: 'model.response.completed',
+        causation_event_id: 'ev-m2-start',
+        data: { attempt_id: 'att-2', usage: { input_tokens: 142500, output_tokens: 520 } },
+      }),
+      makeEvent({ event_id: 'ev-m3-start', sequence: '5', event_type: 'model.attempt.started', data: { id: 'att-3', purpose: 'task' } }),
+      makeEvent({
+        event_id: 'ev-m3-done',
+        sequence: '6',
+        event_type: 'model.response.completed',
+        causation_event_id: 'ev-m3-start',
+        data: { attempt_id: 'att-3', usage: { input_tokens: 75102, output_tokens: 357 } },
+      }),
+    ]
+
+    const run = {
+      id: 'rn_peak',
+      status: 'succeeded',
+      created_at: '2026-11-27T10:00:00Z',
+      started_at: '2026-11-27T10:00:00Z',
+      finished_at: '2026-11-27T10:00:06.980Z',
+      definition: { model: { model_id: 'deepseek-flash' } },
+      usage: { input_tokens: 307602, output_tokens: 1277, cache_read_tokens: 206976, cache_write_tokens: 0 },
+    } as unknown as RuntimeRun
+
+    const tree = buildTraceTree({ run, events, runID: 'rn_peak' })
+    expect(tree).toHaveLength(1)
+    const root = tree[0]
+    expect(root.metrics?.inputTokens).toBe(307602)
+    expect(root.metrics?.maxInputTokens).toBe(142500)
+    expect(root.meta).toContainEqual({ label: '最大输入 Token', value: '142500' })
+    expect(root.children.every(child => child.metrics?.maxInputTokens === undefined)).toBe(true)
+  })
 })

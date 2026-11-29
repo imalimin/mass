@@ -353,7 +353,14 @@ function TraceTreeBranch({
             <div className="trace-node-right">
               <div className="trace-telemetry-row">
                 {node.metrics?.inputTokens != null && (
-                  <span className="trace-metric-pill" title="输入 Token">↑ {node.metrics.inputTokens}</span>
+                  <span className="trace-metric-pill" title={node.eventType === 'run.trace' ? '累计输入 Token' : '输入 Token'}>
+                    ↑ {node.metrics.inputTokens}
+                  </span>
+                )}
+                {node.metrics?.maxInputTokens != null && (
+                  <span className="trace-metric-pill is-peak" title="本轮单次最大输入 Token">
+                    max ↑ {node.metrics.maxInputTokens}
+                  </span>
                 )}
                 {node.metrics?.outputTokens != null && (
                   <span className="trace-metric-pill" title="输出 Token">↓ {node.metrics.outputTokens}</span>
