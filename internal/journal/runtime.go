@@ -131,7 +131,7 @@ func validateRuntime(e Proposed) (bool, error) {
 		}
 	case "model.response.completed":
 		var d ResponseData
-		if Decode(e.Data, &d) != nil || !storage.ValidID(d.AttemptID) || !storage.ValidID(d.MessageID) || !storage.ValidID(d.ContentID) || (d.FinishReason != "stop" && d.FinishReason != "tool_calls") || len(d.Calls) > 16 || len(d.Preview) > 8192 {
+		if Decode(e.Data, &d) != nil || !storage.ValidID(d.AttemptID) || !storage.ValidID(d.MessageID) || !storage.ValidID(d.ContentID) || (d.FinishReason != "stop" && d.FinishReason != "tool_calls") || len(d.Calls) > run.MaxToolCallsPerStep || len(d.Preview) > 8192 {
 			return bad()
 		}
 		if (d.FinishReason == "tool_calls") != (len(d.Calls) > 0) {

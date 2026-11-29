@@ -20,7 +20,7 @@ const LegacyCounter = "utf8-byte-upper-bound-v2"
 const Renderer = "mass-context-v3"
 const LegacyRenderer = "mass-context-v2"
 const Policy = "stage-summary-v1"
-const ExcerptBytes = 4096
+const ExcerptBytes = run.ToolResultExcerptBytes
 
 const (
 	minValidRatio   = 0.15
