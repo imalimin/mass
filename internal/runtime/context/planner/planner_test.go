@@ -201,7 +201,7 @@ func TestPrefixReusingSummaryPreservesTaskPrefixAndTools(t *testing.T) {
 		"turn-3 " + strings.Repeat("c", 1800),
 		"turn-4 current short question",
 	}
-	pl, _, _, model, snap, tools := setupPlannerRig(t, 6000, turns)
+	pl, _, _, model, snap, tools := setupPlannerRig(t, 7000, turns)
 	model.respond = func(_ int, p run.Prepared) (run.Reply, error) {
 		return run.Reply{Message: run.Message{Role: "assistant", Content: "concise summary of turns 1-3"}, FinishReason: "stop"}, nil
 	}
@@ -231,6 +231,18 @@ func TestPrefixReusingSummaryPreservesTaskPrefixAndTools(t *testing.T) {
 	lastMsg := sumReq.Messages[len(sumReq.Messages)-1]
 	if lastMsg.Role != "user" || lastMsg.Content != planner.SummaryPrompt {
 		t.Fatalf("expected SummaryPrompt as tail user message, got %+v", lastMsg)
+	}
+	for _, heading := range []string{
+		"## Primary Request and Intent",
+		"## Key Technical Concepts",
+		"## Files and Code",
+		"## Errors and Fixes",
+		"## Pending Jobs",
+		"## Critical Context",
+	} {
+		if !strings.Contains(lastMsg.Content, heading) {
+			t.Fatalf("SummaryPrompt missing section heading %q", heading)
+		}
 	}
 	if compacted.Spec.Epoch != 2 || compacted.Spec.PrefixChangeReason != "history_compressed" || compacted.Spec.SummaryRef == nil {
 		t.Fatalf("expected Epoch 2 compacted projection, got %+v", compacted.Spec)
