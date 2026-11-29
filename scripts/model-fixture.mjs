@@ -22,10 +22,10 @@ export async function startModelFixture() {
     const frame = (delta, reason = null, usage = undefined) => res.write(`data: ${JSON.stringify({ id: 'fixture-completion', choices: [{ index: 0, delta, finish_reason: reason }], ...(usage ? { usage } : {}) })}\n\n`)
     const cachedTokens = task === 'second read' && count > 0 ? 40 : 0
     const usage = { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, prompt_tokens_details: { cached_tokens: cachedTokens } }
-    if (messages[0]?.content?.startsWith('Summarize this historical transcript') || task.startsWith('D06')) {
-      const summary = messages[0]?.content?.startsWith('Summarize this historical transcript')
-      if (summary && body.tools?.length) throw new Error('summary bound tools')
-      frame({ role: 'assistant', content: summary ? 'D06 saved history: earlier reports completed; no tool effects.' : task.includes('long') ? 'report fact. '.repeat(60) : 'D06 continued.' }, 'stop', usage)
+    const lastMessage = messages[messages.length - 1]
+    const isSummary = lastMessage?.role === 'user' && lastMessage?.content?.startsWith('[MASS context summary request]')
+    if (isSummary || task.startsWith('D06')) {
+      frame({ role: 'assistant', content: isSummary ? 'D06 saved history: earlier reports completed; no tool effects.' : task.includes('long') ? 'report fact. '.repeat(60) : 'D06 continued.' }, 'stop', usage)
       res.end('data: [DONE]\n\n'); return
     }
     if (/wait|等待/.test(task) || task.startsWith('D09 crash') && count > 0) {

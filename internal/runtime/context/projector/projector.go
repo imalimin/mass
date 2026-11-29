@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"unicode/utf8"
 
@@ -14,11 +15,40 @@ import (
 	"github.com/imalimin/mass/internal/resource"
 )
 
-const Counter = "utf8-byte-upper-bound-v2"
+const Counter = "usage-calibrated-v3"
+const LegacyCounter = "utf8-byte-upper-bound-v2"
 const Renderer = "mass-context-v3"
 const LegacyRenderer = "mass-context-v2"
 const Policy = "stage-summary-v1"
 const ExcerptBytes = 4096
+
+const (
+	minValidRatio   = 0.15
+	maxValidRatio   = 1.25
+	deltaFloorRatio = 0.35
+	crossFloorRatio = 0.30
+	safetyFactor    = 1.15
+)
+
+// Calibration captures the latest valid same-model task usage anchor observed
+// in committed Journal events up to the projection boundary.
+type Calibration struct {
+	AnchorTokens    int
+	AnchorWireBytes int
+	AnchorEpoch     int
+	Ratio           float64
+}
+
+// ForTrial returns a copy that disables same-epoch anchor reuse, for estimating
+// candidate slices (such as summary inputs or retained tails) with the same density.
+func (c *Calibration) ForTrial() *Calibration {
+	if c == nil {
+		return nil
+	}
+	copy := *c
+	copy.AnchorEpoch = 0
+	return &copy
+}
 
 type Projector struct {
 	Content           *resource.ContentStore
@@ -99,7 +129,7 @@ func (p *Projector) readJSON(ctx context.Context, s run.Snapshot, id string, v a
 // reads a clock, generates a summary, or calls a model.
 func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.Event, tools []run.ToolSpec, spec run.ProjectionSpec) (run.Prepared, error) {
 	result := run.Prepared{Spec: spec, Tools: tools, Messages: []run.Message{}}
-	if spec.Through < 1 || spec.Policy != Policy || (spec.Renderer != Renderer && spec.Renderer != LegacyRenderer) || spec.Parser != 1 || spec.Counter != Counter || spec.Purpose != "task" || spec.Epoch < 1 {
+	if spec.Through < 1 || spec.Policy != Policy || (spec.Renderer != Renderer && spec.Renderer != LegacyRenderer) || spec.Parser != 1 || (spec.Counter != Counter && spec.Counter != LegacyCounter) || spec.Purpose != "task" || spec.Epoch < 1 {
 		return result, storage.ErrSchema
 	}
 	if spec.Renderer == Renderer {
@@ -443,12 +473,88 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 		}
 	}
 	result.Spec.SourceEventIDs = ids
-	Finalize(&result)
+	var cal *Calibration
+	if spec.Counter == Counter {
+		cal = p.Calibrate(ctx, s, events, spec.Through, result.Spec.ModelSHA256)
+	}
+	FinalizeWithCalibration(&result, cal)
 	if !Fits(result, s) {
 		return result, run.ErrOverflow
 	}
 	return result, nil
 }
+
+// Calibrate deterministically derives a usage anchor from the latest committed
+// same-model task response up to through. If the latest task response has no
+// valid usage, changed models, or fails physical density bounds, nil is returned
+// so callers fall back to the conservative wire-byte upper bound.
+func (p *Projector) Calibrate(ctx context.Context, s run.Snapshot, events []journal.Event, through int64, modelSHA256 string) *Calibration {
+	if p == nil || p.Content == nil {
+		return nil
+	}
+	attemptProj := map[string]string{}
+	attemptPurpose := map[string]string{}
+	projections := map[string]journal.ProjectionData{}
+	for _, e := range events {
+		if e.Sequence > through {
+			break
+		}
+		switch e.Type {
+		case "context.projected":
+			var d journal.ProjectionData
+			if journal.Decode(e.Data, &d) == nil {
+				projections[e.EventID] = d
+			}
+		case "model.attempt.started":
+			var d journal.AttemptData
+			if journal.Decode(e.Data, &d) == nil {
+				attemptProj[d.ID] = d.ProjectionEventID
+				attemptPurpose[d.ID] = d.Purpose
+			}
+		}
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		e := events[i]
+		if e.Sequence > through || e.Type != "model.response.completed" {
+			continue
+		}
+		var d journal.ResponseData
+		if journal.Decode(e.Data, &d) != nil {
+			continue
+		}
+		if attemptPurpose[d.AttemptID] != "task" {
+			continue
+		}
+		// Only inspect the most recent task response so stale anchors are never reused.
+		if d.Usage.Input == nil || *d.Usage.Input <= 0 {
+			return nil
+		}
+		projEventID := attemptProj[d.AttemptID]
+		projData, ok := projections[projEventID]
+		if !ok || projData.ContentID == "" {
+			return nil
+		}
+		var prev run.Prepared
+		if err := p.readJSON(ctx, s, projData.ContentID, &prev); err != nil {
+			return nil
+		}
+		if prev.Spec.ModelSHA256 != modelSHA256 || prev.WireBytes <= 0 {
+			return nil
+		}
+		ratio := float64(*d.Usage.Input) / float64(prev.WireBytes)
+		if ratio < minValidRatio || ratio > maxValidRatio {
+			return nil
+		}
+		return &Calibration{
+			AnchorTokens:    int(*d.Usage.Input),
+			AnchorWireBytes: prev.WireBytes,
+			AnchorEpoch:     prev.Spec.Epoch,
+			Ratio:           ratio,
+		}
+	}
+	return nil
+}
+
 func prefix(s string, n int) string {
 	if len(s) <= n {
 		return s
@@ -463,12 +569,99 @@ func Budget(s run.Snapshot) int {
 	return min(s.Definition.MaxInputTokens, s.Definition.Model.ContextWindow-s.Definition.OutputTokens)
 }
 func Fits(p run.Prepared, s run.Snapshot) bool { return p.InputTokens <= Budget(s) }
-func Finalize(p *run.Prepared) {
-	type modelTool struct {
-		Name        string
-		Description string
-		Schema      json.RawMessage
+
+type wireToolCall struct {
+	ID        string `json:"id,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+}
+
+type wireMessage struct {
+	Role       string         `json:"role"`
+	Content    string         `json:"content,omitempty"`
+	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string         `json:"tool_call_id,omitempty"`
+}
+
+type modelTool struct {
+	Name        string
+	Description string
+	Schema      json.RawMessage
+}
+
+// WireBytes measures the canonical JSON byte size of the payload actually sent
+// to the model provider (deduplicating ToolCalls vs Native and excluding
+// provider response metadata, extra fields, and historical reasoning_content).
+func WireBytes(messages []run.Message, tools []run.ToolSpec) int {
+	wireTools := make([]modelTool, len(tools))
+	for i, t := range tools {
+		wireTools[i] = modelTool{t.Name, t.Description, t.Schema}
 	}
+	wireMsgs := make([]wireMessage, len(messages))
+	for i, m := range messages {
+		wm := wireMessage{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID}
+		if len(m.ToolCalls) > 0 {
+			wm.ToolCalls = make([]wireToolCall, len(m.ToolCalls))
+			for j, c := range m.ToolCalls {
+				id := c.NativeID
+				if id == "" {
+					id = c.ID
+				}
+				wm.ToolCalls[j] = wireToolCall{ID: id, Name: c.Name, Arguments: c.Arguments}
+			}
+		} else if len(m.Native) > 0 {
+			var native struct {
+				Role       string `json:"role"`
+				Content    string `json:"content"`
+				ToolCallID string `json:"tool_call_id"`
+				ToolCalls  []struct {
+					ID       string `json:"id"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			}
+			if json.Unmarshal(m.Native, &native) == nil {
+				if wm.Role == "" {
+					wm.Role = native.Role
+				}
+				if wm.Content == "" {
+					wm.Content = native.Content
+				}
+				if wm.ToolCallID == "" {
+					wm.ToolCallID = native.ToolCallID
+				}
+				if len(native.ToolCalls) > 0 {
+					wm.ToolCalls = make([]wireToolCall, len(native.ToolCalls))
+					for j, c := range native.ToolCalls {
+						wm.ToolCalls[j] = wireToolCall{ID: c.ID, Name: c.Function.Name, Arguments: c.Function.Arguments}
+					}
+				}
+			}
+		}
+		wireMsgs[i] = wm
+	}
+	raw, _ := json.Marshal(struct {
+		Messages []wireMessage
+		Tools    []modelTool
+	}{wireMsgs, wireTools})
+	return len(raw)
+}
+
+func clampRatio(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func Finalize(p *run.Prepared) { FinalizeWithCalibration(p, nil) }
+
+func FinalizeWithCalibration(p *run.Prepared, cal *Calibration) {
 	tools := make([]modelTool, len(p.Tools))
 	for i, t := range p.Tools {
 		tools[i] = modelTool{t.Name, t.Description, t.Schema}
@@ -477,8 +670,22 @@ func Finalize(p *run.Prepared) {
 		Messages []run.Message
 		Tools    []modelTool
 	}{p.Messages, tools}
-	raw, _ := json.Marshal(visible)
-	p.InputTokens = len(raw) + len(p.Messages)*32 + 128
+	p.WireBytes = WireBytes(p.Messages, p.Tools)
+	if p.Spec.Counter == LegacyCounter {
+		raw, _ := json.Marshal(visible)
+		p.InputTokens = len(raw) + len(p.Messages)*32 + 128
+	} else if cal != nil && cal.Ratio >= minValidRatio && cal.Ratio <= maxValidRatio {
+		if cal.AnchorEpoch > 0 && p.Spec.Epoch == cal.AnchorEpoch && p.WireBytes >= cal.AnchorWireBytes {
+			delta := p.WireBytes - cal.AnchorWireBytes
+			rate := clampRatio(cal.Ratio*safetyFactor, deltaFloorRatio, 1.0)
+			p.InputTokens = cal.AnchorTokens + int(math.Ceil(float64(delta)*rate))
+		} else {
+			rate := clampRatio(cal.Ratio*safetyFactor, crossFloorRatio, 1.0)
+			p.InputTokens = int(math.Ceil(float64(p.WireBytes)*rate)) + len(p.Messages)*4 + 32
+		}
+	} else {
+		p.InputTokens = p.WireBytes + len(p.Messages)*32 + 128
+	}
 	p.ContentDigest = journal.Digest(visible)
 	p.Fingerprint = journal.Digest(struct {
 		Spec     run.ProjectionSpec

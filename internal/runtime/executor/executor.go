@@ -12,6 +12,9 @@ import (
 type ContextPreparer interface {
 	Prepare(context.Context, run.Snapshot) (run.Prepared, error)
 }
+type ContextCompactor interface {
+	ForceCompact(context.Context, run.Snapshot, run.Prepared) (run.Prepared, error)
+}
 type ModelCaller interface {
 	Call(context.Context, run.Snapshot, run.Prepared) (run.Reply, error)
 }
@@ -36,6 +39,18 @@ func (e *Executor) Execute(ctx context.Context, s run.Snapshot) (run.Outcome, er
 			return run.Outcome{}, err
 		}
 		reply, err := e.Model.Call(ctx, s, prepared)
+		if err != nil && errors.Is(err, run.ErrOverflow) && s.Definition.Compression == "summary" {
+			if compactor, ok := e.Planner.(ContextCompactor); ok {
+				if checkErr := e.Control.Check(ctx); checkErr != nil {
+					return run.Outcome{}, checkErr
+				}
+				compacted, compactErr := compactor.ForceCompact(ctx, s, prepared)
+				if compactErr != nil {
+					return run.Outcome{}, compactErr
+				}
+				reply, err = e.Model.Call(ctx, s, compacted)
+			}
+		}
 		if err != nil {
 			return run.Outcome{}, err
 		}

@@ -117,6 +117,9 @@ func (t *ModelTransport) Stream(ctx context.Context, s run.Snapshot, p run.Prepa
 	stream, err := chat.Stream(ctx, messages)
 	if err != nil {
 		underlying = diagnostic.Cause(err)
+		if isContextOverflow(wire.httpStatus(), wire.errorBody(), err) {
+			return reply, run.ErrOverflow
+		}
 		return reply, errors.New("model_transport_failed")
 	}
 	stage = "stream"

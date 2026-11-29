@@ -32,6 +32,7 @@ func TestActualProtocolMatrix(t *testing.T) {
 		{"missing sentinel", 200, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n", false, false},
 		{"invalid json", 200, "data: {invalid}\n\ndata: [DONE]\n\n", false, false},
 		{"unauthorized", 401, `{"error":{"message":"denied"}}`, false, false},
+		{"context overflow", 400, `{"error":{"code":"context_length_exceeded","message":"maximum context length is 128000 tokens"}}`, false, false},
 		{"throttle", 429, `{"error":{"message":"busy"}}`, false, true},
 		{"empty unavailable", 503, "", false, true},
 		{"usage then broken", 200, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\n", false, false},
@@ -72,6 +73,9 @@ func TestActualProtocolMatrix(t *testing.T) {
 			var failure *run.ModelFailure
 			if errors.As(err, &failure) != tc.retry {
 				t.Fatal("retry classification", err)
+			}
+			if tc.name == "context overflow" && !errors.Is(err, run.ErrOverflow) {
+				t.Fatalf("expected run.ErrOverflow, got %v", err)
 			}
 			if reply.Observation == nil || reply.Observation.HTTPStatus != tc.status {
 				t.Fatal("missing observation")

@@ -177,3 +177,57 @@ func TestInvalidToolArgumentsRetry(t *testing.T) {
 		})
 	}
 }
+
+type overflowProvider struct {
+	calls int
+	reply run.Reply
+	err   error
+}
+
+func (p *overflowProvider) Source() string { return "fake" }
+func (p *overflowProvider) Stream(_ context.Context, _ run.Snapshot, _ run.Prepared, _ string, _ func(string) error) (run.Reply, error) {
+	p.calls++
+	return p.reply, p.err
+}
+
+func TestGatewaySummaryPrefixToolsAndOverflowFailureCode(t *testing.T) {
+	t.Run("summary allows tools for prefix cache but rejects tool calls in reply", func(t *testing.T) {
+		repo := &memory{objects: map[string]storage.Object{}}
+		tp := &overflowProvider{reply: run.Reply{Message: run.Message{Role: "assistant", Content: "summary ok"}, FinishReason: "stop"}}
+		g := &Gateway{Journal: &journal.Journal{Repo: repo}, Content: &resource.ContentStore{Repo: repo, Blobs: fakes.NewBlobs(), Prefix: "test", MaxBytes: 1 << 20}, Transport: tp, Credentials: &secrets{}, Control: &budget{}}
+		s := run.Snapshot{ID: uuid.NewString(), ActorID: uuid.NewString(), SpaceID: storage.NewShortID(), SessionID: storage.NewShortID(), Definition: run.Definition{ModelAttempts: 2, OutputTokens: 10}}
+		p := run.Prepared{EventID: uuid.NewString(), InputTokens: 10, Spec: run.ProjectionSpec{Purpose: "summary"}, Tools: []run.ToolSpec{{Name: "read_file"}}}
+		reply, err := g.Call(context.Background(), s, p)
+		if err != nil || reply.Message.Content != "summary ok" {
+			t.Fatalf("summary with prefix tools failed: err=%v reply=%+v", err, reply)
+		}
+		// Now ensure a tool call in the summary response is still rejected.
+		tp.reply = run.Reply{Message: run.Message{Role: "assistant", ToolCalls: []run.Call{{ID: "c1", Name: "read_file", Arguments: `{}`}}}, FinishReason: "tool_calls"}
+		if _, err := g.Call(context.Background(), s, p); !errors.Is(err, run.ErrProtocol) {
+			t.Fatalf("expected ErrProtocol when summary emits tool call, got %v", err)
+		}
+	})
+
+	t.Run("context_overflow is recorded and not retried in place", func(t *testing.T) {
+		repo := &memory{objects: map[string]storage.Object{}}
+		tp := &overflowProvider{err: run.ErrOverflow}
+		g := &Gateway{Journal: &journal.Journal{Repo: repo}, Content: &resource.ContentStore{Repo: repo, Blobs: fakes.NewBlobs(), Prefix: "test", MaxBytes: 1 << 20}, Transport: tp, Credentials: &secrets{}, Control: &budget{}}
+		s := run.Snapshot{ID: uuid.NewString(), ActorID: uuid.NewString(), SpaceID: storage.NewShortID(), SessionID: storage.NewShortID(), Definition: run.Definition{ModelAttempts: 3, OutputTokens: 10}}
+		p := run.Prepared{EventID: uuid.NewString(), InputTokens: 10, Spec: run.ProjectionSpec{Purpose: "task"}}
+		_, err := g.Call(context.Background(), s, p)
+		if !errors.Is(err, run.ErrOverflow) || tp.calls != 1 {
+			t.Fatalf("overflow should not retry in gateway: err=%v calls=%d", err, tp.calls)
+		}
+		var found string
+		for _, e := range repo.events {
+			if e.Type == "model.attempt.failed" {
+				var d journal.AttemptFailedData
+				_ = json.Unmarshal(e.Data, &d)
+				found = d.Error
+			}
+		}
+		if found != "context_overflow" {
+			t.Fatalf("attempt failed error = %q, want context_overflow", found)
+		}
+	})
+}

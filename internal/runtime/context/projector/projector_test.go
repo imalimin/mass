@@ -310,3 +310,166 @@ func TestCrossRunPreservesToolContextAndPrefix(t *testing.T) {
 		t.Fatalf("prefix_change_reason = %q, want append", run2Step1.Spec.PrefixChangeReason)
 	}
 }
+
+func TestWireBytesDeduplicatesToolCallsAndNativeReasoning(t *testing.T) {
+	code := strings.Repeat("def f(): return 1\n", 1500)
+	reasoning := strings.Repeat("thinking step by step. ", 1500)
+	argsJSON, _ := json.Marshal(map[string]string{"path": "app.py", "content": code})
+	nativeObj := map[string]any{
+		"role":              "assistant",
+		"content":           "",
+		"reasoning_content": reasoning,
+		"tool_calls": []map[string]any{{
+			"id":       "wire-1",
+			"type":     "function",
+			"function": map[string]any{"name": "write_file", "arguments": string(argsJSON)},
+		}},
+		"extra": map[string]any{
+			"ark-reasoning-content": reasoning,
+			"ark-request-id":        "req-123",
+		},
+		"response_meta": map[string]any{"finish_reason": "tool_calls"},
+	}
+	nativeRaw, _ := json.Marshal(nativeObj)
+	msg := run.Message{
+		Role:      "assistant",
+		Content:   "",
+		ToolCalls: []run.Call{{ID: "internal-1", NativeID: "wire-1", Name: "write_file", Arguments: string(argsJSON), ResponseEventID: "resp-1"}},
+		Native:    nativeRaw,
+	}
+	msgs := []run.Message{{Role: "system", Content: "sys"}, {Role: "user", Content: "write code"}, msg}
+	wire := projector.WireBytes(msgs, nil)
+	fullRaw, _ := json.Marshal(msgs)
+	// Full json.Marshal includes 2x tool_calls + 2x reasoning_content; WireBytes keeps only 1x tool_calls.
+	if wire >= len(fullRaw)/2 {
+		t.Fatalf("expected WireBytes (%d) to be well below duplicated raw bytes (%d)", wire, len(fullRaw))
+	}
+	if wire < len(argsJSON) || wire > len(argsJSON)*2 {
+		t.Fatalf("unexpected WireBytes=%d for argsJSON=%d", wire, len(argsJSON))
+	}
+}
+
+func TestUsageCalibrationAndLegacyCounterReplay(t *testing.T) {
+	ctx := context.Background()
+	blobs := fakes.NewBlobs()
+	repo := objects{}
+	content := &resource.ContentStore{Repo: repo, Blobs: blobs, Prefix: "test", MaxBytes: 32 << 20}
+	spaceID := storage.NewShortID()
+	sessionID := storage.NewShortID()
+	actorID := uuid.NewString()
+	runID := storage.NewShortID()
+
+	def := run.Definition{
+		Platform: "platform", Instructions: "agent",
+		MaxInputTokens: 200000, OutputTokens: 2048,
+		Model: run.ModelConfig{ModelID: "deepseek-flash", ContextWindow: 256000},
+	}
+	put := func(v any) storage.Ref {
+		raw, _ := json.Marshal(v)
+		o, err := content.Put(ctx, actorID, spaceID, uuid.NewString(), "test", "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return storage.Ref{Role: "content", ObjectID: o.ID, SHA256: o.SHA256}
+	}
+	putText := func(text string) storage.Ref {
+		o, err := content.Put(ctx, actorID, spaceID, uuid.NewString(), "test", "text/plain", strings.NewReader(text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return storage.Ref{Role: "content", ObjectID: o.ID, SHA256: o.SHA256}
+	}
+	defRef := put(def)
+	defRef.Role = "definition"
+
+	var history []journal.Event
+	add := func(rid, kind string, v any, refs ...storage.Ref) journal.Event {
+		e := journal.New(actorID, kind, rid, v, refs...)
+		ev := journal.Event{Proposed: e, SpaceID: spaceID, SessionID: sessionID, Sequence: int64(len(history) + 1)}
+		history = append(history, ev)
+		return ev
+	}
+
+	add("", "session.created", journal.SessionData{DefinitionRef: &defRef, DefinitionID: storage.NewShortID(), VersionID: uuid.NewString()}, defRef)
+	u1Ref := putText(strings.Repeat("python code line here. ", 1000)) // ~23,000 bytes
+	u1Ev := add("", "user.message.accepted", journal.UserMessageData{ID: uuid.NewString(), ContentID: u1Ref.ObjectID}, u1Ref)
+	s := run.Snapshot{ID: runID, ActorID: actorID, SpaceID: spaceID, SessionID: sessionID, UserEventID: u1Ev.EventID, DefinitionRef: defRef, Definition: def, Profile: "mass-agui-v1", MapperVersion: 1, ParserVersion: 1}
+	add(runID, "run.created", journal.RunData{Snapshot: &s})
+
+	p := &projector.Projector{Content: content}
+	// Step 1: cold start (no prior usage) -> falls back to wire-byte upper bound.
+	step1, err := p.Project(ctx, s, history, int64(len(history)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if step1.Spec.Counter != projector.Counter || step1.WireBytes <= 20000 || step1.InputTokens < step1.WireBytes {
+		t.Fatalf("cold start estimate unexpected: counter=%s wire=%d tokens=%d", step1.Spec.Counter, step1.WireBytes, step1.InputTokens)
+	}
+	// Persist step 1 projection and a realistic provider response (~0.33 tokens/byte).
+	step1.ID = uuid.NewString()
+	projRef := put(step1)
+	projEv := add(runID, "context.projected", journal.ProjectionData{ID: step1.ID, ContentID: projRef.ObjectID, Fingerprint: step1.Fingerprint, Through: step1.Spec.Through, Counter: step1.Spec.Counter, Epoch: step1.Spec.Epoch, Purpose: "task", PrefixChangeReason: step1.Spec.PrefixChangeReason}, projRef)
+	attempt1 := uuid.NewString()
+	add(runID, "model.attempt.started", journal.AttemptData{ID: attempt1, ProjectionEventID: projEv.EventID, MessageID: uuid.NewString(), Purpose: "task", Source: "ark"})
+	realIn := int64(step1.WireBytes / 3) // ~7,700 tokens
+	realOut := int64(100)
+	reply1 := run.Reply{Message: run.Message{Role: "assistant", Content: strings.Repeat("answer ", 100)}, FinishReason: "stop", Usage: run.Usage{Input: &realIn, Output: &realOut}}
+	reply1Ref := put(reply1)
+	add(runID, "model.response.completed", journal.ResponseData{AttemptID: attempt1, MessageID: uuid.NewString(), ContentID: reply1Ref.ObjectID, FinishReason: "stop", Usage: reply1.Usage}, reply1Ref)
+	add(runID, "run.finished", journal.FinishData{Status: "succeeded"})
+
+	// Step 2: follow-up turn in same Epoch -> anchored to realIn (~7,700) + calibrated delta!
+	u2Ref := putText(strings.Repeat("more text ", 200)) // ~2,000 bytes
+	u2Ev := add("", "user.message.accepted", journal.UserMessageData{ID: uuid.NewString(), ContentID: u2Ref.ObjectID}, u2Ref)
+	s2 := s
+	s2.ID = storage.NewShortID()
+	s2.UserEventID = u2Ev.EventID
+	add(s2.ID, "run.created", journal.RunData{Snapshot: &s2})
+
+	step2, err := p.Project(ctx, s2, history, int64(len(history)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Uncalibrated wire bytes would be ~26,000; calibrated should be near realIn (~7,700) + ~1,000 = ~8,700..10,500.
+	if step2.InputTokens < int(realIn) || step2.InputTokens > int(realIn)+4000 {
+		t.Fatalf("calibrated step2 InputTokens=%d expected near anchor=%d (wire=%d)", step2.InputTokens, realIn, step2.WireBytes)
+	}
+
+	// Model change resets calibration -> falls back to wire-byte upper bound.
+	sModelChanged := s2
+	sModelChanged.Definition.Model.ModelID = "other-model"
+	changed, err := p.Project(ctx, sModelChanged, history, int64(len(history)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed.InputTokens < changed.WireBytes {
+		t.Fatalf("model change should reset calibration to wire upper bound: tokens=%d wire=%d", changed.InputTokens, changed.WireBytes)
+	}
+
+	// Bogus tiny usage (ratio < 0.15, e.g. missing cache_read or hardcoded fixture 100) must be ignored.
+	badAttempt := uuid.NewString()
+	step2.ID = uuid.NewString()
+	proj2Ref := put(step2)
+	proj2Ev := add(s2.ID, "context.projected", journal.ProjectionData{ID: step2.ID, ContentID: proj2Ref.ObjectID, Fingerprint: step2.Fingerprint, Through: step2.Spec.Through, Counter: step2.Spec.Counter, Epoch: step2.Spec.Epoch, Purpose: "task", PrefixChangeReason: step2.Spec.PrefixChangeReason}, proj2Ref)
+	add(s2.ID, "model.attempt.started", journal.AttemptData{ID: badAttempt, ProjectionEventID: proj2Ev.EventID, MessageID: uuid.NewString(), Purpose: "task", Source: "ark"})
+	bogusIn := int64(100)
+	reply2 := run.Reply{Message: run.Message{Role: "assistant", Content: "ok"}, FinishReason: "stop", Usage: run.Usage{Input: &bogusIn, Output: &realOut}}
+	reply2Ref := put(reply2)
+	add(s2.ID, "model.response.completed", journal.ResponseData{AttemptID: badAttempt, MessageID: uuid.NewString(), ContentID: reply2Ref.ObjectID, FinishReason: "stop", Usage: reply2.Usage}, reply2Ref)
+
+	step3, err := p.Project(ctx, s2, history, int64(len(history)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if step3.InputTokens < step3.WireBytes {
+		t.Fatalf("bogus usage anchor was not rejected: tokens=%d wire=%d", step3.InputTokens, step3.WireBytes)
+	}
+
+	// Legacy utf8-byte-upper-bound-v2 projections still replay cleanly.
+	legacySpec := step1.Spec
+	legacySpec.Counter = projector.LegacyCounter
+	legacy, err := p.Build(ctx, s, history, nil, legacySpec)
+	if err != nil || legacy.Spec.Counter != projector.LegacyCounter {
+		t.Fatalf("legacy counter replay failed: err=%v counter=%s", err, legacy.Spec.Counter)
+	}
+}

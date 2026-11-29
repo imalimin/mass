@@ -91,7 +91,7 @@ func (g *Gateway) callOnce(ctx context.Context, s run.Snapshot, p run.Prepared, 
 		return reply, err
 	}
 	purpose := p.Spec.Purpose
-	if (purpose != "task" && purpose != "summary") || (purpose == "summary" && len(p.Tools) > 0) {
+	if purpose != "task" && purpose != "summary" {
 		return reply, run.ErrProtocol
 	}
 	ctx = diagnostic.WithAttempt(ctx, state.id)
@@ -145,6 +145,8 @@ func (g *Gateway) callOnce(ctx context.Context, s run.Snapshot, p run.Prepared, 
 			code := "model_failed"
 			if errors.Is(err, run.ErrProtocol) {
 				code = "model_protocol_error"
+			} else if errors.Is(err, run.ErrOverflow) {
+				code = "context_overflow"
 			}
 			if ctx.Err() != nil {
 				code = "model_interrupted"

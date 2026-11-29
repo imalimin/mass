@@ -90,7 +90,8 @@ func TestContextStages(t *testing.T) {
 	var failSummary atomic.Bool
 	fake := &einoadapter.FakeChatModel{Respond: func(ctx context.Context, messages []*schema.Message) ([]*schema.Message, error) {
 		text := "done"
-		if strings.HasPrefix(messages[0].Content, "Summarize this historical transcript") {
+		last := messages[len(messages)-1]
+		if last.Role == schema.User && strings.HasPrefix(last.Content, "[MASS context summary request]") {
 			summaries.Add(1)
 			if failSummary.Load() {
 				return nil, errors.New("summary fixture failure")
@@ -98,7 +99,7 @@ func TestContextStages(t *testing.T) {
 			text = "Saved facts: user requested reports; completed earlier reports; no tool effects."
 		} else {
 			tasks.Add(1)
-			if strings.Contains(messages[len(messages)-1].Content, "long") {
+			if strings.Contains(last.Content, "long") {
 				text = strings.Repeat("report fact. ", 60)
 			}
 		}

@@ -300,6 +300,7 @@ type Prepared struct {
 	Messages      []Message      `json:"messages"`
 	Tools         []ToolSpec     `json:"tools"`
 	InputTokens   int            `json:"input_tokens"`
+	WireBytes     int            `json:"wire_bytes,omitempty"`
 }
 type Outcome struct {
 	FinalResponseEventID string              `json:"final_response_event_id"`

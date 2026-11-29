@@ -68,3 +68,30 @@ func TestStreamedMessageMatchesBatchMerge(t *testing.T) {
 		t.Fatalf("stream merge = %s, batch merge = %s", &got, want)
 	}
 }
+
+func TestIsContextOverflowClassification(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{"openai code", 400, `{"error":{"code":"context_length_exceeded","message":"too long"}}`, true},
+		{"deepseek message", 400, `{"error":{"message":"This model's maximum context length is 131072 tokens."}}`, true},
+		{"ark code", 400, `{"error":{"code":"InvalidParameter.InputLength","message":"bad"}}`, true},
+		{"payload too large", 413, `{"error":{"message":"entity too large"}}`, true},
+		{"other 400 bad param", 400, `{"error":{"code":"invalid_request_error","message":"temperature must be <= 2"}}`, false},
+		{"unauthorized", 401, `{"error":{"message":"context length"}}`, false},
+		{"rate limit", 429, `{"error":{"message":"too many tokens per minute"}}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var wire responseWire
+			wire.status = tc.status
+			wire.observe([]byte(tc.body))
+			if got := isContextOverflow(wire.httpStatus(), wire.errorBody(), nil); got != tc.want {
+				t.Fatalf("isContextOverflow(%d, %q) = %v, want %v", tc.status, tc.body, got, tc.want)
+			}
+		})
+	}
+}

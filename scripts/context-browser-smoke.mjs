@@ -31,13 +31,14 @@ try {
     await page.getByRole('button', { name: '发送任务', exact: true }).click(); const r = await response; assert.equal(r.status(), 202); const run = await r.json()
     await expect(page.getByTestId('run-status')).toContainText('已完成', { timeout: 30000 }); return run
   }
-  const summaries = () => server.modelRequests().filter(r => r.messages[0].content.startsWith('Summarize this historical transcript'))
+  const isSummaryReq = r => r.messages.at(-1)?.role === 'user' && r.messages.at(-1)?.content?.startsWith('[MASS context summary request]')
+  const summaries = () => server.modelRequests().filter(isSummaryReq)
   let run
   for (let i = 0; i < 6 && summaries().length === 0; i++) run = await send('D06 long ' + 'user fact. '.repeat(60))
   assert.equal(summaries().length, 1)
   run = await send('D06 continue briefly'); run = await send('D06 continue briefly again'); assert.equal(summaries().length, 1)
   await expect(page.locator('.chat-history')).not.toContainText('D06 saved history:')
-  const requests = server.modelRequests().filter(r => !r.messages[0].content.startsWith('Summarize this historical transcript'))
+  const requests = server.modelRequests().filter(r => !isSummaryReq(r))
   for (let i = 1; i < requests.length; i++) {
     const a = requests[i - 1].messages, b = requests[i].messages
     if (a.some(m => m.content?.startsWith('[MASS saved history summary')) === b.some(m => m.content?.startsWith('[MASS saved history summary'))) assert.deepEqual(b.slice(0, a.length), a, 'wire prefix changed')

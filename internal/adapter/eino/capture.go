@@ -7,22 +7,38 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/imalimin/mass/internal/domain/run"
 )
+
+const maxErrorBodyBytes = 8192
 
 // responseWire observes completion and usage fields that the SDK may omit.
 // It retains only the last incomplete SSE line between reads.
 type responseWire struct {
 	mu              sync.Mutex
 	pending         []byte
+	errBody         []byte
 	done            bool
 	usage           run.Usage
 	usagePresent    bool
 	reasoningTokens *int64
 	status          int
 	requestID       string
+}
+
+func (w *responseWire) httpStatus() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.status
+}
+
+func (w *responseWire) errorBody() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]byte(nil), w.errBody...)
 }
 
 func (w *responseWire) complete() bool {
@@ -42,6 +58,15 @@ func (w *responseWire) observation() (int, run.Usage, bool, *int64, string) {
 func (w *responseWire) observe(p []byte) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.status >= http.StatusBadRequest {
+		if remain := maxErrorBodyBytes - len(w.errBody); remain > 0 {
+			if len(p) > remain {
+				p = p[:remain]
+			}
+			w.errBody = append(w.errBody, p...)
+		}
+		return
+	}
 	for len(p) > 0 {
 		end := bytes.IndexByte(p, '\n')
 		if end < 0 {
@@ -170,4 +195,59 @@ func (b *observedBody) Read(p []byte) (int, error) {
 		b.remaining -= int64(n)
 	}
 	return n, err
+}
+
+func isContextOverflow(status int, body []byte, err error) bool {
+	if status == http.StatusRequestEntityTooLarge {
+		return true
+	}
+	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+		return false
+	}
+	var payload struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Error   struct {
+			Code    string `json:"code"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	codes := []string{}
+	messages := []string{}
+	if len(body) > 0 && json.Unmarshal(body, &payload) == nil {
+		codes = append(codes, payload.Code, payload.Error.Code, payload.Error.Type)
+		messages = append(messages, payload.Message, payload.Error.Message)
+	} else if len(body) > 0 {
+		messages = append(messages, string(body))
+	}
+	if err != nil {
+		messages = append(messages, err.Error())
+	}
+	for _, code := range codes {
+		switch strings.ToLower(strings.TrimSpace(code)) {
+		case "context_length_exceeded", "invalidparameter.inputlength", "input_length_exceeded", "prompt_too_long", "context_window_exceeded":
+			return true
+		}
+	}
+	for _, msg := range messages {
+		lower := strings.ToLower(msg)
+		for _, needle := range []string{
+			"context_length_exceeded",
+			"maximum context length",
+			"context length",
+			"context window",
+			"too many tokens",
+			"prompt is too long",
+			"input is too long",
+			"input length",
+			"reduce the length of the messages",
+			"tokens exceed",
+		} {
+			if strings.Contains(lower, needle) {
+				return true
+			}
+		}
+	}
+	return false
 }
