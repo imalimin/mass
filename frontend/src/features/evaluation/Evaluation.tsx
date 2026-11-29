@@ -1,21 +1,21 @@
 import { useEffect, useRef, useState } from 'react'
-import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { agentSessionsPath, spacePath } from '../../app/routes'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link, Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
+import { spacePath } from '../../app/routes'
 import { FormDialog } from '../../components/FormDialog'
 import { Icon } from '../../components/Icon'
 import { useSnackbar } from '../../components/Snackbar'
 import { WorkspaceListTable, WorkspaceListToolbar } from '../../components/WorkspaceList'
 import { list, request, type Schema } from '../../lib/api'
 import { DatasetEditor } from './DatasetEditor'
+import { ExperimentDetail } from './ExperimentDetail'
 import { parseImportedDatasetFile } from './datasetImport'
 import './evaluation.css'
 
 type Dataset = Schema['EvaluationDataset']
 type Case = Schema['EvaluationCase']
 type Experiment = Schema['EvaluationExperiment']
-type Progress = Schema['EvaluationProgress']
-const labels: Record<string, string> = { queued: '排队中', running: '执行中', completed: '已结束', interrupted: '已中断', pending: '待执行', active: '执行中', succeeded: '成功', failed: '失败', unavailable: '进度已丢失' }
+const labels: Record<string, string> = { queued: '排队中', running: '执行中', completed: '已完成', interrupted: '已中断' }
 const newRequestKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
 const maxPersistedConcurrency = 65_535
 const evaluationDateTime = new Intl.DateTimeFormat('sv-SE', {
@@ -32,7 +32,7 @@ export function Evaluation({ workspace }: { workspace: Schema['Space'] }) {
       <Route path="datasets/new" element={<DatasetEditor key={space + '/new'} space={space} />} />
       <Route path="datasets/:datasetId" element={<DatasetEditor key={space + location.pathname} space={space} />} />
       <Route path="experiments" element={<Experiments workspace={workspace} />} />
-      <Route path="experiments/:experimentId" element={<ExperimentDetail space={space} />} />
+      <Route path="experiments/:experimentId" element={<ExperimentDetail workspace={workspace} />} />
       <Route path="*" element={<p>测评页面不存在。</p>} /></Routes>
   </div>
 }
@@ -107,15 +107,25 @@ function Experiments({ workspace }: { workspace: Schema['Space'] }) {
   const space = workspace.id, base = `/spaces/${space}/evaluation`, path = spacePath(space, 'evaluation/experiments')
   const [searchParams, setSearchParams] = useSearchParams()
   const preselectedDataset = searchParams.get('dataset') ?? ''
+  const preselectedAgent = searchParams.get('agent') ?? ''
+  const preselectedVersion = searchParams.get('version') ?? ''
+  const preselectedConcurrency = searchParams.get('concurrency') ?? ''
+  const hasPrefill = Boolean(preselectedDataset || preselectedAgent || preselectedVersion || preselectedConcurrency)
   const client = useQueryClient(), navigate = useNavigate(), { showSnackbar } = useSnackbar()
-  const [creating, setCreating] = useState(!!preselectedDataset)
-  const [datasetID, setDatasetID] = useState(preselectedDataset), [agentID, setAgentID] = useState(''), [versionID, setVersionID] = useState(''), [concurrency, setConcurrency] = useState('1')
+  const [creating, setCreating] = useState(hasPrefill)
+  const [datasetID, setDatasetID] = useState(preselectedDataset)
+  const [agentID, setAgentID] = useState(preselectedAgent)
+  const [versionID, setVersionID] = useState(preselectedVersion)
+  const [concurrency, setConcurrency] = useState(/^[1-9]\d*$/.test(preselectedConcurrency) ? preselectedConcurrency : '1')
   useEffect(() => {
-    if (!preselectedDataset) return
-    setDatasetID(preselectedDataset)
+    if (!hasPrefill) return
+    if (preselectedDataset) setDatasetID(preselectedDataset)
+    if (preselectedAgent) setAgentID(preselectedAgent)
+    if (preselectedVersion) setVersionID(preselectedVersion)
+    if (/^[1-9]\d*$/.test(preselectedConcurrency)) setConcurrency(preselectedConcurrency)
     setCreating(true)
     setSearchParams({}, { replace: true })
-  }, [preselectedDataset, setSearchParams])
+  }, [hasPrefill, preselectedDataset, preselectedAgent, preselectedVersion, preselectedConcurrency, setSearchParams])
   const datasets = useQuery({ queryKey: ['private', space, 'evaluation', 'datasets'], queryFn: ({ signal }) => list<Dataset>(`${base}/datasets`, signal), enabled: creating })
   const agents = useQuery({ queryKey: ['private', space, 'evaluation', 'agents'], queryFn: ({ signal }) => list<Schema['Definition']>(`/spaces/${space}/agents`, signal), enabled: creating })
   const experiments = useQuery({ queryKey: ['private', space, 'evaluation', 'experiments'], queryFn: ({ signal }) => list<Experiment>(`${base}/experiments`, signal), refetchInterval: q => q.state.error ? false : 3000 })
@@ -200,42 +210,4 @@ function Experiments({ workspace }: { workspace: Schema['Space'] }) {
       </form>
     }</FormDialog>}
   </section>
-}
-const metricNames = ['input_tokens', 'input_cached_tokens', 'output_tokens', 'reasoning_tokens', 'duration_ms', 'step_count'] as const
-const metricLabels = ['输入 Token', '缓存输入 Token', '输出 Token', '推理 Token', '耗时 ms', '模型步骤']
-function ExperimentDetail({ space }: { space: string }) {
-  const { experimentId = '' } = useParams(), base = `/spaces/${space}/evaluation/experiments/${experimentId}`
-  const experiment = useQuery({ queryKey: ['private', space, 'evaluation', 'experiment', experimentId], queryFn: ({ signal }) => request<Experiment>(base, 'GET', undefined, signal), refetchInterval: q => q.state.error || ['completed', 'interrupted'].includes(q.state.data?.status ?? '') ? false : 1500 })
-  const v = experiment.data, progress = v?.result ?? v?.case_progress
-  const activeRuns = Object.values(progress ?? {}).filter(p => p.status === 'active' && p.run_ids.length > 0).map(p => p.run_ids[p.run_ids.length - 1])
-  const runs = useQueries({ queries: activeRuns.map(id => ({ queryKey: ['private', space, 'evaluation', 'run', id],
-    queryFn: ({ signal }: { signal: AbortSignal }) => request<Schema['RuntimeRun']>(`/spaces/${space}/runs/${id}`, 'GET', undefined, signal),
-    refetchInterval: 1500 })) })
-  const succeeded = new Set(runs.flatMap(q => q.data?.status === 'succeeded' ? [q.data.id] : []))
-  const dataset = useQuery({ queryKey: ['private', space, 'evaluation', 'frozen', v?.dataset_id, v?.dataset_version], queryFn: ({ signal }) => request<Dataset>(`/spaces/${space}/evaluation/datasets/${v!.dataset_id}/versions/${v!.dataset_version}`, 'GET', undefined, signal), enabled: !!v })
-  const [expanded, setExpanded] = useState<number | null>(null)
-  if (experiment.isPending) return <p role="status">正在读取实验…</p>
-  if (experiment.error) return <p role="alert">{experiment.error.message}</p>
-  if (!v) return null
-  return <section className="panel"><div className="evaluation-toolbar"><h2>实验 · {labels[v.status]}</h2><Link to={spacePath(space, 'evaluation/experiments')}>返回实验列表</Link></div>
-    <p><code>{v.id}</code></p><p>评测集：<Link to={`${spacePath(space, `evaluation/datasets/${v.dataset_id}`)}?version=${v.dataset_version}`}>{dataset.data?.name ?? v.dataset_name ?? v.dataset_id} · v{v.dataset_version}</Link> · 并发 {v.concurrency} · Agent <code>{v.agent_id}</code> · 版本 <code>{v.agent_version_id}</code></p>
-    <p role="status">成功 {v.succeeded} · 失败 {v.failed} · 未完成 {v.case_count - v.succeeded - v.failed}</p>
-    {v.status === 'interrupted' && <p className="error">实验已中断，未保存的过程数据不可用。请从实验列表发起新的实验。</p>}{dataset.error && <p role="alert">{dataset.error.message}</p>}
-    <div className="evaluation-table"><table><thead><tr><th>用例</th><th>状态</th><th>已受理 / 成功 / 总轮次</th>{metricLabels.map(label => <th key={label}>{label}</th>)}<th>回放</th></tr></thead><tbody>{dataset.data?.cases?.map((c, i) => {
-      const p = progress?.[String(i + 1)], turns = p?.run_ids.length ?? 0
-      const complete = completedTurns(p, succeeded.has(p?.run_ids[p.run_ids.length - 1] ?? ''))
-      return <tr key={i}><td><button className="text-link" onClick={() => setExpanded(expanded === i ? null : i)}>用例 {i + 1}</button></td><td>{labels[p?.status ?? (v.status === 'interrupted' ? 'unavailable' : 'pending')]}{p?.failure_code && <small>{p.failure_stage !== 'create_session' && <>第 {p.failure_stage === 'submit_run' ? turns + 1 : turns} 轮 · </>}{p.failure_stage} · {p.failure_code}</small>}</td><td>{turns} / {complete} / {c.turns.length}</td>{metricNames.map(name => <td key={name}>{p?.[name] ?? '—'}</td>)}<td>{p?.session_id && <Link to={agentSessionsPath(space, v.agent_id, p.session_id)}>查看会话</Link>}</td></tr>
-    })}</tbody></table></div>
-    {expanded !== null && dataset.data?.cases?.[expanded] && <div className="evaluation-case"><h3>用例 {expanded + 1} · 输入与运行</h3>{dataset.data.cases[expanded].turns.map((t, i) => {
-      const p = progress?.[String(expanded + 1)], run = p?.run_ids[i]
-      return <div className="evaluation-turn" key={i}><strong>第 {i + 1} 轮</strong><pre>{t.content.map(part => part.type === 'text' ? part.text : JSON.stringify(part)).join('\n')}</pre>{run && p?.session_id ? <Link to={`${agentSessionsPath(space, v.agent_id, p.session_id)}?run=${run}`}>查看本轮 Run · {run}</Link> : <span className="muted">未受理</span>}</div>
-    })}</div>}
-    <p className="muted">耗时为首轮受理到最后一轮进入收尾的时间跨度；— 表示指标暂不可用。</p>
-  </section>
-}
-function completedTurns(p: Progress | undefined, latestSucceeded: boolean) {
-  if (!p) return 0
-  const n = p.run_ids.length
-  if (p.status === 'succeeded' || p.failure_stage === 'submit_run' || latestSucceeded) return n
-  return Math.max(0, n - 1)
 }
