@@ -410,6 +410,46 @@ function AgentEditorStudio({
     },
   })
 
+  const downloadPackage = useMutation({
+    mutationFn: async () => {
+      const response = await fetch(`/api/v1${base}/package`, { credentials: 'same-origin' })
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({})) as Partial<Schema['Error']>
+        if (response.status === 401) window.dispatchEvent(new Event('mass-session-expired'))
+        throw new APIError(response.status, data.code ?? 'unknown', data.message, data.details)
+      }
+      const blob = await response.blob()
+      const disposition = response.headers.get('Content-Disposition') ?? ''
+      const matched = disposition.match(/filename\*?=(?:UTF-8''|")?([^";\n]+)"?/i)
+      const filename = matched ? decodeURIComponent(matched[1]) : `${draft.name}.zip`
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = filename
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(url)
+      return filename
+    },
+    onSuccess: filename => {
+      showSnackbar({
+        title: '已下载 Agent 包',
+        detail: `${filename}（含 AGENTS.md 与所有绑定 Skill）`,
+        icon: 'download',
+      })
+    },
+    onError: error => {
+      showSnackbar({
+        title: '下载失败',
+        detail: errorText(error) || '请稍后重试',
+        icon: 'alert',
+        role: 'alert',
+        durationMs: 6000,
+      })
+    },
+  })
+
   const pending = save.isPending || publish.isPending || mutateState.isPending
   const editorDisabled = pending || draft.archived
   const builderDisabled = editorDisabled || !configValid
@@ -522,6 +562,9 @@ function AgentEditorStudio({
           <AgentOverflowMenu
             archived={draft.archived}
             disabled={pending || changed}
+            downloading={downloadPackage.isPending}
+            downloadTitle={changed ? '请先保存草稿后再下载' : '打包下载 AGENTS.md 与所有绑定 Skill'}
+            onDownload={() => downloadPackage.mutate()}
             onCopy={() => setCopyDialogOpen(true)}
             onToggleArchive={() => mutateState.mutate({ suffix: 'archive', body: { archived: !draft.archived } })}
             onDelete={() => setDeleteDialogOpen(true)}
@@ -1149,12 +1192,18 @@ function AgentEditorStudio({
 function AgentOverflowMenu({
   archived,
   disabled,
+  downloading,
+  downloadTitle,
+  onDownload,
   onCopy,
   onToggleArchive,
   onDelete,
 }: {
   archived: boolean
   disabled: boolean
+  downloading: boolean
+  downloadTitle?: string
+  onDownload: () => void
   onCopy: () => void
   onToggleArchive: () => void
   onDelete: () => void
@@ -1223,6 +1272,17 @@ function AgentOverflowMenu({
           aria-label="更多操作"
           style={{ top: pos.top, right: pos.right, minWidth: 156 }}
         >
+          <button
+            type="button"
+            role="menuitem"
+            className="skill-menu-item"
+            disabled={disabled || downloading}
+            title={downloadTitle}
+            onClick={() => { setPos(null); onDownload() }}
+          >
+            <Icon name={downloading ? 'loader' : 'download'} size={15} className={downloading ? 'icon-spin' : undefined} />
+            {downloading ? '正在打包…' : '下载'}
+          </button>
           <button
             type="button"
             role="menuitem"

@@ -297,6 +297,28 @@ func registerCatalog(register func(string, bool, endpoint), registerMedia func(s
 			return svc.Repo.CatalogState(r.Context(), u.ID, r.PathValue("space_id"), kind, r.PathValue("id"), r.PathValue("version_id"), "delete", false)
 		})
 		if kind == "agent" {
+			register("GET "+base+"/{id}/package", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+				space := r.PathValue("space_id")
+				if err := options.Service.CheckAccess(r.Context(), u.ID, space); err != nil {
+					return err
+				}
+				exported, err := svc.ExportAgentPackage(r.Context(), u.ID, space, r.PathValue("id"))
+				if err != nil {
+					return err
+				}
+				defer exported.Close()
+				filename := exported.Name + ".zip"
+				w.Header().Set("Content-Type", "application/zip")
+				w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
+				w.Header().Set("Content-Length", strconv.FormatInt(exported.Size, 10))
+				w.Header().Set("X-Mass-Agent-Id", exported.AgentID)
+				w.Header().Set("X-Mass-Agent-Name", exported.Name)
+				w.WriteHeader(200)
+				_ = copyAuthorized(r.Context(), w, exported.File, func(ctx context.Context) error {
+					return options.Service.CheckAccess(ctx, u.ID, space)
+				})
+				return nil
+			})
 			register("PUT "+base+"/{id}/visibility", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 				var input struct {
 					Visibility catalog.Visibility `json:"visibility"`

@@ -1112,6 +1112,61 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/DefinitionDraftInput'
+  /api/v1/spaces/{space_id}/agents/{id}/package:
+    get:
+      operationId: downloadAgentPackage
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: space_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+        - name: id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+      responses:
+        '200':
+          description: Clean Agent package ZIP containing AGENTS.md and all bound Skills (SKILL.md, directories, and verified assets).
+          headers:
+            X-Mass-Agent-Id:
+              schema:
+                $ref: '#/components/schemas/ShortResourceID'
+            X-Mass-Agent-Name:
+              schema:
+                type: string
+          content:
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        '401':
+          description: Rejected or unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Rejected or unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Rejected or unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Rejected or unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/v1/spaces/{space_id}/agents/{id}/versions:
     get:
       operationId: catalog7
