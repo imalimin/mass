@@ -31,7 +31,7 @@ export function App() {
   const page = workspaceSections.find(s => s.path === section || s.path !== '' && section.startsWith(s.path + '/'))
   const creativityHome = !!space && !section
   const workspaceList = !!space && (['agents', 'skills', 'evaluation/datasets', 'evaluation/experiments', 'models', 'members', 'openapi', 'openapi/docs'].includes(section) || section.startsWith('evaluation/experiments/'))
-  const agentStudio = !!space && (section.startsWith('agents/') || section.startsWith('evaluation/datasets/'))
+  const agentStudio = !!space && (section.startsWith('agents/') || section.startsWith('skills/') || section.startsWith('evaluation/datasets/'))
   const agentSessionPage = !!useMatch(agentConversationRoute)
   const creativitySessionPage = !!useMatch(creativityConversationRoute)
   const sessionPage = agentSessionPage || creativitySessionPage
