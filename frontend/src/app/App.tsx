@@ -129,7 +129,7 @@ function AccountSettings({ username, pending, onLogout }: { username: string; pe
       <Icon name="settings" />
     </button>
     {open && <div className="account-popover" id="account-settings-panel" role="dialog" aria-label="账号设置" ref={panel} tabIndex={-1}>
-      <div className="account-popover-title">账号设置</div>
+      <div className="account-popover-title">账号设置 · {username}</div>
       <button className="account-action" type="button" onClick={() => { setOpen(false); setCreating(true) }}><Icon name="plus" />创建空间</button>
       <div className="account-action-divider" />
       <button className="logout-action" type="button" disabled={pending} onClick={onLogout}><Icon name="logout" />{pending ? '正在退出…' : '退出登录'}</button>

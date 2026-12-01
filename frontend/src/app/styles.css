@@ -53,11 +53,37 @@ textarea{font:inherit;width:100%;min-width:0;padding:12px;border:1px solid var(-
 }
 .layout{--workspace-top:26px;grid-template-columns:240px minmax(0,1fr)}.app-sidebar{position:sticky;top:0;height:100dvh;overflow-y:auto;padding:var(--workspace-top) 20px}.app-sidebar nav a{align-items:center;gap:10px;padding:9px 12px;margin:2px 0}.app-sidebar .nav-caption{margin:20px 12px 6px}.sidebar-footer{justify-content:space-between}.breadcrumbs{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin:0 0 26px}.breadcrumbs a{padding:0;border-radius:0;font-size:12px;display:inline}.breadcrumbs a:hover,.text-link:hover{text-decoration:underline}.breadcrumbs [aria-current]{color:var(--accent-text)}.space-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:18px}.space-card{display:flex;flex-direction:column;align-items:flex-start;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:24px;transition:border-color .15s,box-shadow .15s;min-width:0;overflow-wrap:anywhere}.space-card:hover{border-color:var(--focus);box-shadow:none}.space-card-icon{font-size:26px;color:var(--accent-text);margin-bottom:20px}.space-card h2{margin:0}.primary-link{display:inline-block;background:var(--accent);color:#fff;border-radius:6px;padding:12px 18px;font-size:14px;margin-top:10px}.text-link{color:var(--accent-text);font-size:13px}.back-link{margin-bottom:22px}.definition-list,.session-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:12px;margin:24px 0}.resource-link{display:flex;justify-content:space-between;gap:16px;align-items:center;padding:18px;border:1px solid var(--border);border-radius:7px;color:var(--accent-text);font-size:14px;overflow-wrap:anywhere}.resource-link:hover{background:var(--hover);border-color:var(--focus)}.session-fork{border-top:1px solid var(--border);margin-top:30px;padding-top:20px}.session-fork summary{cursor:pointer;font-size:13px;color:var(--muted)}.catalog h2{margin-top:0}.catalog .definition-editor{border-top:0;padding-top:0}.sessions .conversation{border-top:0;padding-top:0}a:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
 @media(max-width:900px) and (min-width:701px){.layout{--workspace-top:28px;grid-template-columns:210px minmax(0,1fr)}main{padding:38px 6%}.app-sidebar{padding-inline:14px}}
-@media(max-width:700px){.layout{grid-template-columns:minmax(0,1fr)}.layout .app-sidebar{display:block;position:static;height:auto;padding:18px}.app-sidebar>nav:first-of-type{float:right}.app-sidebar nav[aria-label="空间导航"]{display:flex;overflow-x:auto;gap:16px;padding-bottom:8px}.app-sidebar nav[aria-label="空间导航"]>div{display:flex;gap:4px;flex-shrink:0}.app-sidebar .nav-caption{display:none}.app-sidebar nav a{white-space:nowrap;padding:10px;font-size:12px}.app-sidebar .sidebar-footer{display:flex;padding-top:12px;justify-content:space-between}.breadcrumbs{margin-bottom:20px}main{padding:28px 18px}.space-grid{gap:12px}.space-card{padding:20px}header{align-items:flex-start}h1{font-size:25px}.service-status{white-space:nowrap}.intro{line-height:1.8;margin-bottom:24px}}
+@media(max-width:700px){
+  .layout{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);min-height:100dvh}
+  .layout .app-sidebar{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:8px;position:sticky;top:0;z-index:30;height:auto;overflow:visible;padding:10px 14px 8px;background:var(--bg);border-bottom:1px solid color-mix(in srgb,var(--border) 60%,transparent)}
+  .app-sidebar .brand{grid-column:1;grid-row:1;margin:0;font-size:20px;gap:7px}
+  .app-sidebar .brand-mark{width:26px;height:25px}
+  .app-sidebar>nav:first-of-type{float:none}
+  .app-sidebar .workspace-picker{grid-column:2;grid-row:1;width:auto;max-width:190px;justify-self:end}
+  .app-sidebar .workspace-picker-trigger{min-height:34px;padding:6px 10px;gap:6px;font-size:12.5px}
+  .app-sidebar .workspace-picker-menu{left:auto;right:0;min-width:190px;max-width:calc(100vw - 28px)}
+  .app-sidebar .account-settings{grid-column:3;grid-row:1;display:flex;margin:0;padding:0;clear:none;gap:0}
+  .app-sidebar .account-settings .account-name{display:none}
+  .app-sidebar .account-settings .settings-toggle{width:34px;height:34px}
+  .app-sidebar .account-popover{top:calc(100% + 8px);bottom:auto;right:0;width:min(240px,calc(100vw - 28px))}
+  .app-sidebar nav[aria-label="空间导航"]{grid-column:1/-1;grid-row:2;display:flex;overflow-x:auto;scrollbar-width:none;gap:4px;padding-bottom:2px;clear:none;-webkit-overflow-scrolling:touch}
+  .app-sidebar nav[aria-label="空间导航"]::-webkit-scrollbar{display:none}
+  .app-sidebar nav[aria-label="空间导航"]>div{display:flex;gap:4px;flex-shrink:0}
+  .app-sidebar .nav-caption{display:none}
+  .app-sidebar nav a{white-space:nowrap;padding:7px 10px;margin:0;font-size:12.5px;gap:6px}
+  .breadcrumbs{margin-bottom:14px}
+  main{margin:0;padding:20px 14px 32px}
+  .space-grid{gap:12px}
+  .space-card{padding:20px}
+  header{align-items:flex-start}
+  h1{font-size:24px}
+  .service-status{white-space:nowrap}
+  .intro{line-height:1.8;margin-bottom:24px}
+}
 
 /* Logout stays beside the nickname; workspace switching lives in the main navigation. */
 .account-settings{position:relative;gap:12px;flex-wrap:nowrap;padding-top:28px}.account-name{min-width:0;font-size:13px}.account-name span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.account-settings .settings-toggle{display:flex;align-items:center;justify-content:center;flex-shrink:0;width:34px;height:34px;padding:0;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--muted)}.account-settings .settings-toggle:hover,.account-settings .settings-toggle[aria-expanded="true"]{background:var(--accent-soft);border-color:var(--border);color:var(--accent-text)}.account-popover{position:absolute;bottom:calc(100% + 10px);right:0;width:100%;z-index:20;padding:16px;background:var(--surface-raised);color:var(--text);border:1px solid var(--border);border-radius:10px;box-shadow:0 10px 30px #0003}.account-popover:focus{outline:none}.account-popover-title{font-size:12px;font-weight:600;margin-bottom:8px}.account-settings .logout-action{width:100%;padding:10px;text-align:left;border:0;border-radius:5px;background:transparent;color:var(--danger);font-size:12px}.account-settings .logout-action:hover{background:#ffffff08}.account-popover .muted{color:var(--muted);font-size:12px}
-@media(max-width:700px){.layout .app-sidebar{overflow:visible}.account-settings{margin-top:8px}.account-popover{top:calc(100% + 10px);bottom:auto;max-width:300px}.account-settings .settings-toggle{width:36px;height:36px}}
+/* Mobile overrides for account-settings and workspace-picker live in the unified @media(max-width:700px) block above. */
 
 .workspace-picker { position: relative; }
 .workspace-picker-trigger {
@@ -96,10 +122,6 @@ textarea{font:inherit;width:100%;min-width:0;padding:12px;border:1px solid var(-
 .workspace-picker-menu a:focus-visible { outline-offset: -2px; }
 .workspace-picker :is(button, a) > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .account-settings { clear: both; }
-@media (max-width: 700px) {
-  .workspace-picker { width: min(180px, 46vw); }
-  .app-sidebar nav[aria-label="空间导航"] { clear: both; }
-}
 
 .account-settings :is(.account-action,.logout-action){justify-content:flex-start}.account-settings .account-action{width:100%;padding:10px;text-align:left;border:0;background:transparent;color:var(--text);font-size:12px}.account-settings .account-action:hover{background:#ffffff08}.account-action-divider{height:1px;background:var(--border);margin:8px 0}.create-space-dialog{width:min(440px,calc(100vw - 36px))}:is(.create-space-dialog,.workspace-form-dialog){max-height:calc(100dvh - 36px);margin:auto;padding:28px;background:var(--surface-raised);color:var(--text);border:0;border-radius:18px;box-shadow:0 20px 80px #0005;overflow:auto}:is(.create-space-dialog,.workspace-form-dialog)::backdrop{background:var(--scrim)}:is(.create-space-dialog,.workspace-form-dialog) h2{margin-top:0}.create-space-dialog input{margin-top:4px}.dialog-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:28px}@media(max-width:700px){:is(.create-space-dialog,.workspace-form-dialog){padding:24px}}
 
@@ -175,9 +197,11 @@ button.danger { background: #b42318; color: #fff; }
 .workspace-form-dialog { width: min(520px, calc(100vw - 36px)); }
 .workspace-form-dialog h2 { margin-bottom: 22px; }
 @media (max-width: 700px) {
-  .layout > .creativity-main { padding-inline: 16px; }
-  .layout > .workspace-list-main { padding-block-start: 16px; }
-  .workspace-list-toolbar { margin-bottom: 16px; }
+  .layout > .creativity-main { padding-inline: 14px; }
+  .layout > .workspace-list-main { padding: 14px 14px 32px; }
+  .workspace-list-toolbar { flex-wrap: wrap; gap: 10px 12px; margin-bottom: 16px; }
+  .workspace-list-actions { flex-wrap: wrap; }
+  .workspace-list-actions > :is(button, a) { height: 34px; padding: 0 10px; font-size: 13px; }
 }
 @media (max-width: 410px) {
   .workspace-list-toolbar { flex-wrap: wrap; }

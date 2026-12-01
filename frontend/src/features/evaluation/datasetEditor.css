@@ -1162,13 +1162,22 @@
 
 /* Responsive */
 @media (max-width: 960px) {
+  .dataset-studio {
+    height: auto;
+    overflow: visible;
+  }
   .dataset-workspace-split {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 220px minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    overflow: visible;
   }
   .dataset-case-rail {
+    max-height: 240px;
     border-right: 0;
     border-bottom: 1px solid #2a2a2e;
+  }
+  .dataset-detail-pane {
+    overflow: visible;
   }
   .dataset-add-turn-btn {
     margin-inline-start: 0;
