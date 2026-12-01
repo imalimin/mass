@@ -6,10 +6,12 @@ import { Icon } from '../../components/Icon'
 import { newRequestKey, request, type Schema } from '../../lib/api'
 import { Conversation, type ConversationWorkspaceState } from './Conversation'
 import { CreativityPublish } from './CreativityPublish'
+import { CreativityTips } from './CreativityTips'
 import { WorkspaceFiles } from './WorkspaceFiles'
 
 export function CreativityHome({ space }: { space: string }) {
   const [text, setText] = useState('')
+  const inputRef = useRef<HTMLTextAreaElement>(null)
   const draft = useRef<{ text: string; key: string } | null>(null)
   const client = useQueryClient(), navigate = useNavigate()
   const base = `/spaces/${space}/creativity`
@@ -24,18 +26,29 @@ export function CreativityHome({ space }: { space: string }) {
       navigate(creativitySessionPath(space, session.id), { state: { prompt } })
     },
   })
+  const inputDisabled = !availability.data?.available || create.isPending
+  const fillTip = (tip: string) => {
+    setText(tip)
+    requestAnimationFrame(() => {
+      const el = inputRef.current
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(tip.length, tip.length)
+    })
+  }
   return <section className="creativity-home" aria-label="创意">
     <h1>创意</h1>
+    <CreativityTips disabled={inputDisabled} onSelect={fillTip} />
     <form onSubmit={event => {
       event.preventDefault()
-      if (!availability.data?.available || create.isPending || !text.trim()) return
+      if (inputDisabled || !text.trim()) return
       if (draft.current?.text !== text) draft.current = { text, key: newRequestKey() }
       create.mutate(draft.current)
     }}>
-      <textarea aria-label="新建 Agent 的要求" placeholder="你想创建怎样的 Agent？" maxLength={65536}
-        value={text} disabled={!availability.data?.available || create.isPending} onChange={event => setText(event.target.value)} />
+      <textarea ref={inputRef} aria-label="新建 Agent 的要求" placeholder="你想创建怎样的 Agent？" maxLength={65536}
+        value={text} disabled={inputDisabled} onChange={event => setText(event.target.value)} />
       <button type="submit" className="send-button" aria-label={create.isPending ? '正在进入…' : '发送'} title="发送"
-        disabled={!availability.data?.available || create.isPending || !text.trim()}>
+        disabled={inputDisabled || !text.trim()}>
         <Icon name={create.isPending ? 'loader' : 'arrowUp'} size={21} className={create.isPending ? 'icon-spin' : undefined} />
       </button>
     </form>

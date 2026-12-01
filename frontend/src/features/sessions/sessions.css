@@ -3,11 +3,97 @@
   display: grid;
   justify-items: center;
   align-content: start;
-  gap: 25px;
+  gap: 18px;
   min-height: 100dvh;
   padding: clamp(100px, 21dvh, 220px) 0 40px;
 }
 .creativity-home h1 { margin: 0; font-size: clamp(28px, 4vw, 44px); }
+.creativity-tip-wrap {
+  width: min(100%, 760px);
+  display: flex;
+  justify-content: center;
+  min-height: 36px;
+}
+.creativity-tip-ticker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-height: 34px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", monospace;
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: left;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.creativity-tip-ticker:enabled:hover,
+.creativity-tip-ticker:focus-visible {
+  filter: none;
+  background: #221d28;
+  border-color: #bf8ee13d;
+  color: var(--text);
+}
+.creativity-tip-ticker.is-filled {
+  background: #221d28;
+  border-color: #a5d2af40;
+  color: var(--text);
+}
+.creativity-tip-prompt {
+  color: var(--focus);
+  font-weight: 700;
+  flex: none;
+}
+.creativity-tip-text {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.creativity-tip-cursor {
+  display: inline-block;
+  width: 7px;
+  height: 14px;
+  margin-left: 2px;
+  vertical-align: -2px;
+  border-radius: 1.5px;
+  background: var(--focus);
+  box-shadow: 0 0 8px #bf8ee188;
+  animation: creativity-tip-blink 1.05s steps(1, end) infinite;
+}
+.creativity-tip-hint {
+  flex: none;
+  margin-left: 2px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-family: Inter, system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 11px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+.creativity-tip-ticker:enabled:hover .creativity-tip-hint,
+.creativity-tip-ticker:focus-visible .creativity-tip-hint,
+.creativity-tip-ticker.is-filled .creativity-tip-hint {
+  opacity: 1;
+}
+.creativity-tip-hint.is-done {
+  background: #a5d2af1a;
+  color: var(--success);
+}
+@keyframes creativity-tip-blink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .creativity-tip-cursor { animation: none; }
+  .creativity-tip-ticker, .creativity-tip-hint { transition: none; }
+}
 .creativity-home form, .chat-composer {
   border-radius: 20px;
   background: var(--surface-raised);
