@@ -112,6 +112,11 @@ func TestIdentityDatabaseAndHTTP(t *testing.T) {
 		return c.Name + "=" + c.Value
 	}
 	aCookie, bCookie := login("alice", "correct-password-alice"), login("bob", "correct-password-bob")
+	var initialSpaces identity.Page[identity.Space]
+	json.Unmarshal(api("GET", "/spaces", aCookie, nil, 200).Body.Bytes(), &initialSpaces)
+	if len(initialSpaces.Items) != 1 || initialSpaces.Items[0].Name != "default-alice" || !initialSpaces.Items[0].IsOwner {
+		t.Fatal("default space not auto-created on first login", initialSpaces.Items)
+	}
 	space := func(cookie, name string) identity.Space {
 		w := api("POST", "/spaces", cookie, map[string]string{"name": name}, 201)
 		var s identity.Space
@@ -125,7 +130,14 @@ func TestIdentityDatabaseAndHTTP(t *testing.T) {
 	aBase, bBase := "/spaces/"+a.ID, "/spaces/"+b.ID
 	var listed identity.Page[identity.Space]
 	json.Unmarshal(api("GET", "/spaces", aCookie, nil, 200).Body.Bytes(), &listed)
-	if len(listed.Items) != 1 || listed.Items[0].ID != a.ID || !listed.Items[0].CreatedAt.Equal(a.CreatedAt) {
+	var foundCreated *identity.Space
+	for i := range listed.Items {
+		if listed.Items[i].ID == a.ID {
+			foundCreated = &listed.Items[i]
+			break
+		}
+	}
+	if len(listed.Items) != 2 || foundCreated == nil || !foundCreated.CreatedAt.Equal(a.CreatedAt) {
 		t.Fatal("space creation time changed between create and list", listed.Items)
 	}
 	api("GET", aBase+"/members", bCookie, nil, 403)

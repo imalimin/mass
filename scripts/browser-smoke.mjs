@@ -18,7 +18,8 @@ try {
   const login = async (page, name) => {
     await page.goto(server.url); await page.getByLabel('用户名', { exact: true }).fill(name)
     await page.getByLabel('密码', { exact: true }).fill(`correct-password-${name}`)
-    await page.getByRole('button', { name: '登录', exact: true }).click(); await page.getByText('已连接 MASS 服务', { exact: true }).waitFor()
+    await page.getByRole('button', { name: '登录', exact: true }).click()
+    await page.getByRole('button', { name: `切换空间：default-${name}` }).waitFor()
   }
   await login(a, 'alice'); await login(b, 'bob')
   const nav = (page, name) => page.locator('.app-sidebar').getByRole('link', { name, exact: true })

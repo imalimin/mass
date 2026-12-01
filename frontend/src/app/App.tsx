@@ -23,6 +23,7 @@ export function App() {
   const { showSnackbar, dismissSnackbar } = useSnackbar()
   const match = useMatch('/spaces/:spaceId/*'), spaceID = match?.params.spaceId
   const lastSpace = useRef<string | null>(null)
+  const justLoggedIn = useRef(false)
   const me = useQuery({ queryKey: ['me'], queryFn: ({ signal }) => request<Schema['User']>('/auth/me', 'GET', undefined, signal), retry: false, refetchInterval: q => q.state.error ? false : 30000 })
   const spaces = useQuery({ queryKey: ['spaces'], queryFn: ({ signal }) => list<Schema['Space']>('/spaces', signal), enabled: me.isSuccess, select: sortSpacesByCreation, refetchInterval: q => q.state.error ? false : 5000 })
   const space = spaces.data?.find(s => s.id === spaceID)
@@ -56,6 +57,14 @@ export function App() {
   }, [client, navigate, showSnackbar])
   useEffect(() => { if (me.error instanceof APIError && me.error.status === 401) { void client.cancelQueries({ queryKey: ['private'] }); client.removeQueries({ queryKey: ['private'] }); client.removeQueries({ queryKey: ['spaces'] }) } }, [me.error, client])
   useEffect(() => {
+    if (!justLoggedIn.current || !spaces.isSuccess) return
+    justLoggedIn.current = false
+    if (!spaces.data?.length) return
+    if (!spaceID || !space) {
+      navigate(spacePath(spaces.data[0].id), { replace: true })
+    }
+  }, [spaces.isSuccess, spaces.data, spaceID, space, navigate])
+  useEffect(() => {
     if (space) { lastSpace.current = space.id; return }
     if (spaceID && spaces.isSuccess && lastSpace.current === spaceID) {
       lastSpace.current = null
@@ -66,7 +75,14 @@ export function App() {
   const logout = useMutation({ mutationFn: () => request('/auth/logout', 'POST'), onSuccess: async () => { await client.cancelQueries(); client.clear(); navigate('/login') } })
   if (me.isPending) return <div className="loading" role="status">正在读取登录状态…</div>
   if (me.isError) {
-    if (me.error instanceof APIError && me.error.status === 401) return <Login onSuccess={() => { dismissSnackbar(); void client.invalidateQueries({ queryKey: ['me'] }) }} />
+    if (me.error instanceof APIError && me.error.status === 401) {
+      return <Login onSuccess={() => {
+        justLoggedIn.current = true
+        dismissSnackbar()
+        void client.invalidateQueries({ queryKey: ['me'] })
+        void client.invalidateQueries({ queryKey: ['spaces'] })
+      }} />
+    }
     return <div className="login-card"><h1>暂时无法连接服务</h1><p role="alert">{me.error.message}</p><button onClick={() => { void me.refetch() }}>重试</button></div>
   }
   if (sessionPage) return <main id="main-content" className="agent-conversation-page">

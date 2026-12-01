@@ -27,14 +27,15 @@ var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,63}$`)
 var modelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 
 type Service struct {
-	Repo      Repository
-	Cipher    Cipher
-	TTL       time.Duration
-	cursorKey []byte
-	dummyHash []byte
-	mu        sync.Mutex
-	watchers  map[string]map[*watch]struct{}
-	ephemeral map[[32]byte]BearerPrincipal
+	Repo        Repository
+	Cipher      Cipher
+	TTL         time.Duration
+	cursorKey   []byte
+	dummyHash   []byte
+	mu          sync.Mutex
+	spaceInitMu sync.Mutex
+	watchers    map[string]map[*watch]struct{}
+	ephemeral   map[[32]byte]BearerPrincipal
 }
 type watch struct{ cancel context.CancelCauseFunc }
 
@@ -69,6 +70,25 @@ func tokenHash(token string) ([]byte, error) {
 	sum := sha256.Sum256(b)
 	return sum[:], nil
 }
+func DefaultSpaceName(username string) string {
+	return "default-" + username
+}
+
+func (s *Service) ensureDefaultSpace(ctx context.Context, u User) error {
+	spaces, err := s.Repo.Spaces(ctx, u.ID, Query{Limit: 1})
+	if err != nil || len(spaces) > 0 {
+		return err
+	}
+	s.spaceInitMu.Lock()
+	defer s.spaceInitMu.Unlock()
+	spaces, err = s.Repo.Spaces(ctx, u.ID, Query{Limit: 1})
+	if err != nil || len(spaces) > 0 {
+		return err
+	}
+	_, err = s.CreateSpace(ctx, u.ID, DefaultSpaceName(u.Username))
+	return err
+}
+
 func (s *Service) Login(ctx context.Context, name, password string) (u User, token string, expires time.Time, err error) {
 	if !usernamePattern.MatchString(name) || len(password) > 72 {
 		return u, "", expires, ErrUnauthenticated
@@ -84,6 +104,9 @@ func (s *Service) Login(ctx context.Context, name, password string) (u User, tok
 	compare := bcrypt.CompareHashAndPassword(hash, []byte(password))
 	if missing || compare != nil {
 		return User{}, "", expires, ErrUnauthenticated
+	}
+	if err = s.ensureDefaultSpace(ctx, u); err != nil {
+		return User{}, "", expires, err
 	}
 	b := make([]byte, 32)
 	if _, err = rand.Read(b); err != nil {
