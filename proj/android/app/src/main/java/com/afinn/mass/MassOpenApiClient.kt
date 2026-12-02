@@ -46,16 +46,71 @@ data class SessionPage(
     val nextCursor: String
 )
 
+data class InteractionOption(
+    val label: String,
+    val description: String = ""
+)
+
+data class InteractionQuestion(
+    val id: String,
+    val prompt: String,
+    val type: String,
+    val options: List<InteractionOption> = emptyList(),
+    val allowCustom: Boolean = false,
+    val required: Boolean = true,
+    val placeholder: String = ""
+)
+
+data class PendingInteraction(
+    val callId: String,
+    val toolCallId: String = "",
+    val questions: List<InteractionQuestion> = emptyList(),
+    val pausedAt: String = "",
+    val expiresAt: String = ""
+)
+
+data class InteractionAnswerItem(
+    val questionId: String,
+    val selected: List<String> = emptyList(),
+    val customText: String = "",
+    val text: String = ""
+)
+
 data class RunSummary(
     val id: String,
     val status: String,
     val error: String,
     val cancelRequested: Boolean,
     val createdAt: String,
-    val userEventId: String = ""
+    val userEventId: String = "",
+    val ownedLocally: Boolean = true,
+    val ownerStale: Boolean = false,
+    val pendingInteraction: PendingInteraction? = null
 ) {
     val isActive: Boolean get() = status == "queued" || status == "running"
+    val isWaitingInput: Boolean get() = status == "waiting_input"
+    val isNonTerminal: Boolean get() = isActive || isWaitingInput
 }
+
+data class UiSnapshotMessage(
+    val id: String,
+    val text: String,
+    val closed: Boolean,
+    val incomplete: Boolean = false
+)
+
+data class UiSnapshotResult(
+    val streamId: String,
+    val cursor: String,
+    val closed: Boolean,
+    val status: String,
+    val error: String,
+    val cancelRequested: Boolean,
+    val messages: List<UiSnapshotMessage>,
+    val tools: List<ToolCallState>,
+    val plan: RunPlan? = null,
+    val pendingInteraction: PendingInteraction? = null
+)
 
 data class PlanStep(
     val id: String,
@@ -336,15 +391,147 @@ object MassOpenApiClient {
         return parseRun(json)
     }
 
-    fun cancelRun(baseUrl: String, token: String, spaceId: String, runId: String): RunSummary {
+    fun getRun(baseUrl: String, token: String, spaceId: String, runId: String): RunSummary {
+        val json = requestJson(
+            baseUrl = baseUrl,
+            token = token,
+            method = "GET",
+            path = "/api/v1/spaces/${enc(spaceId)}/runs/${enc(runId)}"
+        )
+        return parseRun(json)
+    }
+
+    fun getUiSnapshot(baseUrl: String, token: String, spaceId: String, runId: String): UiSnapshotResult {
+        val json = requestJson(
+            baseUrl = baseUrl,
+            token = token,
+            method = "GET",
+            path = "/api/v1/spaces/${enc(spaceId)}/runs/${enc(runId)}/ui-snapshot"
+        )
+        val state = json.optJSONObject("state") ?: JSONObject()
+        val msgsArr = state.optJSONArray("messages")
+        val messages = buildList {
+            if (msgsArr != null) {
+                for (i in 0 until msgsArr.length()) {
+                    val m = msgsArr.optJSONObject(i) ?: continue
+                    add(
+                        UiSnapshotMessage(
+                            id = m.optString("id"),
+                            text = m.optString("text"),
+                            closed = m.optBoolean("closed", true),
+                            incomplete = m.optBoolean("incomplete", false)
+                        )
+                    )
+                }
+            }
+        }
+        val toolsArr = state.optJSONArray("tools")
+        val tools = buildList {
+            if (toolsArr != null) {
+                for (i in 0 until toolsArr.length()) {
+                    val t = toolsArr.optJSONObject(i) ?: continue
+                    add(
+                        ToolCallState(
+                            id = t.optString("id"),
+                            name = t.optString("name").ifBlank { "tool" },
+                            status = t.optString("status"),
+                            arguments = t.optString("arguments"),
+                            result = t.optString("result"),
+                            standard = t.optBoolean("standard", true),
+                            parentMessageId = t.optString("parent_message_id")
+                        )
+                    )
+                }
+            }
+        }
+        return UiSnapshotResult(
+            streamId = json.optString("stream_id"),
+            cursor = json.optString("cursor", "0"),
+            closed = json.optBoolean("closed", false),
+            status = state.optString("status"),
+            error = state.optString("error"),
+            cancelRequested = state.optBoolean("cancel_requested", false),
+            messages = messages,
+            tools = tools,
+            plan = parsePlan(state.optJSONObject("plan")),
+            pendingInteraction = parsePendingInteraction(state.optJSONObject("pending_interaction"))
+        )
+    }
+
+    fun cancelRun(
+        baseUrl: String,
+        token: String,
+        spaceId: String,
+        runId: String,
+        forceStale: Boolean = false
+    ): RunSummary {
+        val query = if (forceStale) "?force_stale=true" else ""
         val json = requestJson(
             baseUrl = baseUrl,
             token = token,
             method = "POST",
-            path = "/api/v1/spaces/${enc(spaceId)}/runs/${enc(runId)}/cancel",
+            path = "/api/v1/spaces/${enc(spaceId)}/runs/${enc(runId)}/cancel$query",
             body = JSONObject()
         )
         return parseRun(json)
+    }
+
+    fun answerRun(
+        baseUrl: String,
+        token: String,
+        spaceId: String,
+        runId: String,
+        callId: String = "",
+        answers: List<InteractionAnswerItem> = emptyList(),
+        note: String = "",
+        skipped: Boolean = false
+    ): RunSummary {
+        val body = JSONObject().apply {
+            put("idempotency_key", "android-ans-${UUID.randomUUID()}")
+            if (callId.isNotBlank()) put("call_id", callId)
+            if (answers.isNotEmpty()) {
+                val arr = JSONArray()
+                answers.forEach { item ->
+                    arr.put(JSONObject().apply {
+                        put("question_id", item.questionId)
+                        if (item.selected.isNotEmpty()) put("selected", JSONArray(item.selected))
+                        if (item.customText.isNotBlank()) put("custom_text", item.customText)
+                        if (item.text.isNotBlank()) put("text", item.text)
+                    })
+                }
+                put("answers", arr)
+            }
+            if (note.isNotBlank()) put("note", note)
+            if (skipped) put("skipped", true)
+        }
+        val json = requestJson(
+            baseUrl = baseUrl,
+            token = token,
+            method = "POST",
+            path = "/api/v1/spaces/${enc(spaceId)}/runs/${enc(runId)}/answer",
+            body = body
+        )
+        return parseRun(json)
+    }
+
+    fun retryWorkspaceSave(baseUrl: String, token: String, spaceId: String, sessionId: String) {
+        requestJson(
+            baseUrl = baseUrl,
+            token = token,
+            method = "POST",
+            path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}/workspace-snapshots/retry",
+            body = JSONObject()
+        )
+    }
+
+    fun restoreWorkspace(baseUrl: String, token: String, spaceId: String, sessionId: String) {
+        requestJson(
+            baseUrl = baseUrl,
+            token = token,
+            method = "POST",
+            path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}/workspace/restore",
+            body = JSONObject()
+        )
     }
 
     fun streamRunEvents(
@@ -492,7 +679,78 @@ object MassOpenApiClient {
             error = obj.optString("error"),
             cancelRequested = obj.optBoolean("cancel_requested", false),
             createdAt = obj.optString("created_at"),
-            userEventId = obj.optString("user_event_id")
+            userEventId = obj.optString("user_event_id"),
+            ownedLocally = if (obj.has("owned_locally")) obj.optBoolean("owned_locally", true) else true,
+            ownerStale = obj.optBoolean("owner_stale", false),
+            pendingInteraction = parsePendingInteraction(obj.optJSONObject("pending_interaction"))
+        )
+    }
+
+    private fun parsePlan(planObj: JSONObject?): RunPlan? {
+        if (planObj == null) return null
+        val rev = planObj.optLong("revision", 0L)
+        if (rev < 1L) return null
+        val stepsArr = planObj.optJSONArray("steps")
+        val steps = buildList {
+            if (stepsArr != null) {
+                for (i in 0 until stepsArr.length()) {
+                    val s = stepsArr.optJSONObject(i) ?: continue
+                    add(
+                        PlanStep(
+                            id = s.optString("id"),
+                            title = s.optString("title"),
+                            status = s.optString("status")
+                        )
+                    )
+                }
+            }
+        }
+        return RunPlan(revision = rev, steps = steps)
+    }
+
+    fun parsePendingInteraction(obj: JSONObject?): PendingInteraction? {
+        if (obj == null) return null
+        val callId = obj.optString("call_id")
+        if (callId.isBlank()) return null
+        val qArr = obj.optJSONArray("questions")
+        val questions = buildList {
+            if (qArr != null) {
+                for (i in 0 until qArr.length()) {
+                    val q = qArr.optJSONObject(i) ?: continue
+                    val optArr = q.optJSONArray("options")
+                    val options = buildList {
+                        if (optArr != null) {
+                            for (j in 0 until optArr.length()) {
+                                val o = optArr.optJSONObject(j) ?: continue
+                                add(
+                                    InteractionOption(
+                                        label = o.optString("label"),
+                                        description = o.optString("description")
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    add(
+                        InteractionQuestion(
+                            id = q.optString("id"),
+                            prompt = q.optString("prompt"),
+                            type = q.optString("type", "text"),
+                            options = options,
+                            allowCustom = q.optBoolean("allow_custom", false),
+                            required = q.optBoolean("required", true),
+                            placeholder = q.optString("placeholder")
+                        )
+                    )
+                }
+            }
+        }
+        return PendingInteraction(
+            callId = callId,
+            toolCallId = obj.optString("tool_call_id"),
+            questions = questions,
+            pausedAt = obj.optString("paused_at"),
+            expiresAt = obj.optString("expires_at")
         )
     }
 

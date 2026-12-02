@@ -300,7 +300,7 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		}
 		return nil
 	})
-	register("GET "+base+"/runs/{run_id}", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+	registerBearer("GET "+base+"/runs/{run_id}", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		v, err := svc.Repo.RuntimeRun(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("run_id"))
 		if err != nil {
 			return err
@@ -576,7 +576,7 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		writeJSON(w, 202, runtime.runResponse(v))
 		return nil
 	})
-	register("POST "+base+"/sessions/{session_id}/workspace-snapshots/retry", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+	registerBearer("POST "+base+"/sessions/{session_id}/workspace-snapshots/retry", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		space, session := r.PathValue("space_id"), r.PathValue("session_id")
 		if err := runtime.Repo.BeginWorkspaceMaintenance(r.Context(), u.ID, space, session); err != nil {
 			return err
@@ -619,7 +619,7 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		}
 		return nil
 	})
-	register("POST "+base+"/sessions/{session_id}/workspace/restore", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+	registerBearer("POST "+base+"/sessions/{session_id}/workspace/restore", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		space, session := r.PathValue("space_id"), r.PathValue("session_id")
 		if err := runtime.Repo.BeginWorkspaceMaintenance(r.Context(), u.ID, space, session); err != nil {
 			return err
@@ -639,7 +639,7 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		writeJSON(w, 200, map[string]bool{"restored": true})
 		return nil
 	})
-	register("GET "+base+"/runs/{run_id}/ui-snapshot", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+	registerBearer("GET "+base+"/runs/{run_id}/ui-snapshot", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		space, id := r.PathValue("space_id"), r.PathValue("run_id")
 		if reader, ok := runtime.Repo.(remoteProgressReader); ok {
 			cp, remote, err := reader.RemoteProgressCheckpoint(r.Context(), u.ID, space, id)

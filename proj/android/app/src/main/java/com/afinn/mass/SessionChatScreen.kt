@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.sp
 import com.afinn.mass.ui.theme.MassColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -88,7 +89,8 @@ private data class LiveRunState(
     val cancelRequested: Boolean = false,
     val messages: List<LiveUiMessage> = emptyList(),
     val tools: List<ToolCallState> = emptyList(),
-    val plan: RunPlan? = null
+    val plan: RunPlan? = null,
+    val pendingInteraction: PendingInteraction? = null
 )
 
 private data class SubmittedDraft(
@@ -115,6 +117,7 @@ private data class ConversationTurn(
 private fun runStatusLabel(status: String): String = when (status) {
     "queued" -> "排队中"
     "running" -> "运行中"
+    "waiting_input" -> "等待回复"
     "succeeded" -> "已完成"
     "failed" -> "失败"
     "cancelled" -> "已取消"
@@ -125,6 +128,7 @@ private fun toolStatusLabel(status: String): String = when (status) {
     "parameters", "parameters_complete" -> "准备中"
     "not_started" -> "待执行"
     "running" -> "运行中"
+    "waiting_input" -> "等待回复"
     "completed", "succeeded" -> "已完成"
     "failed", "error" -> "失败"
     "cancelled" -> "已取消"
@@ -133,6 +137,7 @@ private fun toolStatusLabel(status: String): String = when (status) {
 }
 
 private fun isRunStatusActive(status: String?): Boolean = status == "queued" || status == "running"
+private fun isRunStatusWaiting(status: String?): Boolean = status == "waiting_input"
 
 @Composable
 fun SessionChatScreen(
@@ -171,6 +176,9 @@ fun SessionChatScreen(
 
     var liveState by remember(navKey) { mutableStateOf<LiveRunState?>(null) }
     var streamJob by remember(navKey) { mutableStateOf<Job?>(null) }
+    var workspaceActionPending by remember(navKey) { mutableStateOf(false) }
+    var answering by remember(navKey) { mutableStateOf(false) }
+    var cancelling by remember(navKey) { mutableStateOf(false) }
 
     BackHandler {
         onBack()
@@ -198,6 +206,105 @@ fun SessionChatScreen(
         return created
     }
 
+    suspend fun refreshSessionSnapshot(targetSessionId: String, clearLiveForRunId: String? = null) {
+        val settled = runCatching {
+            withContext(Dispatchers.IO) {
+                val detail = runCatching {
+                    MassOpenApiClient.getSession(baseUrl, token, spaceId, targetSessionId)
+                }.getOrNull()
+                val msgPage = MassOpenApiClient.listMessages(
+                    baseUrl = baseUrl,
+                    token = token,
+                    spaceId = spaceId,
+                    sessionId = targetSessionId,
+                    beforeSequence = "0",
+                    limit = 50
+                )
+                val updatedRuns = runCatching {
+                    MassOpenApiClient.listRuns(baseUrl, token, spaceId, targetSessionId, limit = 20)
+                }.getOrNull()
+                Triple(detail, msgPage, updatedRuns)
+            }
+        }.getOrNull() ?: return
+
+        val (detail, msgPage, updatedRuns) = settled
+        if (detail != null) {
+            session = detail
+            onTitleUpdated(detail.displayTitle)
+            onSessionUpserted(detail)
+        }
+        messages = msgPage.items
+        hasMoreOlder = msgPage.hasMore
+        if (updatedRuns != null) {
+            runs = updatedRuns
+        }
+        if (clearLiveForRunId != null) {
+            if (acceptedDraft != null &&
+                msgPage.items.any { it.sourceEventId == acceptedDraft?.run?.userEventId || it.runId == clearLiveForRunId }
+            ) {
+                acceptedDraft = null
+            }
+            val latestForRun = updatedRuns?.firstOrNull { it.id == clearLiveForRunId }
+            if (latestForRun?.isActive != true) {
+                liveState = null
+            }
+        }
+    }
+
+    fun startPollingRemoteRun(targetSessionId: String, runId: String) {
+        streamJob?.cancel()
+        liveState = LiveRunState(runId = runId, status = "running")
+
+        streamJob = scope.launch {
+            while (isActive) {
+                val polledRun = runCatching {
+                    withContext(Dispatchers.IO) {
+                        MassOpenApiClient.getRun(baseUrl, token, spaceId, runId)
+                    }
+                }.getOrNull()
+
+                if (polledRun != null) {
+                    runs = listOf(polledRun) + runs.filterNot { it.id == polledRun.id }
+                    if (!polledRun.isActive) {
+                        refreshSessionSnapshot(targetSessionId, clearLiveForRunId = runId)
+                        return@launch
+                    }
+                }
+
+                val snap = runCatching {
+                    withContext(Dispatchers.IO) {
+                        MassOpenApiClient.getUiSnapshot(baseUrl, token, spaceId, runId)
+                    }
+                }.getOrNull()
+
+                if (snap != null) {
+                    liveState = LiveRunState(
+                        runId = runId,
+                        status = snap.status.ifBlank { polledRun?.status ?: "running" },
+                        error = snap.error,
+                        cancelRequested = snap.cancelRequested || (polledRun?.cancelRequested == true),
+                        messages = snap.messages.map {
+                            LiveUiMessage(
+                                id = it.id,
+                                text = it.text,
+                                closed = it.closed,
+                                incomplete = it.incomplete
+                            )
+                        },
+                        tools = snap.tools,
+                        plan = snap.plan,
+                        pendingInteraction = snap.pendingInteraction ?: polledRun?.pendingInteraction
+                    )
+                    if (snap.closed || !isRunStatusActive(snap.status.ifBlank { polledRun?.status })) {
+                        refreshSessionSnapshot(targetSessionId, clearLiveForRunId = runId)
+                        return@launch
+                    }
+                }
+                delay(2_000L)
+            }
+        }
+    }
+
     fun startStreamingRun(targetSessionId: String, runId: String) {
         streamJob?.cancel()
         liveState = LiveRunState(runId = runId, status = "queued")
@@ -205,6 +312,7 @@ fun SessionChatScreen(
         streamJob = scope.launch {
             var currentState = LiveRunState(runId = runId, status = "queued")
             var streamErr = ""
+            var switchToRemotePoll = false
 
             fun publish(next: LiveRunState) {
                 currentState = next
@@ -229,64 +337,47 @@ fun SessionChatScreen(
                 }
             } catch (t: Throwable) {
                 if (isActive) {
-                    streamErr = t.message ?: "事件流连接中断"
+                    if (t is OpenApiException && t.statusCode == 409) {
+                        val checkRun = runCatching {
+                            withContext(Dispatchers.IO) {
+                                MassOpenApiClient.getRun(baseUrl, token, spaceId, runId)
+                            }
+                        }.getOrNull()
+                        if (checkRun != null && checkRun.isActive && !checkRun.ownedLocally) {
+                            runs = listOf(checkRun) + runs.filterNot { it.id == checkRun.id }
+                            switchToRemotePoll = true
+                        } else {
+                            streamErr = t.message ?: "事件流连接中断"
+                        }
+                    } else {
+                        streamErr = t.message ?: "事件流连接中断"
+                    }
                 }
             } finally {
                 if (isActive) {
-                    // Fetch settled persisted messages/runs/session BEFORE clearing liveState,
-                    // so the turn smoothly swaps from streaming state to final persisted result in one step.
-                    val settled = runCatching {
-                        withContext(Dispatchers.IO) {
-                            val detail = runCatching {
-                                MassOpenApiClient.getSession(baseUrl, token, spaceId, targetSessionId)
-                            }.getOrNull()
-                            val msgPage = MassOpenApiClient.listMessages(
-                                baseUrl = baseUrl,
-                                token = token,
-                                spaceId = spaceId,
-                                sessionId = targetSessionId,
-                                beforeSequence = "0",
-                                limit = 50
+                    if (switchToRemotePoll) {
+                        startPollingRemoteRun(targetSessionId, runId)
+                    } else {
+                        refreshSessionSnapshot(targetSessionId, clearLiveForRunId = runId)
+                        if (streamErr.isNotBlank() && liveState != null) {
+                            errorMessage = streamErr
+                            liveState = currentState.copy(
+                                status = if (isRunStatusActive(currentState.status)) "failed" else currentState.status,
+                                error = currentState.error.ifBlank { streamErr }
                             )
-                            val updatedRuns = runCatching {
-                                MassOpenApiClient.listRuns(baseUrl, token, spaceId, targetSessionId, limit = 20)
-                            }.getOrNull()
-                            Triple(detail, msgPage, updatedRuns)
                         }
-                    }.getOrNull()
-
-                    if (settled != null) {
-                        val (detail, msgPage, updatedRuns) = settled
-                        if (detail != null) {
-                            session = detail
-                            onTitleUpdated(detail.displayTitle)
-                            onSessionUpserted(detail)
-                        }
-                        messages = msgPage.items
-                        hasMoreOlder = msgPage.hasMore
-                        if (updatedRuns != null) {
-                            runs = updatedRuns
-                        }
-                        if (acceptedDraft != null &&
-                            msgPage.items.any { it.sourceEventId == acceptedDraft?.run?.userEventId || it.runId == runId }
-                        ) {
-                            acceptedDraft = null
-                        }
-                        // Atomically replace streaming messages with persisted result once run settles.
-                        val latestRun = updatedRuns?.firstOrNull { it.id == runId }
-                        val stillRunning = latestRun?.isActive == true
-                        if (!stillRunning) {
-                            liveState = null
-                        }
-                    } else if (streamErr.isNotBlank()) {
-                        errorMessage = streamErr
-                        liveState = currentState.copy(
-                            status = if (isRunStatusActive(currentState.status)) "failed" else currentState.status,
-                            error = currentState.error.ifBlank { streamErr }
-                        )
                     }
                 }
             }
+        }
+    }
+
+    fun startWatchingRun(targetSessionId: String, run: RunSummary) {
+        if (!run.isActive) return
+        if (run.ownedLocally) {
+            startStreamingRun(targetSessionId, run.id)
+        } else {
+            startPollingRemoteRun(targetSessionId, run.id)
         }
     }
 
@@ -325,7 +416,7 @@ fun SessionChatScreen(
             runs = runList
             val running = runList.firstOrNull { it.isActive }
             if (running != null && liveState?.runId != running.id) {
-                startStreamingRun(detail.id, running.id)
+                startWatchingRun(detail.id, running)
             }
         } catch (t: Throwable) {
             errorMessage = t.message ?: "加载会话失败"
@@ -392,9 +483,53 @@ fun SessionChatScreen(
         }
     }
     val busy = isRunStatusActive(effectiveRunStatus) || (liveState != null && isRunStatusActive(liveState?.status))
+    val waiting = isRunStatusWaiting(effectiveRunStatus)
+    val pendingInteraction = if (waiting) (liveState?.pendingInteraction ?: latestRun?.pendingInteraction) else null
+    val remoteActive = latestRun != null && latestRun.isActive && !latestRun.ownedLocally
+    val remoteStale = remoteActive && latestRun?.ownerStale == true
+    val hasWorkspaceError = session?.workspaceError?.isNotBlank() == true
     val stopRequested = (liveState?.cancelRequested == true) || (latestRun?.cancelRequested == true)
     val activeRunId = liveState?.runId ?: latestRun?.takeIf { it.isActive }?.id.orEmpty()
     val reportedRunId = liveState?.runId ?: latestRun?.id.orEmpty()
+
+    fun submitAnswer(
+        answers: List<InteractionAnswerItem> = emptyList(),
+        note: String = "",
+        skipped: Boolean = false,
+        clearInput: Boolean = false
+    ) {
+        val targetRun = latestRun ?: return
+        val currentSessionId = session?.id ?: return
+        if (answering) return
+        answering = true
+        errorMessage = ""
+        scope.launch {
+            try {
+                val resumed = withContext(Dispatchers.IO) {
+                    MassOpenApiClient.answerRun(
+                        baseUrl = baseUrl,
+                        token = token,
+                        spaceId = spaceId,
+                        runId = targetRun.id,
+                        callId = pendingInteraction?.callId.orEmpty(),
+                        answers = answers,
+                        note = note,
+                        skipped = skipped
+                    )
+                }
+                if (clearInput) {
+                    inputText = ""
+                    pendingAttachments = emptyList()
+                }
+                runs = listOf(resumed) + runs.filterNot { it.id == resumed.id }
+                startWatchingRun(currentSessionId, resumed)
+            } catch (t: Throwable) {
+                errorMessage = t.message ?: "提交回复失败"
+            } finally {
+                answering = false
+            }
+        }
+    }
     LaunchedEffect(reportedRunId) {
         onLatestRunChanged(reportedRunId)
     }
@@ -629,6 +764,17 @@ fun SessionChatScreen(
                             }
                         }
 
+                        if (waiting && pendingInteraction != null) {
+                            item(key = "pending-interaction-${pendingInteraction.callId}") {
+                                PendingInteractionCard(
+                                    interaction = pendingInteraction,
+                                    pending = answering,
+                                    onSubmit = { items -> submitAnswer(answers = items) },
+                                    onSkip = { submitAnswer(skipped = true) }
+                                )
+                            }
+                        }
+
                         if (latestRun != null || liveState != null) {
                             item(key = "run-status") {
                                 val hasLiveText = liveState?.messages?.any { it.text.isNotEmpty() && !it.closed } == true
@@ -637,9 +783,30 @@ fun SessionChatScreen(
                                 RunStatusRow(
                                     status = effectiveRunStatus,
                                     busy = busy,
+                                    waiting = waiting,
                                     stopRequested = stopRequested,
                                     hasLiveText = hasLiveText,
-                                    error = statusErr
+                                    error = statusErr,
+                                    onCancelWaiting = if (waiting && latestRun != null) {
+                                        {
+                                            val runToCancel = latestRun.id
+                                            val sid = session?.id.orEmpty()
+                                            scope.launch {
+                                                cancelling = true
+                                                runCatching {
+                                                    withContext(Dispatchers.IO) {
+                                                        MassOpenApiClient.cancelRun(baseUrl, token, spaceId, runToCancel)
+                                                    }
+                                                }.onSuccess { cancelled ->
+                                                    runs = listOf(cancelled) + runs.filterNot { it.id == cancelled.id }
+                                                    if (sid.isNotBlank()) refreshSessionSnapshot(sid, clearLiveForRunId = runToCancel)
+                                                }.onFailure { err ->
+                                                    errorMessage = err.message ?: "取消失败"
+                                                }
+                                                cancelling = false
+                                            }
+                                        }
+                                    } else null
                                 )
                             }
                         }
@@ -705,6 +872,156 @@ fun SessionChatScreen(
             }
         }
 
+        if (remoteStale && latestRun != null) {
+            Surface(
+                color = MassColors.ErrorBg,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, MassColors.Danger.copy(alpha = 0.5f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "原运行实例已离线，当前会话处于锁定状态。",
+                        color = MassColors.Danger,
+                        fontSize = 12.5.sp
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            enabled = !cancelling,
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MassColors.Danger,
+                                contentColor = Color.White
+                            ),
+                            onClick = {
+                                val runToForce = latestRun.id
+                                val sid = session?.id.orEmpty()
+                                scope.launch {
+                                    cancelling = true
+                                    errorMessage = ""
+                                    runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            MassOpenApiClient.cancelRun(
+                                                baseUrl = baseUrl,
+                                                token = token,
+                                                spaceId = spaceId,
+                                                runId = runToForce,
+                                                forceStale = true
+                                            )
+                                        }
+                                    }.onSuccess { forced ->
+                                        runs = listOf(forced) + runs.filterNot { it.id == forced.id }
+                                        if (sid.isNotBlank()) {
+                                            refreshSessionSnapshot(sid, clearLiveForRunId = runToForce)
+                                        }
+                                    }.onFailure { err ->
+                                        errorMessage = err.message ?: "强制中断失败"
+                                    }
+                                    cancelling = false
+                                }
+                            }
+                        ) {
+                            Text(if (cancelling) "正在中断…" else "强制中断并释放", fontSize = 12.5.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (hasWorkspaceError && !busy && session != null) {
+            Surface(
+                color = MassColors.ErrorBg,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, MassColors.Danger.copy(alpha = 0.5f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "工作目录尚未确认持久化，已阻止下一轮运行。",
+                        color = MassColors.Danger,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            enabled = !workspaceActionPending,
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MassColors.SurfaceRaised,
+                                contentColor = MassColors.Text
+                            ),
+                            onClick = {
+                                val sid = session?.id.orEmpty()
+                                if (sid.isBlank()) return@Button
+                                scope.launch {
+                                    workspaceActionPending = true
+                                    errorMessage = ""
+                                    runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            MassOpenApiClient.retryWorkspaceSave(baseUrl, token, spaceId, sid)
+                                        }
+                                    }.onSuccess {
+                                        refreshSessionSnapshot(sid)
+                                    }.onFailure { err ->
+                                        errorMessage = err.message ?: "重试保存工作区失败"
+                                    }
+                                    workspaceActionPending = false
+                                }
+                            }
+                        ) {
+                            Text("仅重试保存文件", fontSize = 12.sp)
+                        }
+                        Button(
+                            enabled = !workspaceActionPending,
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MassColors.Accent,
+                                contentColor = Color.White
+                            ),
+                            onClick = {
+                                val sid = session?.id.orEmpty()
+                                if (sid.isBlank()) return@Button
+                                scope.launch {
+                                    workspaceActionPending = true
+                                    errorMessage = ""
+                                    runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            MassOpenApiClient.restoreWorkspace(baseUrl, token, spaceId, sid)
+                                        }
+                                    }.onSuccess {
+                                        refreshSessionSnapshot(sid)
+                                    }.onFailure { err ->
+                                        errorMessage = err.message ?: "恢复工作区快照失败"
+                                    }
+                                    workspaceActionPending = false
+                                }
+                            }
+                        ) {
+                            Text("恢复最近已提交快照", fontSize = 12.sp)
+                        }
+                    }
+                    Text(
+                        text = "恢复会丢弃当前未保存文件。",
+                        color = MassColors.Muted,
+                        fontSize = 11.5.sp
+                    )
+                }
+            }
+        }
+
         // Composer matching frontend .chat-composer
         val composerShape = RoundedCornerShape(20.dp)
         val composerBorder = if (inputFocused) MassColors.Focus else MassColors.Border.copy(alpha = 0.7f)
@@ -720,7 +1037,7 @@ fun SessionChatScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             IconButton(
-                enabled = !uploadingAttachment && !busy && !sending,
+                enabled = !uploadingAttachment && !busy && !waiting && !sending && !hasWorkspaceError,
                 onClick = { filePicker.launch(arrayOf("*/*")) },
                 modifier = Modifier.size(38.dp)
             ) {
@@ -747,7 +1064,7 @@ fun SessionChatScreen(
             ) {
                 if (inputText.isEmpty()) {
                     Text(
-                        text = "输入任务，继续对话…",
+                        text = if (waiting) "也可以直接在这里输入回复，继续当前任务…" else "输入任务，继续对话…",
                         color = MassColors.Subtle,
                         fontSize = 14.5.sp
                     )
@@ -770,7 +1087,7 @@ fun SessionChatScreen(
 
             if (busy && activeRunId.isNotBlank()) {
                 Button(
-                    enabled = !stopRequested,
+                    enabled = !stopRequested && !cancelling,
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                     colors = ButtonDefaults.buttonColors(
@@ -783,6 +1100,7 @@ fun SessionChatScreen(
                     onClick = {
                         val runToCancel = activeRunId
                         scope.launch {
+                            cancelling = true
                             runCatching {
                                 withContext(Dispatchers.IO) {
                                     MassOpenApiClient.cancelRun(baseUrl, token, spaceId, runToCancel)
@@ -793,13 +1111,18 @@ fun SessionChatScreen(
                             }.onFailure { err ->
                                 errorMessage = err.message ?: "取消失败"
                             }
+                            cancelling = false
                         }
                     }
                 ) {
-                    Text(if (stopRequested) "正在停止" else "停止", fontSize = 13.sp)
+                    Text(if (stopRequested || cancelling) "正在停止" else "停止", fontSize = 13.sp)
                 }
             } else {
-                val canSend = inputText.isNotBlank() && !sending && !uploadingAttachment
+                val canSend = if (waiting) {
+                    inputText.isNotBlank() && !answering
+                } else {
+                    inputText.isNotBlank() && !sending && !uploadingAttachment && !hasWorkspaceError
+                }
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = if (canSend) MassColors.Accent else MassColors.Hover,
@@ -810,6 +1133,10 @@ fun SessionChatScreen(
                         onClick = {
                             val textToSend = inputText.trim()
                             if (textToSend.isEmpty()) return@IconButton
+                            if (waiting) {
+                                submitAnswer(note = textToSend, clearInput = true)
+                                return@IconButton
+                            }
                             val attachmentsToSend = pendingAttachments
                             inputText = ""
                             pendingAttachments = emptyList()
@@ -833,7 +1160,7 @@ fun SessionChatScreen(
                                     pendingDraftText = null
                                     acceptedDraft = SubmittedDraft(run, textToSend, attachmentsToSend)
                                     runs = listOf(run) + runs.filterNot { it.id == run.id }
-                                    startStreamingRun(ensuredSession.id, run.id)
+                                    startWatchingRun(ensuredSession.id, run)
                                 } catch (t: Throwable) {
                                     pendingDraftText = null
                                     inputText = textToSend
@@ -845,7 +1172,7 @@ fun SessionChatScreen(
                             }
                         }
                     ) {
-                        if (sending) {
+                        if (sending || answering) {
                             CircularProgressIndicator(
                                 color = Color.White,
                                 modifier = Modifier.size(18.dp),
@@ -854,7 +1181,7 @@ fun SessionChatScreen(
                         } else {
                             Icon(
                                 Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "发送",
+                                contentDescription = if (waiting) "发送回复" else "发送",
                                 tint = if (canSend) Color.White else MassColors.Subtle,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -1248,16 +1575,153 @@ private fun RunPlanCard(plan: RunPlan) {
 }
 
 @Composable
+private fun PendingInteractionCard(
+    interaction: PendingInteraction,
+    pending: Boolean,
+    onSubmit: (List<InteractionAnswerItem>) -> Unit,
+    onSkip: () -> Unit
+) {
+    var selections by remember(interaction.callId) {
+        mutableStateOf<Map<String, List<String>>>(emptyMap())
+    }
+    var texts by remember(interaction.callId) {
+        mutableStateOf<Map<String, String>>(emptyMap())
+    }
+    Surface(
+        color = MassColors.Surface,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, MassColors.Focus.copy(alpha = 0.6f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "需要你的确认",
+                color = MassColors.Focus,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            interaction.questions.forEach { q ->
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = q.prompt,
+                        color = MassColors.Text,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    if (q.options.isNotEmpty()) {
+                        val chosen = selections[q.id].orEmpty()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            q.options.forEach { opt ->
+                                val selected = opt.label in chosen
+                                Surface(
+                                    color = if (selected) MassColors.Accent else MassColors.SurfaceRaised,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, if (selected) MassColors.Accent else MassColors.Border),
+                                    modifier = Modifier.clickable(enabled = !pending) {
+                                        val next = if (q.type == "multi_select") {
+                                            if (selected) chosen - opt.label else chosen + opt.label
+                                        } else {
+                                            listOf(opt.label)
+                                        }
+                                        selections = selections + (q.id to next)
+                                    }
+                                ) {
+                                    Text(
+                                        text = opt.label,
+                                        color = if (selected) Color.White else MassColors.Text,
+                                        fontSize = 12.5.sp,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (q.type == "text" || q.allowCustom) {
+                        val currentText = texts[q.id].orEmpty()
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(MassColors.SurfaceRaised)
+                                .border(1.dp, MassColors.Border, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            if (currentText.isEmpty()) {
+                                Text(
+                                    text = q.placeholder.ifBlank { "输入补充说明…" },
+                                    color = MassColors.Subtle,
+                                    fontSize = 13.sp
+                                )
+                            }
+                            BasicTextField(
+                                value = currentText,
+                                onValueChange = { texts = texts + (q.id to it) },
+                                textStyle = TextStyle(color = MassColors.Text, fontSize = 13.sp),
+                                cursorBrush = SolidColor(MassColors.Focus),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    enabled = !pending,
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MassColors.Accent,
+                        contentColor = Color.White
+                    ),
+                    onClick = {
+                        val items = interaction.questions.mapNotNull { q ->
+                            val sel = selections[q.id].orEmpty()
+                            val txt = texts[q.id].orEmpty().trim()
+                            when (q.type) {
+                                "text" -> if (txt.isNotEmpty()) InteractionAnswerItem(questionId = q.id, text = txt) else null
+                                else -> if (sel.isNotEmpty() || txt.isNotEmpty()) {
+                                    InteractionAnswerItem(questionId = q.id, selected = sel, customText = txt)
+                                } else null
+                            }
+                        }
+                        if (items.isNotEmpty()) onSubmit(items)
+                    }
+                ) {
+                    Text(if (pending) "提交中…" else "提交回答", fontSize = 12.5.sp)
+                }
+                TextButton(enabled = !pending, onClick = onSkip) {
+                    Text("跳过", color = MassColors.Muted, fontSize = 12.5.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun RunStatusRow(
     status: String,
     busy: Boolean,
+    waiting: Boolean = false,
     stopRequested: Boolean,
     hasLiveText: Boolean,
-    error: String
+    error: String,
+    onCancelWaiting: (() -> Unit)? = null
 ) {
     if (status.isBlank()) return
     val textColor = when (status) {
         "failed" -> MassColors.Danger
+        "waiting_input" -> MassColors.Focus
         "succeeded" -> MassColors.Muted
         else -> MassColors.Muted
     }
@@ -1269,7 +1733,7 @@ private fun RunStatusRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         when {
-            busy -> {
+            busy || waiting -> {
                 Box(
                     modifier = Modifier
                         .size(8.dp)
@@ -1292,6 +1756,7 @@ private fun RunStatusRow(
         )
         val detail = when {
             busy && stopRequested -> "正在停止，等待文件收尾"
+            waiting -> "请回答上方问题或在下方输入框回复"
             error.isNotBlank() -> error
             busy && !hasLiveText -> "等待回复…"
             else -> ""
@@ -1302,8 +1767,18 @@ private fun RunStatusRow(
                 color = if (status == "failed") MassColors.Danger else MassColors.Muted,
                 fontSize = 12.sp,
                 maxLines = 2,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
+        }
+        if (waiting && onCancelWaiting != null) {
+            TextButton(
+                enabled = !stopRequested,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                onClick = onCancelWaiting
+            ) {
+                Text(if (stopRequested) "正在停止" else "取消本次运行", color = MassColors.Danger, fontSize = 12.sp)
+            }
         }
     }
 }
@@ -1408,6 +1883,7 @@ private fun reduceAguiEvent(
     var error = previous.error
     var cancelRequested = previous.cancelRequested
     var plan = previous.plan
+    var pendingInteraction = previous.pendingInteraction
 
     fun ensureParentMessage(parentId: String): String {
         if (parentId.isBlank()) return ""
@@ -1423,12 +1899,14 @@ private fun reduceAguiEvent(
         }
         "RUN_FINISHED" -> {
             status = "succeeded"
+            pendingInteraction = null
         }
         "RUN_ERROR" -> {
             val code = payload.optString("code")
             val msg = payload.optString("message").ifBlank { code }
             status = if (code == "RUN_CANCELLED") "cancelled" else "failed"
             error = if (code == "RUN_CANCELLED") "run_cancelled" else msg.ifBlank { "run_failed" }
+            pendingInteraction = null
         }
         "TEXT_MESSAGE_START", "THINKING_TEXT_MESSAGE_START", "REASONING_MESSAGE_START" -> {
             val id = payload.optString("messageId").ifBlank { "msg-${msgs.size}" }
@@ -1537,6 +2015,15 @@ private fun reduceAguiEvent(
                             }
                         }
                     }
+                    "mass.interaction.v1" -> {
+                        val st = v.optString("status")
+                        if (st == "waiting_input") {
+                            pendingInteraction = MassOpenApiClient.parsePendingInteraction(v.optJSONObject("interaction"))
+                            status = "waiting_input"
+                        } else {
+                            pendingInteraction = null
+                        }
+                    }
                     "mass.plan.v1" -> {
                         val planObj = v.optJSONObject("plan")
                         if (planObj != null) {
@@ -1572,6 +2059,7 @@ private fun reduceAguiEvent(
         cancelRequested = cancelRequested,
         messages = msgs,
         tools = tools,
-        plan = plan
+        plan = plan,
+        pendingInteraction = pendingInteraction
     )
 }

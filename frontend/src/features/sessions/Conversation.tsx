@@ -460,7 +460,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
             {status === 'failed' && <Icon name="alert" size={18} />}
             <strong>{statuses[status ?? ''] ?? status}</strong>
             <span>{busy && stopRequested ? '正在停止，等待文件收尾' : waiting ? '请回答上方问题或在下方输入框回复' : currentRun?.error || liveState?.error}</span>
-            {busy && !stopRequested && !liveMessage && <span>{remoteActive ? '另一实例运行中（按步骤同步）…' : '等待回复…'}</span>}
+            {busy && !stopRequested && !liveMessage && <span>等待回复…</span>}
             {!readOnly && waiting && (
               <button type="button" className="text-link run-status-cancel" disabled={cancel.isPending || stopRequested} onClick={() => cancel.mutate({ id: latest.id })}>
                 <Icon name="stop" size={13} />{stopRequested || cancel.isPending ? '正在停止' : '取消本次运行'}
@@ -474,20 +474,15 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     </div>
     {!readOnly && <div className="composer-dock">
       {showJump && <button type="button" className="secondary jump-to-latest" onClick={jumpToLatest}><Icon name="arrowDown" size={15} />回到最新消息</button>}
-      {remoteActive && latest && (remoteStale
-        ? <div className="error workspace-notice" role="status">
-          <p role="alert">原运行实例已离线，当前会话处于锁定状态。</p>
-          <div className="actions">
-            <button type="button" disabled={cancel.isPending} onClick={() => cancel.mutate({ id: latest.id, forceStale: true })}>
-              <Icon name="stop" size={14} />强制中断并释放
-            </button>
-          </div>
-          <p>强制中断会结束当前运行；若原设备有未保存文件，后续可恢复最近已提交快照。</p>
+      {remoteStale && latest && <div className="error workspace-notice" role="status">
+        <p role="alert">原运行实例已离线，当前会话处于锁定状态。</p>
+        <div className="actions">
+          <button type="button" disabled={cancel.isPending} onClick={() => cancel.mutate({ id: latest.id, forceStale: true })}>
+            <Icon name="stop" size={14} />强制中断并释放
+          </button>
         </div>
-        : <div className="workspace-notice" role="status">
-          <p className="muted">任务正在另一实例运行，当前以步骤进度模式只读查看；可点击「停止」发送跨端取消指令。</p>
-        </div>
-      )}
+        <p>强制中断会结束当前运行；若原设备有未保存文件，后续可恢复最近已提交快照。</p>
+      </div>}
       {session.data?.workspace_error && !busy && <div className="error workspace-notice">
         <p role="alert">工作目录尚未确认持久化，已阻止下一轮运行。</p>
         <div className="actions">
