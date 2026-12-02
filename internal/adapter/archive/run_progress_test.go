@@ -5,8 +5,20 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/imalimin/mass/internal/transport/agui"
 )
+
+func TestRemoteStreamIDIsDeterministicValidUUID(t *testing.T) {
+	id1 := remoteStreamID("abcdefghijklmnop")
+	id2 := remoteStreamID("abcdefghijklmnop")
+	if id1 != id2 {
+		t.Fatalf("remoteStreamID not deterministic: %q != %q", id1, id2)
+	}
+	if _, err := uuid.Parse(id1); err != nil {
+		t.Fatalf("remoteStreamID %q is not a valid UUID: %v", id1, err)
+	}
+}
 
 func TestIsStepProgressEvent(t *testing.T) {
 	yes := []string{

@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/imalimin/mass/internal/app/identity"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/journal"
@@ -19,6 +20,10 @@ const (
 	maxProgressArgsBytes    = 8 << 10
 	maxProgressResultBytes  = 4 << 10
 )
+
+func remoteStreamID(runID string) string {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("mass:remote-stream:"+runID)).String()
+}
 
 type runOwnership struct {
 	status       string
@@ -223,7 +228,7 @@ func (r *Runtime) RemoteProgressCheckpoint(ctx context.Context, actor, space, ru
 		return agui.Checkpoint{}, false, nil
 	}
 	cp := agui.Checkpoint{
-		StreamID:  "remote-" + runID,
+		StreamID:  remoteStreamID(runID),
 		SessionID: session,
 		Profile:   agui.Profile,
 		Mapper:    1,

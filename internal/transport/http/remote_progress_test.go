@@ -61,10 +61,11 @@ func TestRemoteProgressSnapshotEventsAndCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	streamID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("mass:remote-stream:"+runID)).String()
 	rtRepo := &remoteProgressTestRepo{
 		remoteActive: true,
 		checkpoint: agui.Checkpoint{
-			StreamID:  "remote-" + runID,
+			StreamID:  streamID,
 			SessionID: sessionID,
 			Cursor:    3,
 			Profile:   agui.Profile,
@@ -119,8 +120,11 @@ func TestRemoteProgressSnapshotEventsAndCancel(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &cp); err != nil {
 		t.Fatalf("decode checkpoint: %v", err)
 	}
-	if cp.StreamID != "remote-"+runID || cp.State.Status != "running" || len(cp.State.Tools) != 1 || cp.State.Tools[0].Status != "running" {
+	if cp.StreamID != streamID || cp.State.Status != "running" || len(cp.State.Tools) != 1 || cp.State.Tools[0].Status != "running" {
 		t.Fatalf("unexpected remote checkpoint: %+v", cp)
+	}
+	if _, err := uuid.Parse(cp.StreamID); err != nil {
+		t.Fatalf("expected valid UUID stream_id, got %q: %v", cp.StreamID, err)
 	}
 
 	// 2. GET /events rejects remote active runs with 409 Conflict instead of hanging.
