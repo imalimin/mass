@@ -51,7 +51,15 @@ type RuntimeOptions struct {
 	Snapshots            *resource.SnapshotStore
 	Finisher             *resource.Finisher
 	Cancel               func(string)
-	PeerProxy            *PeerProxy
+}
+
+type remoteProgressReader interface {
+	RemoteProgressCheckpoint(context.Context, string, string, string) (agui.Checkpoint, bool, error)
+	IsRemoteActiveRun(context.Context, string, string, string) (bool, error)
+}
+
+type forceStaleCanceller interface {
+	CancelRuntimeRunWithOptions(context.Context, string, string, string, bool) (run.View, error)
 }
 
 type runResponse struct {
@@ -145,9 +153,6 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		return nil
 	})
 	register("GET "+base+"/runs/{run_id}/plan", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
-		if runtime.PeerProxy.ForwardRun(w, r, r.PathValue("space_id"), r.PathValue("run_id")) {
-			return nil
-		}
 		v, err := runtime.Repo.RuntimePlan(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("run_id"))
 		if err != nil {
 			return err
@@ -296,9 +301,6 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		return nil
 	})
 	register("GET "+base+"/runs/{run_id}", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
-		if runtime.PeerProxy.ForwardRun(w, r, r.PathValue("space_id"), r.PathValue("run_id")) {
-			return nil
-		}
 		v, err := svc.Repo.RuntimeRun(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("run_id"))
 		if err != nil {
 			return err
@@ -310,17 +312,30 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 	register("GET /api/v1/diagnostic-logs", true, runtime.diagnosticLogs)
 	registerBearer("POST "+base+"/runs/{run_id}/cancel", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		space, id := r.PathValue("space_id"), r.PathValue("run_id")
-		if runtime.PeerProxy.ForwardRun(w, r, space, id) {
-			return nil
+		forceStale := false
+		if raw := r.URL.Query().Get("force_stale"); raw != "" {
+			parsed, parseErr := strconv.ParseBool(raw)
+			if parseErr != nil {
+				return identity.ErrInvalid
+			}
+			forceStale = parsed
 		}
-		v, err := svc.Repo.CancelRuntimeRun(r.Context(), u.ID, space, id)
-		if errors.Is(err, run.ErrState) && runtime.PeerProxy.ForwardRun(w, r, space, id) {
-			return nil
+		var (
+			v   run.View
+			err error
+		)
+		if canceller, ok := svc.Repo.(forceStaleCanceller); ok {
+			v, err = canceller.CancelRuntimeRunWithOptions(r.Context(), u.ID, space, id, forceStale)
+		} else {
+			if forceStale {
+				return run.ErrState
+			}
+			v, err = svc.Repo.CancelRuntimeRun(r.Context(), u.ID, space, id)
 		}
 		if err != nil {
 			return err
 		}
-		if runtime.Cancel != nil {
+		if runtime.Cancel != nil && v.OwnedLocally {
 			runtime.Cancel(v.ID)
 		}
 		writeJSON(w, 200, runtime.runResponse(v))
@@ -328,9 +343,6 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 	})
 	registerBearer("POST "+base+"/runs/{run_id}/answer", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		space, id := r.PathValue("space_id"), r.PathValue("run_id")
-		if runtime.PeerProxy.ForwardRun(w, r, space, id) {
-			return nil
-		}
 		var b run.AnswerInput
 		if err := decodeCatalog(w, r, &b, 1<<20); err != nil {
 			return err
@@ -408,9 +420,6 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 	})
 	for _, kind := range []string{"trace", "contexts"} {
 		register("GET "+base+"/runs/{run_id}/"+kind, true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
-			if runtime.PeerProxy.ForwardRun(w, r, r.PathValue("space_id"), r.PathValue("run_id")) {
-				return nil
-			}
 			after, through, limit, err := journalQuery(r)
 			if err != nil {
 				return err
@@ -631,10 +640,19 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		return nil
 	})
 	register("GET "+base+"/runs/{run_id}/ui-snapshot", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
-		if runtime.PeerProxy.ForwardRun(w, r, r.PathValue("space_id"), r.PathValue("run_id")) {
-			return nil
+		space, id := r.PathValue("space_id"), r.PathValue("run_id")
+		if reader, ok := runtime.Repo.(remoteProgressReader); ok {
+			cp, remote, err := reader.RemoteProgressCheckpoint(r.Context(), u.ID, space, id)
+			if err != nil {
+				return err
+			}
+			if remote {
+				cp.SummaryAttempts = nil
+				writeJSON(w, 200, cp)
+				return nil
+			}
 		}
-		cp, err := runtime.UI.CatchUp(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("run_id"))
+		cp, err := runtime.UI.CatchUp(r.Context(), u.ID, space, id)
 		if err != nil {
 			return err
 		}
@@ -664,9 +682,6 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 				apiError(w, err, logger)
 				return
 			}
-			if runtime.PeerProxy.ForwardRun(w, r, space, id) {
-				return
-			}
 			user = principal.User
 			ctx, unwatch, err = options.Service.WatchBearerAccess(r.Context(), bearer, space, principal)
 			if err != nil {
@@ -683,9 +698,6 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 				apiError(w, err, logger)
 				return
 			}
-			if runtime.PeerProxy.ForwardRun(w, r, space, id) {
-				return
-			}
 			ctx, unwatch, err = options.Service.WatchAccess(r.Context(), user.ID, space)
 			if err != nil {
 				apiError(w, err, logger)
@@ -699,6 +711,17 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 			}
 		}
 		defer unwatch()
+		if reader, ok := runtime.Repo.(remoteProgressReader); ok {
+			remote, remoteErr := reader.IsRemoteActiveRun(ctx, user.ID, space, id)
+			if remoteErr != nil {
+				apiError(w, remoteErr, logger)
+				return
+			}
+			if remote {
+				apiError(w, run.ErrState, logger)
+				return
+			}
+		}
 		cp, err := runtime.UI.CatchUp(ctx, user.ID, space, id)
 		if err != nil {
 			apiError(w, err, logger)

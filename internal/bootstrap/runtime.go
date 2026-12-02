@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 
 	storearchive "github.com/imalimin/mass/internal/adapter/archive"
 	"github.com/imalimin/mass/internal/adapter/command"
@@ -51,11 +55,30 @@ func (r *runtimeLifecycle) NodeID() string {
 	return r.lease.NodeID()
 }
 
-func (r *runtimeLifecycle) PeerLocator() httptransport.PeerLocator {
-	if r == nil || r.lease == nil {
-		return nil
+func loadOrCreateInstanceID(root string) (string, error) {
+	if strings.TrimSpace(root) == "" {
+		return uuid.NewString(), nil
 	}
-	return r.lease
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", err
+	}
+	path := filepath.Join(root, ".instance_id")
+	if raw, err := os.ReadFile(path); err == nil {
+		id := strings.TrimSpace(string(raw))
+		if _, parseErr := uuid.Parse(id); parseErr == nil {
+			return id, nil
+		}
+	}
+	id := uuid.NewString()
+	tmp := path + ".tmp." + uuid.NewString()
+	if err := os.WriteFile(tmp, []byte(id+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return id, nil
 }
 
 func (r *runtimeLifecycle) Close(ctx context.Context) error {
@@ -102,7 +125,15 @@ type runCoordinator interface {
 func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *identity.Service, catalogue *catalog.Service, content *resource.ContentStore, workspaces resource.Workspaces, snapshots *resource.SnapshotStore, build string, logger *slog.Logger, transport modelgateway.Transport, persisted ...*storearchive.Runtime) (options *httptransport.RuntimeOptions, lifecycle *runtimeLifecycle, err error) {
 	var lease *mariadb.RuntimeLease
 	if len(persisted) > 0 {
-		lease, err = store.OpenRuntimeNode(parent, peerBaseURL(c))
+		instanceRoot := c.Runtime.WorkspaceTempRoot
+		if local, ok := workspaces.(interface{ LocalPath() string }); ok && local.LocalPath() != "" {
+			instanceRoot = local.LocalPath()
+		}
+		nodeID, idErr := loadOrCreateInstanceID(instanceRoot)
+		if idErr != nil {
+			return nil, nil, idErr
+		}
+		lease, err = store.OpenRuntimeNode(parent, nodeID)
 	} else {
 		lease, err = store.OpenRuntime(parent)
 	}
@@ -331,7 +362,6 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		defer lifecycle.wg.Done()
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
-		lastRecovery := time.Now()
 		lastExpiry := time.Time{}
 		for {
 			ready := saveTraces(ctx)
@@ -346,6 +376,37 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 					logger.Warn("session trace upload pending", "session_id", runs[0].SessionID, "error", err)
 				}
 			}
+			if sessions != nil {
+				if activeIDs := supervisorService.ActiveIDs(); len(activeIDs) > 0 {
+					cmdCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+					records, err := store.PollRunCommands(cmdCtx, activeIDs)
+					if err != nil {
+						if ctx.Err() == nil {
+							logger.Warn("run command poll pending", "error", err)
+						}
+					} else {
+						for _, rec := range records {
+							var maxSeq uint64
+							for _, cmd := range rec.PendingCommands() {
+								if cmd.Seq > maxSeq {
+									maxSeq = cmd.Seq
+								}
+								switch cmd.Command {
+								case "cancel":
+									sessions.MarkLocalCancelRequested(cmdCtx, rec.RunID, cmd.ActorID)
+									supervisorService.Cancel(rec.RunID)
+								}
+							}
+							if maxSeq > 0 {
+								if ackErr := store.AckRunCommands(cmdCtx, rec.RunID, maxSeq); ackErr != nil && ctx.Err() == nil {
+									logger.Warn("run command ack pending", "run_id", rec.RunID, "error", ackErr)
+								}
+							}
+						}
+					}
+					stop()
+				}
+			}
 			if sessions != nil && time.Since(lastExpiry) >= 5*time.Second {
 				lastExpiry = time.Now()
 				expCtx, stop := context.WithTimeout(ctx, 15*time.Second)
@@ -356,14 +417,6 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 				} else if resumed > 0 {
 					schedulerService.Notify()
 				}
-			}
-			if sessions != nil && time.Since(lastRecovery) >= 10*time.Second {
-				lastRecovery = time.Now()
-				recCtx, stop := context.WithTimeout(ctx, 30*time.Second)
-				if err := recoverExpired(recCtx); err != nil && ctx.Err() == nil {
-					logger.Warn("expired run recovery pending", "error", err)
-				}
-				stop()
 			}
 			select {
 			case <-ctx.Done():

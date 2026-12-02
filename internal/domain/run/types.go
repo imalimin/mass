@@ -243,6 +243,8 @@ type View struct {
 	SnapshotError        string              `json:"snapshot_error"`
 	WorkspaceSnapshotID  string              `json:"workspace_snapshot_id"`
 	PendingInteraction   *PendingInteraction `json:"pending_interaction,omitempty"`
+	OwnedLocally         bool                `json:"owned_locally"`
+	OwnerStale           bool                `json:"owner_stale"`
 	StartedAt            *time.Time          `json:"started_at"`
 	FinishedAt           *time.Time          `json:"finished_at"`
 	HeartbeatAt          *time.Time          `json:"heartbeat_at"`

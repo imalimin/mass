@@ -23,11 +23,12 @@ import (
 
 func (r *Runtime) Check(ctx context.Context) error { return r.Lease.Check(ctx) }
 
-func (r *Runtime) candidates(ctx context.Context, where string, limit int) ([]run.Snapshot, error) {
+func (r *Runtime) candidates(ctx context.Context, where string, limit int, whereArgs ...any) ([]run.Snapshot, error) {
 	if err := r.Check(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := r.DB.DB.QueryContext(ctx, "SELECT s.space_id,s.id,r.id FROM runs r JOIN sessions s ON s.id=r.session_id WHERE "+where+" ORDER BY s.created_at,r.id LIMIT ?", limit)
+	args := append(append([]any{}, whereArgs...), limit)
+	rows, err := r.DB.DB.QueryContext(ctx, "SELECT s.space_id,s.id,r.id FROM runs r JOIN sessions s ON s.id=r.session_id WHERE "+where+" ORDER BY s.created_at,r.id LIMIT ?", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -63,9 +64,15 @@ func (r *Runtime) candidates(ctx context.Context, where string, limit int) ([]ru
 	return items, nil
 }
 func (r *Runtime) Candidates(ctx context.Context, limit int) ([]run.Snapshot, error) {
+	if r.Lease != nil && r.Lease.ID != "" {
+		return r.candidates(ctx, "r.status='queued' AND (r.owner_node_id=? OR r.owner_node_id IS NULL)", limit, r.Lease.ID)
+	}
 	return r.candidates(ctx, "r.status='queued'", limit)
 }
 func (r *Runtime) RecoveryCandidates(ctx context.Context) ([]run.Snapshot, error) {
+	if r.Lease != nil && r.Lease.ID != "" {
+		return r.candidates(ctx, "r.status='running' AND r.owner_node_id=?", 1<<31-1, r.Lease.ID)
+	}
 	return r.candidates(ctx, "r.status='running' AND (r.lease_expires_at IS NULL OR r.lease_expires_at < UTC_TIMESTAMP(6))", 1<<31-1)
 }
 
@@ -77,10 +84,19 @@ func (r *Runtime) Recover(ctx context.Context, snapshot run.Snapshot) (bool, err
 	if r.Lease != nil {
 		leaseSec = max(1, int(r.Lease.LeaseDuration()/time.Second))
 	}
-	res, err := r.DB.DB.ExecContext(ctx,
-		"UPDATE runs SET owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='running' AND (lease_expires_at IS NULL OR lease_expires_at < UTC_TIMESTAMP(6))",
-		r.Lease.ID, leaseSec, snapshot.ID,
-	)
+	var res sql.Result
+	var err error
+	if r.Lease != nil && r.Lease.ID != "" {
+		res, err = r.DB.DB.ExecContext(ctx,
+			"UPDATE runs SET owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='running' AND owner_node_id=?",
+			r.Lease.ID, leaseSec, snapshot.ID, r.Lease.ID,
+		)
+	} else {
+		res, err = r.DB.DB.ExecContext(ctx,
+			"UPDATE runs SET owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='running' AND (lease_expires_at IS NULL OR lease_expires_at < UTC_TIMESTAMP(6))",
+			r.Lease.ID, leaseSec, snapshot.ID,
+		)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -135,9 +151,9 @@ func (r *Runtime) Claim(ctx context.Context, snapshot run.Snapshot) (run.View, e
 	if err != nil {
 		return run.View{}, err
 	}
-	defer s.Unlock()
 	state := s.runs[snapshot.ID]
 	if state == nil || state.final != nil || state.view.Status != "queued" || state.view.CancelRequested {
+		s.Unlock()
 		return run.View{}, run.ErrState
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
@@ -146,16 +162,19 @@ func (r *Runtime) Claim(ctx context.Context, snapshot run.Snapshot) (run.View, e
 		leaseSec = max(1, int(r.Lease.LeaseDuration()/time.Second))
 	}
 	result, err := r.DB.DB.ExecContext(ctx,
-		"UPDATE runs SET status='running',started_at=COALESCE(started_at,?),owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='queued'",
-		now, r.Lease.ID, leaseSec, snapshot.ID,
+		"UPDATE runs SET status='running',started_at=COALESCE(started_at,?),owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='queued' AND (owner_node_id=? OR owner_node_id IS NULL)",
+		now, r.Lease.ID, leaseSec, snapshot.ID, r.Lease.ID,
 	)
 	if err != nil {
+		s.Unlock()
 		return run.View{}, err
 	}
 	if n, _ := result.RowsAffected(); n != 1 {
+		s.Unlock()
 		return run.View{}, run.ErrState
 	}
 	state.view.Status, state.view.OwnerID = "running", r.Lease.ID
+	state.view.OwnedLocally, state.view.OwnerStale = true, false
 	if state.view.StartedAt == nil {
 		state.view.StartedAt = &now
 	}
@@ -163,7 +182,10 @@ func (r *Runtime) Claim(ctx context.Context, snapshot run.Snapshot) (run.View, e
 	event := journal.New(snapshot.ActorID, "run.started", snapshot.ID, journal.StartData{OwnerID: r.Lease.ID})
 	event.OccurredAt = now
 	s.append(event)
-	return state.view, nil
+	out := state.view
+	s.Unlock()
+	r.syncStepProgress(ctx, snapshot.ActorID, snapshot.SpaceID, snapshot.ID)
+	return out, nil
 }
 
 func (r *Runtime) CheckRun(ctx context.Context, snapshot run.Snapshot) error {
@@ -223,6 +245,10 @@ func (r *Runtime) RejectQueued(ctx context.Context, snapshot run.Snapshot, code 
 }
 
 func (r *Runtime) CancelRuntimeRun(ctx context.Context, actor, space, id string) (run.View, error) {
+	return r.CancelRuntimeRunWithOptions(ctx, actor, space, id, false)
+}
+
+func (r *Runtime) CancelRuntimeRunWithOptions(ctx context.Context, actor, space, id string, forceStale bool) (run.View, error) {
 	if err := r.access(ctx, actor, space); err != nil {
 		return run.View{}, err
 	}
@@ -232,6 +258,15 @@ func (r *Runtime) CancelRuntimeRun(ctx context.Context, actor, space, id string)
 	}
 	if actual != space {
 		return run.View{}, identity.ErrNotFound
+	}
+	// Fast path for graceful cross-instance cancellation via run_progress control inbox.
+	if !forceStale {
+		if info, ok, qerr := r.queryRunOwnership(ctx, id); qerr == nil && ok && info.status == "running" && !info.ownedLocally {
+			if _, err := r.DB.AppendRunCommand(ctx, id, "cancel", actor, nil); err != nil {
+				return run.View{}, err
+			}
+			return r.RuntimeRun(ctx, actor, space, id)
+		}
 	}
 	var out run.View
 	err = r.withSessionLock(ctx, session, func(ctx context.Context) error {
@@ -244,24 +279,61 @@ func (r *Runtime) CancelRuntimeRun(ctx context.Context, actor, space, id string)
 		if state == nil {
 			return identity.ErrNotFound
 		}
-		if run.Terminal(state.view.Status) || state.view.CancelRequested {
+		if run.Terminal(state.view.Status) || (state.view.CancelRequested && !forceStale) {
 			out = state.view
 			return nil
 		}
-		var dbStatus, dbOwner string
-		if err := r.DB.DB.QueryRowContext(ctx, "SELECT status,COALESCE(owner_node_id,'') FROM runs WHERE id=?", id).Scan(&dbStatus, &dbOwner); err != nil {
-			return notFound(err)
+		info, ok, err := r.queryRunOwnership(ctx, id)
+		if err != nil {
+			return err
 		}
-		if run.Terminal(dbStatus) {
+		if !ok {
+			return identity.ErrNotFound
+		}
+		if run.Terminal(info.status) {
 			out = state.view
 			return nil
 		}
-		if dbStatus == "running" && dbOwner != "" && r.Lease != nil && dbOwner != r.Lease.ID {
-			return run.ErrState
+		if info.status == "running" && !info.ownedLocally {
+			if !forceStale {
+				if _, err := r.DB.AppendRunCommand(ctx, id, "cancel", actor, nil); err != nil {
+					return err
+				}
+				out = state.view
+				out.Status = "running"
+				if info.startedAt.Valid && out.StartedAt == nil {
+					t := info.startedAt.Time
+					out.StartedAt = &t
+				}
+				out.CancelRequested = true
+				out.OwnedLocally = false
+				out.OwnerStale = info.ownerStale
+				return nil
+			}
+			if !info.ownerStale {
+				return run.ErrState
+			}
+			if info.startedAt.Valid && state.view.StartedAt == nil {
+				t := info.startedAt.Time
+				state.view.StartedAt = &t
+			}
+			diagnostic.Record(diagnostic.WithRun(ctx, r.DiagnosticLog, state.view.Snapshot), "warn", "run.interrupted", "reason=force_stale_cancel owner=%s", info.ownerNodeID)
+			event := journal.New(actor, "run.finished", id, journal.FinishData{
+				Status:        "failed",
+				Error:         "interrupted",
+				SnapshotError: "workspace_snapshot_failed",
+			})
+			if err := r.finish(ctx, s, state, event); err != nil {
+				return err
+			}
+			out = state.view
+			out.OwnedLocally = false
+			out.OwnerStale = false
+			return nil
 		}
 		state.view.CancelRequested = true
 		s.append(journal.New(actor, "run.cancel.requested", id, struct{}{}))
-		if dbStatus == "queued" || dbStatus == "waiting_input" {
+		if info.status == "queued" || info.status == "waiting_input" {
 			event := journal.New(actor, "run.finished", id, journal.FinishData{Status: "cancelled", Error: "run_cancelled"})
 			if err := r.finish(ctx, s, state, event); err != nil {
 				return err
@@ -270,6 +342,12 @@ func (r *Runtime) CancelRuntimeRun(ctx context.Context, actor, space, id string)
 		out = state.view
 		return nil
 	})
+	if err == nil {
+		r.enrichRunView(ctx, &out)
+		if out.Status == "running" && out.OwnedLocally {
+			r.syncStepProgress(ctx, out.ActorID, space, id)
+		}
+	}
 	return out, err
 }
 
@@ -409,10 +487,19 @@ func (r *Runtime) resolveWaitingRun(ctx context.Context, space, session, id, act
 		if err := r.commit(ctx, s, id, entry); err != nil {
 			return err
 		}
-		res, err := r.DB.DB.ExecContext(ctx,
-			"UPDATE runs SET status='queued',wait_expires_at=NULL WHERE id=? AND session_id=? AND status='waiting_input'",
-			id, session,
-		)
+		var res sql.Result
+		if r.Lease != nil && r.Lease.ID != "" {
+			leaseSec := max(1, int(r.Lease.LeaseDuration()/time.Second))
+			res, err = r.DB.DB.ExecContext(ctx,
+				"UPDATE runs SET status='queued',owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND),wait_expires_at=NULL WHERE id=? AND session_id=? AND status='waiting_input'",
+				r.Lease.ID, leaseSec, id, session,
+			)
+		} else {
+			res, err = r.DB.DB.ExecContext(ctx,
+				"UPDATE runs SET status='queued',wait_expires_at=NULL WHERE id=? AND session_id=? AND status='waiting_input'",
+				id, session,
+			)
+		}
 		if err != nil {
 			return err
 		}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/imalimin/mass/internal/app/identity"
@@ -211,6 +212,14 @@ func (r *Runtime) uploadLocal(ctx context.Context, s *conversation) error {
 }
 
 func (r *Runtime) insertRun(ctx context.Context, session, id string) error {
+	if r.Lease != nil && r.Lease.ID != "" {
+		leaseSec := max(1, int(r.Lease.LeaseDuration()/time.Second))
+		_, err := r.DB.DB.ExecContext(ctx,
+			"INSERT INTO runs(id,session_id,status,error_code,owner_node_id,lease_expires_at) VALUES(?,?,'queued','',?,DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND))",
+			id, session, r.Lease.ID, leaseSec,
+		)
+		return err
+	}
 	_, err := r.DB.DB.ExecContext(ctx, "INSERT INTO runs(id,session_id,status,error_code) VALUES(?,?,'queued','')", id, session)
 	return err
 }
@@ -275,16 +284,39 @@ func batchPersistsSessionLog(batch journal.Batch) bool {
 }
 
 func (r *Runtime) appendEvents(ctx context.Context, batch journal.Batch) ([]journal.Event, error) {
+	var items []journal.Event
+	var err error
 	if batchPersistsSessionLog(batch) {
-		var items []journal.Event
-		err := r.withSessionLock(ctx, batch.SessionID, func(ctx context.Context) error {
+		err = r.withSessionLock(ctx, batch.SessionID, func(ctx context.Context) error {
 			var e error
 			items, e = r.appendEventsLocked(ctx, batch)
 			return e
 		})
-		return items, err
+	} else {
+		items, err = r.appendEventsLocked(ctx, batch)
 	}
-	return r.appendEventsLocked(ctx, batch)
+	if err != nil {
+		return nil, err
+	}
+	var syncRunID, syncActor string
+	terminalOrWaiting := false
+	for _, p := range batch.Events {
+		switch p.Type {
+		case "run.finished", "run.waiting":
+			terminalOrWaiting = true
+		default:
+			if p.RunID != "" && isStepProgressEvent(p.Type) {
+				syncRunID = p.RunID
+				if p.Actor.ID != "" {
+					syncActor = p.Actor.ID
+				}
+			}
+		}
+	}
+	if !terminalOrWaiting && syncRunID != "" {
+		r.syncStepProgress(ctx, syncActor, batch.SpaceID, syncRunID)
+	}
+	return items, nil
 }
 
 func (r *Runtime) appendEventsLocked(ctx context.Context, batch journal.Batch) ([]journal.Event, error) {
@@ -541,6 +573,7 @@ func (r *Runtime) pause(ctx context.Context, s *conversation, state *runState, e
 		r.persistFailed(s, waitRecord.RunID, "waiting_index", waitRecord.Seq, err)
 		return err
 	}
+	r.deleteRunProgress(ctx, waitRecord.RunID)
 	interaction := waitRecord.Interaction
 	state.view.Status = "waiting_input"
 	state.view.OwnerID = ""
@@ -637,6 +670,7 @@ func (r *Runtime) updateSummary(ctx context.Context, s *conversation, state *run
 		}
 		return err
 	}
+	r.deleteRunProgress(ctx, end.RunID)
 	if end.RunID == s.firstRunID && s.session.Title == "" {
 		if derived := firstRunTitle(s.records, end.RunID); derived != "" {
 			if _, err := r.DB.DB.ExecContext(ctx, "UPDATE sessions SET title=? WHERE space_id=? AND id=? AND (title IS NULL OR title='')",

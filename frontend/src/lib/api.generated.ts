@@ -1843,6 +1843,8 @@ export interface components {
             interaction_timeout_seconds?: number;
             pending_interaction?: components["schemas"]["PendingInteraction"];
             cancel_requested: boolean;
+            owned_locally: boolean;
+            owner_stale: boolean;
             final_response_event_id: string;
             error: string;
             snapshot_error: string;
@@ -6396,7 +6398,10 @@ export interface operations {
     };
     cancelRun: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description When true, forcibly interrupts a remote active Run whose owning instance lease has expired past the stale threshold. */
+                force_stale?: boolean;
+            };
             header?: never;
             path: {
                 space_id: components["schemas"]["ShortResourceID"];

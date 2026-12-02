@@ -76,8 +76,13 @@ func (r *Runtime) RuntimeRun(ctx context.Context, actor, space, id string) (run.
 	if err != nil {
 		return run.View{}, err
 	}
-	defer s.Unlock()
-	return view(s, id)
+	v, err := view(s, id)
+	s.Unlock()
+	if err != nil {
+		return run.View{}, err
+	}
+	r.enrichRunView(ctx, &v)
+	return v, nil
 }
 
 // AcceptedRunStatus is an internal read for the experiment worker. The
@@ -164,16 +169,7 @@ func (r *Runtime) RuntimeRuns(ctx context.Context, actor, space, session string,
 		if err != nil {
 			return nil, err
 		}
-		if id == s.active && v.Status == "queued" && r.DB != nil && r.DB.DB != nil {
-			var status string
-			var started sql.NullTime
-			if err := r.DB.DB.QueryRowContext(ctx, "SELECT status,started_at FROM runs WHERE id=?", id).Scan(&status, &started); err == nil && (status == "running" || status == "waiting_input") {
-				v.Status = status
-				if started.Valid {
-					v.StartedAt = &started.Time
-				}
-			}
-		}
+		r.enrichRunView(ctx, &v)
 		items = append(items, v)
 	}
 	return catalogPage(items, q.Limit, func(v run.View) string { return v.ID }), nil
@@ -196,6 +192,14 @@ func (r *Runtime) RuntimeLastRun(ctx context.Context, actor, space, session stri
 }
 
 func (r *Runtime) RuntimePlan(ctx context.Context, actor, space, id string) (run.Plan, error) {
+	if cp, remote, err := r.RemoteProgressCheckpoint(ctx, actor, space, id); err != nil {
+		return run.Plan{}, err
+	} else if remote {
+		if cp.State.Plan != nil {
+			return *cp.State.Plan, nil
+		}
+		return run.Plan{Steps: []run.PlanStep{}}, nil
+	}
 	s, err := r.runSession(ctx, actor, space, id)
 	if err != nil {
 		return run.Plan{}, err

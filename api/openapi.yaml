@@ -3547,6 +3547,12 @@ paths:
           required: true
           schema:
             $ref: '#/components/schemas/ShortResourceID'
+        - name: force_stale
+          in: query
+          required: false
+          description: When true, forcibly interrupts a remote active Run whose owning instance lease has expired past the stale threshold.
+          schema:
+            type: boolean
       responses:
         '200':
           description: Successful operation.
@@ -5825,6 +5831,8 @@ components:
         - created_at
         - status
         - cancel_requested
+        - owned_locally
+        - owner_stale
         - final_response_event_id
         - error
         - snapshot_error
@@ -5882,6 +5890,10 @@ components:
         pending_interaction:
           $ref: '#/components/schemas/PendingInteraction'
         cancel_requested:
+          type: boolean
+        owned_locally:
+          type: boolean
+        owner_stale:
           type: boolean
         final_response_event_id:
           type: string

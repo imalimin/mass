@@ -80,7 +80,6 @@ func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) e
 	if err != nil {
 		return err
 	}
-	runtimeOptions.PeerProxy = httptransport.NewPeerProxy(lifecycle.PeerLocator(), key, logger)
 	defer func() {
 		shutdown, cancel := context.WithTimeout(context.Background(), c.HTTP.ShutdownTimeout)
 		defer cancel()

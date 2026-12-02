@@ -72,6 +72,18 @@ func (s *Supervisor) Cancel(id string) {
 		cancel(run.ErrCancelled)
 	}
 }
+func (s *Supervisor) ActiveIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.active) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(s.active))
+	for id := range s.active {
+		ids = append(ids, id)
+	}
+	return ids
+}
 func (s *Supervisor) Stop() {
 	s.mu.Lock()
 	for _, cancel := range s.active {

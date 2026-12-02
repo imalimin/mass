@@ -23,7 +23,6 @@ type RuntimeLease struct {
 	conn          *sql.Conn
 	ID, name      string
 	database      string
-	peerAddr      string
 	multiNode     bool
 	connection    int64
 	mu            sync.Mutex
@@ -35,6 +34,7 @@ type RuntimeLease struct {
 const (
 	leaseWaitTimeoutSeconds = 30
 	leaseDurationSeconds    = 30
+	staleOwnerGraceSeconds  = 60
 	nodeOnlineWindowSeconds = 45
 	leaseKeepaliveInterval  = 10 * time.Second
 	sessionLockTimeoutSecs  = 5
@@ -84,23 +84,26 @@ func (s *Store) OpenRuntime(ctx context.Context) (*RuntimeLease, error) {
 	return l, nil
 }
 
-// OpenRuntimeNode registers this instance in runtime_nodes for multi-node active
-// execution without taking a database-wide exclusive lock.
-func (s *Store) OpenRuntimeNode(ctx context.Context, peerAddr string) (*RuntimeLease, error) {
+// OpenRuntimeNode registers this instance in runtime_nodes for multi-instance
+// operation without taking a database-wide exclusive lock. When nodeID is empty
+// a fresh UUID is generated.
+func (s *Store) OpenRuntimeNode(ctx context.Context, nodeID string) (*RuntimeLease, error) {
 	var database string
 	if err := s.DB.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&database); err != nil {
 		return nil, err
 	}
+	if nodeID == "" {
+		nodeID = uuid.NewString()
+	}
 	l := &RuntimeLease{
 		store:     s,
-		ID:        uuid.NewString(),
+		ID:        nodeID,
 		database:  database,
-		peerAddr:  peerAddr,
 		multiNode: true,
 	}
 	if _, err := s.DB.ExecContext(ctx,
-		"INSERT INTO runtime_nodes(node_id,peer_addr,started_at,heartbeat_at) VALUES(?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
-		l.ID, peerAddr,
+		"INSERT INTO runtime_nodes(node_id,started_at,heartbeat_at) VALUES(?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE started_at=UTC_TIMESTAMP(6),heartbeat_at=UTC_TIMESTAMP(6)",
+		l.ID,
 	); err != nil {
 		return nil, err
 	}
@@ -115,6 +118,10 @@ func (l *RuntimeLease) NodeID() string { return l.ID }
 
 func (l *RuntimeLease) LeaseDuration() time.Duration {
 	return leaseDurationSeconds * time.Second
+}
+
+func (l *RuntimeLease) StaleGraceSeconds() int {
+	return staleOwnerGraceSeconds
 }
 
 func (l *RuntimeLease) keepalive(ctx context.Context) {
@@ -153,7 +160,7 @@ func (l *RuntimeLease) renewNode(ctx context.Context) error {
 		return run.ErrUnavailable
 	}
 	_, _ = l.store.DB.ExecContext(probe,
-		"UPDATE runs SET lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE owner_node_id=? AND status='running'",
+		"UPDATE runs SET lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE owner_node_id=? AND status IN ('queued','running')",
 		leaseDurationSeconds, l.ID,
 	)
 	_, _ = l.store.DB.ExecContext(probe,
@@ -161,6 +168,7 @@ func (l *RuntimeLease) renewNode(ctx context.Context) error {
 		leaseDurationSeconds, l.ID,
 	)
 	_, _ = l.store.DB.ExecContext(probe, "DELETE FROM runtime_nodes WHERE heartbeat_at < DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 5 MINUTE)")
+	_ = l.store.SweepTerminalRunProgress(probe)
 	return nil
 }
 
@@ -253,61 +261,6 @@ func (l *RuntimeLease) WithSessionLock(ctx context.Context, sessionID string, fn
 	return fn(ctx)
 }
 
-// RunPeer returns the peer address owning an active Run when it is executing on
-// a different node.
-func (l *RuntimeLease) RunPeer(ctx context.Context, space, runID string) (peerAddr string, remote bool, err error) {
-	if l == nil || !l.multiNode || l.store == nil || l.store.DB == nil {
-		return "", false, nil
-	}
-	var status, owner, addr string
-	err = l.store.DB.QueryRowContext(ctx, `
-		SELECT r.status, COALESCE(r.owner_node_id,''), COALESCE(n.peer_addr,'')
-		FROM runs r
-		JOIN sessions s ON s.id = r.session_id
-		LEFT JOIN runtime_nodes n ON n.node_id = r.owner_node_id
-			AND n.heartbeat_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL ? SECOND)
-		WHERE r.id = ? AND s.space_id = ?`,
-		nodeOnlineWindowSeconds, runID, space,
-	).Scan(&status, &owner, &addr)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-	if (status == "queued" || status == "running") && owner != "" && owner != l.ID {
-		return addr, true, nil
-	}
-	return "", false, nil
-}
-
-// ExperimentPeer returns the peer address owning an active evaluation experiment
-// when it is executing on a different node.
-func (l *RuntimeLease) ExperimentPeer(ctx context.Context, space, experimentID string) (peerAddr string, remote bool, err error) {
-	if l == nil || !l.multiNode || l.store == nil || l.store.DB == nil {
-		return "", false, nil
-	}
-	var owner, addr string
-	err = l.store.DB.QueryRowContext(ctx, `
-		SELECT COALESCE(e.owner_node_id,''), COALESCE(n.peer_addr,'')
-		FROM evaluation_experiments e
-		LEFT JOIN runtime_nodes n ON n.node_id = e.owner_node_id
-			AND n.heartbeat_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL ? SECOND)
-		WHERE e.space_id = ? AND e.id = ? AND e.completed_at IS NULL
-			AND e.lease_expires_at >= UTC_TIMESTAMP(6)`,
-		nodeOnlineWindowSeconds, space, experimentID,
-	).Scan(&owner, &addr)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-	if owner != "" && owner != l.ID {
-		return addr, true, nil
-	}
-	return "", false, nil
-}
 func (l *RuntimeLease) Candidates(ctx context.Context, limit int) (items []run.Snapshot, err error) {
 	if err = l.Check(ctx); err != nil {
 		return nil, err

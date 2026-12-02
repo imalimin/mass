@@ -7,6 +7,7 @@ import { useSnackbar } from '../../components/Snackbar'
 import { list, newRequestKey, request, type Schema } from '../../lib/api'
 import { AskUserCard } from './AskUserCard'
 import { buildAssistantTurn, processSummaryLabel, type AssistantStep } from './assistantTurn'
+import { parseCheckpoint } from './checkpoint'
 import { useRunStream } from './useRunStream'
 
 const Trace = lazy(() => import('../debug/Trace'))
@@ -108,15 +109,27 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     enabled: ownsSession && !!latest,
     refetchInterval: q => q.state.error || q.state.data && !isNonTerminal(q.state.data.status) ? false : 1500,
   })
-  const stream = useRunStream(space, sessionID, ownsSession ? latest?.id ?? '' : '', generation)
   const currentRun = current.data ?? latest
-  const streamStatus = stream.state?.status
+  const remoteActive = !!currentRun && isActive(currentRun.status) && currentRun.owned_locally === false
+  const remoteStale = remoteActive && !!currentRun?.owner_stale
+  const stream = useRunStream(space, sessionID, ownsSession && !remoteActive ? latest?.id ?? '' : '', generation)
+  const remoteSnapshot = useQuery({
+    queryKey: [...sessionKey, 'run', latest?.id, 'remote-snapshot'],
+    queryFn: async ({ signal }) => parseCheckpoint(
+      await request(`${base}/runs/${latest.id}/ui-snapshot`, 'GET', undefined, signal),
+      space, sessionID, latest.id,
+    ),
+    enabled: ownsSession && remoteActive && !!latest,
+    refetchInterval: q => q.state.error || q.state.data?.closed ? false : 2000,
+  })
+  const liveState = remoteActive ? (remoteSnapshot.data?.state ?? null) : stream.state
+  const streamStatus = liveState?.status
   const status = (currentRun && !isNonTerminal(currentRun.status)) || (streamStatus === 'queued' && currentRun?.status === 'running')
     ? currentRun?.status : streamStatus || currentRun?.status
-  const stopRequested = !!(stream.state?.cancel_requested || currentRun?.cancel_requested)
+  const stopRequested = !!(liveState?.cancel_requested || currentRun?.cancel_requested)
   const busy = isActive(status)
   const waiting = status === 'waiting_input'
-  const pendingInteraction = waiting ? (stream.state?.pending_interaction ?? currentRun?.pending_interaction) : undefined
+  const pendingInteraction = waiting ? (liveState?.pending_interaction ?? currentRun?.pending_interaction) : undefined
   const messages = useInfiniteQuery({
     queryKey: messagesKey,
     initialPageParam: '0',
@@ -129,7 +142,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
   const runID = latest?.id
   const ended = !!status && !isNonTerminal(status)
   const settledRun = current.data && !isNonTerminal(current.data.status) ? current.data : undefined
-  const liveTitle = !session.data?.title && !createdSession?.title && sorted.length <= 1 ? deriveLiveTitle(stream.state) : ''
+  const liveTitle = !session.data?.title && !createdSession?.title && sorted.length <= 1 ? deriveLiveTitle(liveState) : ''
   useEffect(() => {
     if (!settledRun) return
     client.setQueryData<Run[]>(['private', space, sessionID, 'runs'], previous =>
@@ -143,9 +156,9 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     void client.invalidateQueries({ queryKey: ['private', space, 'sessions', agent.id] })
   }, [client, space, sessionID, agent.id, liveTitle])
   useEffect(() => {
-    if (!runID || !ended || !stream.state?.plan) return
-    client.setQueryData(['private', space, 'run', runID, 'plan'], stream.state.plan)
-  }, [client, space, runID, ended, stream.state?.plan])
+    if (!runID || !ended || !liveState?.plan) return
+    client.setQueryData(['private', space, 'run', runID, 'plan'], liveState.plan)
+  }, [client, space, runID, ended, liveState?.plan])
   useEffect(() => {
     if (!runID) return
     void client.invalidateQueries({ queryKey: ['private', space, sessionID, 'messages'] })
@@ -205,10 +218,12 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     },
   })
   const cancel = useMutation({
-    mutationFn: (id: string) => request<Run>(`${base}/runs/${id}/cancel`, 'POST'),
+    mutationFn: ({ id, forceStale }: { id: string; forceStale?: boolean }) =>
+      request<Run>(`${base}/runs/${id}/cancel${forceStale ? '?force_stale=true' : ''}`, 'POST'),
     onSuccess: run => {
       client.setQueryData([...sessionKey, 'run', run.id], run)
       void client.invalidateQueries({ queryKey: runsKey })
+      void client.invalidateQueries({ queryKey: [...sessionKey, 'session'] })
     },
   })
   const answerKey = useRef<{ sig: string; key: string } | null>(null)
@@ -357,8 +372,8 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     turns.push({ key: latest.id, runID: latest.id, assistant: [] })
   }
   const pending = submit.isPending ? submit.variables : undefined
-  const liveMessage = stream.state?.messages.some(m => m.text && !m.closed)
-  const errors = [runs.error, current.error, messages.error, versions.error, submit.error, cancel.error, workspaceAction.error].filter(Boolean)
+  const liveMessage = liveState?.messages.some(m => m.text && !m.closed)
+  const errors = [runs.error, current.error, remoteActive ? remoteSnapshot.error : null, messages.error, versions.error, submit.error, cancel.error, workspaceAction.error].filter(Boolean)
   const openRun = (id: string) => { setParams({ run: id }); setShowDetails(true) }
   const closeDetails = () => {
     setShowDetails(false)
@@ -408,7 +423,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
           </button>
         </div>}
         {sessionID && messages.isPending && <p className="muted" role="status">正在读取消息…</p>}
-        {(!sessionID || messages.isSuccess) && !history.length && !pending && !showAccepted && !busy && !stream.state?.messages.length &&
+        {(!sessionID || messages.isSuccess) && !history.length && !pending && !showAccepted && !busy && !liveState?.messages.length &&
           <div className="empty-conversation"><Icon name="bot" size={42} /><h2>开始对话</h2>{!sessionID && agent.archived ? <p>此 Agent 已归档。</p>
             : !sessionID && versions.data?.length === 0 ? <p>请先发布 Agent 版本。</p> : null}</div>}
         {turns.map(({ key, runID, user, assistant }) => {
@@ -420,7 +435,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
             {user && (user.content || !!user.attachments?.length) && <ChatMessage role="user" text={user.content} attachments={user.attachments} space={space}
               contentID={user.truncated ? user.content_id : undefined} />}
             {draft && <ChatMessage role="user" text={draft.text} attachments={draft.attachments} space={space} />}
-            <AssistantTurn space={space} messages={assistant} state={isLatest ? stream.state : null} run={run} isLatest={isLatest} />
+            <AssistantTurn space={space} messages={assistant} state={isLatest ? liveState : null} run={run} isLatest={isLatest} />
             {previous && <PastRunPlan space={space} runID={previous.id} />}
             {previous && <div className="past-run">
               {previous.status !== 'succeeded' && <span>{statuses[previous.status]}{previous.error && ` · ${previous.error}`}</span>}
@@ -429,7 +444,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
           </div>
         })}
         {latest && <>
-          <RunActivity key={latest.id} state={stream.state} />
+          <RunActivity key={latest.id} state={liveState} />
           {!readOnly && waiting && pendingInteraction && (
             <AskUserCard
               key={pendingInteraction.call_id}
@@ -444,21 +459,35 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
             {status === 'succeeded' && <Icon name="check" size={18} />}
             {status === 'failed' && <Icon name="alert" size={18} />}
             <strong>{statuses[status ?? ''] ?? status}</strong>
-            <span>{busy && stopRequested ? '正在停止，等待文件收尾' : waiting ? '请回答上方问题或在下方输入框回复' : currentRun?.error || stream.state?.error}</span>
-            {busy && !stopRequested && !liveMessage && <span>等待回复…</span>}
+            <span>{busy && stopRequested ? '正在停止，等待文件收尾' : waiting ? '请回答上方问题或在下方输入框回复' : currentRun?.error || liveState?.error}</span>
+            {busy && !stopRequested && !liveMessage && <span>{remoteActive ? '另一实例运行中（按步骤同步）…' : '等待回复…'}</span>}
             {!readOnly && waiting && (
-              <button type="button" className="text-link run-status-cancel" disabled={cancel.isPending || stopRequested} onClick={() => cancel.mutate(latest.id)}>
+              <button type="button" className="text-link run-status-cancel" disabled={cancel.isPending || stopRequested} onClick={() => cancel.mutate({ id: latest.id })}>
                 <Icon name="stop" size={13} />{stopRequested || cancel.isPending ? '正在停止' : '取消本次运行'}
               </button>
             )}
           </div>
-          {stream.error && <p role="alert" className="stream-error">{stream.error} <button type="button" className="secondary" onClick={() => setGeneration(x => x + 1)}><Icon name="refresh" />重新同步事件</button></p>}
+          {!remoteActive && stream.error && <p role="alert" className="stream-error">{stream.error} <button type="button" className="secondary" onClick={() => setGeneration(x => x + 1)}><Icon name="refresh" />重新同步事件</button></p>}
         </>}
         {pending && <ChatMessage role="user" text={pending.text} space={space} pending />}
       </div>
     </div>
     {!readOnly && <div className="composer-dock">
       {showJump && <button type="button" className="secondary jump-to-latest" onClick={jumpToLatest}><Icon name="arrowDown" size={15} />回到最新消息</button>}
+      {remoteActive && latest && (remoteStale
+        ? <div className="error workspace-notice" role="status">
+          <p role="alert">原运行实例已离线，当前会话处于锁定状态。</p>
+          <div className="actions">
+            <button type="button" disabled={cancel.isPending} onClick={() => cancel.mutate({ id: latest.id, forceStale: true })}>
+              <Icon name="stop" size={14} />强制中断并释放
+            </button>
+          </div>
+          <p>强制中断会结束当前运行；若原设备有未保存文件，后续可恢复最近已提交快照。</p>
+        </div>
+        : <div className="workspace-notice" role="status">
+          <p className="muted">任务正在另一实例运行，当前以步骤进度模式只读查看；可点击「停止」发送跨端取消指令。</p>
+        </div>
+      )}
       {session.data?.workspace_error && !busy && <div className="error workspace-notice">
         <p role="alert">工作目录尚未确认持久化，已阻止下一轮运行。</p>
         <div className="actions">
@@ -514,7 +543,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
               </select>}
           </div>
           {busy && latest
-            ? <button type="button" className="stop-button secondary" aria-label="取消运行" disabled={cancel.isPending || stopRequested} onClick={() => cancel.mutate(latest.id)}>
+            ? <button type="button" className="stop-button secondary" aria-label="取消运行" disabled={cancel.isPending || stopRequested} onClick={() => cancel.mutate({ id: latest.id })}>
               <Icon name="stop" size={16} />{stopRequested || cancel.isPending ? '正在停止' : '停止'}
             </button>
             : <button type="submit" className="send-button" aria-label={waiting ? '发送回复' : '发送任务'} title={submit.isPending || answer.isPending ? '正在发送…' : waiting ? '发送回复' : '发送任务'}
