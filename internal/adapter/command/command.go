@@ -18,6 +18,7 @@ import (
 )
 
 const (
+	LinuxSandboxAuto  = "auto"
 	LinuxSandboxBwrap = "bwrap"
 	LinuxSandboxNone  = "none"
 	LinuxSandboxEnv   = "MASS_LINUX_SANDBOX"
@@ -85,17 +86,17 @@ func (r *Runner) logger() *slog.Logger {
 }
 
 // ResolveLinuxSandboxMode resolves the Linux sandbox mode from explicit config,
-// environment variable MASS_LINUX_SANDBOX, or default ("bwrap").
+// environment variable MASS_LINUX_SANDBOX, or default ("auto").
 func ResolveLinuxSandboxMode(configured string) (string, error) {
 	mode := strings.ToLower(strings.TrimSpace(configured))
 	if mode == "" {
 		mode = strings.ToLower(strings.TrimSpace(os.Getenv(LinuxSandboxEnv)))
 	}
 	if mode == "" {
-		return LinuxSandboxBwrap, nil
+		return LinuxSandboxAuto, nil
 	}
-	if mode != LinuxSandboxBwrap && mode != LinuxSandboxNone {
-		return "", fmt.Errorf("invalid linux sandbox mode %q: must be %q or %q", mode, LinuxSandboxBwrap, LinuxSandboxNone)
+	if mode != LinuxSandboxAuto && mode != LinuxSandboxBwrap && mode != LinuxSandboxNone {
+		return "", fmt.Errorf("invalid linux sandbox mode %q: must be %q, %q, or %q", mode, LinuxSandboxAuto, LinuxSandboxBwrap, LinuxSandboxNone)
 	}
 	return mode, nil
 }

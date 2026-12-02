@@ -3,19 +3,131 @@
 package command
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/imalimin/mass/internal/resource"
 )
+
+func TestBuildBwrapProbeArgsIncludesProcAndNamespaces(t *testing.T) {
+	withUserNS := strings.Join(buildBwrapProbeArgs("/bin/true", true), " ")
+	for _, want := range []string{
+		"--ro-bind / /",
+		"--unshare-pid",
+		"--unshare-ipc",
+		"--unshare-uts",
+		"--die-with-parent",
+		"--unshare-user",
+		"--proc /proc",
+		"--dev /dev",
+		"--tmpfs /tmp",
+		"-- /bin/true",
+	} {
+		if !strings.Contains(withUserNS, want) {
+			t.Fatalf("probe args missing %q: %s", want, withUserNS)
+		}
+	}
+
+	withoutUserNS := strings.Join(buildBwrapProbeArgs("/bin/true", false), " ")
+	if strings.Contains(withoutUserNS, "--unshare-user") {
+		t.Fatalf("root probe args must not include --unshare-user: %s", withoutUserNS)
+	}
+	if !strings.Contains(withoutUserNS, "--proc /proc") {
+		t.Fatalf("root probe args missing --proc /proc: %s", withoutUserNS)
+	}
+}
+
+func TestCommandLinuxAutoDegradesWhenBwrapUnavailable(t *testing.T) {
+	root := t.TempDir()
+	workspace := filepath.Join(root, "work")
+	if err := os.Mkdir(workspace, 0700); err != nil {
+		t.Fatal(err)
+	}
+	skillDir := filepath.Join(root, ".skill-cache", "bound-sha")
+	if err := os.MkdirAll(skillDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("# Linux Skill\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	runner := NewRunner(Config{
+		LinuxSandbox: LinuxSandboxAuto,
+		Logger:       logger,
+	})
+	defer runner.Close()
+
+	var probeCalls atomic.Int32
+	runner.platform.probeFn = func() (string, bool, error) {
+		probeCalls.Add(1)
+		return "", false, errors.New("bwrap: Can't mount proc on /newroot/proc: Operation not permitted")
+	}
+
+	t.Setenv("MASS_COMMAND_TEST_SECRET", "private")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	opts := resource.CommandOptions{SkillDirs: map[string]string{"demo": skillDir}}
+	out, err := runner.ExecuteWithOptions(ctx, workspace, "sh", []string{
+		"-c",
+		`printf ok > result.txt && cat result.txt && cat "$MASS_SKILLS_DIR/demo/SKILL.md" && printf 'secret=%s' "$MASS_COMMAND_TEST_SECRET"`,
+	}, opts, 4096)
+	if err != nil {
+		t.Fatalf("linux auto fallback failed: %v, stderr=%s", err, out.Stderr)
+	}
+	if out.Stdout != "ok# Linux Skill\nsecret=" {
+		t.Fatalf("unexpected stdout: %q", out.Stdout)
+	}
+	if out.ExitCode == nil || *out.ExitCode != 0 {
+		t.Fatalf("unexpected exit code: %+v", out.ExitCode)
+	}
+
+	// Second call must reuse cached probe result and warn only once.
+	if _, err := runner.ExecuteWithOptions(ctx, workspace, "sh", []string{"-c", "true"}, resource.CommandOptions{}, 1024); err != nil {
+		t.Fatalf("second linux auto fallback failed: %v", err)
+	}
+	if got := probeCalls.Load(); got != 1 {
+		t.Fatalf("probeFn called %d times, want 1", got)
+	}
+	logOutput := logs.String()
+	if strings.Count(logOutput, "degrading to unsandboxed execution") != 1 {
+		t.Fatalf("expected one degradation warning, got logs:\n%s", logOutput)
+	}
+}
+
+func TestCommandLinuxStrictBwrapFailsWhenProbeFails(t *testing.T) {
+	root := t.TempDir()
+	workspace := filepath.Join(root, "work")
+	if err := os.Mkdir(workspace, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := NewRunner(Config{LinuxSandbox: LinuxSandboxBwrap})
+	defer runner.Close()
+	runner.platform.probeFn = func() (string, bool, error) {
+		return "", false, errors.New("bwrap unavailable")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := runner.ExecuteWithOptions(ctx, workspace, "sh", []string{"-c", "echo ok"}, resource.CommandOptions{}, 1024)
+	if err == nil || !strings.Contains(err.Error(), "bwrap unavailable") {
+		t.Fatalf("expected strict bwrap mode to fail on probe error, got %v", err)
+	}
+}
 
 func TestBuildBwrapArgsExcludesWorkspaceParent(t *testing.T) {
 	root := t.TempDir()

@@ -11,12 +11,19 @@ import (
 
 func TestResolveLinuxSandboxMode(t *testing.T) {
 	t.Setenv(LinuxSandboxEnv, "")
-	if got, err := ResolveLinuxSandboxMode(""); err != nil || got != LinuxSandboxBwrap {
-		t.Fatalf("default mode = %q, %v; want %q", got, err, LinuxSandboxBwrap)
+	if got, err := ResolveLinuxSandboxMode(""); err != nil || got != LinuxSandboxAuto {
+		t.Fatalf("default mode = %q, %v; want %q", got, err, LinuxSandboxAuto)
 	}
 	t.Setenv(LinuxSandboxEnv, "none")
 	if got, err := ResolveLinuxSandboxMode(""); err != nil || got != LinuxSandboxNone {
 		t.Fatalf("env mode = %q, %v; want %q", got, err, LinuxSandboxNone)
+	}
+	t.Setenv(LinuxSandboxEnv, "bwrap")
+	if got, err := ResolveLinuxSandboxMode(""); err != nil || got != LinuxSandboxBwrap {
+		t.Fatalf("env mode = %q, %v; want %q", got, err, LinuxSandboxBwrap)
+	}
+	if got, err := ResolveLinuxSandboxMode("auto"); err != nil || got != LinuxSandboxAuto {
+		t.Fatalf("explicit config should override env: got %q, %v", got, err)
 	}
 	if got, err := ResolveLinuxSandboxMode("bwrap"); err != nil || got != LinuxSandboxBwrap {
 		t.Fatalf("explicit config should override env: got %q, %v", got, err)

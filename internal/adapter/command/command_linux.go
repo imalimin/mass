@@ -21,6 +21,7 @@ type platformState struct {
 	bwrapBin  string
 	useUserNS bool
 	probeErr  error
+	probeFn   func() (string, bool, error)
 }
 
 func (r *Runner) closePlatform() error { return nil }
@@ -59,14 +60,19 @@ func (r *Runner) executePlatform(ctx context.Context, workspace, name string, ar
 			r.logger().Warn("Linux run_command sandbox explicitly disabled; running child processes without bubblewrap isolation",
 				"linux_sandbox", LinuxSandboxNone)
 		})
-		cmd := exec.CommandContext(ctx, path, args...)
-		cmd.Dir = workspace
-		cmd.Env = prep.env
-		return runCommandProcess(ctx, cmd, maxOutput)
+		return runDirect(ctx, workspace, path, args, prep.env, maxOutput)
 	}
 
 	bwrapBin, useUserNS, err := r.probeBwrap()
 	if err != nil {
+		if mode == LinuxSandboxAuto {
+			r.warnOnce.Do(func() {
+				r.logger().Warn("Linux run_command sandbox unavailable; degrading to unsandboxed execution",
+					"linux_sandbox", LinuxSandboxAuto,
+					"reason", err.Error())
+			})
+			return runDirect(ctx, workspace, path, args, prep.env, maxOutput)
+		}
 		return out, err
 	}
 
@@ -81,52 +87,84 @@ func (r *Runner) executePlatform(ctx context.Context, workspace, name string, ar
 	return runCommandProcess(ctx, cmd, maxOutput)
 }
 
+func runDirect(ctx context.Context, workspace, path string, args, env []string, maxOutput int) (resource.CommandOutput, error) {
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Dir = workspace
+	cmd.Env = env
+	return runCommandProcess(ctx, cmd, maxOutput)
+}
+
 func (r *Runner) probeBwrap() (string, bool, error) {
 	r.platform.probeOnce.Do(func() {
-		bin, err := exec.LookPath("bwrap")
-		if err != nil {
-			r.platform.probeErr = fmt.Errorf("Linux run_command sandbox requires bubblewrap (bwrap not found in PATH): install bubblewrap or explicitly set tools.command.linux_sandbox=%s (%s=%s) in restricted containers", LinuxSandboxNone, LinuxSandboxEnv, LinuxSandboxNone)
+		if r.platform.probeFn != nil {
+			r.platform.bwrapBin, r.platform.useUserNS, r.platform.probeErr = r.platform.probeFn()
 			return
 		}
-		trueBin := "/bin/true"
-		if resolved, err := exec.LookPath("true"); err == nil {
-			trueBin = resolved
-		}
-		tryProbe := func(userNS bool) (string, error) {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			probeArgs := []string{"--ro-bind", "/", "/", "--unshare-pid", "--die-with-parent"}
-			if userNS {
-				probeArgs = append(probeArgs, "--unshare-user")
-			}
-			probeArgs = append(probeArgs, "--", trueBin)
-			out, err := exec.CommandContext(ctx, bin, probeArgs...).CombinedOutput()
-			return strings.TrimSpace(string(out)), err
-		}
-
-		// Prefer --unshare-user for unprivileged execution; fall back to root-only
-		// namespace creation when running as UID 0 inside a container where nested
-		// user namespaces are restricted.
-		outUserNS, errUserNS := tryProbe(true)
-		if errUserNS == nil {
-			r.platform.bwrapBin = bin
-			r.platform.useUserNS = true
-			return
-		}
-		if os.Geteuid() == 0 {
-			if _, errRoot := tryProbe(false); errRoot == nil {
-				r.platform.bwrapBin = bin
-				r.platform.useUserNS = false
-				return
-			}
-		}
-		detail := outUserNS
-		if detail == "" {
-			detail = errUserNS.Error()
-		}
-		r.platform.probeErr = fmt.Errorf("bubblewrap (bwrap) cannot start user/mount namespaces (%s): enable unprivileged user namespaces (Docker seccomp/userns or Ubuntu AppArmor) or explicitly set tools.command.linux_sandbox=%s (%s=%s)", detail, LinuxSandboxNone, LinuxSandboxEnv, LinuxSandboxNone)
+		r.platform.bwrapBin, r.platform.useUserNS, r.platform.probeErr = probeBwrapHost()
 	})
 	return r.platform.bwrapBin, r.platform.useUserNS, r.platform.probeErr
+}
+
+func buildBwrapProbeArgs(trueBin string, userNS bool) []string {
+	probeArgs := []string{
+		"--ro-bind", "/", "/",
+		"--unshare-pid",
+		"--unshare-ipc",
+		"--unshare-uts",
+		"--die-with-parent",
+	}
+	if userNS {
+		probeArgs = append(probeArgs, "--unshare-user")
+	}
+	probeArgs = append(probeArgs,
+		"--proc", "/proc",
+		"--dev", "/dev",
+		"--tmpfs", "/tmp",
+		"--", trueBin,
+	)
+	return probeArgs
+}
+
+func probeBwrapHost() (string, bool, error) {
+	bin, err := exec.LookPath("bwrap")
+	if err != nil {
+		return "", false, fmt.Errorf("Linux run_command sandbox requires bubblewrap (bwrap not found in PATH): install bubblewrap or set tools.command.linux_sandbox=%s/%s (%s=%s)", LinuxSandboxAuto, LinuxSandboxNone, LinuxSandboxEnv, LinuxSandboxAuto)
+	}
+	trueBin := "/bin/true"
+	if resolved, err := exec.LookPath("true"); err == nil {
+		trueBin = resolved
+	}
+	tryProbe := func(userNS bool) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		probeArgs := buildBwrapProbeArgs(trueBin, userNS)
+		out, err := exec.CommandContext(ctx, bin, probeArgs...).CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+
+	// Prefer --unshare-user for unprivileged execution; fall back to root-only
+	// namespace creation when running as UID 0 inside a container where nested
+	// user namespaces are restricted.
+	outUserNS, errUserNS := tryProbe(true)
+	if errUserNS == nil {
+		return bin, true, nil
+	}
+	var outRoot string
+	if os.Geteuid() == 0 {
+		var errRoot error
+		outRoot, errRoot = tryProbe(false)
+		if errRoot == nil {
+			return bin, false, nil
+		}
+	}
+	detail := outUserNS
+	if detail == "" {
+		detail = outRoot
+	}
+	if detail == "" {
+		detail = errUserNS.Error()
+	}
+	return "", false, fmt.Errorf("bubblewrap (bwrap) cannot start user/mount/proc namespaces (%s): enable unprivileged user namespaces and proc mounting (e.g. procMount: Unmasked) or use tools.command.linux_sandbox=%s/%s (%s=%s)", detail, LinuxSandboxAuto, LinuxSandboxNone, LinuxSandboxEnv, LinuxSandboxAuto)
 }
 
 func buildBwrapArgs(workspace, tmp, program, pathEnv string, useUserNS bool, readOnlyDirs ...string) []string {

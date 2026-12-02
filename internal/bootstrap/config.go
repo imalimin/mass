@@ -192,8 +192,8 @@ func (c Config) ValidateService(getenv func(string) string) error {
 	if code.Timeout <= 0 || code.MaxConcurrent < 1 || code.MaxSourceBytes < 1 || code.MaxInputBytes < 1 || code.MaxOutputBytes < 1 || code.MaxLogBytes < 1 || code.MaxFileOperations < 1 || code.MaxNetworkRequests < 1 || code.MaxNetworkBodyBytes < 1 {
 		return errors.New("tools.code limits must be positive")
 	}
-	if mode := strings.ToLower(strings.TrimSpace(c.Tools.Command.LinuxSandbox)); mode != "" && mode != "bwrap" && mode != "none" {
-		return errors.New("tools.command.linux_sandbox must be bwrap or none")
+	if mode := strings.ToLower(strings.TrimSpace(c.Tools.Command.LinuxSandbox)); mode != "" && mode != "auto" && mode != "bwrap" && mode != "none" {
+		return errors.New("tools.command.linux_sandbox must be auto, bwrap, or none")
 	}
 	refs := []struct{ field, name string }{
 		{"database.dsn_env", c.Database.DSNEnv}, {"tos.endpoint_env", c.TOS.EndpointEnv}, {"tos.region_env", c.TOS.RegionEnv}, {"tos.bucket_env", c.TOS.BucketEnv}, {"tos.access_key_env", c.TOS.AccessKeyEnv}, {"tos.secret_key_env", c.TOS.SecretKeyEnv}, {"secrets.master_key_env", c.Secrets.MasterKeyEnv},

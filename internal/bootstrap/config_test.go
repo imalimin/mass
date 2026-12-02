@@ -176,7 +176,7 @@ func TestLinuxSandboxConfigValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, valid := range []string{"", "bwrap", "none"} {
+	for _, valid := range []string{"", "auto", "bwrap", "none"} {
 		c := base
 		c.Tools.Command.LinuxSandbox = valid
 		if err := c.ValidateService(fixtureEnv); err != nil {
