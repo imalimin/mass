@@ -11,6 +11,7 @@ import (
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
 	"github.com/imalimin/mass/internal/resource/trace"
+	"github.com/imalimin/mass/tests/fakes"
 )
 
 func TestRehydrateWaitingAndAnsweredPreservesToolResultAndStepCount(t *testing.T) {
@@ -80,7 +81,10 @@ func TestRehydrateWaitingAndAnsweredPreservesToolResultAndStepCount(t *testing.T
 	}
 
 	// Rehydrate at waiting_input checkpoint (cold restart while waiting).
-	rt := &Runtime{Recorder: &trace.Recorder{}}
+	rt := &Runtime{
+		Log:      &sessionlog.Store{Prefix: "test", Blobs: fakes.NewBlobs()},
+		Recorder: &trace.Recorder{},
+	}
 	paused := newConversation()
 	if err := rt.rehydrate(paused, records); err != nil {
 		t.Fatalf("rehydrate waiting failed: %v", err)
@@ -207,5 +211,94 @@ func TestValidateInteractionAnswers(t *testing.T) {
 		{QuestionID: "q3", Text: "a.com"},
 	}, ""); err == nil {
 		t.Fatal("expected error for unknown option label")
+	}
+}
+
+func TestSnapshotEventDoesNotConfuseWaitSnapshotWithFinalSnapshot(t *testing.T) {
+	sessionID := storage.NewShortID()
+	spaceID := storage.NewShortID()
+	actorID := uuid.NewString()
+	runID := storage.NewShortID()
+	callID := uuid.NewString()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	waitSnapID := stable(runID, "snapshot:wait:"+callID)
+	waitEventID := stable(runID, "snapshot.event:wait:"+callID)
+	finalSnapID := stable(runID, "snapshot")
+	finalEventID := stable(runID, "snapshot.event")
+
+	encode := func(v any) json.RawMessage {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	records := []json.RawMessage{
+		encode(sessionlog.Created{
+			Header:        sessionlog.Header{Seq: 1, Type: sessionlog.SessionCreated, Role: "system"},
+			SchemaVersion: 1, SessionID: sessionID, SpaceID: spaceID, ActorID: actorID,
+			AgentID: storage.NewShortID(), VersionID: uuid.NewString(), Title: sessionID,
+			EventID: uuid.NewString(), Interactive: true, InteractionTimeoutSeconds: 7200, CreatedAt: now,
+		}),
+		encode(sessionlog.Accepted{
+			Header:     sessionlog.Header{Seq: 2, Type: sessionlog.RunAccepted, Role: "user", RunID: runID},
+			AcceptedAt: now, ActorID: actorID, MessageID: uuid.NewString(), UserEventID: uuid.NewString(), EventID: uuid.NewString(),
+			Interactive: true, InteractionTimeoutSeconds: 7200,
+			Message: sessionlog.Message{Text: "run with ask_user"},
+		}),
+		encode(sessionlog.Waiting{
+			Header:         sessionlog.Header{Seq: 3, Type: sessionlog.RunWaiting, Role: "system", RunID: runID},
+			EventID:        uuid.NewString(),
+			CallID:         callID,
+			StepsCompleted: 1,
+			Interaction: run.PendingInteraction{
+				CallID: callID, ToolCallID: "wire-ask-1", ResponseEventID: uuid.NewString(),
+				PausedAt: now, ExpiresAt: now.Add(time.Hour),
+			},
+			WorkspaceSnapshot: &sessionlog.WorkspaceSnapshot{
+				ID:            waitSnapID,
+				ArchiveSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				ArchiveSize:   128,
+				Manifest:      storage.Manifest{FormatVersion: 1},
+			},
+		}),
+	}
+
+	rt := &Runtime{
+		Log:      &sessionlog.Store{Prefix: "test", Blobs: fakes.NewBlobs()},
+		Recorder: &trace.Recorder{},
+	}
+	conv := newConversation()
+	if err := rt.rehydrate(conv, records); err != nil {
+		t.Fatalf("rehydrate failed: %v", err)
+	}
+
+	// Wait snapshot must be found by its own wait event ID.
+	gotWait, found, err := snapshotEvent(conv, waitEventID)
+	if err != nil || !found || gotWait.ID != waitSnapID {
+		t.Fatalf("expected wait snapshot %s, got id=%q found=%v err=%v", waitSnapID, gotWait.ID, found, err)
+	}
+
+	// Final snapshot lookup before terminal save must NOT match the wait snapshot.
+	gotFinal, found, err := snapshotEvent(conv, finalEventID)
+	if err != nil || found {
+		t.Fatalf("final snapshot lookup unexpectedly matched %+v (found=%v err=%v)", gotFinal, found, err)
+	}
+
+	// Once the terminal snapshot exists in s.snapshots, final lookup must return it.
+	conv.snapshots[finalSnapID] = storage.Snapshot{
+		ID:             finalSnapID,
+		SpaceID:        spaceID,
+		SessionID:      sessionID,
+		SourceRunID:    runID,
+		BaseSnapshotID: waitSnapID,
+		ObjectID:       stable(runID, "archive"),
+		ManifestRef:    stable(runID, "manifest"),
+	}
+	gotFinal, found, err = snapshotEvent(conv, finalEventID)
+	if err != nil || !found || gotFinal.ID != finalSnapID {
+		t.Fatalf("expected final snapshot %s, got id=%q found=%v err=%v", finalSnapID, gotFinal.ID, found, err)
 	}
 }

@@ -431,7 +431,7 @@ func snapshotEvent(s *conversation, eventID string) (storage.Snapshot, bool, err
 		}
 	}
 	for _, snapshot := range s.snapshots {
-		if stable(snapshot.SourceRunID, "snapshot.event") == eventID {
+		if snapshot.ID == stable(snapshot.SourceRunID, "snapshot") && stable(snapshot.SourceRunID, "snapshot.event") == eventID {
 			return snapshot, true, nil
 		}
 	}
