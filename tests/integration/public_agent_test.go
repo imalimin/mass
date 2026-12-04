@@ -284,7 +284,7 @@ func TestPublicAgentCrossSpace(t *testing.T) {
 	request("PUT", visibility, ownerCookie, map[string]string{"visibility": "public"}, 200)
 	request("GET", source.ID+"/agents", visitorCookie, nil, 403)
 	agents := jsonValue[identity.Page[catalog.Definition]](t, request("GET", source.ID+"/agents", ownerCookie, nil, 200)).Items
-	if len(agents) != 1 || agents[0].DefaultVersionID != firstVersion.ID || agents[0].LatestVersion != secondVersion.Label || agents[0].UpdatedAt.Before(secondVersion.CreatedAt) {
+	if len(agents) != 1 || agents[0].LatestVersion != secondVersion.Label || agents[0].UpdatedAt.Before(secondVersion.CreatedAt) {
 		t.Fatalf("unexpected published Agent list metadata: %+v", agents)
 	}
 	available = request("GET", target.ID+"/creativity", visitorCookie, nil, 200)
@@ -304,7 +304,6 @@ func TestPublicAgentCrossSpace(t *testing.T) {
 	if reloaded.AgentSourceSpaceID != source.ID || reloaded.VersionID != secondVersion.ID {
 		t.Fatalf("incorrect restored shared session: %+v", reloaded)
 	}
-	request("PUT", source.ID+"/agents/"+agent.ID+"/default-version", ownerCookie, map[string]string{"version_id": secondVersion.ID}, 204)
 	ordinaryInput := map[string]string{"agent_id": agent.ID, "agent_source_space_id": source.ID, "idempotency_key": uuid.NewString(), "version_id": firstVersion.ID}
 	request("POST", target.ID+"/sessions", visitorCookie, ordinaryInput, 400)
 	delete(ordinaryInput, "version_id")
@@ -567,8 +566,8 @@ func TestPublicAgentCrossSpace(t *testing.T) {
 	}
 	afterPublish, err := catalogue.Draft(ctx, owner.ID, source.ID, "agent", agent.ID)
 	must(err)
-	if afterPublish.Revision != savedAgent.Revision || afterPublish.DefaultVersionID != secondVersion.ID {
-		t.Fatalf("retry rewrote saved Agent draft or changed default: %+v", afterPublish)
+	if afterPublish.Revision != savedAgent.Revision {
+		t.Fatalf("retry rewrote saved Agent draft: %+v", afterPublish)
 	}
 	publicationCold := &archiveadapter.Runtime{DB: db.Store, Log: &sessionlog.Store{Root: t.TempDir(), Prefix: "shared", Blobs: blobs}}
 	basis, err := publicationCold.PreviousCreativityPublication(ctx, owner.ID, source.ID, iteration.ID, "")
@@ -746,7 +745,7 @@ func TestPublicAgentCrossSpace(t *testing.T) {
 	must(json.Unmarshal(request("POST", createPublishPath, ownerCookie, createPublishInput, 200).Body.Bytes(), &published))
 	newAgent, err := catalogue.Draft(ctx, owner.ID, source.ID, "agent", published.Agent.ID)
 	must(err)
-	if newAgent.ID != newDebug.DefinitionID || newAgent.Name != newAgentConfig.Name || newAgent.Visibility != catalog.VisibilitySpace || newAgent.DefaultVersionID != published.Agent.VersionID ||
+	if newAgent.ID != newDebug.DefinitionID || newAgent.Name != newAgentConfig.Name || newAgent.Visibility != catalog.VisibilitySpace ||
 		newAgent.Revision != 1 || published.Agent.Status != "published" || published.Agent.Label != "v1" {
 		t.Fatalf("unexpected new Agent: %+v", newAgent)
 	}

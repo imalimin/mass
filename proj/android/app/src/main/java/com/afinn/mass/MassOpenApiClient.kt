@@ -21,7 +21,6 @@ data class AgentSummary(
     val id: String,
     val name: String,
     val archived: Boolean,
-    val defaultVersionId: String,
     val latestVersion: String
 )
 
@@ -206,7 +205,6 @@ object MassOpenApiClient {
                         id = obj.optString("id"),
                         name = obj.optString("name").ifBlank { obj.optString("id") },
                         archived = obj.optBoolean("archived", false),
-                        defaultVersionId = obj.optString("default_version_id"),
                         latestVersion = obj.optString("latest_version")
                     )
                 )

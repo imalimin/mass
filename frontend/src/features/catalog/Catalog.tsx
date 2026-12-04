@@ -160,7 +160,7 @@ export function Catalog({ space, kind }: { space: Schema['Space']; kind: Kind })
               </button>
             </div>
           </td>}
-          <td>{d.latest_version || (d.default_version_id ? '—' : '未发布')}</td>
+          <td>{d.latest_version || '未发布'}</td>
           <td>{d.updated_at ? <time className="definition-date" dateTime={d.updated_at}>{isAgent ? definitionDate.format(new Date(d.updated_at)) : formatSkillUpdatedHour(d.updated_at)}</time> : '—'}</td>
           {isAgent ? <><td>{iterationButton(d.id, d.name)}</td>
             <td><Link className="agent-action" to={agentSessionsPath(space.id, d.id)} aria-label={`打开 ${d.name} 的会话`} title="打开会话">

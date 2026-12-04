@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/imalimin/mass/internal/app/catalog"
 	"github.com/imalimin/mass/internal/app/identity"
 	sessionapp "github.com/imalimin/mass/internal/app/session"
 	"github.com/imalimin/mass/internal/domain/run"
@@ -36,22 +35,14 @@ func registerCreativity(register func(string, bool, endpoint), options IdentityO
 		if err != nil || draft.Archived {
 			return false, err
 		}
-		versionID := ""
-		if finder, ok := repo.(interface {
-			LatestFormalVersion(context.Context, string, string, string, string) (catalog.Version, bool, error)
-		}); ok {
-			latest, _, err := finder.LatestFormalVersion(ctx, actor, space, "agent", draft.ID)
-			if err != nil {
-				return false, err
-			}
-			versionID = latest.ID
-		} else {
-			versionID = draft.DefaultVersionID
+		latest, _, err := repo.LatestFormalVersion(ctx, actor, space, "agent", draft.ID)
+		if err != nil {
+			return false, err
 		}
-		if versionID == "" {
+		if latest.ID == "" {
 			return false, nil
 		}
-		version, err := repo.CatalogVersion(ctx, actor, space, "agent", draft.ID, versionID)
+		version, err := repo.CatalogVersion(ctx, actor, space, "agent", draft.ID, latest.ID)
 		if errors.Is(err, identity.ErrNotFound) {
 			return false, nil
 		}

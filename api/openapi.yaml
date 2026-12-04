@@ -1931,67 +1931,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-  /api/v1/spaces/{space_id}/agents/{id}/default-version:
-    put:
-      operationId: catalog18
-      security:
-        - SessionCookie: []
-      parameters:
-        - name: space_id
-          in: path
-          required: true
-          schema:
-            $ref: '#/components/schemas/ShortResourceID'
-        - name: id
-          in: path
-          required: true
-          schema:
-            $ref: '#/components/schemas/ShortResourceID'
-      responses:
-        '204':
-          description: Operation completed.
-        '400':
-          description: Rejected or unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '401':
-          description: Rejected or unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '403':
-          description: Rejected or unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '404':
-          description: Rejected or unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '409':
-          description: Rejected or unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '503':
-          description: Rejected or unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/DefinitionDefaultInput'
   /api/v1/spaces/{space_id}/skills:
     get:
       operationId: catalog19
@@ -4577,7 +4516,6 @@ components:
         - kind
         - name
         - archived
-        - default_version_id
       properties:
         id:
           $ref: '#/components/schemas/DefinitionID'
@@ -4590,8 +4528,6 @@ components:
           type: string
         archived:
           type: boolean
-        default_version_id:
-          type: string
         visibility:
           $ref: '#/components/schemas/AgentVisibility'
         latest_version:
@@ -4666,7 +4602,6 @@ components:
         - kind
         - name
         - archived
-        - default_version_id
         - revision
         - document
       properties:
@@ -4681,8 +4616,6 @@ components:
           type: string
         archived:
           type: boolean
-        default_version_id:
-          type: string
         revision:
           type: integer
           minimum: 1
@@ -4980,15 +4913,6 @@ components:
       properties:
         archived:
           type: boolean
-    DefinitionDefaultInput:
-      type: object
-      additionalProperties: false
-      required:
-        - version_id
-      properties:
-        version_id:
-          type: string
-          format: uuid
     DefinitionPage:
       type: object
       additionalProperties: false

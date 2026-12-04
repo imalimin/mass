@@ -9,6 +9,7 @@ import { FormDialog } from '../../components/FormDialog'
 import { Icon } from '../../components/Icon'
 import { useSnackbar } from '../../components/Snackbar'
 import { APIError, list, request, type Schema } from '../../lib/api'
+import { latestActiveFormalVersion, sortVersionsDesc } from '../../lib/versions'
 import './agentEditor.css'
 
 const CodeEditor = lazy(() => import('./CodeEditor'))
@@ -201,7 +202,9 @@ function AgentEditorStudio({
           .filter(d => !d.archived)
           .map(async d => ({
             ...d,
-            versions: (await list<Version>(`/spaces/${space.id}/skills/${d.id}/versions`, signal)).filter(v => !v.archived),
+            versions: sortVersionsDesc(
+              (await list<Version>(`/spaces/${space.id}/skills/${d.id}/versions`, signal)).filter(v => !v.archived),
+            ),
           })),
       )
     },
@@ -215,15 +218,15 @@ function AgentEditorStudio({
     queryFn: ({ signal }) => list<Version>(`${base}/debug-snapshots`, signal),
   })
 
-  const allVersions = useMemo(() => {
-    const items = [...(versions.data ?? []), ...(snapshots.data ?? [])]
-    return items.sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? '') || b.id.localeCompare(a.id))
-  }, [versions.data, snapshots.data])
+  const allVersions = useMemo(
+    () => sortVersionsDesc([...(versions.data ?? []), ...(snapshots.data ?? [])]),
+    [versions.data, snapshots.data],
+  )
 
-  const defaultVersion = allVersions.find(v => v.id === draft.default_version_id)
+  const latestPublishedVersion = useMemo(() => latestActiveFormalVersion(allVersions), [allVersions])
   const effectiveVersionID = versionID && allVersions.some(v => v.id === versionID)
     ? versionID
-    : (defaultVersion?.id ?? allVersions[0]?.id ?? '')
+    : (latestPublishedVersion?.id ?? allVersions[0]?.id ?? '')
   const selectedVersion = allVersions.find(v => v.id === effectiveVersionID)
 
   const detail = useQuery({
@@ -516,8 +519,8 @@ function AgentEditorStudio({
             <span className="dot" aria-hidden="true" />
             草稿 r{draft.revision} · {changed ? '未保存修改' : '已保存'}
           </span>
-          {defaultVersion && (
-            <span className="agent-status-pill is-version">默认 {defaultVersion.label}</span>
+          {latestPublishedVersion && (
+            <span className="agent-status-pill is-version">最新 {latestPublishedVersion.label}</span>
           )}
           {draft.archived && (
             <span className="agent-status-pill is-archived">已归档</span>
@@ -936,7 +939,7 @@ function AgentEditorStudio({
               <div className="agent-vis-row">
                 <div className="agent-vis-text">
                   <strong>访问权限范围</strong>
-                  <span>设为公开后，其他空间可使用已发布的默认版本。绑定的 Skill 内容可能通过输出被其他空间用户看到。</span>
+                  <span>设为公开后，其他空间可使用最新发布的正式版本。绑定的 Skill 内容可能通过输出被其他空间用户看到。</span>
                 </div>
                 <div className="agent-seg-toggle" role="group" aria-label="权限范围">
                   <button
@@ -980,7 +983,7 @@ function AgentEditorStudio({
               <div className="agent-version-list">
                 {allVersions.map(v => {
                   const isSelected = v.id === effectiveVersionID
-                  const isDefault = draft.default_version_id === v.id
+                  const isLatest = latestPublishedVersion?.id === v.id
                   return (
                     <button
                       key={v.id}
@@ -990,7 +993,7 @@ function AgentEditorStudio({
                     >
                       <div className="agent-version-item-top">
                         <strong>{displayVersion(v)}</strong>
-                        {isDefault && <span className="agent-ver-tag">默认版本</span>}
+                        {isLatest && <span className="agent-ver-tag">最新版本</span>}
                         {v.debug && <span className="agent-ver-tag is-debug">调试快照</span>}
                         {v.archived && <span className="agent-ver-tag is-archived">已归档</span>}
                       </div>
@@ -1014,7 +1017,7 @@ function AgentEditorStudio({
                   <div className="agent-version-detail-title">
                     <h3>
                       {displayVersion(selectedVersion)}
-                      {draft.default_version_id === selectedVersion.id && <span className="agent-ver-tag">默认版本</span>}
+                      {latestPublishedVersion?.id === selectedVersion.id && <span className="agent-ver-tag">最新版本</span>}
                       {selectedVersion.debug && <span className="agent-ver-tag is-debug">调试快照</span>}
                       {selectedVersion.archived && <span className="agent-ver-tag is-archived">已归档</span>}
                     </h3>
@@ -1035,16 +1038,6 @@ function AgentEditorStudio({
                         <option key={v.id} value={v.id}>对比 {displayVersion(v)}</option>
                       ))}
                     </select>
-                    {!selectedVersion.debug && !selectedVersion.archived && draft.default_version_id !== selectedVersion.id && (
-                      <button
-                        type="button"
-                        className="secondary"
-                        disabled={pending || draft.archived}
-                        onClick={() => mutateState.mutate({ suffix: 'default-version', body: { version_id: effectiveVersionID } })}
-                      >
-                        设为默认版本
-                      </button>
-                    )}
                     <button
                       type="button"
                       className="secondary"

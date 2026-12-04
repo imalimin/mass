@@ -333,19 +333,6 @@ func registerCatalog(register func(string, bool, endpoint), registerMedia func(s
 				writeJSON(w, 200, definition)
 				return nil
 			})
-			register("PUT "+base+"/{id}/default-version", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
-				var b struct {
-					VersionID string `json:"version_id"`
-				}
-				if e := decodeBody(w, r, &b); e != nil {
-					return e
-				}
-				if e := svc.Repo.CatalogState(r.Context(), u.ID, r.PathValue("space_id"), kind, r.PathValue("id"), b.VersionID, "default", false); e != nil {
-					return e
-				}
-				w.WriteHeader(204)
-				return nil
-			})
 		}
 	}
 }

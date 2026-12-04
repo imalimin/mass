@@ -19,11 +19,10 @@ func TestPublicAgentVersionSelectsLatestActiveFormalVersion(t *testing.T) {
 	index := catalogIndex{
 		"public-agent": {
 			Definition: catalog.Definition{
-				ID:               "public-agent",
-				Kind:             "agent",
-				Name:             "agent_creator",
-				Visibility:       catalog.VisibilityPublic,
-				DefaultVersionID: "v1",
+				ID:         "public-agent",
+				Kind:       "agent",
+				Name:       "agent_creator",
+				Visibility: catalog.VisibilityPublic,
 			},
 			Versions: []*version{
 				{ID: "v1", Label: "v1", CreatedAt: day(1), Object: ref("v1")},
@@ -34,11 +33,10 @@ func TestPublicAgentVersionSelectsLatestActiveFormalVersion(t *testing.T) {
 		},
 		"all-archived": {
 			Definition: catalog.Definition{
-				ID:               "all-archived",
-				Kind:             "agent",
-				Name:             "archived_versions",
-				Visibility:       catalog.VisibilityPublic,
-				DefaultVersionID: "old",
+				ID:         "all-archived",
+				Kind:       "agent",
+				Name:       "archived_versions",
+				Visibility: catalog.VisibilityPublic,
 			},
 			Versions: []*version{
 				{ID: "old", Label: "v1", CreatedAt: day(1), Archived: true, Object: ref("old")},
@@ -47,11 +45,10 @@ func TestPublicAgentVersionSelectsLatestActiveFormalVersion(t *testing.T) {
 		},
 		"private-agent": {
 			Definition: catalog.Definition{
-				ID:               "private-agent",
-				Kind:             "agent",
-				Name:             "private_creator",
-				Visibility:       catalog.VisibilitySpace,
-				DefaultVersionID: "pv1",
+				ID:         "private-agent",
+				Kind:       "agent",
+				Name:       "private_creator",
+				Visibility: catalog.VisibilitySpace,
 			},
 			Versions: []*version{
 				{ID: "pv1", Label: "v1", CreatedAt: day(1), Object: ref("pv1")},

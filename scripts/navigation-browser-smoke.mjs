@@ -97,7 +97,7 @@ const server = createServer(async (req, res) => {
       return json({ id: 'definition-notes', name }, 201)
     }
     if (path.endsWith('/agents')) return json(pageOf([
-      { id: 'definition-one', name: 'report-agent', default_version_id: 'version-one', latest_version: 'v2', updated_at: '2026-10-28T09:00:00Z' },
+      { id: 'definition-one', name: 'report-agent', latest_version: 'v2', updated_at: '2026-10-28T09:00:00Z' },
       { id: 'definition-two', name: 'other-agent' },
     ]))
     if (path.endsWith('/skills') && req.method === 'POST') {
@@ -123,7 +123,7 @@ const server = createServer(async (req, res) => {
       const id = path.split('/').at(-2), kind = path.includes('/agents/') ? 'agent' : 'skill'
       const names = { 'definition-one': 'report-agent', 'definition-two': 'other-agent', 'definition-notes': 'notes-agent' }
       const name = kind === 'agent' ? names[id] : id === 'definition-notes' ? 'notes-skill' : 'extract-skill'
-      return json({ id, kind, name, revision: 1, default_version_id: 'version-one', archived: false, visibility: agentVisibility, document: { markdown: '# Navigation fixture', config_yaml: '{}', assets: [] } })
+      return json({ id, kind, name, revision: 1, archived: false, visibility: agentVisibility, document: { markdown: '# Navigation fixture', config_yaml: '{}', assets: [] } })
     }
     if (path.endsWith('/creativity')) return json({ available: path.includes('/space-one/') })
     if (path.endsWith('/creativity/sessions') && req.method === 'POST') {

@@ -244,8 +244,6 @@ func exerciseCatalog(t *testing.T, blobs storage.BlobStore, prefix string) {
 	if _, e = db.Admin.DB.Exec("DELETE FROM skill_versions WHERE space_id=? AND id=?", space.ID, v11.ID); e == nil {
 		t.Fatal("referential integrity allowed deletion")
 	}
-	api("PUT", path(agent)+"/versions/"+a1.ID+"/archive", map[string]bool{"archived": true}, 409)
-	api("PUT", path(agent)+"/default-version", map[string]string{"version_id": a2.ID}, 204)
 	api("PUT", path(agent)+"/versions/"+a1.ID+"/archive", map[string]bool{"archived": true}, 204)
 	api("GET", path(agent)+"/versions/"+a1.ID, nil, 200)
 	api("PUT", path(s1)+"/versions/"+v12.ID+"/archive", map[string]bool{"archived": true}, 204)
@@ -570,8 +568,12 @@ func TestSkillPackageUpgrade(t *testing.T) {
 		t.Fatal("legacy asset still has a catalog reference", err)
 	}
 	draft, err := svc.Draft(ctx, actor.ID, space.ID, "agent", agent)
-	if err != nil || draft.DefaultVersionID != agentVersion || draft.Document.Markdown != "# Legacy Agent" || draft.Document.Assets != nil {
-		t.Fatal("legacy Agent draft or default changed", draft, err)
+	if err != nil || draft.Document.Markdown != "# Legacy Agent" || draft.Document.Assets != nil {
+		t.Fatal("legacy Agent draft changed", draft, err)
+	}
+	latestAgent, _, err := db.Store.LatestFormalVersion(ctx, actor.ID, space.ID, "agent", agent)
+	if err != nil || latestAgent.ID != agentVersion {
+		t.Fatal("legacy Agent latest version changed", latestAgent, err)
 	}
 	v, err := svc.Version(ctx, actor.ID, space.ID, "agent", agent, agentVersion)
 	if err != nil || v.Bundle.Document.Markdown != "# Legacy Agent" || v.Bundle.Document.Assets != nil {

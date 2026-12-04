@@ -517,22 +517,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/spaces/{space_id}/agents/{id}/default-version": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put: operations["catalog18"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/spaces/{space_id}/skills": {
         parameters: {
             query?: never;
@@ -1374,7 +1358,6 @@ export interface components {
             kind: "agent" | "skill";
             name: string;
             archived: boolean;
-            default_version_id: string;
             visibility?: components["schemas"]["AgentVisibility"];
             /** @description Label of the latest non-archived formal version, when available in the definition list. */
             latest_version?: string;
@@ -1410,7 +1393,6 @@ export interface components {
             kind: "agent" | "skill";
             name: string;
             archived: boolean;
-            default_version_id: string;
             revision: number;
             document: components["schemas"]["DefinitionDocument"];
             visibility?: components["schemas"]["AgentVisibility"];
@@ -1516,10 +1498,6 @@ export interface components {
         };
         DefinitionArchiveInput: {
             archived: boolean;
-        };
-        DefinitionDefaultInput: {
-            /** Format: uuid */
-            version_id: string;
         };
         DefinitionPage: {
             items: components["schemas"]["Definition"][];
@@ -4546,85 +4524,6 @@ export interface operations {
             };
             /** @description Request rejected or dependency unavailable. */
             default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Error"];
-                };
-            };
-        };
-    };
-    catalog18: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                space_id: components["schemas"]["ShortResourceID"];
-                id: components["schemas"]["ShortResourceID"];
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DefinitionDefaultInput"];
-            };
-        };
-        responses: {
-            /** @description Operation completed. */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Rejected or unavailable. */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Error"];
-                };
-            };
-            /** @description Rejected or unavailable. */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Error"];
-                };
-            };
-            /** @description Rejected or unavailable. */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Error"];
-                };
-            };
-            /** @description Rejected or unavailable. */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Error"];
-                };
-            };
-            /** @description Rejected or unavailable. */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Error"];
-                };
-            };
-            /** @description Rejected or unavailable. */
-            503: {
                 headers: {
                     [name: string]: unknown;
                 };

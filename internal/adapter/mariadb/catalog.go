@@ -17,10 +17,10 @@ import (
 	"github.com/imalimin/mass/internal/resource"
 )
 
-const definitionColumns = "d.id,d.kind,d.name,d.archived,COALESCE(d.default_version_id,'')"
+const definitionColumns = "d.id,d.kind,d.name,d.archived"
 
 func scanDefinition(scan func(...any) error) (v catalog.Definition, err error) {
-	err = scan(&v.ID, &v.Kind, &v.Name, &v.Archived, &v.DefaultVersionID)
+	err = scan(&v.ID, &v.Kind, &v.Name, &v.Archived)
 	return
 }
 func catalogDefinition(ctx context.Context, tx *sql.Tx, space, kind, id string) (catalog.Definition, error) {
@@ -70,15 +70,19 @@ func (s *Store) CatalogCreate(ctx context.Context, actor, space string, d catalo
 }
 func (s *Store) CatalogList(ctx context.Context, actor, space, kind string, q identity.Query) (items []catalog.Definition, err error) {
 	items = []catalog.Definition{}
+	latestSubquery := "COALESCE((SELECT v.label FROM definition_versions v WHERE v.space_id=d.space_id AND v.definition_id=d.id AND v.debug=FALSE AND v.archived=FALSE ORDER BY v.created_at DESC, v.id DESC LIMIT 1),'')"
+	if kind == "skill" {
+		latestSubquery = "COALESCE((SELECT v.label FROM skill_versions v WHERE v.space_id=d.space_id AND v.definition_id=d.id AND v.archived=FALSE ORDER BY v.created_at DESC, v.id DESC LIMIT 1),'')"
+	}
 	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		rows, e := tx.QueryContext(ctx, "SELECT "+definitionColumns+" FROM definitions d WHERE d.space_id=? AND d.kind=? AND d.id>? ORDER BY d.id LIMIT ?", space, kind, q.After, q.Limit)
+		rows, e := tx.QueryContext(ctx, "SELECT "+definitionColumns+","+latestSubquery+" FROM definitions d WHERE d.space_id=? AND d.kind=? AND d.id>? ORDER BY d.id LIMIT ?", space, kind, q.After, q.Limit)
 		if e != nil {
 			return e
 		}
 		defer rows.Close()
 		for rows.Next() {
-			v, e := scanDefinition(rows.Scan)
-			if e != nil {
+			var v catalog.Definition
+			if e := rows.Scan(&v.ID, &v.Kind, &v.Name, &v.Archived, &v.LatestVersion); e != nil {
 				return e
 			}
 			items = append(items, v)
@@ -265,11 +269,6 @@ func (s *Store) CatalogPublish(ctx context.Context, actor, space string, v *cata
 				return err
 			}
 		}
-		if !v.Debug {
-			if _, err = tx.ExecContext(ctx, "UPDATE definitions SET default_version_id=? WHERE space_id=? AND id=? AND default_version_id IS NULL", v.ID, space, v.DefinitionID); err != nil {
-				return err
-			}
-		}
 		action := "definition.published"
 		if v.Debug {
 			action = "definition.snapshot.created"
@@ -370,6 +369,39 @@ func (s *Store) CatalogVersion(ctx context.Context, actor, space, kind, id, vers
 	})
 	return
 }
+func (s *Store) LatestFormalVersion(ctx context.Context, actor, space, kind, id string) (v catalog.Version, published bool, err error) {
+	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+		d, e := catalogDefinition(ctx, tx, space, kind, id)
+		if e != nil {
+			return e
+		}
+		var count int
+		if kind == "skill" {
+			if e = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM skill_versions WHERE space_id=? AND definition_id=?", space, id).Scan(&count); e != nil {
+				return e
+			}
+			published = count > 0
+			if d.Archived || !published {
+				return nil
+			}
+			v, e = scanVersion(tx.QueryRowContext(ctx, skillVersionSelect+" WHERE v.space_id=? AND v.definition_id=? AND v.archived=FALSE ORDER BY v.created_at DESC, v.id DESC LIMIT 1", space, id).Scan)
+		} else {
+			if e = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM definition_versions WHERE space_id=? AND definition_id=? AND debug=FALSE", space, id).Scan(&count); e != nil {
+				return e
+			}
+			published = count > 0
+			if !published {
+				return nil
+			}
+			v, e = scanVersion(tx.QueryRowContext(ctx, agentVersionSelect+" WHERE v.space_id=? AND v.definition_id=? AND v.debug=FALSE AND v.archived=FALSE ORDER BY v.created_at DESC, v.id DESC LIMIT 1", space, id).Scan)
+		}
+		if errors.Is(e, sql.ErrNoRows) {
+			return nil
+		}
+		return e
+	})
+	return
+}
 func (s *Store) CatalogReferences(ctx context.Context, actor, space, kind, id, version string, q identity.Query) (items []catalog.Reference, err error) {
 	items = []catalog.Reference{}
 	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
@@ -398,32 +430,20 @@ func (s *Store) CatalogReferences(ctx context.Context, actor, space, kind, id, v
 }
 func (s *Store) CatalogState(ctx context.Context, actor, space, kind, id, version, action string, archived bool) error {
 	return s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		d, err := catalogDefinition(ctx, tx, space, kind, id)
-		if err != nil {
+		if _, err := catalogDefinition(ctx, tx, space, kind, id); err != nil {
 			return err
 		}
+		var err error
 		if action == "archive" {
 			_, err = tx.ExecContext(ctx, "UPDATE definitions SET archived=? WHERE space_id=? AND id=?", archived, space, id)
 		} else {
-			var debug, oldArchive bool
+			var found string
 			table := versionTable(kind)
-			query := "SELECT debug,archived FROM definition_versions"
-			if kind == "skill" {
-				query = "SELECT FALSE,archived FROM skill_versions"
-			}
-			if err = tx.QueryRowContext(ctx, query+" WHERE space_id=? AND definition_id=? AND id=?", space, id, version).Scan(&debug, &oldArchive); err != nil {
+			if err = tx.QueryRowContext(ctx, "SELECT id FROM "+table+" WHERE space_id=? AND definition_id=? AND id=?", space, id, version).Scan(&found); err != nil {
 				return err
 			}
 			switch action {
-			case "default":
-				if kind != "agent" || d.Archived || debug || oldArchive {
-					return catalog.ErrConfig
-				}
-				_, err = tx.ExecContext(ctx, "UPDATE definitions SET default_version_id=? WHERE space_id=? AND id=?", version, space, id)
 			case "version.archive":
-				if archived && d.DefaultVersionID == version {
-					return catalog.ErrReferenced
-				}
 				_, err = tx.ExecContext(ctx, "UPDATE "+table+" SET archived=? WHERE space_id=? AND id=?", archived, space, version)
 			case "delete":
 				// Published content is retained; referenced versions have a specific conflict.
@@ -431,7 +451,7 @@ func (s *Store) CatalogState(ctx context.Context, actor, space, kind, id, versio
 				if err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM definition_dependencies WHERE space_id=? AND skill_version_id=?", space, version).Scan(&n); err != nil {
 					return err
 				}
-				if n > 0 || d.DefaultVersionID == version {
+				if n > 0 {
 					return catalog.ErrReferenced
 				}
 				return catalog.ErrConfig
@@ -464,7 +484,6 @@ func (s *Store) CatalogDelete(ctx context.Context, actor, space, kind, id string
 			}
 		} else {
 			stmts = []string{
-				"UPDATE definitions SET default_version_id=NULL WHERE space_id=? AND kind='agent' AND id=?",
 				"DELETE FROM definition_dependencies WHERE space_id=? AND version_id IN (SELECT id FROM definition_versions WHERE space_id=? AND definition_id=?)",
 				"DELETE FROM definition_versions WHERE space_id=? AND definition_id=?",
 				"DELETE FROM definition_drafts WHERE space_id=? AND definition_id=?",

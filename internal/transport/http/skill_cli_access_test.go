@@ -61,6 +61,26 @@ func (s *stubCatalogRepo) CatalogVersion(_ context.Context, _, _, _, id, version
 	return catalog.Version{}, identity.ErrNotFound
 }
 
+func (s *stubCatalogRepo) LatestFormalVersion(_ context.Context, _, _, kind, id string) (catalog.Version, bool, error) {
+	var latest catalog.Version
+	var published bool
+	for _, v := range s.versions[id] {
+		if v.Debug {
+			continue
+		}
+		published = true
+		if !v.Archived && (latest.ID == "" || v.CreatedAt.After(latest.CreatedAt) || (v.CreatedAt.Equal(latest.CreatedAt) && v.ID > latest.ID)) {
+			latest = v
+		}
+	}
+	if kind == "skill" {
+		if d, ok := s.drafts[id]; ok && d.Archived {
+			return catalog.Version{}, published, nil
+		}
+	}
+	return latest, published, nil
+}
+
 type stubObjectRepo struct {
 	resource.ContentRepository
 	objects map[string]storage.Object

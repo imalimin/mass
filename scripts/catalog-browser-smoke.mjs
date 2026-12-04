@@ -208,7 +208,6 @@ try {
   await page.getByLabel('Skill 版本：extract', { exact: true }).selectOption('v2'); await edit('AGENTS.md', '# Assistant v2'); const agent2 = await publish('v2'); assert.equal(agent2.bundle.bindings.find(b => b.skill_id === skill1.definition_id).version_id, skillV2.id)
   assert.deepEqual(agent2.bundle.config.limits, { max_steps: 75, timeout_seconds: 86400 })
   await page.getByLabel('对比基准').selectOption(agent1.id); await page.locator('[data-editor="版本差异"] .monaco-diff-editor').waitFor()
-  await page.getByRole('button', { name: '设为默认版本', exact: true }).click(); await expect(page.getByLabel('查看版本').locator('option:checked')).toHaveText('v2（默认）')
   await page.getByLabel('查看版本').selectOption(agent1.id); await expect(page.getByTestId('version-markdown')).toHaveText('# Assistant v1')
   // A second browser editor changes the same draft; the first must retain its work.
   const second = await context.newPage(); await second.goto(server.url); await second.locator('.app-sidebar').getByRole('link', { name: 'Agents', exact: true }).click(); await second.getByRole('link', { name: assistantName, exact: true }).click()
@@ -218,6 +217,6 @@ try {
   await mkdir('.cache', { recursive: true }); await page.screenshot({ path: '.cache/d03-desktop.png', fullPage: true })
   await page.setViewportSize({ width: 390, height: 844 }); await page.getByRole('heading', { name: `${assistantName} · Agent`, exact: true }).scrollIntoViewIfNeeded(); await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))); assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'mobile overflow'); await page.screenshot({ path: '.cache/d03-mobile.png' })
   assert.deepEqual(errors, [])
-  console.log('D03 browser flow passed: two Skills, Agent v1/v2, resources, immutable old content, debug snapshot, default version, Monaco diff and edit conflict.')
+  console.log('D03 browser flow passed: two Skills, Agent v1/v2, resources, immutable old content, debug snapshot, latest version, Monaco diff and edit conflict.')
 } catch (e) { await page?.screenshot({ path: '.cache/d03-failure.png', fullPage: true }); throw e }
 finally { await browser?.close(); await server.stop() }

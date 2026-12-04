@@ -378,9 +378,6 @@ func (c *Catalog) publish(ctx context.Context, actor, space string, input *catal
 		}
 	}
 	d.Versions = append(d.Versions, &version{ID: input.ID, Label: input.Label, Debug: input.Debug, CreatedAt: input.CreatedAt, Object: ref})
-	if d.Kind == "agent" && !input.Debug && d.DefaultVersionID == "" {
-		d.DefaultVersionID = input.ID
-	}
 	action := "definition.published"
 	if input.Debug {
 		action = "definition.snapshot.created"
@@ -533,20 +530,9 @@ func (c *Catalog) CatalogState(ctx context.Context, actor, space, kind, id, vers
 			return err
 		}
 		switch action {
-		case "default":
-			if kind != "agent" || d.Archived || v.Archived || v.Debug {
-				return catalog.ErrConfig
-			}
-			d.DefaultVersionID = v.ID
 		case "version.archive":
-			if archived && d.DefaultVersionID == v.ID {
-				return catalog.ErrReferenced
-			}
 			v.Archived = archived
 		case "delete":
-			if d.DefaultVersionID == v.ID {
-				return catalog.ErrReferenced
-			}
 			if kind == "skill" {
 				refs, err := c.references(ctx, index, v.ID)
 				if err != nil {

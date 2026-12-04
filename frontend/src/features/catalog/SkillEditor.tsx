@@ -9,6 +9,7 @@ import { FormDialog } from '../../components/FormDialog'
 import { Icon } from '../../components/Icon'
 import { useSnackbar } from '../../components/Snackbar'
 import { APIError, list, payloadText, request, type Schema } from '../../lib/api'
+import { sortVersionsDesc } from '../../lib/versions'
 import './skillEditor.css'
 
 const CodeEditor = lazy(() => import('./CodeEditor'))
@@ -472,7 +473,7 @@ function SkillEditorStudio({
     uploadResource.mutate({ target, bytes: file })
   }
 
-  const versionList = useMemo(() => versions.data ?? [], [versions.data])
+  const versionList = useMemo(() => sortVersionsDesc(versions.data ?? []), [versions.data])
   const latestActiveVersion = useMemo(
     () => versionList.find(v => !v.archived) ?? versionList[0],
     [versionList],

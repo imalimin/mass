@@ -30,15 +30,14 @@ const MaxDocument = 256 << 10
 const MaxResource = 8 << 20
 
 type Definition struct {
-	ID               string     `json:"id"`
-	Kind             string     `json:"kind"`
-	Name             string     `json:"name"`
-	Archived         bool       `json:"archived"`
-	DefaultVersionID string     `json:"default_version_id"`
-	Visibility       Visibility `json:"visibility,omitempty"`
-	LatestVersion    string     `json:"latest_version,omitempty"`
-	UpdatedAt        time.Time  `json:"updated_at,omitzero"`
-	Description      *string    `json:"description,omitempty"`
+	ID            string     `json:"id"`
+	Kind          string     `json:"kind"`
+	Name          string     `json:"name"`
+	Archived      bool       `json:"archived"`
+	Visibility    Visibility `json:"visibility,omitempty"`
+	LatestVersion string     `json:"latest_version,omitempty"`
+	UpdatedAt     time.Time  `json:"updated_at,omitzero"`
+	Description   *string    `json:"description,omitempty"`
 }
 
 type Visibility string
@@ -172,6 +171,7 @@ type Repository interface {
 	CatalogPublish(context.Context, string, string, *Version) error
 	CatalogVersions(context.Context, string, string, string, string, bool, identity.Query) ([]Version, error)
 	CatalogVersion(context.Context, string, string, string, string, string) (Version, error)
+	LatestFormalVersion(context.Context, string, string, string, string) (Version, bool, error)
 	CatalogReferences(context.Context, string, string, string, string, string, identity.Query) ([]Reference, error)
 	CatalogState(context.Context, string, string, string, string, string, string, bool) error
 	CatalogDelete(context.Context, string, string, string, string) error

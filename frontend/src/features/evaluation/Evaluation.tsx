@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { spacePath } from '../../app/routes'
@@ -7,6 +7,7 @@ import { Icon } from '../../components/Icon'
 import { useSnackbar } from '../../components/Snackbar'
 import { WorkspaceListTable, WorkspaceListToolbar } from '../../components/WorkspaceList'
 import { list, request, type Schema } from '../../lib/api'
+import { sortVersionsDesc } from '../../lib/versions'
 import { DatasetEditor } from './DatasetEditor'
 import { ExperimentDetail } from './ExperimentDetail'
 import { parseImportedDatasetFile } from './datasetImport'
@@ -130,6 +131,13 @@ function Experiments({ workspace }: { workspace: Schema['Space'] }) {
   const agents = useQuery({ queryKey: ['private', space, 'evaluation', 'agents'], queryFn: ({ signal }) => list<Schema['Definition']>(`/spaces/${space}/agents`, signal), enabled: creating })
   const experiments = useQuery({ queryKey: ['private', space, 'evaluation', 'experiments'], queryFn: ({ signal }) => list<Experiment>(`${base}/experiments`, signal), refetchInterval: q => q.state.error ? false : 3000 })
   const versions = useQuery({ queryKey: ['private', space, 'evaluation', 'versions', agentID], queryFn: ({ signal }) => list<Schema['DefinitionVersion']>(`/spaces/${space}/agents/${agentID}/versions`, signal), enabled: creating && !!agentID })
+  const activeVersions = useMemo(
+    () => sortVersionsDesc(versions.data ?? []).filter(v => !v.archived && !v.debug),
+    [versions.data],
+  )
+  const effectiveVersionID = versionID && activeVersions.some(v => v.id === versionID)
+    ? versionID
+    : (activeVersions[0]?.id ?? '')
   const selected = datasets.data?.find(d => d.id === datasetID)
   const preview = useQuery({ queryKey: ['private', space, 'evaluation', 'dataset', datasetID, null], queryFn: ({ signal }) => request<Dataset>(`${base}/datasets/${datasetID}`, 'GET', undefined, signal), enabled: creating && !!datasetID })
   const requestKey = useRef<string | null>(null)
@@ -141,7 +149,7 @@ function Experiments({ workspace }: { workspace: Schema['Space'] }) {
       return request<Experiment>(`${base}/experiments`, 'POST', {
         dataset_id: datasetID,
         agent_id: agentID,
-        agent_version_id: versionID,
+        agent_version_id: effectiveVersionID,
         concurrency: Math.min(Number(concurrency), maxPersistedConcurrency),
         idempotency_key: requestKey.current,
       })
@@ -191,9 +199,9 @@ function Experiments({ workspace }: { workspace: Schema['Space'] }) {
               </select>
             </label>
             <label>发布版本
-              <select aria-label="发布版本" required value={versionID} disabled={!agentID || versions.isPending} onChange={e => { change(); setVersionID(e.target.value) }}>
+              <select aria-label="发布版本" required value={effectiveVersionID} disabled={!agentID || versions.isPending} onChange={e => { change(); setVersionID(e.target.value) }}>
                 <option value="">选择发布版本</option>
-                {versions.data?.filter(v => !v.archived && !v.debug).map(v => <option key={v.id} value={v.id}>{v.label}</option>)}
+                {activeVersions.map(v => <option key={v.id} value={v.id}>{v.label}</option>)}
               </select>
             </label>
             <label>并发用例数
@@ -203,7 +211,7 @@ function Experiments({ workspace }: { workspace: Schema['Space'] }) {
           {selected && <p className="muted">使用发起时的最新保存版本 · {selected.case_count} 条用例 · {countTurns(preview.data?.cases)} 轮输入。</p>}
           <div className="dialog-actions">
             <button type="button" className="secondary" onClick={dismiss}><Icon name="close" />取消</button>
-            <button disabled={!datasetID || !agentID || !versionID || launch.isPending}><Icon name="play" />{launch.isPending ? '正在发起…' : '发起实验'}</button>
+            <button disabled={!datasetID || !agentID || !effectiveVersionID || launch.isPending}><Icon name="play" />{launch.isPending ? '正在发起…' : '发起实验'}</button>
           </div>
         </fieldset>
         {[datasets.error, agents.error, versions.error, preview.error, launch.error].filter(Boolean).map((e, i) => <p role="alert" key={i}>{errorText(e)}</p>)}

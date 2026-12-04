@@ -18,7 +18,7 @@ import (
 func TestCatalogListMetadataUsesPublishedAndRecordedChanges(t *testing.T) {
 	day := func(n int) time.Time { return time.Date(2026, time.November, n, 0, 0, 0, 0, time.UTC) }
 	index := catalogIndex{
-		"a": {Definition: catalog.Definition{ID: "a", Kind: "agent", DefaultVersionID: "first"}, Versions: []*version{
+		"a": {Definition: catalog.Definition{ID: "a", Kind: "agent"}, Versions: []*version{
 			{ID: "first", Label: "v1", CreatedAt: day(1)},
 			{ID: "latest", Label: "release", CreatedAt: day(2)},
 			{ID: "archived", Label: "v3", CreatedAt: day(3), Archived: true},
@@ -63,6 +63,54 @@ func TestCatalogListMetadataUsesPublishedAndRecordedChanges(t *testing.T) {
 	}
 	if len(items) != 1 || items[0].LatestVersion != "v1" || !items[0].UpdatedAt.Equal(day(3)) {
 		t.Fatalf("unexpected Skill list metadata: %+v", items)
+	}
+}
+
+func TestLatestVersionFallbackAndArchive(t *testing.T) {
+	ctx := t.Context()
+	day := func(n int) time.Time { return time.Date(2026, time.December, n, 0, 0, 0, 0, time.UTC) }
+	// Legacy catalog.json with default_version_id must still load cleanly.
+	legacyJSON := []byte(`{
+		"a": {
+			"id": "a", "kind": "agent", "name": "helper", "archived": false,
+			"default_version_id": "v1",
+			"revision": 2,
+			"versions": [
+				{"id": "v1", "label": "v1", "created_at": "2026-12-01T00:00:00Z"},
+				{"id": "v2", "label": "v2", "created_at": "2026-12-02T00:00:00Z"}
+			]
+		}
+	}`)
+	blobs := fakes.NewBlobs()
+	blobs.Data["space/catalog.json"] = legacyJSON
+	c := &Catalog{
+		Blobs:   blobs,
+		Objects: &Objects{Authorize: func(context.Context, string, string, bool) error { return nil }},
+		Audit:   func(context.Context, string, string, string, string) error { return nil },
+	}
+
+	latest, published, err := c.LatestFormalVersion(ctx, "actor", "space", "agent", "a")
+	if err != nil || !published || latest.ID != "v2" {
+		t.Fatalf("expected latest formal version v2, got ver=%+v published=%v err=%v", latest, published, err)
+	}
+	if err := c.CatalogState(ctx, "actor", "space", "agent", "a", "v1", "default", false); !errors.Is(err, catalog.ErrConfig) {
+		t.Fatalf("expected default action to be rejected with ErrConfig, got %v", err)
+	}
+	// Archiving the latest version must succeed and fall back to v1.
+	if err := c.CatalogState(ctx, "actor", "space", "agent", "a", "v2", "version.archive", true); err != nil {
+		t.Fatalf("archiving latest version failed: %v", err)
+	}
+	latest, published, err = c.LatestFormalVersion(ctx, "actor", "space", "agent", "a")
+	if err != nil || !published || latest.ID != "v1" || !latest.CreatedAt.Equal(day(1)) {
+		t.Fatalf("expected fallback to v1 after archiving v2, got ver=%+v published=%v err=%v", latest, published, err)
+	}
+	// Archiving the last remaining version leaves no active formal version.
+	if err := c.CatalogState(ctx, "actor", "space", "agent", "a", "v1", "version.archive", true); err != nil {
+		t.Fatalf("archiving v1 failed: %v", err)
+	}
+	latest, published, err = c.LatestFormalVersion(ctx, "actor", "space", "agent", "a")
+	if err != nil || !published || latest.ID != "" {
+		t.Fatalf("expected no active version when all archived, got ver=%+v published=%v err=%v", latest, published, err)
 	}
 }
 

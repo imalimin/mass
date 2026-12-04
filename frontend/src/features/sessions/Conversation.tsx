@@ -5,6 +5,7 @@ import { agentSessionsPath } from '../../app/routes'
 import { Icon } from '../../components/Icon'
 import { useSnackbar } from '../../components/Snackbar'
 import { list, newRequestKey, request, type Schema } from '../../lib/api'
+import { compareVersionsDesc } from '../../lib/versions'
 import { AskUserCard } from './AskUserCard'
 import { buildAssistantTurn, processSummaryLabel, type AssistantStep } from './assistantTurn'
 import { parseCheckpoint } from './checkpoint'
@@ -87,8 +88,8 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
         list<Schema['DefinitionVersion']>(`${path}/versions`, signal),
         list<Schema['DefinitionVersion']>(`${path}/debug-snapshots`, signal),
       ])
-      // The API serializes UTC timestamps. Compare without Z to keep fractional seconds in order.
-      published.sort((a, b) => b.created_at.slice(0, -1).localeCompare(a.created_at.slice(0, -1)) || b.id.localeCompare(a.id))
+      published.sort(compareVersionsDesc)
+      debug.sort(compareVersionsDesc)
       return [...published, ...debug].filter(version => !version.archived)
     },
     enabled: !sessionID && !agent.archived,
