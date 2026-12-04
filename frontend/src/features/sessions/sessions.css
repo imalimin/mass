@@ -1,4 +1,4 @@
-.agent-conversation-page { max-width: none; min-width: 0; margin: 0; padding: 0; }
+.agent-conversation-page { max-width: none; min-width: 0; height: 100dvh; overflow: hidden; margin: 0; padding: 0; }
 .creativity-home {
   display: grid;
   justify-items: center;
@@ -124,6 +124,7 @@
   grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr);
   height: 100dvh;
   min-height: 0;
+  overflow: hidden;
   padding-inline: clamp(12px, 1.5vw, 26px);
   background: var(--bg);
   column-gap: clamp(12px, 2vw, 32px);
@@ -351,6 +352,7 @@ button.conversation-copy-id { width: 30px; height: 32px; flex: none; }
 .safe-markdown a { color: var(--accent-text); text-decoration: underline; }
 
 .conversation-body {
+  position: relative;
   grid-area: 2 / 1;
   min-height: 0;
   min-width: 0;
@@ -528,6 +530,7 @@ button.conversation-copy-id { width: 30px; height: 32px; flex: none; }
   list-style: none;
 }
 .run-plan-step {
+  position: relative;
   display: grid;
   grid-template-columns: 20px minmax(0, 1fr) auto;
   align-items: start;
