@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest'
-import { buildExportJSON, makeCase, parseImportedCases, parseImportedDatasetFile, turnText, validateDatasetDraft } from './datasetImport'
+import {
+  addTurnImages,
+  buildExportJSON,
+  makeCase,
+  makeTurn,
+  normalizeDraftForSave,
+  parseImportedCases,
+  parseImportedDatasetFile,
+  removeTurnImage,
+  setTurnText,
+  turnImages,
+  turnText,
+  validateDatasetDraft,
+} from './datasetImport'
 
 describe('datasetImport', () => {
   it('parses full exported JSON dataset cleanly', () => {
@@ -74,5 +87,64 @@ describe('datasetImport', () => {
     expect(fromArray.turnCount).toBe(3)
 
     expect(parseImportedDatasetFile('empty.json', '   ').error).toContain('为空')
+  })
+
+  it('supports multimodal image_url turns on import, export, edit, and validation', () => {
+    const space = 'aaaaaaaaaaaaaaaa'
+    const otherSpace = 'bbbbbbbbbbbbbbbb'
+    const uploadedUrl = `/api/v1/spaces/${space}/evaluation/images/11111111-2222-3333-4444-555555555555.png`
+    const otherSpaceUrl = `/api/v1/spaces/${otherSpace}/evaluation/images/11111111-2222-3333-4444-555555555555.png`
+
+    const multimodalCase = makeCase([
+      makeTurn('分析这张架构图', [uploadedUrl]),
+      makeTurn('', ['https://example.com/diagram.webp']),
+    ])
+    const exported = buildExportJSON('视觉评测集', [multimodalCase])
+    const imported = parseImportedCases(exported, 'json', space)
+    expect(imported.error).toBe('')
+    expect(imported.cases).toHaveLength(1)
+    expect(turnText(imported.cases[0], 0)).toBe('分析这张架构图')
+    expect(turnImages(imported.cases[0], 0)).toEqual([uploadedUrl])
+    expect(turnText(imported.cases[0], 1)).toBe('')
+    expect(turnImages(imported.cases[0], 1)).toEqual(['https://example.com/diagram.webp'])
+
+    const shorthand = parseImportedCases(
+      '{"turns": [{"text": "找异常", "images": ["https://example.com/err.png"]}, {"images": ["https://example.com/log.jpg"]}]}\n{"prompt": "单图", "images": ["https://example.com/a.png"]}',
+      'json',
+      space,
+    )
+    expect(shorthand.error).toBe('')
+    expect(shorthand.cases).toHaveLength(2)
+    expect(turnImages(shorthand.cases[0], 1)).toEqual(['https://example.com/log.jpg'])
+    expect(turnImages(shorthand.cases[1], 0)).toEqual(['https://example.com/a.png'])
+
+    // Editing text must preserve attached images; removing/adding works cleanly.
+    const edited = setTurnText(addTurnImages(makeTurn('初始', [uploadedUrl]), ['https://example.com/2.png']), '更新文案')
+    expect(edited.content).toEqual([
+      { type: 'text', text: '更新文案' },
+      { type: 'image_url', image_url: { url: uploadedUrl } },
+      { type: 'image_url', image_url: { url: 'https://example.com/2.png' } },
+    ])
+    const removed = removeTurnImage(edited, 0)
+    expect(removed.content).toEqual([
+      { type: 'text', text: '更新文案' },
+      { type: 'image_url', image_url: { url: 'https://example.com/2.png' } },
+    ])
+    const normalized = normalizeDraftForSave({
+      name: '  视觉集 ',
+      cases: [{ turns: [setTurnText(makeTurn('x', [uploadedUrl]), '   ')] }],
+    })
+    expect(normalized.name).toBe('视觉集')
+    expect(normalized.cases[0].turns[0].content).toEqual([{ type: 'image_url', image_url: { url: uploadedUrl } }])
+
+    expect(validateDatasetDraft({ name: 'ok', cases: [multimodalCase] }, space).valid).toBe(true)
+    const crossSpace = validateDatasetDraft({
+      name: 'bad',
+      cases: [makeCase([makeTurn('跨空间', [otherSpaceUrl])])],
+    }, space)
+    expect(crossSpace.valid).toBe(false)
+    expect(crossSpace.issues).toEqual([{ caseIndex: 0, turnIndex: 0, kind: 'invalid_image' }])
+
+    expect(parseImportedCases(JSON.stringify([{ turns: [{ content: [{ type: 'video_url', video_url: { url: 'https://example.com/a.mp4' } }] }] }]), 'json', space).error).toContain('video_url')
   })
 })

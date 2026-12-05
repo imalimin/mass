@@ -1,10 +1,12 @@
 package bootstrap
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -15,6 +17,8 @@ import (
 	"github.com/imalimin/mass/internal/adapter/mariadb"
 	"github.com/imalimin/mass/internal/adapter/secrets"
 	"github.com/imalimin/mass/internal/adapter/tos"
+	"github.com/imalimin/mass/internal/app/evaluation"
+	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
 )
@@ -207,7 +211,71 @@ func RestoreStorage(ctx context.Context, source, target Config, expectedDatabase
 		}
 		result.Relocated += count
 	}
-	return result, rows.Err()
+	if err = rows.Err(); err != nil {
+		return result, err
+	}
+	evalRows, err := store.DB.QueryContext(ctx, "SELECT space_id,cases FROM evaluation_datasets ORDER BY space_id,id,version")
+	if err != nil {
+		return result, err
+	}
+	defer evalRows.Close()
+	copiedEvalImages := map[string]struct{}{}
+	for evalRows.Next() {
+		var space string
+		var raw []byte
+		if err = evalRows.Scan(&space, &raw); err != nil {
+			return result, err
+		}
+		var cases []evaluation.Case
+		if err = json.Unmarshal(raw, &cases); err != nil {
+			return result, err
+		}
+		for _, c := range cases {
+			for _, turn := range c.Turns {
+				for _, part := range turn.Content {
+					if part.Type != "image_url" || part.ImageURL == nil {
+						continue
+					}
+					imgSpace, filename, mediaType, ok := evaluation.ParseSpaceImageURL(part.ImageURL.URL)
+					if !ok || imgSpace != space {
+						continue
+					}
+					srcKey := evaluation.ImageObjectKey(source.TOS.Prefix, space, filename)
+					if _, seen := copiedEvalImages[srcKey]; seen {
+						continue
+					}
+					copiedEvalImages[srcKey] = struct{}{}
+					if err := lease.Check(ctx); err != nil {
+						return result, err
+					}
+					r, err := from.Open(ctx, srcKey, "")
+					if err != nil {
+						return result, err
+					}
+					data, readErr := io.ReadAll(io.LimitReader(r, run.MaxImageUploadBytes+1))
+					closeErr := r.Close()
+					if readErr != nil || closeErr != nil || len(data) == 0 || int64(len(data)) > run.MaxImageUploadBytes {
+						return result, errors.Join(readErr, closeErr, storage.ErrIntegrity)
+					}
+					dstKey := evaluation.ImageObjectKey(target.TOS.Prefix, space, filename)
+					sum := sha256.Sum256(data)
+					digest := hex.EncodeToString(sum[:])
+					_, putErr := to.PutNew(ctx, dstKey, bytes.NewReader(data), int64(len(data)), mediaType)
+					verified, openErr := to.Open(ctx, dstKey, "")
+					if openErr != nil {
+						return result, errors.Join(putErr, openErr)
+					}
+					checkErr := checkObject(ctx, verified, storage.Object{Size: int64(len(data)), SHA256: digest}, io.Discard)
+					verified.Close()
+					if checkErr != nil {
+						return result, checkErr
+					}
+					result.Relocated++
+				}
+			}
+		}
+	}
+	return result, evalRows.Err()
 }
 
 func checkObject(ctx context.Context, r io.Reader, o storage.Object, destination io.Writer) error {

@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useQueries, useQuery } from '@tanstack/react-query'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { agentSessionsPath, spacePath } from '../../app/routes'
@@ -53,6 +53,16 @@ export function ExperimentDetail({ workspace }: { workspace: Schema['Space'] }) 
   const { showSnackbar } = useSnackbar()
   const base = `/spaces/${space}/evaluation/experiments/${experimentId}`
   const experimentsPath = spacePath(space, 'evaluation/experiments')
+  const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(null)
+
+  useEffect(() => {
+    if (!lightbox) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setLightbox(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [lightbox])
 
   const experiment = useQuery({
     queryKey: ['private', space, 'evaluation', 'experiment', experimentId],
@@ -582,16 +592,30 @@ export function ExperimentDetail({ workspace }: { workspace: Schema['Space'] }) 
                                           {mediaParts.length > 0 && (
                                             <div className="exp-detail-turn-media">
                                               {mediaParts.map((part, mi) => {
-                                                const mediaUrl = part.type === 'image_url' ? part.image_url.url : part.video_url.url
+                                                if (part.type === 'image_url') {
+                                                  const imgUrl = part.image_url.url
+                                                  const label = `第 ${turnNumber} 轮图片 ${mi + 1}`
+                                                  return (
+                                                    <button
+                                                      key={mi}
+                                                      type="button"
+                                                      className="exp-detail-image-thumb"
+                                                      title={`点击放大查看：${imgUrl}`}
+                                                      onClick={() => setLightbox({ src: imgUrl, name: label })}
+                                                    >
+                                                      <img src={imgUrl} alt={label} loading="lazy" />
+                                                    </button>
+                                                  )
+                                                }
                                                 return (
                                                   <a
                                                     key={mi}
                                                     className="exp-detail-media-chip"
-                                                    href={mediaUrl}
+                                                    href={part.video_url.url}
                                                     target="_blank"
                                                     rel="noreferrer"
                                                   >
-                                                    {part.type === 'image_url' ? '图片附件' : '视频附件'} ↗
+                                                    视频附件 ↗
                                                   </a>
                                                 )
                                               })}
@@ -642,6 +666,29 @@ export function ExperimentDetail({ workspace }: { workspace: Schema['Space'] }) 
           显示 {visibleRows.length} / {rows.length} 条用例
         </span>
       </div>
+
+      {lightbox && (
+        <div
+          className="exp-detail-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightbox.name}
+          onClick={() => setLightbox(null)}
+        >
+          <div className="exp-detail-lightbox-body" onClick={event => event.stopPropagation()}>
+            <div className="exp-detail-lightbox-bar">
+              <span title={lightbox.src}>{lightbox.name}</span>
+              <div className="exp-detail-lightbox-actions">
+                <a className="icon-link" href={lightbox.src} target="_blank" rel="noreferrer">在新标签页打开 ↗</a>
+                <button type="button" className="ghost icon-only" aria-label="关闭预览" onClick={() => setLightbox(null)}>
+                  <Icon name="close" size={16} />
+                </button>
+              </div>
+            </div>
+            <img src={lightbox.src} alt={lightbox.name} />
+          </div>
+        </div>
+      )}
     </section>
   )
 }

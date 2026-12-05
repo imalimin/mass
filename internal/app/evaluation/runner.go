@@ -1,9 +1,11 @@
 package evaluation
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/imalimin/mass/internal/app/catalog"
@@ -14,12 +16,29 @@ import (
 )
 
 func businessError(err error) bool {
-	for _, e := range []error{identity.ErrForbidden, identity.ErrNotFound, identity.ErrInvalid, identity.ErrCapability, identity.ErrConflict, catalog.ErrConfig, catalog.ErrDraft, catalog.ErrVersion, storage.ErrInvalid, storage.ErrActive, storage.ErrConflict, storage.ErrWorkspace, run.ErrState, run.ErrCancelled} {
+	for _, e := range []error{identity.ErrForbidden, identity.ErrNotFound, identity.ErrInvalid, identity.ErrCapability, identity.ErrConflict, ErrImageFetch, catalog.ErrConfig, catalog.ErrDraft, catalog.ErrVersion, storage.ErrInvalid, storage.ErrActive, storage.ErrConflict, storage.ErrWorkspace, run.ErrState, run.ErrCancelled} {
 		if errors.Is(err, e) {
 			return true
 		}
 	}
 	return false
+}
+
+func turnParts(turn Turn) (text string, imageURLs []string) {
+	texts := make([]string, 0, len(turn.Content))
+	for _, part := range turn.Content {
+		switch part.Type {
+		case "text":
+			if strings.TrimSpace(part.Text) != "" {
+				texts = append(texts, part.Text)
+			}
+		case "image_url":
+			if part.ImageURL != nil {
+				imageURLs = append(imageURLs, part.ImageURL.URL)
+			}
+		}
+	}
+	return strings.Join(texts, "\n"), imageURLs
 }
 func sleep(ctx context.Context, d time.Duration) error {
 	timer := time.NewTimer(d)
@@ -112,8 +131,35 @@ func (s *Service) runCase(t *task, index int) {
 	p.SessionID = session.ID
 	s.record(t, key, p)
 	for turnIndex, turn := range t.dataset.Cases[index].Turns {
+		text, imageURLs := turnParts(turn)
+		var attachmentIDs []string
+		if len(imageURLs) > 0 {
+			if s.Calls.UploadAttachment == nil {
+				s.failed(t, key, p, "submit_run", identity.ErrCapability)
+				return
+			}
+			attachmentIDs = make([]string, 0, len(imageURLs))
+			for imgIdx, rawURL := range imageURLs {
+				att, attachErr := call(s, t.writeCtx, func(ctx context.Context) (run.Attachment, error) {
+					name, mediaType, data, loadErr := s.loadTurnImage(ctx, e.SpaceID, rawURL, imgIdx)
+					if loadErr != nil {
+						return run.Attachment{}, loadErr
+					}
+					return s.Calls.UploadAttachment(ctx, e.ActorID, e.SpaceID, p.SessionID, name, mediaType, bytes.NewReader(data))
+				})
+				if attachErr != nil {
+					s.failed(t, key, p, "submit_run", attachErr)
+					return
+				}
+				attachmentIDs = append(attachmentIDs, att.ID)
+			}
+		}
 		v, err := call(s, t.writeCtx, func(ctx context.Context) (run.View, error) {
-			return s.Calls.Submit(ctx, e.ActorID, e.SpaceID, p.SessionID, sessionapp.SubmitInput{Key: fmt.Sprintf("eval.%s.%d.%d", e.ID, index+1, turnIndex+1), Text: turn.Content[0].Text})
+			return s.Calls.Submit(ctx, e.ActorID, e.SpaceID, p.SessionID, sessionapp.SubmitInput{
+				Key:         fmt.Sprintf("eval.%s.%d.%d", e.ID, index+1, turnIndex+1),
+				Text:        text,
+				Attachments: attachmentIDs,
+			})
 		})
 		if err != nil {
 			s.failed(t, key, p, "submit_run", err)

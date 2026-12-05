@@ -135,7 +135,7 @@ func (s *Store) CreateEvaluationExperiment(ctx context.Context, in evaluation.Ex
 		if len(d.Cases) == 0 {
 			return identity.ErrInvalid
 		}
-		if e = evaluation.ValidateDataset(evaluation.DatasetInput{Name: d.Name, Cases: d.Cases}); e != nil {
+		if e = evaluation.ValidateDatasetForSpace(in.SpaceID, evaluation.DatasetInput{Name: d.Name, Cases: d.Cases}); e != nil {
 			return e
 		}
 		v.DatasetName, v.DatasetVersion, v.CaseCount = d.Name, d.Version, len(d.Cases)

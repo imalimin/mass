@@ -46,7 +46,7 @@ function Datasets({ workspace }: { workspace: Schema['Space'] }) {
     mutationFn: async (file: File) => {
       if (file.size > 2 * 1024 * 1024) throw new Error('JSON 文件不能超过 2 MB。')
       const raw = await file.text()
-      const parsed = parseImportedDatasetFile(file.name, raw)
+      const parsed = parseImportedDatasetFile(file.name, raw, space)
       if (parsed.error || !parsed.input) throw new Error(parsed.error || '无法解析评测集 JSON 文件。')
       return request<Dataset>(`${base}/datasets`, 'POST', parsed.input)
     },

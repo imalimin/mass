@@ -4175,6 +4175,66 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/v1/spaces/{space_id}/evaluation/images:
+    post:
+      operationId: uploadEvaluationImage
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: space_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+      responses:
+        '201':
+          description: Successful operation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EvaluationImage'
+        default:
+          description: Request rejected or dependency unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AttachmentUploadInput'
+  /api/v1/spaces/{space_id}/evaluation/images/{filename}:
+    get:
+      operationId: getEvaluationImage
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: space_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+        - name: filename
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        default:
+          description: Request rejected or dependency unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/v1/spaces/{space_id}/evaluation/datasets:
     get:
       operationId: listEvaluationDatasets
@@ -6715,6 +6775,33 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/RuntimePlanStep'
+    EvaluationImage:
+      type: object
+      additionalProperties: false
+      required:
+        - url
+        - name
+        - media_type
+        - size
+        - width
+        - height
+        - sha256
+      properties:
+        url:
+          type: string
+        name:
+          type: string
+        media_type:
+          type: string
+        size:
+          type: integer
+          format: int64
+        width:
+          type: integer
+        height:
+          type: integer
+        sha256:
+          type: string
     EvaluationPart:
       oneOf:
         - type: object

@@ -3,6 +3,7 @@ package evaluation
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"sort"
 	"strconv"
 	"sync"
@@ -28,6 +29,10 @@ type task struct {
 type Service struct {
 	Repo            Repository
 	Calls           Calls
+	Blobs           storage.BlobStore
+	Prefix          string
+	CheckAccess     func(ctx context.Context, actor, space string, owner bool) error
+	HTTPClient      *http.Client
 	NodeID          string
 	SnapshotTimeout time.Duration
 	Logger          *slog.Logger
@@ -88,7 +93,7 @@ func (s *Service) SaveDataset(ctx context.Context, actor, space, id string, in D
 	if !storage.ValidShortID(space) || (id != "" && !storage.ValidShortID(id)) {
 		return Dataset{}, identity.ErrInvalid
 	}
-	if err := ValidateDataset(in); err != nil {
+	if err := ValidateDatasetForSpace(space, in); err != nil {
 		return Dataset{}, err
 	}
 	return s.Repo.SaveEvaluationDataset(ctx, actor, space, id, in)

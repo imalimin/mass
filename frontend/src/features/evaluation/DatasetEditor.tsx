@@ -9,21 +9,107 @@ import {
   MAX_CASE_TURNS,
   MAX_DATASET_BYTES,
   MAX_DATASET_CASES,
+  MAX_IMAGES_PER_TURN,
+  MAX_IMAGE_UPLOAD_BYTES,
+  addTurnImages,
   buildExportJSON,
   estimateDatasetBytes,
   formatBytes,
+  isValidEvaluationImageURL,
   makeCase,
   makeTurn,
+  normalizeDraftForSave,
   parseImportedCases,
+  removeTurnImage,
+  setTurnText,
+  turnImages,
   turnText,
   validateDatasetDraft,
   type DatasetCase,
   type DatasetInput,
+  type DatasetIssue,
+  type DatasetPart,
   type ImportFormat,
 } from './datasetImport'
+import { turnPreview } from './experimentMetrics'
 import './datasetEditor.css'
 
 type Dataset = Schema['EvaluationDataset']
+type EvaluationImage = Schema['EvaluationImage']
+
+const IMAGE_ACCEPT = 'image/jpeg,image/png,image/webp,image/gif'
+const IMAGE_MEDIA_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+const IMAGE_EXT_MEDIA_TYPES: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+}
+
+function resolveImageMediaType(file: File): string {
+  const raw = file.type.split(';')[0]?.trim().toLowerCase() ?? ''
+  if (raw === 'image/jpg') return 'image/jpeg'
+  if (IMAGE_MEDIA_TYPES.has(raw)) return raw
+  const ext = file.name.split('.').at(-1)?.toLowerCase() ?? ''
+  return IMAGE_EXT_MEDIA_TYPES[ext] ?? ''
+}
+
+async function uploadEvaluationImage(space: string, file: File): Promise<EvaluationImage> {
+  const mediaType = resolveImageMediaType(file)
+  if (!mediaType) throw new Error('仅支持 JPG、PNG、WebP、GIF 图片')
+  if (file.size === 0 || file.size > MAX_IMAGE_UPLOAD_BYTES) {
+    throw new Error(`图片「${file.name || '未命名'}」超过 20 MB 上传上限`)
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 32768) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 32768))
+  }
+  const ext = mediaType.split('/')[1] === 'jpeg' ? 'jpg' : mediaType.split('/')[1]
+  return request<EvaluationImage>(`/spaces/${space}/evaluation/images`, 'POST', {
+    name: file.name || `image.${ext}`,
+    media_type: mediaType,
+    content_base64: btoa(binary),
+  })
+}
+
+function imageLabel(url: string, index: number): string {
+  if (url.startsWith('/api/v1/spaces/')) return `已上传图片 ${index + 1}`
+  try {
+    const parsed = new URL(url)
+    const seg = parsed.pathname.split('/').filter(Boolean).at(-1)
+    return seg ? decodeURIComponent(seg) : parsed.hostname
+  } catch {
+    return `图片 ${index + 1}`
+  }
+}
+
+function issueLabel(kind: DatasetIssue['kind']): string {
+  switch (kind) {
+    case 'empty': return '为空'
+    case 'oversized': return '超长'
+    case 'too_many_images': return `图片超过 ${MAX_IMAGES_PER_TURN} 张`
+    case 'invalid_image': return '图片链接无效'
+    case 'unsupported_media': return '包含不支持的视频'
+  }
+}
+
+function issueDetail(kind: DatasetIssue['kind']): string {
+  switch (kind) {
+    case 'empty': return '请填写本轮用户输入或添加图片，或移除此空轮次'
+    case 'oversized': return '本轮文本超过 256 KB 限制'
+    case 'too_many_images': return `单轮最多支持 ${MAX_IMAGES_PER_TURN} 张图片`
+    case 'invalid_image': return '包含无效的图片 URL（仅支持当前空间已上传图片或 http/https 链接）'
+    case 'unsupported_media': return '暂不支持视频输入 (video_url)'
+  }
+}
+
+function clonePart(part: DatasetPart): DatasetPart {
+  if (part.type === 'image_url') return { type: 'image_url', image_url: { url: part.image_url.url } }
+  if (part.type === 'video_url') return { type: 'video_url', video_url: { url: part.video_url.url } }
+  return { type: 'text', text: part.text }
+}
 
 const evaluationDateTime = new Intl.DateTimeFormat('sv-SE', {
   year: 'numeric',
@@ -50,12 +136,16 @@ function countTurns(cases: DatasetCase[]): number {
   return cases.reduce((sum, item) => sum + item.turns.length, 0)
 }
 
+function countCaseImages(c: DatasetCase): number {
+  return c.turns.reduce((sum, _, idx) => sum + turnImages(c, idx).length, 0)
+}
+
 function cloneDraft(source: DatasetInput): DatasetInput {
   return {
     name: source.name,
     cases: source.cases.map(c => ({
       turns: c.turns.map(t => ({
-        content: t.content.map(part => ({ ...part })),
+        content: t.content.map(clonePart),
       })),
     })),
   }
@@ -100,10 +190,17 @@ export function DatasetEditor({ space }: { space: string }) {
   const [importOpen, setImportOpen] = useState(false)
   const [showErrors, setShowErrors] = useState(false)
   const [restoredFrom, setRestoredFrom] = useState<number | null>(null)
+  const [uploadingTurnKey, setUploadingTurnKey] = useState<string | null>(null)
+  const [dragTurnKey, setDragTurnKey] = useState<string | null>(null)
+  const [urlInputTurnKey, setUrlInputTurnKey] = useState<string | null>(null)
+  const [urlDraft, setUrlDraft] = useState('')
+  const [urlError, setUrlError] = useState('')
+  const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(null)
 
   const pendingRestoreRef = useRef<DatasetInput | null>(null)
   const versionMenuRef = useRef<HTMLDivElement>(null)
   const turnRefs = useRef<Record<string, HTMLTextAreaElement | null>>({})
+  const imageInputRefs = useRef<Record<string, HTMLInputElement | null>>({})
   const focusTargetRef = useRef<{ caseIndex: number; turnIndex: number } | null>(null)
 
   // Synchronize draft when loaded dataset/version changes.
@@ -161,15 +258,22 @@ export function DatasetEditor({ space }: { space: string }) {
     }
   }, [selectedIndex, draft.cases])
 
-  const validation = useMemo(() => validateDatasetDraft(draft), [draft])
+  // Close lightbox on Escape.
+  useEffect(() => {
+    if (!lightbox) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setLightbox(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [lightbox])
+
+  const validation = useMemo(() => validateDatasetDraft(draft, space), [draft, space])
   const dirty = useMemo(() => (fresh ? true : JSON.stringify(draft) !== baseSnapshot), [fresh, draft, baseSnapshot])
 
   const save = useMutation({
     mutationFn: async () => {
-      const normalized: DatasetInput = {
-        name: draft.name.trim(),
-        cases: draft.cases,
-      }
+      const normalized = normalizeDraftForSave(draft)
       if (estimateDatasetBytes(normalized) > MAX_DATASET_BYTES) {
         throw new Error('整份评测集不能超过 1 MB，请减少输入内容。')
       }
@@ -201,7 +305,7 @@ export function DatasetEditor({ space }: { space: string }) {
       ? { ...draft, name: draft.name.trim() }
       : draft
     if (trimmedDraft !== draft) setDraft(trimmedDraft)
-    const check = validateDatasetDraft(trimmedDraft)
+    const check = validateDatasetDraft(trimmedDraft, space)
     if (!check.valid) {
       setShowErrors(true)
       if (check.issues.length > 0) {
@@ -270,7 +374,10 @@ export function DatasetEditor({ space }: { space: string }) {
         if (!q) return true
         const tag = padCaseNum(index).toLowerCase()
         if (tag.includes(q) || String(index + 1) === q) return true
-        return item.turns.some((_, t) => turnText(item, t).toLowerCase().includes(q))
+        return item.turns.some((_, t) =>
+          turnText(item, t).toLowerCase().includes(q)
+          || turnImages(item, t).some(url => url.toLowerCase().includes(q)),
+        )
       })
   }, [draft.cases, search])
 
@@ -279,6 +386,82 @@ export function DatasetEditor({ space }: { space: string }) {
       ...prev,
       cases: prev.cases.map((c, i) => (i === index ? nextCase : c)),
     }))
+  }
+
+  const handleUploadTurnImages = async (caseIndex: number, turnIndex: number, incoming: Iterable<File>) => {
+    if (disabled) return
+    const selected = Array.from(incoming)
+    if (selected.length === 0) return
+    const currentCase = draft.cases[caseIndex]
+    const currentTurn = currentCase?.turns[turnIndex]
+    if (!currentCase || !currentTurn) return
+    const existingCount = turnImages(currentCase, turnIndex).length
+    const remaining = MAX_IMAGES_PER_TURN - existingCount
+    if (remaining <= 0) {
+      showSnackbar({ title: '图片数量已达上限', detail: `单轮最多支持 ${MAX_IMAGES_PER_TURN} 张图片`, icon: 'alert', role: 'alert' })
+      return
+    }
+    const batch = selected.slice(0, remaining)
+    const turnKey = `${caseIndex}:${turnIndex}`
+    setUploadingTurnKey(turnKey)
+    const uploadedURLs: string[] = []
+    let firstErr = ''
+    try {
+      for (const file of batch) {
+        try {
+          const uploaded = await uploadEvaluationImage(space, file)
+          uploadedURLs.push(uploaded.url)
+        } catch (err) {
+          if (!firstErr) firstErr = err instanceof Error ? err.message : '图片上传失败'
+        }
+      }
+      if (uploadedURLs.length > 0) {
+        setDraft(prev => ({
+          ...prev,
+          cases: prev.cases.map((c, ci) => (
+            ci === caseIndex
+              ? { turns: c.turns.map((t, ti) => (ti === turnIndex ? addTurnImages(t, uploadedURLs) : t)) }
+              : c
+          )),
+        }))
+      }
+      if (firstErr) {
+        showSnackbar({ title: '部分或全部图片上传失败', detail: firstErr, icon: 'alert', role: 'alert', durationMs: 5000 })
+      } else if (selected.length > remaining) {
+        showSnackbar({ title: `已添加 ${uploadedURLs.length} 张图片`, detail: `单轮最多支持 ${MAX_IMAGES_PER_TURN} 张，多余图片已忽略`, icon: 'check' })
+      }
+    } finally {
+      setUploadingTurnKey(current => (current === turnKey ? null : current))
+    }
+  }
+
+  const handleAddImageURL = (caseIndex: number, turnIndex: number) => {
+    const trimmed = urlDraft.trim()
+    if (!trimmed) {
+      setUrlError('请输入图片 URL')
+      return
+    }
+    if (!isValidEvaluationImageURL(trimmed, space)) {
+      setUrlError('请输入有效的 http/https 图片链接')
+      return
+    }
+    const currentCase = draft.cases[caseIndex]
+    if (!currentCase) return
+    if (turnImages(currentCase, turnIndex).length >= MAX_IMAGES_PER_TURN) {
+      setUrlError(`单轮最多支持 ${MAX_IMAGES_PER_TURN} 张图片`)
+      return
+    }
+    setDraft(prev => ({
+      ...prev,
+      cases: prev.cases.map((c, ci) => (
+        ci === caseIndex
+          ? { turns: c.turns.map((t, ti) => (ti === turnIndex ? addTurnImages(t, [trimmed]) : t)) }
+          : c
+      )),
+    }))
+    setUrlDraft('')
+    setUrlError('')
+    setUrlInputTurnKey(null)
   }
 
   const addCase = () => {
@@ -563,7 +746,8 @@ export function DatasetEditor({ space }: { space: string }) {
               const selected = index === safeIndex
               const caseIssues = issueByCase.get(index)
               const firstEmpty = caseIssues?.[0]
-              const preview = turnText(item, 0).trim()
+              const preview = item.turns[0] ? turnPreview(item.turns[0]) : ''
+              const imageCount = countCaseImages(item)
               return (
                 <div
                   key={index}
@@ -582,10 +766,13 @@ export function DatasetEditor({ space }: { space: string }) {
                   <div className="dataset-case-item-head">
                     <span className="dataset-case-num">{padCaseNum(index)}</span>
                     <span className="dataset-case-turns-badge">{item.turns.length} 轮</span>
+                    {imageCount > 0 && (
+                      <span className="dataset-case-images-badge">{imageCount} 图</span>
+                    )}
                     {firstEmpty ? (
                       <span className="dataset-case-err-dot">
                         <Icon name="alert" size={11} />
-                        {firstEmpty.kind === 'empty' ? `第 ${firstEmpty.turnIndex + 1} 轮为空` : `第 ${firstEmpty.turnIndex + 1} 轮超长`}
+                        第 {firstEmpty.turnIndex + 1} 轮{issueLabel(firstEmpty.kind)}
                       </span>
                     ) : !readOnly && (
                       <span className="dataset-case-hover-actions">
@@ -722,23 +909,53 @@ export function DatasetEditor({ space }: { space: string }) {
                   <div className="dataset-timeline">
                     {activeCase.turns.map((_, turnIndex) => {
                       const text = turnText(activeCase, turnIndex)
+                      const images = turnImages(activeCase, turnIndex)
                       const charCount = Array.from(text).length
+                      const turnKey = `${safeIndex}:${turnIndex}`
+                      const uploadingThisTurn = uploadingTurnKey === turnKey
+                      const dragOverThisTurn = dragTurnKey === turnKey
+                      const urlOpenThisTurn = urlInputTurnKey === turnKey
                       const turnIssue = issueByCase.get(safeIndex)?.find(i => i.turnIndex === turnIndex)
-                      const isInvalid = (showErrors || text.length > 0) && !!turnIssue
-                      const showEmptyHighlight = showErrors && turnIssue?.kind === 'empty'
+                      const showTurnError = !!turnIssue && (showErrors || turnIssue.kind !== 'empty')
                       return (
                         <div className="dataset-turn-row" key={turnIndex}>
                           <div className="dataset-turn-rail" aria-hidden="true">
-                            <span className={`dataset-turn-node${readOnly ? ' is-readonly' : ''}${showEmptyHighlight ? ' is-error' : ''}`}>
+                            <span className={`dataset-turn-node${readOnly ? ' is-readonly' : ''}${showTurnError ? ' is-error' : ''}`}>
                               {turnIndex + 1}
                             </span>
                             {turnIndex < activeCase.turns.length - 1 && <span className="dataset-turn-line" />}
                           </div>
-                          <div className={`dataset-turn-card${readOnly ? ' is-readonly' : ''}${isInvalid || showEmptyHighlight ? ' is-error' : ''}`}>
+                          <div
+                            className={`dataset-turn-card${readOnly ? ' is-readonly' : ''}${showTurnError ? ' is-error' : ''}${dragOverThisTurn ? ' is-drag-over' : ''}`}
+                            onDragOver={event => {
+                              if (readOnly || disabled) return
+                              if (Array.from(event.dataTransfer.items).some(item => item.kind === 'file')) {
+                                event.preventDefault()
+                                setDragTurnKey(turnKey)
+                              }
+                            }}
+                            onDragLeave={event => {
+                              if (dragOverThisTurn && !event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                                setDragTurnKey(null)
+                              }
+                            }}
+                            onDrop={event => {
+                              if (readOnly || disabled) return
+                              event.preventDefault()
+                              setDragTurnKey(null)
+                              const dropped = Array.from(event.dataTransfer.files).filter(file => !!resolveImageMediaType(file))
+                              if (dropped.length > 0) {
+                                void handleUploadTurnImages(safeIndex, turnIndex, dropped)
+                              }
+                            }}
+                          >
                             <div className="dataset-turn-card-head">
                               <div className="dataset-turn-card-label">
                                 <span>第 {turnIndex + 1} 轮</span>
                                 <span className="dataset-turn-role-tag">{turnIndex === 0 ? '首轮任务' : '多轮追问'}</span>
+                                {images.length > 0 && (
+                                  <span className="dataset-turn-image-tag">{images.length} / {MAX_IMAGES_PER_TURN} 图</span>
+                                )}
                               </div>
                               <div className="dataset-turn-meta-right">
                                 <span>{charCount} 字符</span>
@@ -779,10 +996,12 @@ export function DatasetEditor({ space }: { space: string }) {
                               </div>
                             </div>
                             <textarea
-                              ref={node => { turnRefs.current[`${safeIndex}:${turnIndex}`] = node }}
+                              ref={node => { turnRefs.current[turnKey] = node }}
                               className="dataset-turn-textarea"
                               aria-label={`用例 ${safeIndex + 1} 第 ${turnIndex + 1} 轮用户输入`}
-                              placeholder={turnIndex === 0 ? '输入本条用例的首轮用户任务…' : '输入后续追问或补充指令…'}
+                              placeholder={turnIndex === 0
+                                ? '输入本条用例的首轮用户任务（可直接粘贴或拖入图片）…'
+                                : '输入后续追问或补充指令（可直接粘贴或拖入图片）…'}
                               rows={3}
                               readOnly={readOnly}
                               disabled={save.isPending}
@@ -790,8 +1009,19 @@ export function DatasetEditor({ space }: { space: string }) {
                               onChange={event => {
                                 const val = event.target.value
                                 updateCase(safeIndex, {
-                                  turns: activeCase.turns.map((t, i) => (i === turnIndex ? makeTurn(val) : t)),
+                                  turns: activeCase.turns.map((t, i) => (i === turnIndex ? setTurnText(t, val) : t)),
                                 })
+                              }}
+                              onPaste={event => {
+                                if (readOnly || disabled) return
+                                const pastedImages = Array.from(event.clipboardData.items)
+                                  .filter(item => item.kind === 'file' && item.type.startsWith('image/'))
+                                  .map(item => item.getAsFile())
+                                  .filter((file): file is File => file !== null)
+                                if (pastedImages.length > 0) {
+                                  event.preventDefault()
+                                  void handleUploadTurnImages(safeIndex, turnIndex, pastedImages)
+                                }
                               }}
                               onKeyDown={event => {
                                 if (!readOnly && (event.metaKey || event.ctrlKey) && event.key === 'Enter') {
@@ -800,10 +1030,124 @@ export function DatasetEditor({ space }: { space: string }) {
                                 }
                               }}
                             />
-                            {(showEmptyHighlight || turnIssue?.kind === 'oversized') && (
+                            {images.length > 0 && (
+                              <div className="dataset-turn-images" aria-label={`第 ${turnIndex + 1} 轮图片列表`}>
+                                {images.map((imgUrl, imgIndex) => {
+                                  const label = imageLabel(imgUrl, imgIndex)
+                                  const invalidUrl = !isValidEvaluationImageURL(imgUrl, space)
+                                  return (
+                                    <div key={`${imgUrl}-${imgIndex}`} className={`dataset-turn-image-card${invalidUrl ? ' is-invalid' : ''}`}>
+                                      <button
+                                        type="button"
+                                        className="dataset-turn-image-preview"
+                                        title={`点击放大查看：${imgUrl}`}
+                                        onClick={() => setLightbox({ src: imgUrl, name: label })}
+                                      >
+                                        <img src={imgUrl} alt={label} loading="lazy" />
+                                      </button>
+                                      <div className="dataset-turn-image-meta">
+                                        <span className="dataset-turn-image-name" title={imgUrl}>{label}</span>
+                                        {!readOnly && (
+                                          <button
+                                            type="button"
+                                            className="dataset-turn-image-remove"
+                                            title="移除图片"
+                                            aria-label={`移除第 ${turnIndex + 1} 轮第 ${imgIndex + 1} 张图片`}
+                                            disabled={disabled}
+                                            onClick={() => updateCase(safeIndex, {
+                                              turns: activeCase.turns.map((t, i) => (i === turnIndex ? removeTurnImage(t, imgIndex) : t)),
+                                            })}
+                                          >
+                                            <Icon name="close" size={11} />
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            )}
+                            {!readOnly && (
+                              <div className="dataset-turn-media-bar">
+                                <input
+                                  ref={node => { imageInputRefs.current[turnKey] = node }}
+                                  type="file"
+                                  hidden
+                                  multiple
+                                  accept={IMAGE_ACCEPT}
+                                  onChange={event => {
+                                    const files = event.currentTarget.files
+                                    if (files && files.length > 0) {
+                                      void handleUploadTurnImages(safeIndex, turnIndex, files)
+                                    }
+                                    event.currentTarget.value = ''
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  className="ghost sm"
+                                  disabled={disabled || uploadingThisTurn || images.length >= MAX_IMAGES_PER_TURN}
+                                  onClick={() => imageInputRefs.current[turnKey]?.click()}
+                                >
+                                  <Icon name={uploadingThisTurn ? 'loader' : 'upload'} size={13} className={uploadingThisTurn ? 'icon-spin' : undefined} />
+                                  <span>{uploadingThisTurn ? '上传中…' : '上传图片'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`ghost sm${urlOpenThisTurn ? ' is-active' : ''}`}
+                                  disabled={disabled || images.length >= MAX_IMAGES_PER_TURN}
+                                  onClick={() => {
+                                    if (urlOpenThisTurn) {
+                                      setUrlInputTurnKey(null)
+                                      setUrlError('')
+                                    } else {
+                                      setUrlInputTurnKey(turnKey)
+                                      setUrlDraft('')
+                                      setUrlError('')
+                                    }
+                                  }}
+                                >
+                                  <Icon name="plus" size={13} />
+                                  <span>图片链接</span>
+                                </button>
+                                <span className="dataset-turn-media-hint">
+                                  JPG/PNG/WebP/GIF · 超过 3 MB 自动降级 · 最多 {MAX_IMAGES_PER_TURN} 张
+                                </span>
+                              </div>
+                            )}
+                            {!readOnly && urlOpenThisTurn && (
+                              <div className="dataset-turn-url-row">
+                                <input
+                                  type="url"
+                                  className="dataset-turn-url-input"
+                                  aria-label={`用例 ${safeIndex + 1} 第 ${turnIndex + 1} 轮图片 URL`}
+                                  placeholder="粘贴外部图片 URL（https://...）"
+                                  value={urlDraft}
+                                  onChange={event => { setUrlDraft(event.target.value); setUrlError('') }}
+                                  onKeyDown={event => {
+                                    if (event.key === 'Enter') {
+                                      event.preventDefault()
+                                      handleAddImageURL(safeIndex, turnIndex)
+                                    } else if (event.key === 'Escape') {
+                                      setUrlInputTurnKey(null)
+                                      setUrlError('')
+                                    }
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  className="secondary sm"
+                                  onClick={() => handleAddImageURL(safeIndex, turnIndex)}
+                                >
+                                  添加
+                                </button>
+                                {urlError && <span className="dataset-turn-url-err">{urlError}</span>}
+                              </div>
+                            )}
+                            {showTurnError && turnIssue && (
                               <div className="dataset-turn-error" role="alert">
                                 <Icon name="alert" size={12} />
-                                <span>{turnIssue?.kind === 'oversized' ? '本轮输入超过 256 KB 限制' : '请填写本轮用户输入，或移除此空轮次'}</span>
+                                <span>{issueDetail(turnIssue.kind)}</span>
                               </div>
                             )}
                           </div>
@@ -848,7 +1192,7 @@ export function DatasetEditor({ space }: { space: string }) {
                   <span className="is-error">
                     <Icon name="alert" size={13} />
                     {validation.issues.length} 处待修复：用例 {padCaseNum(firstIssue.caseIndex)} 第 {firstIssue.turnIndex + 1} 轮
-                    {firstIssue.kind === 'empty' ? '为空' : '超长'}
+                    {issueLabel(firstIssue.kind)}
                   </span>
                   <button
                     type="button"
@@ -891,6 +1235,7 @@ export function DatasetEditor({ space }: { space: string }) {
 
       {importOpen && (
         <BatchImportDialog
+          space={space}
           existingCount={draft.cases.length}
           onClose={() => setImportOpen(false)}
           onImport={(importedCases, mode, importedName) => {
@@ -910,15 +1255,40 @@ export function DatasetEditor({ space }: { space: string }) {
           }}
         />
       )}
+
+      {lightbox && (
+        <div
+          className="eval-image-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightbox.name}
+          onClick={() => setLightbox(null)}
+        >
+          <div className="eval-image-lightbox-body" onClick={event => event.stopPropagation()}>
+            <div className="eval-image-lightbox-bar">
+              <span title={lightbox.src}>{lightbox.name}</span>
+              <div className="eval-image-lightbox-actions">
+                <a className="icon-link" href={lightbox.src} target="_blank" rel="noreferrer">在新标签页打开 ↗</a>
+                <button type="button" className="ghost icon-only" aria-label="关闭预览" onClick={() => setLightbox(null)}>
+                  <Icon name="close" size={16} />
+                </button>
+              </div>
+            </div>
+            <img src={lightbox.src} alt={lightbox.name} />
+          </div>
+        </div>
+      )}
     </div>
   )
 }
 
 function BatchImportDialog({
+  space,
   existingCount,
   onClose,
   onImport,
 }: {
+  space: string
   existingCount: number
   onClose: () => void
   onImport: (cases: DatasetCase[], mode: 'append' | 'replace', importedName?: string) => void
@@ -936,7 +1306,7 @@ function BatchImportDialog({
     return () => node?.close()
   }, [])
 
-  const parsed = useMemo(() => parseImportedCases(raw, format), [raw, format])
+  const parsed = useMemo(() => parseImportedCases(raw, format, space), [raw, format, space])
   const mergedCount = mode === 'append' ? existingCount + parsed.cases.length : parsed.cases.length
   const exceedsLimit = mergedCount > MAX_DATASET_CASES
   const canConfirm = parsed.cases.length > 0 && !parsed.error && !exceedsLimit
@@ -1020,7 +1390,7 @@ function BatchImportDialog({
           rows={8}
           value={raw}
           placeholder={format === 'json'
-            ? '{"turns": ["检查 config.yaml 是否存在明文密钥", "给出脱敏修改补丁"]}\n{"turns": ["用 glob 找出所有 *_test.go 并统计测试数"]}'
+            ? '{"turns": ["检查 config.yaml 是否存在明文密钥", "给出脱敏修改补丁"]}\n{"turns": [{"text": "识别图中的报错信息", "images": ["https://example.com/error.png"]}]}'
             : '每行输入一条单轮测试任务，空行会自动忽略…'}
           onChange={event => { setFileError(''); setRaw(event.target.value) }}
         />
@@ -1041,7 +1411,7 @@ function BatchImportDialog({
               </span>
             </div>
             <div className="dataset-import-summary-sub">
-              支持本系统导出的完整 JSON 结构，也支持简写 JSONL：{`{"turns": ["第1轮", "第2轮"]}`}
+              支持本系统导出的完整 JSON（含 image_url）、简写多轮 JSONL：{`{"turns": ["第1轮", "第2轮"]}`} 及图片简写：{`{"text": "...", "images": ["https://..."]}`}
             </div>
           </div>
         )}

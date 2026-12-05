@@ -548,9 +548,13 @@ func TestEvaluationHTTPMultiTurn(t *testing.T) {
 	if out = request("POST", base+"/datasets", oversized); out.Code < 400 {
 		t.Fatal("accepted >1MiB request")
 	}
-	media := evaluation.DatasetInput{Name: "media", Cases: []evaluation.Case{{Turns: []evaluation.Turn{{Content: []evaluation.Part{{Type: "image_url", ImageURL: &evaluation.URL{URL: "https://example.test/image.png"}}}}}}}}
-	if out = request("POST", base+"/datasets", media); out.Code < 400 {
-		t.Fatal("accepted reserved media")
+	visionDataset := evaluation.DatasetInput{Name: "vision", Cases: []evaluation.Case{{Turns: []evaluation.Turn{{Content: []evaluation.Part{{Type: "text", Text: "describe"}, {Type: "image_url", ImageURL: &evaluation.URL{URL: "https://example.test/image.png"}}}}}}}}
+	if out = request("POST", base+"/datasets", visionDataset); out.Code != 201 {
+		t.Fatalf("image_url dataset rejected: %d %s", out.Code, out.Body.String())
+	}
+	videoDataset := evaluation.DatasetInput{Name: "media", Cases: []evaluation.Case{{Turns: []evaluation.Turn{{Content: []evaluation.Part{{Type: "video_url", VideoURL: &evaluation.URL{URL: "https://example.test/video.mp4"}}}}}}}}
+	if out = request("POST", base+"/datasets", videoDataset); out.Code < 400 {
+		t.Fatal("accepted reserved video media")
 	}
 	stranger, err := auth.CreateUser(ctx, "evaluation-other", "fixture-password")
 	if err != nil {

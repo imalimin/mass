@@ -88,26 +88,36 @@ func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) e
 		}
 	}()
 
-	evaluations := &evaluation.Service{Repo: store, NodeID: lifecycle.NodeID(), SnapshotTimeout: c.Runtime.SnapshotTimeout, Logger: logger, Calls: evaluation.Calls{
-		CheckAgent: func(ctx context.Context, actor, space, agent, version string) error {
-			d, err := catalogue.Draft(ctx, actor, space, "agent", agent)
-			if err != nil {
-				return err
-			}
-			v, err := catalogue.Version(ctx, actor, space, "agent", agent, version)
-			if err != nil {
-				return err
-			}
-			if d.Archived || v.Archived || v.Debug {
-				return catalog.ErrConfig
-			}
-			return nil
+	evaluations := &evaluation.Service{
+		Repo:            store,
+		Blobs:           blobs,
+		Prefix:          c.TOS.Prefix,
+		CheckAccess:     store.CheckAccess,
+		NodeID:          lifecycle.NodeID(),
+		SnapshotTimeout: c.Runtime.SnapshotTimeout,
+		Logger:          logger,
+		Calls: evaluation.Calls{
+			CheckAgent: func(ctx context.Context, actor, space, agent, version string) error {
+				d, err := catalogue.Draft(ctx, actor, space, "agent", agent)
+				if err != nil {
+					return err
+				}
+				v, err := catalogue.Version(ctx, actor, space, "agent", agent, version)
+				if err != nil {
+					return err
+				}
+				if d.Archived || v.Archived || v.Debug {
+					return catalog.ErrConfig
+				}
+				return nil
+			},
+			Create:           runtimeOptions.Service.Create,
+			UploadAttachment: runtimeOptions.Service.UploadAttachment,
+			Submit:           runtimeOptions.Service.Submit,
+			Run:              sessions.AcceptedRunStatus,
+			Diagnostics:      sessions.AcceptedRunDiagnostics,
 		},
-		Create:      runtimeOptions.Service.Create,
-		Submit:      runtimeOptions.Service.Submit,
-		Run:         sessions.AcceptedRunStatus,
-		Diagnostics: sessions.AcceptedRunDiagnostics,
-	}}
+	}
 	evaluations.Start(ctx)
 	defer func() {
 		shutdown, cancel := context.WithTimeout(context.Background(), c.HTTP.ShutdownTimeout)

@@ -39,16 +39,47 @@ func TestAggregateIncludesRetriesAndDeduplicatesSteps(t *testing.T) {
 }
 func TestDatasetValidation(t *testing.T) {
 	text := func(value string) Turn { return Turn{Content: []Part{{Type: "text", Text: value}}} }
-	valid := DatasetInput{Name: "测试", Cases: []Case{{Turns: []Turn{text("  原文\n"), text("第二轮")}}}}
-	if err := ValidateDataset(valid); err != nil {
+	img := func(rawURL string) Part { return Part{Type: "image_url", ImageURL: &URL{URL: rawURL}} }
+	spaceA := "aaaaaaaaaaaaaaaa"
+	spaceB := "bbbbbbbbbbbbbbbb"
+	spaceAImg := "/api/v1/spaces/" + spaceA + "/evaluation/images/11111111-2222-3333-4444-555555555555.png"
+	spaceBImg := "/api/v1/spaces/" + spaceB + "/evaluation/images/11111111-2222-3333-4444-555555555555.png"
+
+	valid := DatasetInput{Name: "测试", Cases: []Case{
+		{Turns: []Turn{
+			text("  原文\n"),
+			{Content: []Part{{Type: "text", Text: "看图回答"}, img("https://example.test/a.png"), img(spaceAImg)}},
+			{Content: []Part{img(spaceAImg)}},
+		}},
+	}}
+	if err := ValidateDatasetForSpace(spaceA, valid); err != nil {
 		t.Fatal(err)
 	}
-	for _, typ := range []string{"image_url", "video_url"} {
-		invalid := DatasetInput{Name: "媒体", Cases: []Case{{Turns: []Turn{text("first"), {Content: []Part{{Type: typ}}}}}}}
-		if err := ValidateDataset(invalid); !errors.Is(err, identity.ErrCapability) {
-			t.Fatalf("media accepted: %s %v", typ, err)
+	if err := ValidateDatasetForSpace(spaceB, valid); !errors.Is(err, identity.ErrInvalid) {
+		t.Fatalf("cross-space evaluation image accepted: %v", err)
+	}
+
+	video := DatasetInput{Name: "媒体", Cases: []Case{{Turns: []Turn{text("first"), {Content: []Part{{Type: "video_url", VideoURL: &URL{URL: "https://example.test/v.mp4"}}}}}}}}
+	if err := ValidateDataset(video); !errors.Is(err, identity.ErrCapability) {
+		t.Fatalf("video_url accepted or wrong error: %v", err)
+	}
+
+	tooMany := make([]Part, 0, 9)
+	for range 9 {
+		tooMany = append(tooMany, img("https://example.test/p.png"))
+	}
+	for _, badImg := range []DatasetInput{
+		{Name: "bad1", Cases: []Case{{Turns: []Turn{{Content: []Part{{Type: "image_url"}}}}}}},
+		{Name: "bad2", Cases: []Case{{Turns: []Turn{{Content: []Part{img("data:image/png;base64,abc")}}}}}},
+		{Name: "bad3", Cases: []Case{{Turns: []Turn{{Content: []Part{img("file:///etc/passwd")}}}}}},
+		{Name: "bad4", Cases: []Case{{Turns: []Turn{{Content: []Part{img(spaceBImg)}}}}}},
+		{Name: "bad5", Cases: []Case{{Turns: []Turn{{Content: tooMany}}}}},
+	} {
+		if err := ValidateDatasetForSpace(spaceA, badImg); !errors.Is(err, identity.ErrInvalid) {
+			t.Fatalf("invalid image dataset accepted: %s -> %v", badImg.Name, err)
 		}
 	}
+
 	if err := ValidateDataset(DatasetInput{Name: "空集", Cases: []Case{}}); err != nil {
 		t.Fatal(err)
 	}
