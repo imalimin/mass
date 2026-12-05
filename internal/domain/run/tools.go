@@ -28,6 +28,9 @@ type Attachment struct {
 	Name      string      `json:"name"`
 	MediaType string      `json:"media_type"`
 	Size      int64       `json:"size"`
+	Path      string      `json:"path,omitempty"`
+	Width     int         `json:"width,omitempty"`
+	Height    int         `json:"height,omitempty"`
 	Ref       storage.Ref `json:"ref"`
 }
 type PlanStep struct {

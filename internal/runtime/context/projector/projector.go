@@ -23,20 +23,29 @@ const Policy = "stage-summary-v1"
 const ExcerptBytes = run.ToolResultExcerptBytes
 
 const (
-	minValidRatio   = 0.15
-	maxValidRatio   = 1.25
-	deltaFloorRatio = 0.35
-	crossFloorRatio = 0.30
-	safetyFactor    = 1.15
+	minValidRatio              = 0.15
+	maxValidRatio              = 1.25
+	deltaFloorRatio            = 0.35
+	crossFloorRatio            = 0.30
+	defaultMultimodalTextRatio = 0.50
+	safetyFactor               = 1.15
+
+	imagePatchSize       = 28
+	imageMaxHighPixels   = 4014080 // 5120 * 28 * 28 (Ark / Doubao high & auto pixel ceiling)
+	imageMaxLowPixels    = 1048576 // 1024 * 1024 (Ark / Doubao low pixel ceiling)
+	imageMinPatchTokens  = 64
+	imageFallbackTokens  = 1369 // 1024x1024 equivalent when dimensions are unavailable
+	imageFramingOverhead = 32
 )
 
 // Calibration captures the latest valid same-model task usage anchor observed
 // in committed Journal events up to the projection boundary.
 type Calibration struct {
-	AnchorTokens    int
-	AnchorWireBytes int
-	AnchorEpoch     int
-	Ratio           float64
+	AnchorTokens      int
+	AnchorWireBytes   int
+	AnchorImageTokens int
+	AnchorEpoch       int
+	Ratio             float64
 }
 
 // ForTrial returns a copy that disables same-epoch anchor reuse, for estimating
@@ -319,9 +328,41 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 				return result, err
 			}
 			text := string(raw)
-			if len(d.Attachments) > 0 {
-				list, _ := json.Marshal(d.Attachments)
+			var imageAttachments []run.Attachment
+			var otherAttachments []run.Attachment
+			for _, a := range d.Attachments {
+				if run.IsImageMediaType(a.MediaType) {
+					imageAttachments = append(imageAttachments, a)
+				} else {
+					otherAttachments = append(otherAttachments, a)
+				}
+			}
+			if len(otherAttachments) > 0 {
+				list, _ := json.Marshal(otherAttachments)
 				text += "\n[MASS accepted attachments: " + string(list) + "]"
+			}
+			userMsg := run.Message{Role: "user", Content: text}
+			if len(imageAttachments) > 0 {
+				parts := make([]run.ContentPart, 0, len(imageAttachments)+1)
+				if text != "" {
+					parts = append(parts, run.ContentPart{Type: "text", Text: text})
+				}
+				for _, a := range imageAttachments {
+					parts = append(parts, run.ContentPart{
+						Type: "image",
+						Image: &run.ImagePart{
+							AttachmentID: a.ID,
+							Name:         a.Name,
+							MediaType:    a.MediaType,
+							Path:         a.Path,
+							Size:         a.Size,
+							Width:        a.Width,
+							Height:       a.Height,
+							Ref:          a.Ref,
+						},
+					})
+				}
+				userMsg.Parts = parts
 			}
 			messages := []run.Message{}
 			if e.EventID == s.UserEventID && len(spec.MissingLocalFiles) > 0 {
@@ -333,7 +374,7 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 				notice := fmt.Sprintf("[MASS workspace: %d host-local file(s) unavailable. Relative paths: %s]", len(spec.MissingLocalFiles), paths)
 				messages = append(messages, run.Message{Role: "user", Content: notice})
 			}
-			add(append(messages, run.Message{Role: "user", Content: text}), []journal.Event{e}, "accepted_user")
+			add(append(messages, userMsg), []journal.Event{e}, "accepted_user")
 		case "model.response.completed":
 			var d journal.ResponseData
 			journal.Decode(e.Data, &d)
@@ -571,18 +612,81 @@ func (p *Projector) Calibrate(ctx context.Context, s run.Snapshot, events []jour
 		if prev.Spec.ModelSHA256 != modelSHA256 || prev.WireBytes <= 0 {
 			return nil
 		}
-		ratio := float64(*d.Usage.Input) / float64(prev.WireBytes)
-		if ratio < minValidRatio || ratio > maxValidRatio {
+		actualInput := int(*d.Usage.Input)
+		if prev.ImageTokens == 0 {
+			ratio := float64(actualInput) / float64(prev.WireBytes)
+			if ratio < minValidRatio || ratio > maxValidRatio {
+				return nil
+			}
+			return &Calibration{
+				AnchorTokens:    actualInput,
+				AnchorWireBytes: prev.WireBytes,
+				AnchorEpoch:     prev.Spec.Epoch,
+				Ratio:           ratio,
+			}
+		}
+		minExpected := int(float64(prev.WireBytes) * minValidRatio)
+		maxExpected := int(float64(prev.WireBytes)*maxValidRatio) + prev.ImageTokens*4 + 4096
+		if actualInput < minExpected || actualInput > maxExpected {
 			return nil
 		}
+		ratio := 0.0
+		if impliedText := actualInput - prev.ImageTokens; impliedText > 0 {
+			r := float64(impliedText) / float64(prev.WireBytes)
+			if r >= minValidRatio && r <= maxValidRatio {
+				ratio = r
+			}
+		}
+		if ratio == 0 {
+			ratio = p.findPriorTextRatio(ctx, s, events[:i], attemptPurpose, attemptProj, projections, modelSHA256)
+		}
+		if ratio == 0 {
+			ratio = defaultMultimodalTextRatio
+		}
 		return &Calibration{
-			AnchorTokens:    int(*d.Usage.Input),
-			AnchorWireBytes: prev.WireBytes,
-			AnchorEpoch:     prev.Spec.Epoch,
-			Ratio:           ratio,
+			AnchorTokens:      actualInput,
+			AnchorWireBytes:   prev.WireBytes,
+			AnchorImageTokens: prev.ImageTokens,
+			AnchorEpoch:       prev.Spec.Epoch,
+			Ratio:             ratio,
 		}
 	}
 	return nil
+}
+
+func (p *Projector) findPriorTextRatio(ctx context.Context, s run.Snapshot, events []journal.Event, attemptPurpose, attemptProj map[string]string, projections map[string]journal.ProjectionData, modelSHA256 string) float64 {
+	for i := len(events) - 1; i >= 0; i-- {
+		e := events[i]
+		if e.Type != "model.response.completed" {
+			continue
+		}
+		var d journal.ResponseData
+		if journal.Decode(e.Data, &d) != nil || attemptPurpose[d.AttemptID] != "task" {
+			continue
+		}
+		if d.Usage.Input == nil || *d.Usage.Input <= 0 {
+			continue
+		}
+		projData, ok := projections[attemptProj[d.AttemptID]]
+		if !ok || projData.ContentID == "" {
+			continue
+		}
+		var prev run.Prepared
+		if err := p.readJSON(ctx, s, projData.ContentID, &prev); err != nil {
+			continue
+		}
+		if prev.Spec.ModelSHA256 != modelSHA256 {
+			return 0
+		}
+		if prev.ImageTokens > 0 || prev.WireBytes <= 0 {
+			continue
+		}
+		r := float64(*d.Usage.Input) / float64(prev.WireBytes)
+		if r >= minValidRatio && r <= maxValidRatio {
+			return r
+		}
+	}
+	return 0
 }
 
 func hasToolSpec(tools []run.ToolSpec, name string) bool {
@@ -628,9 +732,49 @@ type modelTool struct {
 	Schema      json.RawMessage
 }
 
-// WireBytes measures the canonical JSON byte size of the payload actually sent
-// to the model provider (deduplicating ToolCalls vs Native and excluding
-// provider response metadata, extra fields, and historical reasoning_content).
+// EstimateImagePartTokens estimates the visual input tokens for one image using
+// dynamic-resolution 28x28 patch tokenization with aspect-ratio-preserving
+// downscaling under the provider pixel ceiling.
+func EstimateImagePartTokens(img *run.ImagePart) int {
+	if img == nil {
+		return 0
+	}
+	if img.Width <= 0 || img.Height <= 0 {
+		return imageFallbackTokens + imageFramingOverhead
+	}
+	w := float64(img.Width)
+	h := float64(img.Height)
+	maxPixels := float64(imageMaxHighPixels)
+	if strings.EqualFold(img.Detail, "low") {
+		maxPixels = float64(imageMaxLowPixels)
+	}
+	if pixels := w * h; pixels > maxPixels {
+		scale := math.Sqrt(maxPixels / pixels)
+		w *= scale
+		h *= scale
+	}
+	patchesW := max(1, int(math.Ceil(w/imagePatchSize)))
+	patchesH := max(1, int(math.Ceil(h/imagePatchSize)))
+	tokens := max(imageMinPatchTokens, patchesW*patchesH)
+	return tokens + imageFramingOverhead
+}
+
+func EstimateImageTokens(messages []run.Message) int {
+	total := 0
+	for _, m := range messages {
+		for _, part := range m.Parts {
+			if part.Type == "image" && part.Image != nil {
+				total += EstimateImagePartTokens(part.Image)
+			}
+		}
+	}
+	return total
+}
+
+// WireBytes measures the canonical JSON byte size of the text/tool payload
+// actually sent to the model provider (deduplicating ToolCalls vs Native and
+// excluding provider response metadata, extra fields, historical reasoning_content,
+// and image binary/base64 payloads which are accounted for separately via ImageTokens).
 func WireBytes(messages []run.Message, tools []run.ToolSpec) int {
 	wireTools := make([]modelTool, len(tools))
 	for i, t := range tools {
@@ -638,7 +782,17 @@ func WireBytes(messages []run.Message, tools []run.ToolSpec) int {
 	}
 	wireMsgs := make([]wireMessage, len(messages))
 	for i, m := range messages {
-		wm := wireMessage{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID}
+		content := m.Content
+		if len(m.Parts) > 0 {
+			var sb strings.Builder
+			for _, part := range m.Parts {
+				if part.Type == "text" {
+					sb.WriteString(part.Text)
+				}
+			}
+			content = sb.String()
+		}
+		wm := wireMessage{Role: m.Role, Content: content, ToolCallID: m.ToolCallID}
 		if len(m.ToolCalls) > 0 {
 			wm.ToolCalls = make([]wireToolCall, len(m.ToolCalls))
 			for j, c := range m.ToolCalls {
@@ -710,20 +864,22 @@ func FinalizeWithCalibration(p *run.Prepared, cal *Calibration) {
 		Tools    []modelTool
 	}{p.Messages, tools}
 	p.WireBytes = WireBytes(p.Messages, p.Tools)
+	p.ImageTokens = EstimateImageTokens(p.Messages)
 	if p.Spec.Counter == LegacyCounter {
 		raw, _ := json.Marshal(visible)
-		p.InputTokens = len(raw) + len(p.Messages)*32 + 128
+		p.InputTokens = len(raw) + len(p.Messages)*32 + 128 + p.ImageTokens
 	} else if cal != nil && cal.Ratio >= minValidRatio && cal.Ratio <= maxValidRatio {
-		if cal.AnchorEpoch > 0 && p.Spec.Epoch == cal.AnchorEpoch && p.WireBytes >= cal.AnchorWireBytes {
+		if cal.AnchorEpoch > 0 && p.Spec.Epoch == cal.AnchorEpoch && p.WireBytes >= cal.AnchorWireBytes && p.ImageTokens >= cal.AnchorImageTokens {
 			delta := p.WireBytes - cal.AnchorWireBytes
+			deltaImages := p.ImageTokens - cal.AnchorImageTokens
 			rate := clampRatio(cal.Ratio*safetyFactor, deltaFloorRatio, 1.0)
-			p.InputTokens = cal.AnchorTokens + int(math.Ceil(float64(delta)*rate))
+			p.InputTokens = cal.AnchorTokens + int(math.Ceil(float64(delta)*rate)) + deltaImages
 		} else {
 			rate := clampRatio(cal.Ratio*safetyFactor, crossFloorRatio, 1.0)
-			p.InputTokens = int(math.Ceil(float64(p.WireBytes)*rate)) + len(p.Messages)*4 + 32
+			p.InputTokens = int(math.Ceil(float64(p.WireBytes)*rate)) + len(p.Messages)*4 + 32 + p.ImageTokens
 		}
 	} else {
-		p.InputTokens = p.WireBytes + len(p.Messages)*32 + 128
+		p.InputTokens = p.WireBytes + len(p.Messages)*32 + 128 + p.ImageTokens
 	}
 	p.ContentDigest = journal.Digest(visible)
 	p.Fingerprint = journal.Digest(struct {

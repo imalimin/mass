@@ -104,7 +104,7 @@ func validateRuntime(e Proposed) (bool, error) {
 		}
 		seen := map[string]bool{}
 		for _, a := range d.Attachments {
-			if !storage.ValidID(a.ID) || !storage.ValidID(a.Ref.ObjectID) || !hashPattern.MatchString(a.Ref.SHA256) || seen[a.ID] {
+			if !storage.ValidID(a.ID) || !storage.ValidID(a.Ref.ObjectID) || !hashPattern.MatchString(a.Ref.SHA256) || seen[a.ID] || a.Width < 0 || a.Height < 0 || (a.Path != "" && !run.ValidRelativeImagePath(a.Path)) {
 				return bad()
 			}
 			seen[a.ID] = true

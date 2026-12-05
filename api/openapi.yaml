@@ -6563,7 +6563,7 @@ components:
           pattern: ^[A-Za-z0-9._:-]{1,128}$
         text:
           type: string
-          minLength: 1
+          minLength: 0
           maxLength: 262144
         attachment_ids:
           type: array
@@ -6656,6 +6656,14 @@ components:
           type: string
         size:
           type: integer
+        path:
+          type: string
+        width:
+          type: integer
+          minimum: 1
+        height:
+          type: integer
+          minimum: 1
         ref:
           $ref: '#/components/schemas/RuntimeRef'
     AttachmentUploadInput:
@@ -6675,7 +6683,7 @@ components:
           maxLength: 128
         content_base64:
           type: string
-          maxLength: 11184812
+          maxLength: 27962028
     RuntimePlanStep:
       type: object
       additionalProperties: false

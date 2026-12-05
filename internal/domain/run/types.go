@@ -11,19 +11,20 @@ import (
 )
 
 var (
-	ErrState          = errors.New("run_state_conflict")
-	ErrCancelled      = errors.New("run_cancelled")
-	ErrBudget         = errors.New("budget_exceeded")
-	ErrSummary        = errors.New("context_summary_failed")
-	ErrOverflow       = errors.New("context_overflow")
-	ErrUnavailable    = errors.New("runtime_unavailable")
-	ErrProtocol       = errors.New("model_protocol_error")
-	ErrUnknownEffect  = errors.New("tool_effect_unknown")
-	ErrCodeTimeout    = errors.New("code_timeout")
-	ErrNetworkTimeout = errors.New("network_timeout")
-	ErrTool           = errors.New("unsupported_tool")
-	ErrCursor         = errors.New("invalid_cursor")
-	ErrPermission     = errors.New("permission_revoked")
+	ErrState             = errors.New("run_state_conflict")
+	ErrCancelled         = errors.New("run_cancelled")
+	ErrBudget            = errors.New("budget_exceeded")
+	ErrSummary           = errors.New("context_summary_failed")
+	ErrOverflow          = errors.New("context_overflow")
+	ErrUnavailable       = errors.New("runtime_unavailable")
+	ErrProtocol          = errors.New("model_protocol_error")
+	ErrUnknownEffect     = errors.New("tool_effect_unknown")
+	ErrCodeTimeout       = errors.New("code_timeout")
+	ErrNetworkTimeout    = errors.New("network_timeout")
+	ErrTool              = errors.New("unsupported_tool")
+	ErrCursor            = errors.New("invalid_cursor")
+	ErrPermission        = errors.New("permission_revoked")
+	ErrVisionUnsupported = errors.New("model_vision_unsupported")
 )
 
 const (
@@ -286,9 +287,26 @@ type Call struct {
 	Arguments       string `json:"arguments"`
 	ResponseEventID string `json:"response_event_id"`
 }
+type ImagePart struct {
+	AttachmentID string      `json:"attachment_id"`
+	Name         string      `json:"name,omitempty"`
+	MediaType    string      `json:"media_type"`
+	Path         string      `json:"path,omitempty"`
+	Size         int64       `json:"size"`
+	Width        int         `json:"width,omitempty"`
+	Height       int         `json:"height,omitempty"`
+	Ref          storage.Ref `json:"ref"`
+	Detail       string      `json:"detail,omitempty"`
+}
+type ContentPart struct {
+	Type  string     `json:"type"`
+	Text  string     `json:"text,omitempty"`
+	Image *ImagePart `json:"image,omitempty"`
+}
 type Message struct {
 	Role       string          `json:"role"`
 	Content    string          `json:"content"`
+	Parts      []ContentPart   `json:"parts,omitempty"`
 	ToolCalls  []Call          `json:"tool_calls,omitempty"`
 	ToolCallID string          `json:"tool_call_id,omitempty"`
 	Native     json.RawMessage `json:"native,omitempty"`
@@ -339,6 +357,7 @@ type Prepared struct {
 	Messages      []Message      `json:"messages"`
 	Tools         []ToolSpec     `json:"tools"`
 	InputTokens   int            `json:"input_tokens"`
+	ImageTokens   int            `json:"image_tokens,omitempty"`
 	WireBytes     int            `json:"wire_bytes,omitempty"`
 }
 type Outcome struct {

@@ -240,6 +240,11 @@ func (r *Runtime) RegisterAttachment(ctx context.Context, actor, space string, a
 		if o.SHA256 != a.Ref.SHA256 || o.Size != a.Size {
 			return storage.ErrIntegrity
 		}
+		if a.Path != "" {
+			if !run.ValidRelativeImagePath(a.Path) || o.Key != Key(r.Log.Prefix, space, "sessions", a.SessionID, a.Path) {
+				return storage.ErrIntegrity
+			}
+		}
 		entry := sessionlog.Attachment{Header: sessionlog.Header{Seq: int64(len(s.records)) + 1, Type: sessionlog.AttachmentAdded, Role: "system"}, Value: a}
 		if err := r.commit(ctx, s, "", entry); err != nil {
 			return err

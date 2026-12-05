@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -30,6 +32,9 @@ type RunControl interface {
 	Reserve(context.Context, string, string, int64) error
 	Settle(string, run.Usage) error
 }
+
+const maxRunImageCacheBytes = 64 << 20
+
 type Gateway struct {
 	Journal     *journal.Journal
 	Content     *resource.ContentStore
@@ -38,7 +43,63 @@ type Gateway struct {
 	Control     RunControl
 	Trace       *trace.Recorder
 	Delta       func(spaceID, runID, attemptID, text string)
+
+	imageMu    sync.Mutex
+	imageCache map[string][]byte
+	imageOrder []string
+	imageBytes int
 }
+
+func (g *Gateway) loadImage(ctx context.Context, s run.Snapshot, img run.ImagePart) ([]byte, error) {
+	if g.Content == nil || !storage.ValidID(img.Ref.ObjectID) || img.Ref.SHA256 == "" {
+		return nil, storage.ErrIntegrity
+	}
+	key := s.SpaceID + "/" + img.Ref.ObjectID + "/" + img.Ref.SHA256
+	g.imageMu.Lock()
+	if cached, ok := g.imageCache[key]; ok {
+		out := append([]byte(nil), cached...)
+		g.imageMu.Unlock()
+		return out, nil
+	}
+	g.imageMu.Unlock()
+
+	obj, file, err := g.Content.Read(ctx, s.ActorID, s.SpaceID, img.Ref.ObjectID)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	if obj.SHA256 != img.Ref.SHA256 || obj.Size <= 0 || obj.Size > run.MaxImageBytes {
+		return nil, storage.ErrIntegrity
+	}
+	raw, err := io.ReadAll(io.LimitReader(storage.ContextReader{Context: ctx, Reader: file}, obj.Size+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) != obj.Size {
+		return nil, storage.ErrIntegrity
+	}
+
+	g.imageMu.Lock()
+	if g.imageCache == nil {
+		g.imageCache = make(map[string][]byte)
+	}
+	if _, ok := g.imageCache[key]; !ok {
+		for len(g.imageOrder) > 0 && g.imageBytes+len(raw) > maxRunImageCacheBytes {
+			old := g.imageOrder[0]
+			g.imageOrder = g.imageOrder[1:]
+			g.imageBytes -= len(g.imageCache[old])
+			delete(g.imageCache, old)
+		}
+		if len(raw) <= maxRunImageCacheBytes {
+			g.imageCache[key] = append([]byte(nil), raw...)
+			g.imageOrder = append(g.imageOrder, key)
+			g.imageBytes += len(raw)
+		}
+	}
+	g.imageMu.Unlock()
+	return raw, nil
+}
+
 type attemptState struct {
 	id       string
 	retryOf  string
@@ -147,6 +208,8 @@ func (g *Gateway) callOnce(ctx context.Context, s run.Snapshot, p run.Prepared, 
 				code = "model_protocol_error"
 			} else if errors.Is(err, run.ErrOverflow) {
 				code = "context_overflow"
+			} else if errors.Is(err, run.ErrVisionUnsupported) {
+				code = "model_vision_unsupported"
 			}
 			if ctx.Err() != nil {
 				code = "model_interrupted"
@@ -176,7 +239,8 @@ func (g *Gateway) callOnce(ctx context.Context, s run.Snapshot, p run.Prepared, 
 		diagnostic.Record(ctx, "info", "model.attempt_started", "attempt_id=%s purpose=%s", attempt, purpose)
 	}
 	stage = "request"
-	reply, err = g.Transport.Stream(ctx, s, p, string(key), func(delta string) error {
+	streamCtx := run.WithImageLoader(ctx, g.loadImage)
+	reply, err = g.Transport.Stream(streamCtx, s, p, string(key), func(delta string) error {
 		if !utf8.ValidString(delta) {
 			return run.ErrProtocol
 		}

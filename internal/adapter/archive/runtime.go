@@ -423,8 +423,11 @@ func (r *Runtime) rehydrate(s *conversation, records []json.RawMessage) error {
 			if err := json.Unmarshal(raw, &d); err != nil {
 				return err
 			}
+			ref, err := r.attachmentRef(s, d.Value)
+			if err != nil {
+				return err
+			}
 			s.attachments[d.Value.ID] = d.Value
-			ref := r.fileRef(s, d.Value.Ref.ObjectID, "attachment", d.Value.MediaType, d.Value.Ref.SHA256, d.Value.Size)
 			s.blobs[ref.ID] = ref
 		case sessionlog.WorkspaceRestored:
 			var d sessionlog.Restored
@@ -495,6 +498,11 @@ func (r *Runtime) restoreAccepted(s *conversation, d sessionlog.Accepted) {
 		ID: d.MessageID, ContentID: ref.ObjectID, Attachments: d.Message.Attachments}, ref)
 	e.EventID, e.OccurredAt = d.UserEventID, d.AcceptedAt
 	for i, attachment := range d.Message.Attachments {
+		if _, exists := s.blobs[attachment.Ref.ObjectID]; !exists {
+			if blobRef, err := r.attachmentRef(s, attachment); err == nil {
+				s.blobs[blobRef.ID] = blobRef
+			}
+		}
 		ref := attachment.Ref
 		ref.Ordinal = i
 		e.Refs = append(e.Refs, ref)
@@ -828,6 +836,18 @@ func (r *Runtime) fileRef(s *conversation, id, kind, media, hash string, size in
 	key := strings.TrimSuffix(r.Log.Prefix, "/") + "/" + s.session.SpaceID + "/objects/" + id
 	return Reference(storage.Object{ID: id, SpaceID: s.session.SpaceID, Kind: kind, MediaType: media, SHA256: hash, Size: size,
 		Key: key, URI: r.Log.Blobs.URI(key), State: "ready"})
+}
+
+func (r *Runtime) attachmentRef(s *conversation, a run.Attachment) (Ref, error) {
+	ref := r.fileRef(s, a.Ref.ObjectID, "attachment", a.MediaType, a.Ref.SHA256, a.Size)
+	if a.Path != "" {
+		if !run.ValidRelativeImagePath(a.Path) {
+			return Ref{}, storage.ErrIntegrity
+		}
+		ref.Key = Key(r.Log.Prefix, s.session.SpaceID, "sessions", s.session.ID, a.Path)
+		ref.URI = r.Log.Blobs.URI(ref.Key)
+	}
+	return ref, nil
 }
 
 func (r *Runtime) workspaceKey(s *conversation, id string) string {

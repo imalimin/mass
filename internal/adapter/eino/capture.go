@@ -126,26 +126,32 @@ func (w *responseWire) observeLine(line []byte) {
 }
 
 type observedTransport struct {
-	base http.RoundTripper
-	wire *responseWire
+	base           http.RoundTripper
+	wire           *responseWire
+	allowLargeBody bool
 }
 
 func (t *observedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Body == nil {
 		return nil, errors.New("model request body is required")
 	}
-	const maxRequestBytes = 4 << 20
-	body, err := io.ReadAll(io.LimitReader(req.Body, maxRequestBytes+1))
-	_ = req.Body.Close()
-	if err != nil {
-		return nil, err
-	}
-	if len(body) > maxRequestBytes {
-		return nil, errors.New("model request exceeds size limit")
-	}
 	copyReq := req.Clone(req.Context())
-	copyReq.Body = io.NopCloser(bytes.NewReader(body))
-	copyReq.ContentLength = int64(len(body))
+	if t.allowLargeBody {
+		copyReq.Body = req.Body
+		copyReq.ContentLength = req.ContentLength
+	} else {
+		const maxRequestBytes = 4 << 20
+		body, err := io.ReadAll(io.LimitReader(req.Body, maxRequestBytes+1))
+		_ = req.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if len(body) > maxRequestBytes {
+			return nil, errors.New("model request exceeds size limit")
+		}
+		copyReq.Body = io.NopCloser(bytes.NewReader(body))
+		copyReq.ContentLength = int64(len(body))
+	}
 	copyReq.GetBody = nil // A retry must be a distinct gateway attempt, recorded again.
 	response, err := t.base.RoundTrip(copyReq)
 	if err != nil {
@@ -243,6 +249,55 @@ func isContextOverflow(status int, body []byte, err error) bool {
 			"input length",
 			"reduce the length of the messages",
 			"tokens exceed",
+		} {
+			if strings.Contains(lower, needle) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isVisionUnsupported(status int, body []byte, err error) bool {
+	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+		return false
+	}
+	var payload struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Error   struct {
+			Code    string `json:"code"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	messages := []string{}
+	if len(body) > 0 && json.Unmarshal(body, &payload) == nil {
+		messages = append(messages, payload.Code, payload.Message, payload.Error.Code, payload.Error.Type, payload.Error.Message)
+	} else if len(body) > 0 {
+		messages = append(messages, string(body))
+	}
+	if err != nil {
+		messages = append(messages, err.Error())
+	}
+	for _, msg := range messages {
+		lower := strings.ToLower(msg)
+		for _, needle := range []string{
+			"does not support image",
+			"not support image",
+			"does not support vision",
+			"not support vision",
+			"image input is not supported",
+			"image_url is not supported",
+			"multimodal is not supported",
+			"does not support multimodal",
+			"not support multimodal",
+			"unsupported image",
+			"unsupported content part",
+			"invalid content type: image",
+			"不支持图片",
+			"不支持多模态",
+			"不支持视觉",
 		} {
 			if strings.Contains(lower, needle) {
 				return true

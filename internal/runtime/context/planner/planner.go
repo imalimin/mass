@@ -29,7 +29,9 @@ Errors encountered, fixes, and user feedback.
 ## Pending Jobs
 Explicitly requested work still incomplete at the end of this summarized history.
 ## Critical Context
-Decisions and rationale, constraints, preferences, open questions, and exact data/constants needed to continue.`
+Decisions and rationale, constraints, preferences, open questions, and exact data/constants needed to continue.
+## Visual Context
+Key visual details from any user-provided images that will no longer be re-sent: UI state/layout, visible text/error messages, chart values/trends, diagram structure, and notable objects (reference images in order).`
 
 const maxSummaryOverflowRetries = 2
 
@@ -159,7 +161,7 @@ func (p *Planner) prepare(ctx context.Context, s run.Snapshot, failed *run.Prepa
 		trial := run.Prepared{Messages: summaryMessages(prepared.Messages[:end]), Tools: prepared.Tools}
 		projector.FinalizeWithCalibration(&trial, trialCal)
 		fits := projector.Fits(trial, s)
-		if failed != nil && failed.WireBytes > 0 && trial.WireBytes >= failed.WireBytes {
+		if failed != nil && payloadWeight(*failed) > 0 && payloadWeight(trial) >= payloadWeight(*failed) {
 			fits = false
 		}
 		if fits {
@@ -176,7 +178,7 @@ func (p *Planner) prepare(ctx context.Context, s run.Snapshot, failed *run.Prepa
 	required := prepared
 	required.Messages = append([]run.Message{prepared.Messages[0]}, prepared.Messages[end:]...)
 	projector.FinalizeWithCalibration(&required, trialCal)
-	if !projector.Fits(required, s) || (failed != nil && failed.WireBytes > 0 && required.WireBytes >= failed.WireBytes) {
+	if !projector.Fits(required, s) || (failed != nil && payloadWeight(*failed) > 0 && payloadWeight(required) >= payloadWeight(*failed)) {
 		estimatedInput = required.InputTokens
 		return prepared, run.ErrOverflow
 	}
@@ -309,10 +311,14 @@ func (p *Planner) prepare(ctx context.Context, s run.Snapshot, failed *run.Prepa
 	if failed == nil && compacted.InputTokens >= prepared.InputTokens {
 		return prepared, run.ErrSummary
 	}
-	if failed != nil && failed.WireBytes > 0 && compacted.WireBytes >= failed.WireBytes {
+	if failed != nil && payloadWeight(*failed) > 0 && payloadWeight(compacted) >= payloadWeight(*failed) {
 		return prepared, run.ErrSummary
 	}
 	return p.save(ctx, s, compacted)
+}
+
+func payloadWeight(p run.Prepared) int {
+	return p.WireBytes + p.ImageTokens*4
 }
 
 func summaryCoverage(blocks []run.ContextBlock) ([]string, int64) {

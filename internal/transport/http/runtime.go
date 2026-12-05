@@ -138,7 +138,7 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 			MediaType string `json:"media_type"`
 			Content   string `json:"content_base64"`
 		}
-		if err := decodeCatalog(w, r, &b, 12<<20); err != nil {
+		if err := decodeCatalog(w, r, &b, 32<<20); err != nil {
 			return err
 		}
 		raw, err := base64.StdEncoding.Strict().DecodeString(b.Content)

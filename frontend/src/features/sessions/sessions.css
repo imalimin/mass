@@ -425,6 +425,16 @@ button.conversation-copy-id { width: 30px; height: 32px; flex: none; }
 :is(.chat-turn-content, .workspace-preview) .safe-markdown table { font-size: 13px; }
 .attached-file { font-size: 12px; margin-top: 6px; color: var(--accent-text); overflow-wrap: anywhere; }
 .attached-file:hover { text-decoration: underline; }
+.attached-images { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.attached-image-button { padding: 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--surface); cursor: zoom-in; line-height: 0; }
+.attached-image-button:hover { border-color: var(--focus); }
+.attached-image-thumb { display: block; width: 120px; height: 90px; object-fit: cover; border-radius: 9px; }
+.image-lightbox { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 20px; background: var(--scrim); }
+.image-lightbox-body { max-width: min(92vw, 1080px); max-height: 90dvh; display: flex; flex-direction: column; gap: 10px; padding: 12px 14px 14px; border-radius: 14px; background: var(--surface-raised); box-shadow: 0 12px 36px #0008; }
+.image-lightbox-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; color: var(--text); }
+.image-lightbox-bar > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.image-lightbox-actions { display: flex; align-items: center; gap: 10px; flex: none; font-size: 12px; }
+.image-lightbox-body img { max-width: 100%; max-height: calc(90dvh - 76px); object-fit: contain; border-radius: 8px; }
 .conversation-page pre { max-height: 370px; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; font-size: 12px; line-height: 1.65; }
 .chat-turn-content .safe-markdown pre { padding: 11px 12px; border-radius: 10px; background: var(--surface-raised); }
 .typing-cursor { display: inline-block; width: 7px; height: 1em; vertical-align: -.14em; margin-left: 2px; background: var(--focus); border-radius: 2px; }
@@ -617,6 +627,7 @@ button.conversation-copy-id { width: 30px; height: 32px; flex: none; }
   background: var(--bg);
 }
 .chat-composer { min-width: 0; padding: 8px 10px 10px; }
+.chat-composer.is-dragging { outline: 2px dashed var(--focus); outline-offset: -2px; }
 .chat-composer textarea { min-height: 55px; max-height: min(25dvh, 210px); padding: 7px 8px; font-size: 14px; }
 .composer-tools { display: flex; justify-content: space-between; align-items: end; gap: 8px; padding-top: 4px; }
 .composer-options { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
@@ -630,9 +641,10 @@ select.composer-version:disabled { color: var(--subtle); background: var(--surfa
 .readonly-replay { margin: 0; padding: 12px; color: var(--muted); text-align: center; font-size: 12px; }
 .composer-hint { margin: 7px 0 0; color: var(--muted); text-align: end; font-size: 11px; }
 .composer-files { display: flex; flex-wrap: wrap; gap: 6px; padding: 0; margin: 0 0 6px; list-style: none; }
-.composer-files li { display: flex; align-items: center; min-width: 0; max-width: 100%; gap: 4px; padding: 2px 4px 2px 8px; background: var(--hover); border-radius: 8px; font-size: 12px; }
+.composer-files li { display: flex; align-items: center; min-width: 0; max-width: 220px; gap: 6px; padding: 4px 4px 4px 6px; background: var(--hover); border-radius: 10px; font-size: 12px; }
 .composer-files span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.composer-files button.icon-button { width: 26px; height: 26px; }
+.composer-files button.icon-button { width: 26px; height: 26px; flex: none; }
+.composer-image-thumb { width: 32px; height: 32px; object-fit: cover; border-radius: 6px; flex: none; background: var(--surface); }
 .jump-to-latest { position: absolute; left: 50%; bottom: calc(100% + 5px); transform: translateX(-50%); box-shadow: 0 3px 12px #0005; white-space: nowrap; }
 .workspace-notice { margin: 0 0 10px; }
 .workspace-notice p { margin: 4px 0; }

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { agentSessionsPath } from '../../app/routes'
@@ -21,6 +21,28 @@ type Turn = { key: string; runID?: string; user?: Message; assistant: Message[] 
 type DraftMessage = { text: string; files: File[]; key: string; workspaceCleanup?: boolean }
 type SubmittedMessage = { run: Run; text: string; attachments: Attachment[] }
 const cleanupText = '帮我清理当前工作区的非产物中间文件'
+const MAX_IMAGE_UPLOAD_BYTES = 20 * 1024 * 1024
+const MAX_IMAGES_PER_TURN = 8
+const IMAGE_ACCEPT = 'image/jpeg,image/png,image/webp,image/gif'
+const IMAGE_MEDIA_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+const IMAGE_EXT_MEDIA_TYPES: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+}
+function resolveImageMediaType(file: File): string {
+  const raw = file.type.split(';')[0]?.trim().toLowerCase() ?? ''
+  if (raw === 'image/jpg') return 'image/jpeg'
+  if (IMAGE_MEDIA_TYPES.has(raw)) return raw
+  const ext = file.name.split('.').at(-1)?.toLowerCase() ?? ''
+  return IMAGE_EXT_MEDIA_TYPES[ext] ?? ''
+}
+function isImageAttachment(attachment: Attachment): boolean {
+  const base = attachment.media_type.split(';')[0]?.trim().toLowerCase() ?? ''
+  return base === 'image/jpg' || IMAGE_MEDIA_TYPES.has(base)
+}
 const statuses: Record<string, string> = { queued: '排队中', running: '运行中', waiting_input: '等待回复', succeeded: '已完成', failed: '失败', cancelled: '已取消' }
 const toolStatuses: Record<string, string> = {
   parameters: '准备中', parameters_complete: '准备中', not_started: '待执行', running: '运行中',
@@ -171,6 +193,34 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
   }, [client, space, sessionID, agent.id, runID, ended])
 
   const [fileError, setFileError] = useState('')
+  const [draggingImages, setDraggingImages] = useState(false)
+  const previewURLs = useMemo(() => files.map(file => URL.createObjectURL(file)), [files])
+  useEffect(() => () => { previewURLs.forEach(url => URL.revokeObjectURL(url)) }, [previewURLs])
+  const addImages = (incoming: Iterable<File>) => {
+    const selected = Array.from(incoming)
+    if (!selected.length) return
+    const next: File[] = []
+    let error = ''
+    let remaining = MAX_IMAGES_PER_TURN - files.length
+    for (const file of selected) {
+      if (!resolveImageMediaType(file)) {
+        error = '仅支持 JPG、PNG、WebP、GIF 图片'
+        continue
+      }
+      if (file.size === 0 || file.size > MAX_IMAGE_UPLOAD_BYTES) {
+        error = '单张图片不能超过 20 MB'
+        continue
+      }
+      if (remaining <= 0) {
+        error = `单轮最多上传 ${MAX_IMAGES_PER_TURN} 张图片`
+        break
+      }
+      remaining--
+      next.push(file)
+    }
+    setFileError(error)
+    if (next.length) setFiles(items => [...items, ...next])
+  }
   const submit = useMutation({
     mutationFn: async (draft: DraftMessage) => {
       if (draft.workspaceCleanup) {
@@ -289,7 +339,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
   const canSend = waiting && !!latest
     ? !submitBlocked && !answer.isPending && !!text.trim()
     : (sessionID ? ownsSession && runs.isSuccess && !session.data?.workspace_error : !agent.archived && validVersion)
-      && !busy && !submitBlocked && !submit.isPending && !!text.trim()
+      && !busy && !submitBlocked && !submit.isPending && (!!text.trim() || files.length > 0)
   const submitMessage = submit.mutate
   useEffect(() => {
     if (!initialPrompt || initialAttempted.current || !canSend || waiting || text !== initialPrompt.text || files.length) return
@@ -470,7 +520,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
           </div>
           {!remoteActive && stream.error && <p role="alert" className="stream-error">{stream.error} <button type="button" className="secondary" onClick={() => setGeneration(x => x + 1)}><Icon name="refresh" />重新同步事件</button></p>}
         </>}
-        {pending && <ChatMessage role="user" text={pending.text} space={space} pending />}
+        {pending && <ChatMessage role="user" text={pending.text} localImages={pending.files.length ? previewURLs : undefined} space={space} pending />}
       </div>
     </div>
     {!readOnly && <div className="composer-dock">
@@ -500,14 +550,46 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
       </div>}
       {fileError && <p role="alert">{fileError}</p>}
       {errors.map((error, i) => <p role="alert" key={i}>{error?.message}</p>)}
-      <form className="chat-composer" onSubmit={event => { event.preventDefault(); send() }}>
-        {files.length > 0 && <ul className="composer-files">{files.map((file, index) => <li key={index}>
+      <form className={`chat-composer${draggingImages ? ' is-dragging' : ''}`}
+        onSubmit={event => { event.preventDefault(); send() }}
+        onDragOver={event => {
+          if (submit.isPending || waiting) return
+          if (Array.from(event.dataTransfer.types).includes('Files')) {
+            event.preventDefault()
+            setDraggingImages(true)
+          }
+        }}
+        onDragLeave={event => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDraggingImages(false)
+        }}
+        onDrop={event => {
+          event.preventDefault()
+          setDraggingImages(false)
+          if (submit.isPending || waiting) return
+          if (event.dataTransfer.files?.length) addImages(event.dataTransfer.files)
+        }}>
+        {files.length > 0 && <ul className="composer-files">{files.map((file, index) => <li className="composer-image-item" key={`${file.name}-${file.size}-${index}`}>
+          <img className="composer-image-thumb" src={previewURLs[index]} alt={file.name} />
           <span title={file.name}>{file.name}</span>
-          <button className="icon-button" type="button" disabled={submit.isPending} aria-label={`移除附件 ${file.name}`} title={`移除附件 ${file.name}`}
-            onClick={() => setFiles(items => items.filter(item => item !== file))}><Icon name="close" size={14} /></button>
+          <button className="icon-button" type="button" disabled={submit.isPending} aria-label={`移除图片 ${file.name}`} title={`移除图片 ${file.name}`}
+            onClick={() => { setFileError(''); setFiles(items => items.filter(item => item !== file)) }}><Icon name="close" size={14} /></button>
         </li>)}</ul>}
         <textarea ref={composer} aria-label="输入任务" value={text} onChange={event => setText(event.target.value)} readOnly={submit.isPending || answer.isPending}
-          maxLength={262144} rows={2} placeholder={waiting ? '也可以直接在这里输入回复，继续当前任务…' : '输入任务，继续对话…'}
+          maxLength={262144} rows={2} placeholder={waiting ? '也可以直接在这里输入回复，继续当前任务…' : '输入任务，或粘贴/拖拽图片…'}
+          onPaste={event => {
+            if (submit.isPending || waiting) return
+            const pastedImages: File[] = []
+            for (const item of Array.from(event.clipboardData?.items ?? [])) {
+              if (item.kind === 'file') {
+                const file = item.getAsFile()
+                if (file) pastedImages.push(file)
+              }
+            }
+            if (pastedImages.length > 0) {
+              if (!event.clipboardData?.getData('text/plain')) event.preventDefault()
+              addImages(pastedImages)
+            }
+          }}
           onKeyDown={event => {
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
               event.preventDefault()
@@ -516,16 +598,14 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
           }} />
         <div className="composer-tools">
           <div className="composer-options">
-            <input ref={fileInput} type="file" hidden aria-label="添加任务附件" disabled={submit.isPending || waiting || files.length >= 16}
+            <input ref={fileInput} type="file" accept={IMAGE_ACCEPT} multiple hidden aria-label="添加图片" disabled={submit.isPending || waiting || files.length >= MAX_IMAGES_PER_TURN}
               onChange={event => {
-                const file = event.currentTarget.files?.[0]
+                const picked = event.currentTarget.files
+                if (picked?.length) addImages(picked)
                 event.currentTarget.value = ''
-                if (!file) return
-                setFileError(file.size > 8 * 1024 * 1024 ? '附件不能超过 8 MiB' : '')
-                if (file.size <= 8 * 1024 * 1024) setFiles(items => [...items, file])
               }} />
-            <button type="button" className="secondary attach-button" disabled={submit.isPending || waiting || files.length >= 16}
-              onClick={() => fileInput.current?.click()} title={waiting ? '回答等待中的问题时不支持添加附件' : '添加附件（每个最多 8 MiB）'}><Icon name="attach" />附件</button>
+            <button type="button" className="secondary attach-button" disabled={submit.isPending || waiting || files.length >= MAX_IMAGES_PER_TURN}
+              onClick={() => fileInput.current?.click()} title={waiting ? '回答等待中的问题时不支持添加图片' : `添加图片（超过 3 MB 将自动降级为 JPG，单张不超过 20 MB，单轮最多 ${MAX_IMAGES_PER_TURN} 张）`}><Icon name="attach" />图片{files.length > 0 ? ` (${files.length}/${MAX_IMAGES_PER_TURN})` : ''}</button>
             {draftRevision ? <span className="composer-version">草稿调试 · r{draftRevision}</span>
               : fixedVersion ? <select className="composer-version" aria-label="当前版本" disabled value={fixedVersion} title={fixedVersion}>
                 <option value={fixedVersion}>{fixedVersionText}</option>
@@ -556,26 +636,54 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
 }
 
 async function uploadAttachment(sessionURL: string, file: File) {
+  const mediaType = resolveImageMediaType(file)
+  if (!mediaType) throw new Error('仅支持 JPG、PNG、WebP、GIF 图片')
   const bytes = new Uint8Array(await file.arrayBuffer())
   let binary = ''
   for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768))
-  const types: Record<string, string> = { json: 'application/json', csv: 'text/csv', txt: 'text/plain' }
-  const mediaType = file.type || types[file.name.split('.').at(-1)?.toLowerCase() ?? ''] || 'application/octet-stream'
-  return request<Attachment>(`${sessionURL}/attachments`, 'POST', { name: file.name, media_type: mediaType, content_base64: btoa(binary) })
+  return request<Attachment>(`${sessionURL}/attachments`, 'POST', { name: file.name || `image.${mediaType.split('/')[1]}`, media_type: mediaType, content_base64: btoa(binary) })
 }
 
-function ChatMessage({ role, text, live, attachments, space, contentID, pending }: {
+function ChatMessage({ role, text, live, attachments, localImages, space, contentID, pending }: {
   role: 'user' | 'assistant'; text: string; live?: Schema['UIMessage']; attachments?: Attachment[]
-  space: string; contentID?: string; pending?: boolean
+  localImages?: string[]; space: string; contentID?: string; pending?: boolean
 }) {
+  const [lightbox, setLightbox] = useState<{ src: string; name: string; download?: string } | null>(null)
+  const imageAttachments = attachments?.filter(isImageAttachment) ?? []
+  const fileAttachments = attachments?.filter(a => !isImageAttachment(a)) ?? []
   return <article className={`chat-turn ${role}`}>
     {role === 'assistant' && <div className="assistant-label"><Icon name="bot" size={25} className="assistant-icon" /><strong>助手</strong>{live?.incomplete && <small>输出未完成</small>}</div>}
     <div className="chat-turn-content">
+      {imageAttachments.length > 0 && <div className="attached-images">
+        {imageAttachments.map(a => {
+          const inlineURL = `/api/v1/spaces/${space}/payloads/${a.ref.object_id}?inline=1`
+          const downloadURL = `/api/v1/spaces/${space}/payloads/${a.ref.object_id}`
+          return <button key={a.id} type="button" className="attached-image-button" title={a.name}
+            onClick={() => setLightbox({ src: inlineURL, name: a.name, download: downloadURL })}>
+            <img className="attached-image-thumb" src={inlineURL} alt={a.name} loading="lazy" />
+          </button>
+        })}
+      </div>}
+      {localImages && localImages.length > 0 && <div className="attached-images">
+        {localImages.map((src, i) => <img key={i} className="attached-image-thumb" src={src} alt={`待发送图片 ${i + 1}`} />)}
+      </div>}
       <MessageText text={text} plain={role === 'user'} live={live} />
-      {attachments?.map(a => <a className="attached-file icon-link" key={a.id} href={`/api/v1/spaces/${space}/payloads/${a.ref.object_id}`} download><Icon name="file" size={16} />{a.name}</a>)}
+      {fileAttachments.map(a => <a className="attached-file icon-link" key={a.id} href={`/api/v1/spaces/${space}/payloads/${a.ref.object_id}`} download><Icon name="file" size={16} />{a.name}</a>)}
       {contentID && <a className="attached-file icon-link" href={`/api/v1/spaces/${space}/payloads/${contentID}`} download><Icon name="download" size={16} />下载完整内容</a>}
       {pending && <small>正在发送…</small>}
     </div>
+    {lightbox && <div className="image-lightbox" role="dialog" aria-modal="true" aria-label={lightbox.name} onClick={() => setLightbox(null)}>
+      <div className="image-lightbox-body" onClick={event => event.stopPropagation()}>
+        <div className="image-lightbox-bar">
+          <span title={lightbox.name}>{lightbox.name}</span>
+          <div className="image-lightbox-actions">
+            {lightbox.download && <a className="icon-link" href={lightbox.download} download><Icon name="download" size={15} />下载原图</a>}
+            <button type="button" className="icon-button" aria-label="关闭预览" onClick={() => setLightbox(null)}><Icon name="close" size={16} /></button>
+          </div>
+        </div>
+        <img src={lightbox.src} alt={lightbox.name} />
+      </div>
+    </div>}
   </article>
 }
 

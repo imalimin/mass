@@ -2150,6 +2150,9 @@ export interface components {
             name: string;
             media_type: string;
             size: number;
+            path?: string;
+            width?: number;
+            height?: number;
             ref: components["schemas"]["RuntimeRef"];
         };
         AttachmentUploadInput: {

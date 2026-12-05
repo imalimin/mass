@@ -605,6 +605,7 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 			space, id := r.PathValue("space_id"), r.PathValue("id")
 			var reader io.Reader
 			var size int64
+			var mediaType string
 			filename := id
 			if entry := r.URL.Query().Get("path"); entry != "" {
 				raw, _, err := resource.ReadSkillPackageFile(ctx, storageOptions.Content, u.ID, space, id, entry)
@@ -618,7 +619,7 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 					return err
 				}
 				defer file.Close()
-				reader, size = file, object.Size
+				reader, size, mediaType = file, object.Size, object.MediaType
 			}
 			check := func(ctx context.Context) error {
 				if _, err := svc.Me(ctx, token(r)); err != nil {
@@ -629,8 +630,20 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 			if err = check(ctx); err != nil {
 				return err
 			}
-			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
+			if r.URL.Query().Get("inline") == "1" {
+				if canonical, _, ok := run.NormalizeImageMediaType(mediaType); ok {
+					w.Header().Set("Content-Type", canonical)
+					w.Header().Set("Content-Disposition", "inline")
+					w.Header().Set("X-Content-Type-Options", "nosniff")
+					w.Header().Set("Cache-Control", "private, max-age=86400")
+				} else {
+					w.Header().Set("Content-Type", "application/octet-stream")
+					w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
+				}
+			} else {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
+			}
 			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 			w.WriteHeader(200)
 			_ = copyAuthorized(ctx, w, reader, check)

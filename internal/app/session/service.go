@@ -378,7 +378,7 @@ func (s *Service) SubmitWorkspaceCleanup(ctx context.Context, actor, space, sess
 }
 
 func (s *Service) submit(ctx context.Context, actor, space, sessionID string, in SubmitInput, workspaceCleanup bool) (run.View, error) {
-	if !keyPattern.MatchString(in.Key) || len(in.Text) > 256<<10 || !utf8.ValidString(in.Text) || strings.TrimSpace(in.Text) == "" {
+	if !keyPattern.MatchString(in.Key) || len(in.Text) > 256<<10 || !utf8.ValidString(in.Text) || (strings.TrimSpace(in.Text) == "" && len(in.Attachments) == 0) {
 		return run.View{}, identity.ErrInvalid
 	}
 	if in.InteractionTimeoutSeconds < 0 || in.InteractionTimeoutSeconds > run.MaxInteractionTimeoutSeconds {
@@ -478,10 +478,17 @@ func (s *Service) submitNewRun(ctx context.Context, actor string, session run.Se
 	}
 	attachments := []run.Attachment{}
 	refs := []storage.Ref{Ref(o, "content")}
+	imageCount := 0
 	for i, id := range in.Attachments {
 		a, e := s.Repo.RuntimeAttachment(ctx, actor, space, sessionID, id)
 		if e != nil {
 			return run.View{}, e
+		}
+		if run.IsImageMediaType(a.MediaType) {
+			imageCount++
+			if imageCount > run.MaxImagesPerTurn {
+				return run.View{}, identity.ErrInvalid
+			}
 		}
 		attachments = append(attachments, a)
 		ref := a.Ref

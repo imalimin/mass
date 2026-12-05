@@ -239,6 +239,7 @@ func TestPrefixReusingSummaryPreservesTaskPrefixAndTools(t *testing.T) {
 		"## Errors and Fixes",
 		"## Pending Jobs",
 		"## Critical Context",
+		"## Visual Context",
 	} {
 		if !strings.Contains(lastMsg.Content, heading) {
 			t.Fatalf("SummaryPrompt missing section heading %q", heading)

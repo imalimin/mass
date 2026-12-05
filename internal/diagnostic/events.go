@@ -162,6 +162,7 @@ func Cause(err error) string {
 		{run.ErrUnavailable, "runtime_unavailable"}, {run.ErrState, "run_state_conflict"},
 		{run.ErrCodeTimeout, "code_timeout"}, {run.ErrNetworkTimeout, "network_timeout"},
 		{run.ErrUnknownEffect, "tool_effect_unknown"}, {storage.ErrInvalid, "invalid_request"},
+		{run.ErrVisionUnsupported, "model_vision_unsupported"},
 	} {
 		if errors.Is(err, known.err) {
 			return known.code

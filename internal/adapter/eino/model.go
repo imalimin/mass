@@ -2,6 +2,7 @@ package einoadapter
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,14 +15,16 @@ import (
 	jschema "github.com/eino-contrib/jsonschema"
 	"github.com/imalimin/mass/internal/diagnostic"
 	"github.com/imalimin/mass/internal/domain/run"
+	"github.com/imalimin/mass/internal/domain/storage"
 )
 
 const DefaultModelTimeout = 30 * time.Minute
 
 type ModelTransport struct {
-	Base    http.RoundTripper
-	Fake    model.ToolCallingChatModel
-	Timeout time.Duration
+	Base        http.RoundTripper
+	Fake        model.ToolCallingChatModel
+	Timeout     time.Duration
+	ImageLoader run.ImageLoader
 }
 
 func (t *ModelTransport) Source() string {
@@ -33,11 +36,51 @@ func (t *ModelTransport) Source() string {
 
 func (t *ModelTransport) Stream(ctx context.Context, s run.Snapshot, p run.Prepared, key string, delta func(string) error) (reply run.Reply, retErr error) {
 	messages := make([]*schema.Message, 0, len(p.Messages))
+	hasImages := false
+	loader := t.ImageLoader
+	if loader == nil {
+		loader = run.ImageLoaderFrom(ctx)
+	}
 	for _, m := range p.Messages {
 		var out schema.Message
 		if len(m.Native) > 0 {
 			if json.Unmarshal(m.Native, &out) != nil {
 				return reply, run.ErrProtocol
+			}
+		} else if len(m.Parts) > 0 {
+			out.Role = schema.RoleType(m.Role)
+			out.ToolCallID = m.ToolCallID
+			out.UserInputMultiContent = make([]schema.MessageInputPart, 0, len(m.Parts))
+			for _, part := range m.Parts {
+				switch part.Type {
+				case "text":
+					out.UserInputMultiContent = append(out.UserInputMultiContent, schema.MessageInputPart{
+						Type: schema.ChatMessagePartTypeText,
+						Text: part.Text,
+					})
+				case "image":
+					if part.Image == nil || loader == nil {
+						return reply, storage.ErrIntegrity
+					}
+					raw, err := loader(ctx, s, *part.Image)
+					if err != nil {
+						return reply, err
+					}
+					encoded := base64.StdEncoding.EncodeToString(raw)
+					hasImages = true
+					out.UserInputMultiContent = append(out.UserInputMultiContent, schema.MessageInputPart{
+						Type: schema.ChatMessagePartTypeImageURL,
+						Image: &schema.MessageInputImage{
+							MessagePartCommon: schema.MessagePartCommon{
+								Base64Data: &encoded,
+								MIMEType:   part.Image.MediaType,
+							},
+							Detail: schema.ImageURLDetail(part.Image.Detail),
+						},
+					})
+				default:
+					return reply, run.ErrProtocol
+				}
 			}
 		} else {
 			out.Role = schema.RoleType(m.Role)
@@ -90,7 +133,7 @@ func (t *ModelTransport) Stream(ctx context.Context, s run.Snapshot, p run.Prepa
 		if base == nil {
 			base = http.DefaultTransport
 		}
-		capture := &observedTransport{base: base, wire: wire}
+		capture := &observedTransport{base: base, wire: wire, allowLargeBody: hasImages}
 		zero := 0
 		temperature := float32(s.Definition.Model.Temperature)
 		output := s.Definition.OutputTokens
@@ -119,6 +162,9 @@ func (t *ModelTransport) Stream(ctx context.Context, s run.Snapshot, p run.Prepa
 		underlying = diagnostic.Cause(err)
 		if isContextOverflow(wire.httpStatus(), wire.errorBody(), err) {
 			return reply, run.ErrOverflow
+		}
+		if isVisionUnsupported(wire.httpStatus(), wire.errorBody(), err) {
+			return reply, run.ErrVisionUnsupported
 		}
 		return reply, errors.New("model_transport_failed")
 	}
