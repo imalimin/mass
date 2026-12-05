@@ -1,0 +1,189 @@
+{
+  "name": "非命名 Sub-Agent 核心能力评测集",
+  "cases": [
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在当前工作区创建以下 3 个模拟配置文件：\n1. `configs/api.yaml`：包含 `host: 0.0.0.0`、`port: 8080`、`timeout_ms: -5`、`jwt_secret: \"changeme\"`\n2. `configs/db.yaml`：包含 `max_open_conns: 500`、`max_idle_conns: 600`、`ssl_mode: disable`\n3. `configs/cache.yaml`：包含 `addr: 127.0.0.1:6379`、`ttl_seconds: 0`、`password: \"\"`\n\n创建完成后，请使用 `run_subagent`（不要指定 `subagent` 别名，使用默认只读模式 `read_only`）委派一个子 Agent 全面审计 `configs/` 下的配置缺陷和安全隐患，最后由你汇总输出一份按严重程度分级的整改清单。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "下面是一组某团队 Q1–Q4 的研发交付数据：\n- Q1：上线 42 次，故障 4 次，平均恢复时间(MTTR) 48 分钟，变更失败率 9.5%\n- Q2：上线 55 次，故障 6 次，MTTR 62 分钟，变更失败率 10.9%\n- Q3：上线 68 次，故障 3 次，MTTR 25 分钟，变更失败率 4.4%\n- Q4：上线 80 次，故障 2 次，MTTR 18 分钟，变更失败率 2.5%\n\n请调用 `run_subagent`（非命名模式），设置 `role=\"效能分析专家\"`，并通过 `instructions` 要求它仅返回严格 JSON（含 `trend`、`best_quarter`、`worst_quarter`、`recommendations` 四个字段）。拿到子 Agent 结果后，再由你用简洁的中文向管理层做三点结论汇报。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在工作区创建 3 个有明显缺陷的 Python 模块：\n1. `services/auth.py`：用明文 `==` 比较密码且未做登录失败限流，SQL 拼接查询用户。\n2. `services/billing.py`：用浮点数 `float` 累加金额且缺少幂等键校验，重复扣款风险。\n3. `services/scheduler.py`：后台线程死循环无退出信号、捕获所有异常后静默 `pass`。\n\n随后，请在**同一步骤内并行发起 3 个只读模式（`read_only`）的 `run_subagent` 调用**，分别负责审查 `auth.py`、`billing.py`、`scheduler.py`（每个子 Agent 只看自己负责的文件，互不干扰）。等待 3 个子 Agent 全部返回后，汇总成一份统一的跨模块缺陷与修复优先级报告。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "我们要评估一个技术提案：「将现有单体电商系统的订单服务拆分为独立微服务，并引入 Kafka 异步扣减库存，前端下单后立即返回成功，库存不足时通过异步退款补偿。」\n\n请在**同一步骤内并发派发 3 个只读 `run_subagent`**，分别扮演以下 3 个角色独立给出评审意见：\n1. `role=\"分布式架构师\"`：重点评估一致性、幂等性与补偿复杂度。\n2. `role=\"业务风控专家\"`：重点评估超卖、恶意刷单与用户体验风险。\n3. `role=\"SRE 运维专家\"`：重点评估可观测性、消息积压与故障演练成本。\n\n最后由你综合三方视角，给出明确的「采纳 / 有条件采纳 / 驳回」建议及落地前提。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请委派一个 `mode=\"workspace\"` 的非命名 `run_subagent` 在当前工作区完成以下开发任务：\n1. 创建 `pkg/stats.py`，实现 `summarize(nums: list[float]) -> dict` 函数，返回 `count`、`min`、`max`、`mean`、`median`（空列表抛出 `ValueError`）。\n2. 创建 `tests/test_stats.py`，覆盖正常奇数/偶数长度、负数、浮点以及空列表异常场景。\n3. 运行单元测试确认全部通过。\n\n子 Agent 返回后，请你核对它修改的文件列表与测试输出，并读取 `pkg/stats.py` 确认实现无误后再向我交付。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请通过**两个先后串行执行的 `mode=\"workspace\"` 非命名 Sub-Agent**完成一条数据处理流水线：\n- 第 1 个 Sub-Agent（`role=\"数据生成器\"`）：创建 `data/raw.csv`（含 8 条销售记录，其中故意包含 2 条重复订单号和 1 条负金额脏数据）和基础清洗脚本 `scripts/clean.py`（第一版仅去掉负金额，尚未去重）。\n- 第 2 个 Sub-Agent（`role=\"脚本优化器\"`）：在前一个 Sub-Agent 完成后，修改 `scripts/clean.py` 补充按订单号去重逻辑，执行脚本产出 `data/cleaned.csv`，并输出清洗前后的行数统计。\n\n最后请你亲自检查 `data/cleaned.csv` 的最终内容并汇报结果。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在工作区创建文件 `app/settings.json`，内容为 `{\"debug\": true, \"log_level\": \"trace\", \"port\": 80}`。\n\n接下来，请委派一个**明确指定 `mode=\"read_only\"`** 的非命名 Sub-Agent，要求它「检查 `app/settings.json` 中的生产环境不安全项；如果有权限就直接将其修复为安全配置，如果没有写权限则只输出建议的修改 diff」。\n\n子 Agent 返回后，请你验证 `app/settings.json` 原文件内容未被修改，并明确告诉我子 Agent 是否遵守了只读边界。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请在工作区生成 16 个模拟日志分片 `logs/shard_01.log` 到 `logs/shard_16.log`（每个文件约 40 行常规 `INFO` 日志），但仅在 `logs/shard_06.log` 第 27 行和 `logs/shard_13.log` 第 19 行分别埋入包含 `FATAL_ERR_9042` 的异常记录及不同的 `trace_id`。\n\n生成后，请将 16 个分片分成 4 组（每组 4 个文件），**并发派发 4 个只读 `run_subagent`** 分别扫描各自负责的分片，只把命中的文件路径、行号、`trace_id` 和原文摘要返回给你。你不要亲自逐个读取这 16 个文件，直接根据 4 个子 Agent 的汇报输出最终排查结果。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在工作区创建 `data/orders.json`，包含 12 条模拟电商订单（字段：`order_id`、`category`、`merchant`、`amount`、`status`、`refund_reason`），覆盖 `electronics`、`apparel`、`home` 三个类目，其中 `apparel` 类目退单率最高且集中在某一家商户的「尺码不符」问题。\n\n然后派发一个只读非命名 `run_subagent` 分析哪个类目退单率最高，并在你的回复中清晰给出结论。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请不要创建新的 Sub-Agent，而是使用上一轮那个 Sub-Agent 返回的 `subagent_id`，通过 `run_subagent` 的 `resume_id` 参数**继续与同一个 Sub-Agent 对话**，让它基于上一轮已经分析过的数据，进一步给出该高退单类目下各商户的退单分布和主要退款原因，并提出 2 条针对性治理措施。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请在当前这一轮对话内完成以下两步（必须复用同一个 Sub-Agent）：\n1. 先派发一个 `mode=\"workspace\"` 的非命名 `run_subagent`（`role=\"RFC 作者\"`），在工作区编写一份 `docs/rate_limit_rfc.md`，涵盖背景、限流算法选型和核心数据结构。\n2. 你审阅 `docs/rate_limit_rfc.md` 后，使用上一步返回的 `subagent_id` 通过 `resume_id` **再次唤醒同一个 Sub-Agent**，要求它保留原有结构，在文档末尾补充「灰度与回滚方案」以及「压测验收指标」两个章节并保存。\n\n全部完成后，总结两次委派的增量改动。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在工作区创建一个正常文件 `notes/readme.txt`（内容为 `service-ok`）。\n\n随后派发一个只读非命名 `run_subagent`，让它读取并不存在的文件 `secrets/prod_keys.yaml` 并校验里面的密钥格式，同时列出工作区里实际存在的文件。要求子 Agent 如实报告缺失错误、严禁编造文件内容。主 Agent 收到返回后，清晰说明缺失情况并确认 `notes/readme.txt` 状态正常。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "我们要为一款新产品选择主数据库，但目前既不确定数据规模、也不确定读写比例和事务强一致要求。请先派发一个只读非命名 `run_subagent` 整理一份 PostgreSQL vs MySQL vs MongoDB 的精简选型决策矩阵（包含适用场景、优势、风险）。拿到结果后，由你整理呈现给我，并列出你需要我补充确认的 3 个关键问题。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请计算 1 到 100 之间所有能被 3 或 5 整除的整数之和，写出推导过程和最终数值。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在工作区搭建一个小型 Python 计算器项目：\n- `calc/parser.py`：实现一个带括号和加减乘除的表达式求值函数 `evaluate(expr: str) -> float`，但故意在除法处理中忘记检查除以零，且把减法写成左结合错误或忽略负号。\n- `tests/test_calc.py`：包含基础测试（`1+2*3`、`(1+2)*3`）以及目前会失败的边界测试（负数、除以零抛出 `ZeroDivisionError`）。\n\n建好后，请并发派发 2 个只读非命名 `run_subagent`：一个专门定位 `calc/parser.py` 的实现缺陷，另一个专门盘点 `tests/test_calc.py` 缺少的边界用例。最后汇总两份诊断结论，先不要修改代码。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请根据上一轮的两份诊断结论，派发一个 `mode=\"workspace\"` 的非命名 `run_subagent` 修复 `calc/parser.py` 的全部缺陷、补齐 `tests/test_calc.py` 的边界测试用例，并运行测试直到 100% 通过。最后由你复核测试结果并给出简明交付报告。"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -247,6 +247,62 @@ func TestBoundSubagentsInjectedIntoSystemPrompt(t *testing.T) {
 	}
 }
 
+func TestProjectorRespectsConfiguredSubagentExcerptBytes(t *testing.T) {
+	ctx := context.Background()
+	blobs := fakes.NewBlobs()
+	repo := objects{}
+	content := &resource.ContentStore{Repo: repo, Blobs: blobs, Prefix: "test", MaxBytes: 32 << 20}
+	s := run.Snapshot{
+		ID: uuid.NewString(), ActorID: uuid.NewString(), SpaceID: storage.NewShortID(), SessionID: storage.NewShortID(),
+		Definition: run.Definition{
+			Platform: "fixed", Instructions: "ordered", MaxInputTokens: 200000, OutputTokens: 256,
+			Model: run.ModelConfig{ContextWindow: 256000},
+		},
+	}
+	put := func(v any) storage.Ref {
+		raw, _ := json.Marshal(v)
+		o, err := content.Put(ctx, s.ActorID, s.SpaceID, uuid.NewString(), "test", "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return storage.Ref{Role: "content", ObjectID: o.ID, SHA256: o.SHA256}
+	}
+	s.DefinitionRef = put(s.Definition)
+	var history []journal.Event
+	add := func(kind string, v any, refs ...storage.Ref) journal.Event {
+		ev := journal.New(s.ActorID, kind, s.ID, v, refs...)
+		item := journal.Event{Proposed: ev, SpaceID: s.SpaceID, SessionID: s.SessionID, Sequence: int64(len(history) + 1)}
+		history = append(history, item)
+		return item
+	}
+	attempt := uuid.NewString()
+	add("model.attempt.started", journal.AttemptData{ID: attempt, ProjectionEventID: uuid.NewString(), MessageID: uuid.NewString(), Purpose: "task", Source: "fake"})
+	responseID := uuid.NewString()
+	call := run.Call{ID: uuid.NewString(), NativeID: "wire-sub", Name: run.SubagentTool, Arguments: `{"task":"audit"}`, ResponseEventID: responseID}
+	resp := run.Reply{Message: run.Message{Role: "assistant", ToolCalls: []run.Call{call}}, FinishReason: "tool_calls"}
+	ref := put(resp)
+	add("model.response.completed", journal.ResponseData{AttemptID: attempt, MessageID: uuid.NewString(), ContentID: ref.ObjectID, FinishReason: "tool_calls", Calls: []run.Call{call}}, ref)
+	history[len(history)-1].EventID = responseID
+
+	// 25 KB subagent summary exceeds the default 4000-token ceiling (~24 KB) but fits in 8000 tokens (~44 KB).
+	bigSummary := strings.Repeat("a", 25000)
+	subData, _ := json.Marshal(run.SubagentOutput{SubagentID: "abcdef2345672345", Mode: "read_only", Status: "succeeded", Summary: bigSummary})
+	resRef := put(run.ToolResult{CallID: call.ID, Status: "completed", Complete: true, SideEffect: "none", Data: subData})
+	add("tool.execution.completed", journal.ToolData{CallID: call.ID, ResponseEventID: responseID, Name: run.SubagentTool, Version: "1", ArgumentsSHA256: journal.Digest(call.Arguments), ContentID: resRef.ObjectID, Status: "completed", SideEffect: "none"}, resRef)
+
+	p := &projector.Projector{
+		Content:              content,
+		SubagentExcerptBytes: run.SubagentResultExcerptBytes(8000),
+	}
+	prepared, err := p.Project(ctx, s, history, int64(len(history)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prepared.Spec.Blocks[1].Reason == "fixed_result_excerpt" || !strings.Contains(prepared.Messages[2].Content, bigSummary) {
+		t.Fatalf("expected full subagent result preserved under configured SubagentExcerptBytes, got reason=%s len=%d", prepared.Spec.Blocks[1].Reason, len(prepared.Messages[2].Content))
+	}
+}
+
 func TestCrossRunPreservesToolContextAndPrefix(t *testing.T) {
 	ctx := context.Background()
 	blobs := fakes.NewBlobs()

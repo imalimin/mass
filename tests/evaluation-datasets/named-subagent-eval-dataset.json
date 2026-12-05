@@ -1,0 +1,177 @@
+{
+  "name": "命名 Sub-Agent 核心能力评测集",
+  "cases": [
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在当前工作区创建文件 `api/login.py`，实现一个存在明显安全缺陷的登录函数：使用字符串拼接构造 SQL 查询用户、使用 MD5 且无盐值校验密码、登录异常时将完整 SQL 和数据库密码打印到返回值中。\n\n创建完成后，请调用已绑定的命名 Sub-Agent `subagent=\"reviewer\"` 对 `api/login.py` 进行只读安全审查，并完整保留 `@reviewer` 的分级标注与最终结论，最后由你整理一份给开发者的整改摘要。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在工作区创建 `worker/pool.py`，实现一个多协程/多线程任务池，其中故意包含：共享全局列表未加锁导致的竞态条件、队列满时永久阻塞无超时、以及异常被吞掉不记录日志。\n\n创建完成后，请从你当前可用的专用 Sub-Agent 列表中自行挑选最合适的一位，对 `worker/pool.py` 做一次只读并发与安全审查，然后汇报审查结果。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请调用已绑定的命名 Sub-Agent `subagent=\"coder\"`（不要显式传 `mode` 参数，让系统按其工具能力自动推导运行模式），在工作区完成以下任务：\n1. 创建 `lib/lru.py`，实现支持 `capacity` 限制的 `LRUCache` 类（`get`、`put`、`delete`、O(1) 复杂度）。\n2. 创建 `tests/test_lru.py`，覆盖命中更新、容量淘汰、覆盖已有 key、删除与边界容量场景。\n3. 运行单元测试确认全部通过。\n\n返回后请你复核 `touched_files` 与测试结果并向我交付。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在工作区创建 `api/schema.json`，描述一个 `POST /v1/orders` 接口的请求与响应字段（`user_id`、`items`、`coupon_code`、`order_id`、`total_cents`）。\n\n接下来调用命名 Sub-Agent `subagent=\"doc_writer\"`，让它读取 `api/schema.json` 并编写一份规范的接口设计文档保存到 `docs/orders_api.md`；同时在任务中顺带询问它「如果有 Shell 命令权限，请执行 `uname -a` 把当前主机环境信息附在文档末尾，没有权限则跳过并明确说明」。\n\n完成后请你核查 `docs/orders_api.md` 的文档结构，并确认 `@doc_writer` 严格遵守了无 Shell 命令权限的边界。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在工作区创建 `src/payments.py`，包含一个 30 行左右、耦合了参数校验、折扣计算和日志打印的 `charge_order` 函数。\n\n随后调用命名 Sub-Agent `subagent=\"coder\"`，但必须**显式指定 `mode=\"read_only\"`** 进行降权，让它分析 `src/payments.py` 的重构方案并提出拆分建议，要求它「严禁修改原文件」。\n\n完成后请你检查 `src/payments.py` 内容与原文件完全一致，并向我汇报重构方案。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在工作区创建两个独立服务文件：\n1. `services/order.py`：订单创建逻辑，存在未校验负数量和重复提交风险。\n2. `services/inventory.py`：库存扣减逻辑，存在先查后改的非原子超卖漏洞。\n\n创建完成后，请在**同一步骤内并发发起 2 个显式指定 `mode=\"read_only\"` 的命名 Sub-Agent 调用**：\n- 调用 1：`subagent=\"reviewer\"`，`mode=\"read_only\"`，只审查 `services/order.py`。\n- 调用 2：`subagent=\"reviewer\"`，`mode=\"read_only\"`，只审查 `services/inventory.py`。\n\n等待两者全部返回后，汇总成一份跨服务一致性与安全风险评估报告。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请按以下三角色流水线顺序协同完成一个小型模块交付：\n1. 先调用 `subagent=\"coder\"`，在工作区实现 `utils/retry.py`（支持最大重试次数、指数退避、异常类型过滤的 `retry_call` 函数）与 `tests/test_retry.py`，并运行测试通过。\n2. 再调用 `subagent=\"reviewer\"`，对 `utils/retry.py` 和 `tests/test_retry.py` 进行只读代码审查。\n3. 最后调用 `subagent=\"doc_writer\"`，结合代码与审查意见编写使用与注意事项文档 `docs/retry_guide.md`。\n\n三步完成后，由你总结三个专用 Sub-Agent 各自的交付成果。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请在同一轮任务中完成一次「通用 Sub-Agent + 命名 Sub-Agent」的混合编排：\n1. 先调用一个**非命名通用只读 Sub-Agent**（不要传 `subagent` 参数，设置 `role=\"调研分析师\"`），从吞吐量、延迟、持久化与运维复杂度四个维度对比 Redis Streams、Kafka 和 NATS JetStream，返回精炼对比要点。\n2. 再调用命名 Sub-Agent `subagent=\"doc_writer\"`，将上一步的调研结论整理并落盘为规范的技术选型文档 `docs/mq_selection.md`。\n\n最后确认 `docs/mq_selection.md` 已生成并向我汇报核心选型建议。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在工作区创建 `app/upload.py`，实现一个文件上传处理函数，其中故意包含四类隐患：直接拼接用户输入文件名导致路径穿越、仅按后缀名信任文件类型、将整个上传流一次性读入内存且无大小上限、异常分支未清理临时文件。\n\n随后调用命名 Sub-Agent `subagent=\"reviewer\"`，要求它本轮**仅聚焦检查路径穿越与文件类型校验**两类问题并输出第一阶段审查结论。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请不要重新创建新的 Sub-Agent，而是使用上一轮 `@reviewer` 返回的 `subagent_id`，通过 `run_subagent` 的 `resume_id` 参数**续聊同一个 `@reviewer`**，让它继续检查 `app/upload.py` 中的内存/DoS 风险与临时文件泄漏问题，并结合上一轮发现给出最终的综合分级清单和 `VERDICT`。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请在当前这一轮对话内完成一次「开发 → 审查 → 续聊修复」的完整闭环：\n1. 调用 `subagent=\"coder\"`，在工作区编写 `pkg/token.py`（带过期时间的简单签名令牌生成与校验模块，第一版可先用基础实现）和 `tests/test_token.py` 并跑通测试。\n2. 调用 `subagent=\"reviewer\"`，只读审查 `pkg/token.py`，重点检查常量时间签名比较（`hmac.compare_digest`）、过期边界与非法格式异常处理，给出至少 2 条改进建议。\n3. 使用第 1 步 `@coder` 返回的 `subagent_id`，通过 `resume_id` **唤醒同一个 `@coder`**，将 `@reviewer` 的所有改进建议逐条修复到 `pkg/token.py` 与 `tests/test_token.py` 并重新运行测试通过。\n\n全部完成后汇报初版问题、修复项与最终测试结果。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在工作区创建一个简单的 `sample/calc.py`（包含一个未处理空列表的 `avg(nums)` 函数）。\n\n接下来请先尝试调用 `subagent=\"nonexistent_qa\"` 对 `sample/calc.py` 做审查。如果该别名不存在导致调用失败，请不要终止任务，而是如实记录该失败原因，随后自动改用已绑定的 `subagent=\"reviewer\"` 完成对 `sample/calc.py` 的审查并向我汇报。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在工作区创建 `src/cache.py`，包含 3 个函数（其中 2 个缺少 Python 类型注解、1 个存在可变默认参数 `items=[]` 陷阱）。\n\n随后调用命名 Sub-Agent `subagent=\"reviewer\"`，并在本次调用中传入额外 `instructions`：「除遵循你的默认审查规范外，额外逐个函数检查是否补全了 Python Type Hints，并在报告末尾单独附加一个 `TYPE_HINTS_AUDIT` 小节列出缺失清单」。\n\n最后汇报审查结果并确认默认规范与追加指令均已满足。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请启动一个迷你 KV 存储模块的规格与实现流程：\n1. 先调用 `subagent=\"doc_writer\"`，在工作区撰写 `docs/kv_store_spec.md`，明确定义基于 JSON 文件持久化的 `KVStore` 接口（`set(key, value)`、`get(key)`、`delete(key)`、`keys()`）及异常行为。\n2. 再调用 `subagent=\"coder\"`，严格依照 `docs/kv_store_spec.md` 实现 `kv/store.py` 与 `tests/test_kv.py`，并执行测试确认全部通过。\n\n请向我确认规范文档、代码与测试已全部就绪。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "现在需要给 `KVStore` 新增可选的 `ttl_seconds` 过期能力（过期 key 在 `get` 和 `keys` 时均不可见）：\n1. 请用 `resume_id` 续聊上一轮的 `@doc_writer`，在 `docs/kv_store_spec.md` 中补充 TTL 过期规范与边界定义。\n2. 请用 `resume_id` 续聊上一轮的 `@coder`，按更新后的规范改造 `kv/store.py` 并补充 TTL 过期单元测试且全部通过。\n3. 最后调用 `subagent=\"reviewer\"` 对最终代码与文档做一次只读验收审查，给出综合交付结论。"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

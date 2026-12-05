@@ -51,10 +51,11 @@ func (c *Calibration) ForTrial() *Calibration {
 }
 
 type Projector struct {
-	Content           *resource.ContentStore
-	Cache             Cache
-	ToolResult        func(runID, callID string) json.RawMessage
-	MissingLocalFiles []string
+	Content              *resource.ContentStore
+	Cache                Cache
+	ToolResult           func(runID, callID string) json.RawMessage
+	MissingLocalFiles    []string
+	SubagentExcerptBytes int
 }
 
 func (p *Projector) Project(ctx context.Context, s run.Snapshot, events []journal.Event, through int64, tools []run.ToolSpec, ranges ...[]run.ContextRange) (run.Prepared, error) {
@@ -376,7 +377,11 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 				text := string(raw)
 				limit := ExcerptBytes
 				if call.Name == run.SubagentTool {
-					limit = 16384
+					if p.SubagentExcerptBytes > 0 {
+						limit = p.SubagentExcerptBytes
+					} else {
+						limit = run.SubagentResultExcerptBytes(0)
+					}
 				}
 				if len(raw) > limit {
 					var tr run.ToolResult

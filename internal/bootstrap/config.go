@@ -14,6 +14,7 @@ import (
 	"time"
 
 	einoadapter "github.com/imalimin/mass/internal/adapter/eino"
+	"github.com/imalimin/mass/internal/domain/run"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -63,7 +64,8 @@ type Config struct {
 		WorkspaceTempRoot string        `yaml:"workspace_temp_root"`
 		SnapshotTimeout   time.Duration `yaml:"snapshot_timeout"`
 		Subagent          struct {
-			MaxDepth int `yaml:"max_depth"`
+			MaxDepth         int `yaml:"max_depth"`
+			MaxSummaryTokens int `yaml:"max_summary_tokens"`
 		} `yaml:"subagent"`
 	} `yaml:"runtime"`
 	Creativity struct {
@@ -114,6 +116,7 @@ func ParseConfig(data []byte) (Config, error) {
 	var c Config
 	c.LLM.Timeout = einoadapter.DefaultModelTimeout
 	c.Runtime.Subagent.MaxDepth = 1
+	c.Runtime.Subagent.MaxSummaryTokens = run.DefaultSubagentMaxSummaryTokens
 	if len(data) > 1<<20 {
 		return c, errors.New("configuration exceeds 1 MiB")
 	}
@@ -179,6 +182,9 @@ func (c Config) ValidateService(getenv func(string) string) error {
 	}
 	if c.Runtime.Subagent.MaxDepth < 1 || c.Runtime.Subagent.MaxDepth > 5 {
 		return errors.New("runtime.subagent.max_depth must be between 1 and 5")
+	}
+	if c.Runtime.Subagent.MaxSummaryTokens < 256 || c.Runtime.Subagent.MaxSummaryTokens > 65536 {
+		return errors.New("runtime.subagent.max_summary_tokens must be between 256 and 65536")
 	}
 	if c.LLM.MaxAttempts < 0 || c.LLM.MaxAttempts > 3 {
 		return errors.New("llm.max_attempts must be between 1 and 3 (0 uses 1)")

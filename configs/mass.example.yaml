@@ -33,6 +33,7 @@ runtime:
   snapshot_timeout: "60s"
   subagent:
     max_depth: 1
+    max_summary_tokens: 4000
 creativity:
   agent_id: ""
   agent_workspace_id: ""

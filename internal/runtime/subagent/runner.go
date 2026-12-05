@@ -20,8 +20,6 @@ import (
 	"github.com/imalimin/mass/internal/resource/trace"
 )
 
-const maxSummaryBytes = 12288
-
 type ToolResolver interface {
 	Describe([]run.ToolSpec) ([]run.ToolSpec, error)
 }
@@ -68,6 +66,7 @@ type Runner struct {
 	ParentSubagentID string
 	Depth            int
 	MaxDepth         int
+	MaxSummaryTokens int
 	Tools            ToolResolver
 	Content          *resource.ContentStore
 	Budget           Budget
@@ -487,6 +486,7 @@ func (r *Runner) Execute(ctx context.Context, parent run.Snapshot, call run.Call
 				ParentSubagentID: subagentID,
 				Depth:            nextDepth,
 				MaxDepth:         maxDepth,
+				MaxSummaryTokens: r.MaxSummaryTokens,
 				Tools:            r.Tools,
 				Content:          r.Content,
 				Budget:           childBudget,
@@ -609,11 +609,11 @@ func (r *Runner) Execute(ctx context.Context, parent run.Snapshot, call run.Call
 		return res, fatalErr
 	}
 
-	truncated := false
-	if len(summary) > maxSummaryBytes {
-		summary = truncateUTF8(summary, maxSummaryBytes)
-		truncated = true
+	maxSummaryTokens := r.MaxSummaryTokens
+	if maxSummaryTokens <= 0 {
+		maxSummaryTokens = run.DefaultSubagentMaxSummaryTokens
 	}
+	summary, truncated := truncateToTokens(summary, maxSummaryTokens)
 	out := run.SubagentOutput{
 		SubagentID:   subagentID,
 		Role:         role,
@@ -839,6 +839,25 @@ func failedSubagentResult(id, role, agentAlias, agentID, versionID, resumedFrom,
 		SourceRefs: []storage.Ref{},
 		Data:       raw,
 	}
+}
+
+func truncateToTokens(s string, maxTokens int) (string, bool) {
+	if maxTokens <= 0 {
+		return "", len(s) > 0
+	}
+	limitUnits := maxTokens * 4
+	units := 0
+	for i, r := range s {
+		cost := 1
+		if r >= 0x80 {
+			cost = 4
+		}
+		if units+cost > limitUnits {
+			return s[:i], true
+		}
+		units += cost
+	}
+	return s, false
 }
 
 func truncateUTF8(s string, maxBytes int) string {

@@ -202,10 +202,13 @@ func TestSubagentConfigValidation(t *testing.T) {
 	if base.Runtime.Subagent.MaxDepth != 1 {
 		t.Fatalf("default max_depth = %d, want 1", base.Runtime.Subagent.MaxDepth)
 	}
-	omitted := strings.Replace(string(data), "  subagent:\n    max_depth: 1\n", "", 1)
+	if base.Runtime.Subagent.MaxSummaryTokens != 4000 {
+		t.Fatalf("default max_summary_tokens = %d, want 4000", base.Runtime.Subagent.MaxSummaryTokens)
+	}
+	omitted := strings.Replace(string(data), "  subagent:\n    max_depth: 1\n    max_summary_tokens: 4000\n", "", 1)
 	parsed, err := ParseConfig([]byte(omitted))
-	if err != nil || parsed.Runtime.Subagent.MaxDepth != 1 {
-		t.Fatalf("omitted max_depth = %d, err = %v", parsed.Runtime.Subagent.MaxDepth, err)
+	if err != nil || parsed.Runtime.Subagent.MaxDepth != 1 || parsed.Runtime.Subagent.MaxSummaryTokens != 4000 {
+		t.Fatalf("omitted subagent config = %+v, err = %v", parsed.Runtime.Subagent, err)
 	}
 	for _, valid := range []int{1, 2, 5} {
 		c := base
@@ -219,6 +222,20 @@ func TestSubagentConfigValidation(t *testing.T) {
 		c.Runtime.Subagent.MaxDepth = invalid
 		if err := c.ValidateService(fixtureEnv); err == nil {
 			t.Fatalf("accepted invalid max_depth %d", invalid)
+		}
+	}
+	for _, valid := range []int{256, 4000, 16000, 65536} {
+		c := base
+		c.Runtime.Subagent.MaxSummaryTokens = valid
+		if err := c.ValidateService(fixtureEnv); err != nil {
+			t.Fatalf("rejected valid max_summary_tokens %d: %v", valid, err)
+		}
+	}
+	for _, invalid := range []int{-1, 0, 255, 65537} {
+		c := base
+		c.Runtime.Subagent.MaxSummaryTokens = invalid
+		if err := c.ValidateService(fixtureEnv); err == nil {
+			t.Fatalf("accepted invalid max_summary_tokens %d", invalid)
 		}
 	}
 }

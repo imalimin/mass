@@ -235,8 +235,9 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		if sessions != nil {
 			runJournal, runContent = sessions.RunServices(s, content)
 		}
+		subagentExcerptBytes := run.SubagentResultExcerptBytes(c.Runtime.Subagent.MaxSummaryTokens)
 		contextPlanner := &planner.Planner{Journal: runJournal, Content: runContent, Projector: &projector.Projector{
-			Content: runContent, ToolResult: toolResult, MissingLocalFiles: missingLocalFiles,
+			Content: runContent, ToolResult: toolResult, MissingLocalFiles: missingLocalFiles, SubagentExcerptBytes: subagentExcerptBytes,
 		}, Tools: registryService}
 		var credentials modelgateway.Credentials = auth
 		if s.AgentSourceSpaceID != "" {
@@ -279,9 +280,10 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 					Journal: spec.Journal,
 					Content: spec.Content,
 					Projector: &projector.Projector{
-						Content:           spec.Content,
-						ToolResult:        toolLookup,
-						MissingLocalFiles: missingLocalFiles,
+						Content:              spec.Content,
+						ToolResult:           toolLookup,
+						MissingLocalFiles:    missingLocalFiles,
+						SubagentExcerptBytes: subagentExcerptBytes,
 					},
 					Tools: registryService,
 				}
@@ -319,15 +321,16 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			historyLoader = sessions
 		}
 		subRunner := &subagent.Runner{
-			RootRunID:      s.ID,
-			Depth:          0,
-			MaxDepth:       max(1, c.Runtime.Subagent.MaxDepth),
-			Tools:          registryService,
-			Content:        runContent,
-			Budget:         budget,
-			ParentRecorder: recorder,
-			History:        historyLoader,
-			NewChild:       buildChildFactory(budget),
+			RootRunID:        s.ID,
+			Depth:            0,
+			MaxDepth:         max(1, c.Runtime.Subagent.MaxDepth),
+			MaxSummaryTokens: c.Runtime.Subagent.MaxSummaryTokens,
+			Tools:            registryService,
+			Content:          runContent,
+			Budget:           budget,
+			ParentRecorder:   recorder,
+			History:          historyLoader,
+			NewChild:         buildChildFactory(budget),
 			OnProgress: func(p run.SubagentProgress) {
 				if live != nil {
 					live.Subagent(s.SpaceID, s.ID, p)

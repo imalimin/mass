@@ -680,3 +680,53 @@ func indexString(s, sub string) int {
 	}
 	return -1
 }
+
+func TestSubagentMaxSummaryTokensTruncation(t *testing.T) {
+	runWithReply := func(maxTokens int, replyText string) (run.ToolResult, run.SubagentOutput) {
+		t.Helper()
+		parent := baseParentSnapshot(3, []string{"read_file", run.SubagentTool})
+		budget := control.New(parent, time.Now())
+		transport := &scriptedTransport{
+			handler: func(_ int, _ run.Snapshot, _ run.Prepared) (run.Reply, error) {
+				return run.Reply{
+					FinishReason: "stop",
+					Usage:        usagePtr(100, 50),
+					Message:      run.Message{Role: "assistant", Content: replyText},
+				}, nil
+			},
+		}
+		runner := newTestRunner(parent, 1, transport, &fakeFiles{}, budget, &trace.Recorder{}, nil)
+		runner.MaxSummaryTokens = maxTokens
+		res, err := runner.Execute(context.Background(), parent, run.Call{ID: uuid.NewString(), Name: run.SubagentTool}, map[string]any{
+			"task": "Summarize",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var out run.SubagentOutput
+		if err := json.Unmarshal(res.Data, &out); err != nil {
+			t.Fatal(err)
+		}
+		return res, out
+	}
+
+	// 10 CJK runes = 10 estimated tokens -> fits within maxTokens=10 without truncation.
+	cjk10 := "一二三四五六七八九十"
+	res, out := runWithReply(10, cjk10)
+	if res.Truncated || !res.Complete || out.Truncated || out.Summary != cjk10 {
+		t.Fatalf("expected 10 CJK chars to fit in 10 tokens: res=%+v out=%+v", res, out)
+	}
+
+	// 12 CJK runes with maxTokens=10 -> truncated cleanly at rune boundary to 10 runes.
+	res, out = runWithReply(10, cjk10+"甲乙")
+	if !res.Truncated || res.Complete || !out.Truncated || out.Summary != cjk10 {
+		t.Fatalf("expected truncation to 10 CJK runes: res=%+v out=%+v", res, out)
+	}
+
+	// 40 ASCII bytes = 10 estimated tokens; 45 ASCII bytes truncated to 40 bytes.
+	ascii40 := "0123456789012345678901234567890123456789"
+	res, out = runWithReply(10, ascii40+"ABCDE")
+	if !res.Truncated || !out.Truncated || out.Summary != ascii40 {
+		t.Fatalf("expected truncation to 40 ASCII bytes: res=%+v out=%+v", res, out)
+	}
+}
