@@ -1978,11 +1978,24 @@ export interface components {
             standard: boolean;
             parent_message_id?: string;
         };
+        UISubagent: {
+            subagent_id: string;
+            parent_call_id: string;
+            role?: string;
+            mode: string;
+            status: string;
+            steps_completed: number;
+            active_tool?: string;
+            usage: components["schemas"]["RuntimeUsage"];
+            duration_ms: number;
+            error?: string;
+        };
         UIState: {
             status: string;
             cancel_requested: boolean;
             messages: components["schemas"]["UIMessage"][];
             tools: components["schemas"]["UITool"][];
+            subagents?: components["schemas"]["UISubagent"][];
             artifacts: components["schemas"]["RuntimeArtifact"][];
             usage: components["schemas"]["RuntimeUsage"];
             error: string;

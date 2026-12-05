@@ -22,10 +22,23 @@ const pendingInteraction = z.object({
   paused_at: z.string(),
   expires_at: z.string(),
 })
+const subagent = z.object({
+  subagent_id: z.string(),
+  parent_call_id: z.string(),
+  role: z.string().optional(),
+  mode: z.string(),
+  status: z.string(),
+  steps_completed: z.number().int().nonnegative(),
+  active_tool: z.string().optional(),
+  usage,
+  duration_ms: z.number().int().nonnegative(),
+  error: z.string().optional(),
+})
 const state = z.object({
   status: z.enum(['queued', 'running', 'waiting_input', 'succeeded', 'failed', 'cancelled']), cancel_requested: z.boolean(), error: z.string(), usage,
   messages: z.array(z.object({ id: z.string(), text: z.string(), closed: z.boolean(), incomplete: z.boolean() })),
   tools: z.array(z.object({ id: z.string(), name: z.string(), arguments: z.string(), result: z.string(), status: z.string(), standard: z.boolean(), parent_message_id: z.string().optional() })),
+  subagents: z.array(subagent).optional(),
   artifacts: z.array(z.object({ id: z.string(), space_id: z.string(), session_id: z.string(), run_id: z.string(), call_id: z.string(), object_id: z.string(), sha256: z.string(), name: z.string(), media_type: z.string(), path: z.string(), download_url: z.string() })),
   plan: z.object({ revision: z.number().int().positive(), steps: z.array(step).max(100) }).optional(),
   pending_interaction: pendingInteraction.optional(),

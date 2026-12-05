@@ -75,6 +75,7 @@ type runState struct {
 	plan           *run.CleanupPlan
 	final          *sessionlog.Finished
 	answered       map[string]string
+	subagentUsage  []run.Usage
 }
 
 type inline struct {
@@ -387,6 +388,12 @@ func (r *Runtime) rehydrate(s *conversation, records []json.RawMessage) error {
 			if err := r.restoreSummary(s, records, d); err != nil {
 				return err
 			}
+		case sessionlog.SubagentRun:
+			var d sessionlog.Subagent
+			if err := json.Unmarshal(raw, &d); err != nil {
+				return err
+			}
+			r.restoreSubagentRun(s, d)
 		case sessionlog.RunWaiting:
 			var d sessionlog.Waiting
 			if err := json.Unmarshal(raw, &d); err != nil {
@@ -526,6 +533,9 @@ func stepUsage(u *trace.Usage) run.Usage {
 }
 
 func (r *Runtime) restoreStep(s *conversation, d sessionlog.Step) {
+	if d.SubagentID != "" {
+		return
+	}
 	state := s.runs[d.RunID]
 	if state == nil {
 		return
@@ -629,6 +639,9 @@ func preview(text string) string {
 }
 
 func (r *Runtime) restoreSummary(s *conversation, records []json.RawMessage, d sessionlog.Summary) error {
+	if d.SubagentID != "" {
+		return nil
+	}
 	if d.ModelSeq < 1 || d.ModelSeq > int64(len(records)) {
 		return storage.ErrIntegrity
 	}
@@ -663,6 +676,14 @@ func (r *Runtime) restoreSummary(s *conversation, records []json.RawMessage, d s
 	e.EventID = d.EventID
 	s.append(e)
 	return nil
+}
+
+func (r *Runtime) restoreSubagentRun(s *conversation, d sessionlog.Subagent) {
+	state := s.runs[d.RunID]
+	if state == nil || d.Usage == nil {
+		return
+	}
+	state.subagentUsage = append(state.subagentUsage, stepUsage(d.Usage))
 }
 
 func (r *Runtime) restoreWaiting(s *conversation, d sessionlog.Waiting) error {

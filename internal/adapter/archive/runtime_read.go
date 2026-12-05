@@ -144,6 +144,16 @@ func view(s *conversation, id string) (run.View, error) {
 			}
 		}
 	}
+	for _, use := range state.subagentUsage {
+		calls++
+		for i, n := range []*int64{use.Input, use.Output, use.CacheRead, use.CacheWrite} {
+			if n == nil {
+				missing[i] = true
+			} else {
+				totals[i] += *n
+			}
+		}
+	}
 	if calls > 0 {
 		for i, p := range []**int64{&v.Usage.Input, &v.Usage.Output, &v.Usage.CacheRead, &v.Usage.CacheWrite} {
 			if !missing[i] {

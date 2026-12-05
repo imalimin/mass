@@ -587,12 +587,12 @@ function MessageText({ text, plain, live }: { text: string; plain?: boolean; liv
   return <Suspense fallback={<div className="chat-plain">{text}</div>}><SafeMarkdown text={text} showSource={false} /></Suspense>
 }
 
-function AssistantStepView({ space, step }: { space: string; step: AssistantStep }) {
+function AssistantStepView({ space, step, subagents }: { space: string; step: AssistantStep; subagents?: Schema['UISubagent'][] }) {
   return <div className="assistant-step">
     <MessageText text={step.text} live={step.live} />
     {step.live?.incomplete && <small className="assistant-incomplete">输出未完成</small>}
     {step.contentID && <a className="attached-file icon-link" href={`/api/v1/spaces/${space}/payloads/${step.contentID}`} download><Icon name="download" size={16} />下载完整内容</a>}
-    <ToolActivity tools={step.tools} />
+    <ToolActivity tools={step.tools} subagents={subagents} />
   </div>
 }
 
@@ -609,14 +609,14 @@ function AssistantTurn({ space, messages, state, run, isLatest }: {
         <details className="assistant-process">
           <summary><Icon name="chevron" size={14} />{processSummaryLabel(reasoningCount, toolCount)}</summary>
           <div className="assistant-process-body">
-            {processSteps.map(step => <AssistantStepView key={step.id} space={space} step={step} />)}
-            <ToolActivity tools={unattached} />
+            {processSteps.map(step => <AssistantStepView key={step.id} space={space} step={step} subagents={state?.subagents} />)}
+            <ToolActivity tools={unattached} subagents={state?.subagents} />
           </div>
         </details>
-        <AssistantStepView key={finalStep.id} space={space} step={finalStep} />
+        <AssistantStepView key={finalStep.id} space={space} step={finalStep} subagents={state?.subagents} />
       </> : <>
-        {steps.map(step => <AssistantStepView key={step.id} space={space} step={step} />)}
-        <ToolActivity tools={unattached} />
+        {steps.map(step => <AssistantStepView key={step.id} space={space} step={step} subagents={state?.subagents} />)}
+        <ToolActivity tools={unattached} subagents={state?.subagents} />
       </>}
     </div>
   </article>
@@ -633,17 +633,93 @@ function PastRunPlan({ space, runID }: { space: string; runID: string }) {
   return <div className="run-output"><RunPlan plan={plan.data} /></div>
 }
 
-function ToolActivity({ tools }: { tools: Tool[] }) {
+function parseJSONObject(raw?: string): Record<string, unknown> | null {
+  if (!raw) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null
+  } catch {
+    return null
+  }
+}
+
+function formatCompactTokens(usage?: { input_tokens?: number | null; output_tokens?: number | null }): string {
+  if (!usage) return ''
+  const total = (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0)
+  if (!total) return ''
+  return total >= 1000 ? `${(total / 1000).toFixed(1)}K tokens` : `${total} tokens`
+}
+
+function SubagentToolCard({ tool, live }: { tool: Tool; live?: Schema['UISubagent'] }) {
+  const args = parseJSONObject(tool.arguments)
+  const res = parseJSONObject(tool.result)
+  const data = res && res.data && typeof res.data === 'object' && !Array.isArray(res.data)
+    ? res.data as Record<string, unknown>
+    : null
+  const role = live?.role || (typeof data?.role === 'string' && data.role) || (typeof args?.role === 'string' && args.role) || 'Sub-Agent'
+  const mode = live?.mode || (typeof data?.mode === 'string' && data.mode) || (typeof args?.mode === 'string' && args.mode) || 'read_only'
+  const task = typeof args?.task === 'string' ? args.task : ''
+  const summary = typeof data?.summary === 'string' ? data.summary : ''
+  const errCode = (typeof data?.error === 'string' && data.error) || live?.error || (typeof res?.error === 'string' ? res.error : '')
+  const errDetail = typeof data?.error_detail === 'string' ? data.error_detail : ''
+  const steps = typeof data?.steps_used === 'number' ? data.steps_used : live?.steps_completed
+  const durationMs = typeof data?.duration_ms === 'number' ? data.duration_ms : live?.duration_ms
+  const usage = (data?.usage && typeof data.usage === 'object' ? data.usage : live?.usage) as { input_tokens?: number | null; output_tokens?: number | null } | undefined
+  const touched = Array.isArray(data?.touched_files) ? data.touched_files.filter((x): x is string => typeof x === 'string') : []
+  const statusText = live?.status === 'running' || tool.status === 'running'
+    ? `运行中${steps ? ` · 第 ${steps} 步` : ''}${live?.active_tool ? ` · ${live.active_tool}` : ''}`
+    : toolStatuses[tool.status] ?? tool.status
+  const tokensText = formatCompactTokens(usage)
+  const durationText = typeof durationMs === 'number' && durationMs > 0
+    ? (durationMs >= 1000 ? `${(durationMs / 1000).toFixed(1)}s` : `${durationMs}ms`)
+    : ''
+
+  return <details className="subagent-card" data-status={live?.status ?? tool.status}>
+    <summary className="subagent-card-summary">
+      <Icon name="bot" size={14} />
+      <strong className="subagent-card-role">{role}</strong>
+      <span className={`subagent-mode-badge is-${mode}`}>{mode === 'workspace' ? '工作区' : '只读'}</span>
+      <span className="subagent-card-meta">
+        {statusText}
+        {typeof steps === 'number' && steps > 0 && tool.status !== 'running' && ` · ${steps} 步`}
+        {durationText && ` · ${durationText}`}
+        {tokensText && ` · ${tokensText}`}
+      </span>
+    </summary>
+    <div className="subagent-card-body">
+      {task && <div className="subagent-card-section">
+        <div className="subagent-card-label">委派任务</div>
+        <div className="chat-plain">{task}</div>
+      </div>}
+      {touched.length > 0 && <div className="subagent-card-section">
+        <div className="subagent-card-label">修改文件</div>
+        <div className="subagent-files">{touched.map(file => <code key={file}>{file}</code>)}</div>
+      </div>}
+      {errCode && <div className="subagent-card-error" role="alert">
+        {errCode}{errDetail ? `：${errDetail}` : ''}
+      </div>}
+      {summary ? <div className="subagent-card-section">
+        <div className="subagent-card-label">返回结论</div>
+        <Suspense fallback={<div className="chat-plain">{summary}</div>}><SafeMarkdown text={summary} showSource={false} /></Suspense>
+      </div> : (tool.result && !errCode && <pre>{tool.result}</pre>)}
+    </div>
+  </details>
+}
+
+function ToolActivity({ tools, subagents }: { tools: Tool[]; subagents?: Schema['UISubagent'][] }) {
   const [limit, setLimit] = useState(50)
   if (!tools.length) return null
-  return <details className="tool-activity">
+  const subByCall = new Map(subagents?.map(s => [s.parent_call_id, s]))
+  return <details className="tool-activity" open={tools.some(t => t.name === 'run_subagent' && t.status === 'running')}>
     <summary><Icon name="chevron" size={14} />工具调用 · {tools.length}</summary>
     {tools.length > limit && <button className="secondary" onClick={() => setLimit(n => n + 50)}><Icon name="arrowUp" size={15} />显示更早的工具调用</button>}
-    {tools.slice(-limit).map(t => <details key={t.id}>
-      <summary>{t.name} · {toolStatuses[t.status] ?? t.status}</summary>
-      {t.standard ? <pre>{t.arguments}</pre> : <p className="muted">完整参数可在运行详情的 Trace 中查看。</p>}
-      {t.result && <pre>{t.result}</pre>}
-    </details>)}
+    {tools.slice(-limit).map(t => t.name === 'run_subagent'
+      ? <SubagentToolCard key={t.id} tool={t} live={subByCall.get(t.id)} />
+      : <details key={t.id}>
+        <summary>{t.name} · {toolStatuses[t.status] ?? t.status}</summary>
+        {t.standard ? <pre>{t.arguments}</pre> : <p className="muted">完整参数可在运行详情的 Trace 中查看。</p>}
+        {t.result && <pre>{t.result}</pre>}
+      </details>)}
   </details>
 }
 
@@ -698,7 +774,7 @@ function RunActivity({ state, showTools }: { state: Schema['UIState'] | null; sh
   if (!state || !state.plan && !state.artifacts.length && !(showTools && state.tools.length)) return null
   return <div className="run-output">
     {state.plan && <RunPlan plan={state.plan} />}
-    {showTools && <ToolActivity tools={state.tools} />}
+    {showTools && <ToolActivity tools={state.tools} subagents={state.subagents} />}
     {state.artifacts.length > 0 && <div className="run-artifacts">{state.artifacts.map(a => <a key={a.id} href={a.download_url} download
       aria-label={`下载 ${a.name}`} title={`下载 ${a.name}`}>
       <Icon name="file" size={22} />

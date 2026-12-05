@@ -89,6 +89,19 @@
   {
     "type": "CUSTOM",
     "timestamp": 0,
+    "name": "mass.subagent.v1",
+    "value": {
+      "runId": "run-1",
+      "schemaVersion": 1,
+      "sourceEventIds": [
+        "event-1"
+      ],
+      "threadId": "session-1"
+    }
+  },
+  {
+    "type": "CUSTOM",
+    "timestamp": 0,
     "name": "mass.message.status.v1",
     "value": {
       "runId": "run-1",

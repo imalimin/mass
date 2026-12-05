@@ -34,6 +34,7 @@ function nodeIcon(kind: TraceNodeKind): Parameters<typeof Icon>[0]['name'] {
     case 'run': return 'activity'
     case 'model': return 'sparkle'
     case 'tool': return 'wrench'
+    case 'subagent': return 'bot'
     case 'context':
     case 'summary': return 'layers'
     case 'plan': return 'list'

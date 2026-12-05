@@ -35,20 +35,23 @@ id: 12
 data: {"type":"CUSTOM","timestamp":0,"name":"mass.tool.status.v1","value":{"runId":"run-1","schemaVersion":1,"sourceEventIds":["event-1"],"threadId":"session-1"}}
 
 id: 13
-data: {"type":"CUSTOM","timestamp":0,"name":"mass.message.status.v1","value":{"runId":"run-1","schemaVersion":1,"sourceEventIds":["event-1"],"threadId":"session-1"}}
+data: {"type":"CUSTOM","timestamp":0,"name":"mass.subagent.v1","value":{"runId":"run-1","schemaVersion":1,"sourceEventIds":["event-1"],"threadId":"session-1"}}
 
 id: 14
-data: {"type":"CUSTOM","timestamp":0,"name":"mass.context.v1","value":{"runId":"run-1","schemaVersion":1,"sourceEventIds":["event-1"],"threadId":"session-1"}}
+data: {"type":"CUSTOM","timestamp":0,"name":"mass.message.status.v1","value":{"runId":"run-1","schemaVersion":1,"sourceEventIds":["event-1"],"threadId":"session-1"}}
 
 id: 15
-data: {"type":"CUSTOM","timestamp":0,"name":"mass.trace.v1","value":{"runId":"run-1","schemaVersion":1,"sourceEventIds":["event-1"],"threadId":"session-1"}}
+data: {"type":"CUSTOM","timestamp":0,"name":"mass.context.v1","value":{"runId":"run-1","schemaVersion":1,"sourceEventIds":["event-1"],"threadId":"session-1"}}
 
 id: 16
-data: {"type":"CUSTOM","timestamp":0,"name":"mass.plan.v1","value":{"runId":"run-1","schemaVersion":1,"sourceEventIds":["event-1"],"threadId":"session-1"}}
+data: {"type":"CUSTOM","timestamp":0,"name":"mass.trace.v1","value":{"runId":"run-1","schemaVersion":1,"sourceEventIds":["event-1"],"threadId":"session-1"}}
 
 id: 17
-data: {"type":"CUSTOM","timestamp":0,"name":"mass.artifact.v1","value":{"runId":"run-1","schemaVersion":1,"sourceEventIds":["event-1"],"threadId":"session-1"}}
+data: {"type":"CUSTOM","timestamp":0,"name":"mass.plan.v1","value":{"runId":"run-1","schemaVersion":1,"sourceEventIds":["event-1"],"threadId":"session-1"}}
 
 id: 18
+data: {"type":"CUSTOM","timestamp":0,"name":"mass.artifact.v1","value":{"runId":"run-1","schemaVersion":1,"sourceEventIds":["event-1"],"threadId":"session-1"}}
+
+id: 19
 data: {"type":"CUSTOM","timestamp":0,"name":"mass.usage.v1","value":{"runId":"run-1","schemaVersion":1,"sourceEventIds":["event-1"],"threadId":"session-1"}}
 

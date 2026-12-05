@@ -78,4 +78,44 @@ describe('persisted AG-UI state application', () => {
     }, 's', 'r')
     expect(state.pending_interaction).toBeUndefined()
   })
+  it('applies mass.subagent.v1 progress events and preserves subagents in checkpoints', () => {
+    let state = empty()
+    state = reduceEvent(state, {
+      type: 'CUSTOM',
+      name: 'mass.subagent.v1',
+      value: {
+        schemaVersion: 1,
+        threadId: 's',
+        runId: 'r',
+        sourceEventIds: ['sa-1'],
+        subagentId: 'sa1234567890abcd',
+        parentCallId: 'call-sub-1',
+        role: 'Explorer',
+        mode: 'read_only',
+        status: 'running',
+        stepsCompleted: 2,
+        activeTool: 'grep',
+        usage: { input_tokens: 1200, output_tokens: 150, cache_read_tokens: 300, cache_write_tokens: null },
+        durationMs: 1400,
+      },
+    }, 's', 'r')
+    expect(state.subagents).toHaveLength(1)
+    expect(state.subagents?.[0]).toMatchObject({
+      subagent_id: 'sa1234567890abcd',
+      parent_call_id: 'call-sub-1',
+      role: 'Explorer',
+      mode: 'read_only',
+      status: 'running',
+      steps_completed: 2,
+      active_tool: 'grep',
+    })
+
+    const cp = parseCheckpoint({
+      session_id: 's', cursor: '3', source_sequence: '3',
+      protocol_profile: 'mass-agui-v1', mapper_version: 1, parser_version: 1,
+      closed: false, state,
+    }, 'sp', 's', 'r')
+    expect(cp.state.subagents).toHaveLength(1)
+    expect(cp.state.subagents?.[0].active_tool).toBe('grep')
+  })
 })

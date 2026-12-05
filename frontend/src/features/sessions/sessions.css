@@ -1200,3 +1200,76 @@ select.composer-version:disabled { color: var(--subtle); background: var(--surfa
   .ask-user-body { padding: 12px 12px 10px; }
   .ask-user-footer { padding: 9px 12px 10px; }
 }
+
+/* Sub-Agent task card */
+.subagent-card {
+  margin: 6px 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg) 30%, var(--surface));
+  overflow: hidden;
+}
+.subagent-card-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.subagent-card-role {
+  font-weight: 600;
+  color: var(--text);
+}
+.subagent-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: color-mix(in srgb, var(--focus) 12%, transparent);
+  color: var(--focus);
+}
+.subagent-mode-badge.is-workspace {
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  color: var(--warning);
+}
+.subagent-card-meta {
+  margin-inline-start: auto;
+  font-size: 12px;
+  color: var(--muted);
+}
+.subagent-card-body {
+  padding: 10px 12px 12px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.subagent-card-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.subagent-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.subagent-files code {
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+.subagent-card-error {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  color: var(--danger);
+  font-size: 12.5px;
+}

@@ -6180,6 +6180,38 @@ components:
           type: boolean
         parent_message_id:
           type: string
+    UISubagent:
+      type: object
+      additionalProperties: false
+      required:
+        - subagent_id
+        - parent_call_id
+        - mode
+        - status
+        - steps_completed
+        - usage
+        - duration_ms
+      properties:
+        subagent_id:
+          type: string
+        parent_call_id:
+          type: string
+        role:
+          type: string
+        mode:
+          type: string
+        status:
+          type: string
+        steps_completed:
+          type: integer
+        active_tool:
+          type: string
+        usage:
+          $ref: '#/components/schemas/RuntimeUsage'
+        duration_ms:
+          type: integer
+        error:
+          type: string
     UIState:
       type: object
       additionalProperties: false
@@ -6204,6 +6236,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/UITool'
+        subagents:
+          type: array
+          items:
+            $ref: '#/components/schemas/UISubagent'
         artifacts:
           type: array
           items:

@@ -3,8 +3,12 @@ package executor
 import (
 	"context"
 	"errors"
-	"github.com/imalimin/mass/internal/domain/run"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/imalimin/mass/internal/domain/run"
 )
 
 type plannerFake struct{ calls int }
@@ -143,6 +147,129 @@ func TestExecutorReactiveOverflowRecovery(t *testing.T) {
 		_, err := e.Execute(context.Background(), run.Snapshot{Definition: run.Definition{MaxSteps: 2, Compression: "summary"}})
 		if !errors.Is(err, run.ErrOverflow) || p.compactCalls != 1 || len(m.calls) != 2 {
 			t.Fatalf("expected single bounded recovery then ErrOverflow: err=%v compact=%d calls=%d", err, p.compactCalls, len(m.calls))
+		}
+	})
+}
+
+type concurrencyTrackingTool struct {
+	mu       sync.Mutex
+	inFlight atomic.Int32
+	maxSeen  atomic.Int32
+	barrier  chan struct{}
+	failID   string
+	failErr  error
+	order    []string
+}
+
+func (t *concurrencyTrackingTool) DispatchAndRecord(ctx context.Context, _ run.Snapshot, call run.Call) error {
+	cur := t.inFlight.Add(1)
+	defer t.inFlight.Add(-1)
+	for {
+		prev := t.maxSeen.Load()
+		if cur <= prev || t.maxSeen.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	t.mu.Lock()
+	t.order = append(t.order, call.ID)
+	t.mu.Unlock()
+	if t.failID != "" && call.ID == t.failID {
+		return t.failErr
+	}
+	if t.barrier != nil {
+		if cur >= 2 {
+			select {
+			case <-t.barrier:
+			default:
+				close(t.barrier)
+			}
+		} else {
+			select {
+			case <-t.barrier:
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}
+	return nil
+}
+
+func TestExecutorParallelReadOnlySubagentsAndSerialWorkspace(t *testing.T) {
+	t.Run("consecutive read_only subagents execute in parallel", func(t *testing.T) {
+		m := &scriptedModelFake{results: []struct {
+			reply run.Reply
+			err   error
+		}{
+			{reply: run.Reply{
+				ResponseEventID: "step1",
+				FinishReason:    "tool_calls",
+				Message: run.Message{ToolCalls: []run.Call{
+					{ID: "c1", Name: run.SubagentTool, Arguments: `{"task":"a"}`, ResponseEventID: "step1"},
+					{ID: "c2", Name: run.SubagentTool, Arguments: `{"task":"b","mode":"read_only"}`, ResponseEventID: "step1"},
+				}},
+			}},
+			{reply: run.Reply{ResponseEventID: "step2", FinishReason: "stop"}},
+		}}
+		tools := &concurrencyTrackingTool{barrier: make(chan struct{})}
+		e := Executor{Planner: &plannerFake{}, Model: m, Tools: tools, Control: controlFake{}}
+		out, err := e.Execute(context.Background(), run.Snapshot{Definition: run.Definition{MaxSteps: 3}})
+		if err != nil || out.Status != "succeeded" {
+			t.Fatalf("unexpected outcome: out=%+v err=%v", out, err)
+		}
+		if tools.maxSeen.Load() < 2 {
+			t.Fatalf("expected concurrent execution of read_only subagents, max in-flight=%d", tools.maxSeen.Load())
+		}
+	})
+
+	t.Run("workspace subagents stay serial", func(t *testing.T) {
+		m := &scriptedModelFake{results: []struct {
+			reply run.Reply
+			err   error
+		}{
+			{reply: run.Reply{
+				ResponseEventID: "step1",
+				FinishReason:    "tool_calls",
+				Message: run.Message{ToolCalls: []run.Call{
+					{ID: "w1", Name: run.SubagentTool, Arguments: `{"task":"a","mode":"workspace"}`, ResponseEventID: "step1"},
+					{ID: "w2", Name: run.SubagentTool, Arguments: `{"task":"b","mode":"workspace"}`, ResponseEventID: "step1"},
+				}},
+			}},
+			{reply: run.Reply{ResponseEventID: "step2", FinishReason: "stop"}},
+		}}
+		tools := &concurrencyTrackingTool{}
+		e := Executor{Planner: &plannerFake{}, Model: m, Tools: tools, Control: controlFake{}}
+		out, err := e.Execute(context.Background(), run.Snapshot{Definition: run.Definition{MaxSteps: 3}})
+		if err != nil || out.Status != "succeeded" {
+			t.Fatalf("unexpected outcome: out=%+v err=%v", out, err)
+		}
+		if tools.maxSeen.Load() != 1 {
+			t.Fatalf("workspace subagents ran concurrently: max in-flight=%d", tools.maxSeen.Load())
+		}
+	})
+
+	t.Run("fatal error cancels sibling read_only subagents", func(t *testing.T) {
+		m := &scriptedModelFake{results: []struct {
+			reply run.Reply
+			err   error
+		}{
+			{reply: run.Reply{
+				ResponseEventID: "step1",
+				FinishReason:    "tool_calls",
+				Message: run.Message{ToolCalls: []run.Call{
+					{ID: "slow", Name: run.SubagentTool, Arguments: `{"task":"a"}`, ResponseEventID: "step1"},
+					{ID: "boom", Name: run.SubagentTool, Arguments: `{"task":"b"}`, ResponseEventID: "step1"},
+				}},
+			}},
+		}}
+		tools := &concurrencyTrackingTool{barrier: make(chan struct{}), failID: "boom", failErr: run.ErrPermission}
+		e := Executor{Planner: &plannerFake{}, Model: m, Tools: tools, Control: controlFake{}}
+		_, err := e.Execute(context.Background(), run.Snapshot{Definition: run.Definition{MaxSteps: 2}})
+		if !errors.Is(err, run.ErrPermission) {
+			t.Fatalf("expected ErrPermission, got %v", err)
+		}
+		if tools.inFlight.Load() != 0 {
+			t.Fatalf("leaked goroutines after error: inFlight=%d", tools.inFlight.Load())
 		}
 	})
 }

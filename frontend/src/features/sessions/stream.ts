@@ -52,6 +52,27 @@ export function reduceEvent(previous: UIState, input: unknown, session: string, 
         }
         case 'mass.artifact.v1': { const a = v.artifact as Schema['RuntimeArtifact']; if (!a || typeof a.id !== 'string' || a.run_id !== run || a.session_id !== session || (space !== undefined && a.space_id !== space) || a.download_url !== `/api/v1/spaces/${a.space_id}/artifacts/${a.id}/download`) throw new Error('invalid_artifact'); if (!state.artifacts.some(x => x.id === a.id)) state.artifacts.push(a); break }
         case 'mass.usage.v1': { const usage = v.usage as Schema['RuntimeUsage']; if (!usage || !['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'].every(k => usage[k as keyof typeof usage] === null || (Number.isSafeInteger(usage[k as keyof typeof usage]) && (usage[k as keyof typeof usage] as number) >= 0))) throw new Error('invalid_usage'); state.usage = usage; break }
+        case 'mass.subagent.v1': {
+          if (typeof v.subagentId !== 'string' || typeof v.parentCallId !== 'string' || typeof v.status !== 'string') break
+          const usage = (v.usage && typeof v.usage === 'object' ? v.usage : { input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null }) as Schema['RuntimeUsage']
+          const item: Schema['UISubagent'] = {
+            subagent_id: v.subagentId,
+            parent_call_id: v.parentCallId,
+            ...(typeof v.role === 'string' && v.role ? { role: v.role } : {}),
+            mode: typeof v.mode === 'string' ? v.mode : 'read_only',
+            status: v.status,
+            steps_completed: typeof v.stepsCompleted === 'number' ? v.stepsCompleted : 0,
+            ...(typeof v.activeTool === 'string' && v.activeTool ? { active_tool: v.activeTool } : {}),
+            usage,
+            duration_ms: typeof v.durationMs === 'number' ? v.durationMs : 0,
+            ...(typeof v.error === 'string' && v.error ? { error: v.error } : {}),
+          }
+          state.subagents ??= []
+          const idx = state.subagents.findIndex(x => x.subagent_id === item.subagent_id)
+          if (idx >= 0) state.subagents[idx] = item
+          else state.subagents.push(item)
+          break
+        }
       }
       break
     }

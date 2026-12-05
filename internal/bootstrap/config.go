@@ -62,6 +62,9 @@ type Config struct {
 	Runtime struct {
 		WorkspaceTempRoot string        `yaml:"workspace_temp_root"`
 		SnapshotTimeout   time.Duration `yaml:"snapshot_timeout"`
+		Subagent          struct {
+			MaxDepth int `yaml:"max_depth"`
+		} `yaml:"subagent"`
 	} `yaml:"runtime"`
 	Creativity struct {
 		AgentID          string `yaml:"agent_id"`
@@ -110,6 +113,7 @@ func LoadConfig(path string) (Config, error) {
 func ParseConfig(data []byte) (Config, error) {
 	var c Config
 	c.LLM.Timeout = einoadapter.DefaultModelTimeout
+	c.Runtime.Subagent.MaxDepth = 1
 	if len(data) > 1<<20 {
 		return c, errors.New("configuration exceeds 1 MiB")
 	}
@@ -172,6 +176,9 @@ func (c Config) ValidateService(getenv func(string) string) error {
 	}
 	if !filepath.IsAbs(c.Runtime.WorkspaceTempRoot) || filepath.Clean(c.Runtime.WorkspaceTempRoot) == string(filepath.Separator) {
 		return errors.New("workspace_temp_root must be an absolute dedicated directory")
+	}
+	if c.Runtime.Subagent.MaxDepth < 1 || c.Runtime.Subagent.MaxDepth > 5 {
+		return errors.New("runtime.subagent.max_depth must be between 1 and 5")
 	}
 	if c.LLM.MaxAttempts < 0 || c.LLM.MaxAttempts > 3 {
 		return errors.New("llm.max_attempts must be between 1 and 3 (0 uses 1)")

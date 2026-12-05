@@ -22,7 +22,7 @@ const Latest = "latest"
 
 const maxSkillEntries = 100
 
-var Tools = []string{run.CommandTool, "read_file", "write_file", "edit_file", "glob", "grep", "update_plan", run.AskUserTool}
+var Tools = []string{run.CommandTool, "read_file", "write_file", "edit_file", "glob", "grep", "update_plan", run.AskUserTool, run.SubagentTool}
 
 func ValidName(s string) bool { return namePattern.MatchString(s) }
 func ValidLabel(s string) bool {

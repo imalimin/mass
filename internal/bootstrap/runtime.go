@@ -31,6 +31,7 @@ import (
 	"github.com/imalimin/mass/internal/runtime/executor"
 	"github.com/imalimin/mass/internal/runtime/modelgateway"
 	"github.com/imalimin/mass/internal/runtime/scheduler"
+	"github.com/imalimin/mass/internal/runtime/subagent"
 	"github.com/imalimin/mass/internal/runtime/supervisor"
 	"github.com/imalimin/mass/internal/runtime/tool/builtin"
 	"github.com/imalimin/mass/internal/runtime/tool/dispatcher"
@@ -265,7 +266,69 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 				}, revoke, nil
 			},
 		}
-		tools := &dispatcher.Dispatcher{Registry: registryService, Handler: &builtin.Handler{Files: fileService, Command: commands, Journal: runJournal}, Control: budget, Journal: runJournal, Trace: recorder}
+		var buildChildFactory func(*control.Control) func(subagent.ChildSpec) (subagent.ChildRunner, error)
+		buildChildFactory = func(parentBudget *control.Control) func(subagent.ChildSpec) (subagent.ChildRunner, error) {
+			return func(spec subagent.ChildSpec) (subagent.ChildRunner, error) {
+				childBudget := parentBudget.SpawnChild(spec.SubagentID, spec.Snapshot.Definition.MaxSteps)
+				childBudget.DiagnosticContext = spec.Context
+				childPlanner := &planner.Planner{
+					Journal: spec.Journal,
+					Content: spec.Content,
+					Projector: &projector.Projector{
+						Content:           spec.Content,
+						ToolResult:        spec.Recorder.ToolResult,
+						MissingLocalFiles: missingLocalFiles,
+					},
+					Tools: registryService,
+				}
+				childGateway := &modelgateway.Gateway{
+					Journal:     spec.Journal,
+					Content:     spec.Content,
+					Transport:   transport,
+					Credentials: credentials,
+					Control:     childBudget,
+					Trace:       spec.Recorder,
+				}
+				obsModel := &observedChildModel{inner: childGateway, onModel: spec.OnModel}
+				childPlanner.Model = obsModel
+				var nested builtin.Subagent
+				if spec.NewNested != nil {
+					nested = spec.NewNested(childBudget, buildChildFactory(childBudget))
+				}
+				childDispatcher := &dispatcher.Dispatcher{
+					Registry: registryService,
+					Handler:  &builtin.Handler{Files: fileService, Command: commands, Journal: spec.Journal, Subagent: nested},
+					Control:  childBudget,
+					Journal:  spec.Journal,
+					Trace:    spec.Recorder,
+				}
+				return &executor.Executor{
+					Planner: childPlanner,
+					Model:   obsModel,
+					Tools:   &observedChildTools{inner: childDispatcher, onStart: spec.OnToolStart, onDone: spec.OnToolDone},
+					Control: childBudget,
+				}, nil
+			}
+		}
+		subRunner := &subagent.Runner{
+			RootRunID:      s.ID,
+			Depth:          0,
+			MaxDepth:       max(1, c.Runtime.Subagent.MaxDepth),
+			Tools:          registryService,
+			Content:        runContent,
+			Budget:         budget,
+			ParentRecorder: recorder,
+			NewChild:       buildChildFactory(budget),
+			OnProgress: func(p run.SubagentProgress) {
+				if live != nil {
+					live.Subagent(s.SpaceID, s.ID, p)
+				}
+				if sessions != nil {
+					sessions.SyncStepProgress(ctx, s.ActorID, s.SpaceID, s.ID)
+				}
+			},
+		}
+		tools := &dispatcher.Dispatcher{Registry: registryService, Handler: &builtin.Handler{Files: fileService, Command: commands, Journal: runJournal, Subagent: subRunner}, Control: budget, Journal: runJournal, Trace: recorder}
 		return &executor.Executor{Planner: contextPlanner, Model: gateway, Tools: tools, Control: budget}, nil
 	}
 	recoverExpired := func(rctx context.Context) error {
@@ -428,4 +491,34 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 	}()
 	success = true
 	return options, lifecycle, nil
+}
+
+type observedChildModel struct {
+	inner   executor.ModelCaller
+	onModel func(purpose string, reply run.Reply)
+}
+
+func (m *observedChildModel) Call(ctx context.Context, s run.Snapshot, p run.Prepared) (run.Reply, error) {
+	reply, err := m.inner.Call(ctx, s, p)
+	if err == nil && m.onModel != nil {
+		m.onModel(p.Spec.Purpose, reply)
+	}
+	return reply, err
+}
+
+type observedChildTools struct {
+	inner   executor.ToolDispatcher
+	onStart func(name string)
+	onDone  func(call run.Call)
+}
+
+func (t *observedChildTools) DispatchAndRecord(ctx context.Context, s run.Snapshot, call run.Call) error {
+	if t.onStart != nil {
+		t.onStart(call.Name)
+	}
+	err := t.inner.DispatchAndRecord(ctx, s, call)
+	if t.onDone != nil {
+		t.onDone(call)
+	}
+	return err
 }

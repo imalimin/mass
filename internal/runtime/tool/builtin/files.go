@@ -19,10 +19,15 @@ type Files interface {
 	Grep(context.Context, run.Snapshot, resource.GrepInput) (run.ToolResult, error)
 }
 
+type Subagent interface {
+	Execute(context.Context, run.Snapshot, run.Call, map[string]any) (run.ToolResult, error)
+}
+
 type Handler struct {
-	Files   Files
-	Command *resource.CommandService
-	Journal *journal.Journal
+	Files    Files
+	Command  *resource.CommandService
+	Journal  *journal.Journal
+	Subagent Subagent
 }
 
 func (h *Handler) Execute(ctx context.Context, s run.Snapshot, call run.Call, args map[string]any) (result run.ToolResult, err error) {
@@ -117,6 +122,11 @@ func (h *Handler) Execute(ctx context.Context, s run.Snapshot, call run.Call, ar
 		result, err = resource.PreparePlan(ctx, h.Journal, s, steps)
 	case run.AskUserTool:
 		result, err = askUser(ctx, s, call, args)
+	case run.SubagentTool:
+		if h.Subagent == nil {
+			return result, run.ErrTool
+		}
+		result, err = h.Subagent.Execute(ctx, s, call, args)
 	default:
 		err = run.ErrTool
 	}

@@ -189,3 +189,36 @@ func TestLinuxSandboxConfigValidation(t *testing.T) {
 		t.Fatal("accepted invalid linux_sandbox mode")
 	}
 }
+
+func TestSubagentConfigValidation(t *testing.T) {
+	data, err := os.ReadFile("../../configs/mass.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := ParseConfig(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Runtime.Subagent.MaxDepth != 1 {
+		t.Fatalf("default max_depth = %d, want 1", base.Runtime.Subagent.MaxDepth)
+	}
+	omitted := strings.Replace(string(data), "  subagent:\n    max_depth: 1\n", "", 1)
+	parsed, err := ParseConfig([]byte(omitted))
+	if err != nil || parsed.Runtime.Subagent.MaxDepth != 1 {
+		t.Fatalf("omitted max_depth = %d, err = %v", parsed.Runtime.Subagent.MaxDepth, err)
+	}
+	for _, valid := range []int{1, 2, 5} {
+		c := base
+		c.Runtime.Subagent.MaxDepth = valid
+		if err := c.ValidateService(fixtureEnv); err != nil {
+			t.Fatalf("rejected valid max_depth %d: %v", valid, err)
+		}
+	}
+	for _, invalid := range []int{-1, 0, 6} {
+		c := base
+		c.Runtime.Subagent.MaxDepth = invalid
+		if err := c.ValidateService(fixtureEnv); err == nil {
+			t.Fatalf("accepted invalid max_depth %d", invalid)
+		}
+	}
+}

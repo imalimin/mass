@@ -242,12 +242,23 @@ func (f *FileService) readSkillFile(ctx context.Context, s run.Snapshot, in Read
 	return result, nil
 }
 
+type readWorkspaces interface {
+	WithRead(context.Context, string, string, func(WorkspaceDir) error) error
+}
+
+func (f *FileService) withRead(ctx context.Context, space, session string, fn func(WorkspaceDir) error) error {
+	if rw, ok := f.Workspaces.(readWorkspaces); ok {
+		return rw.WithRead(ctx, space, session, fn)
+	}
+	return f.Workspaces.With(ctx, space, session, fn)
+}
+
 func (f *FileService) Read(ctx context.Context, s run.Snapshot, in ReadFileInput) (run.ToolResult, error) {
 	if skillName, rel, ok := splitSkillPath(in.Path); ok {
 		return f.readSkillFile(ctx, s, in, skillName, rel)
 	}
 	var result run.ToolResult
-	err := f.Workspaces.With(ctx, s.SpaceID, s.SessionID, func(dir WorkspaceDir) error {
+	err := f.withRead(ctx, s.SpaceID, s.SessionID, func(dir WorkspaceDir) error {
 		if err := f.Check(ctx, s); err != nil {
 			return err
 		}

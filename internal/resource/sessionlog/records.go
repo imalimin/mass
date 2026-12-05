@@ -15,6 +15,7 @@ const (
 	RunAccepted         = "run_accepted"
 	ModelStep           = "model_step"
 	ContextSummary      = "context_summary"
+	SubagentRun         = "subagent_run"
 	RunWaiting          = "run_waiting"
 	InteractionAnswered = "interaction_answered"
 	RunFinished         = "run_finished"
@@ -150,6 +151,8 @@ type Execution struct {
 
 type Step struct {
 	Header
+	SubagentID        string          `json:"subagent_id,omitempty"`
+	ParentCallID      string          `json:"parent_call_id,omitempty"`
 	Step              int             `json:"step"`
 	AttemptID         string          `json:"attempt_id"`
 	RetryOf           string          `json:"retry_of,omitempty"`
@@ -180,11 +183,39 @@ type Tool struct {
 
 type Summary struct {
 	Header
+	SubagentID     string             `json:"subagent_id,omitempty"`
+	ParentCallID   string             `json:"parent_call_id,omitempty"`
 	ModelSeq       int64              `json:"model_seq"`
 	CoveredThrough int64              `json:"covered_through_seq"`
 	EventID        string             `json:"event_id"`
 	ContentID      string             `json:"content_id"`
 	Metadata       run.ContextSummary `json:"metadata"`
+}
+
+type Subagent struct {
+	Header
+	SubagentID       string       `json:"subagent_id"`
+	ParentCallID     string       `json:"parent_call_id"`
+	ParentSubagentID string       `json:"parent_subagent_id,omitempty"`
+	Depth            int          `json:"depth"`
+	SubagentRole     string       `json:"subagent_role,omitempty"`
+	Mode             string       `json:"mode"`
+	Tools            []string     `json:"tools"`
+	Task             string       `json:"task"`
+	Instructions     string       `json:"instructions,omitempty"`
+	AgentAlias       string       `json:"agent_alias,omitempty"`
+	AgentID          string       `json:"agent_id,omitempty"`
+	VersionID        string       `json:"version_id,omitempty"`
+	StartedAt        time.Time    `json:"started_at"`
+	FinishedAt       time.Time    `json:"finished_at"`
+	DurationMS       int64        `json:"duration_ms"`
+	Status           string       `json:"status"`
+	Error            string       `json:"error,omitempty"`
+	SideEffect       string       `json:"side_effect"`
+	StepsUsed        int          `json:"steps_used"`
+	FinalModelSeq    *int64       `json:"final_model_seq"`
+	TouchedFiles     []string     `json:"touched_files,omitempty"`
+	Usage            *trace.Usage `json:"usage,omitempty"`
 }
 
 type WorkspaceSnapshot struct {
@@ -239,7 +270,7 @@ func (r Header) valid() bool {
 	}
 	var role string
 	switch r.Type {
-	case SessionCreated, RunWaiting, RunFinished, AttachmentAdded, WorkspaceRestored, PublishPlanned, PublishCompleted:
+	case SessionCreated, SubagentRun, RunWaiting, RunFinished, AttachmentAdded, WorkspaceRestored, PublishPlanned, PublishCompleted:
 		role = "system"
 	case RunAccepted:
 		role = "user"

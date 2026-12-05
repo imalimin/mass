@@ -53,6 +53,40 @@ type ToolPolicy struct {
 
 const CommandTool = "run_command"
 const AskUserTool = "ask_user"
+const SubagentTool = "run_subagent"
+
+const (
+	SubagentModeReadOnly  = "read_only"
+	SubagentModeWorkspace = "workspace"
+)
+
+type SubagentOutput struct {
+	SubagentID   string   `json:"subagent_id"`
+	Role         string   `json:"role,omitempty"`
+	Mode         string   `json:"mode"`
+	Status       string   `json:"status"`
+	Summary      string   `json:"summary,omitempty"`
+	Truncated    bool     `json:"truncated,omitempty"`
+	StepsUsed    int      `json:"steps_used"`
+	DurationMS   int64    `json:"duration_ms"`
+	Usage        Usage    `json:"usage"`
+	TouchedFiles []string `json:"touched_files,omitempty"`
+	Error        string   `json:"error,omitempty"`
+	ErrorDetail  string   `json:"error_detail,omitempty"`
+}
+
+type SubagentProgress struct {
+	SubagentID     string `json:"subagent_id"`
+	ParentCallID   string `json:"parent_call_id"`
+	Role           string `json:"role,omitempty"`
+	Mode           string `json:"mode"`
+	Status         string `json:"status"`
+	StepsCompleted int    `json:"steps_completed"`
+	ActiveTool     string `json:"active_tool,omitempty"`
+	Usage          Usage  `json:"usage"`
+	DurationMS     int64  `json:"duration_ms"`
+	Error          string `json:"error,omitempty"`
+}
 
 const (
 	DefaultInteractionTimeoutSeconds = 7200

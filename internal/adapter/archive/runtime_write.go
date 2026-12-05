@@ -15,6 +15,7 @@ import (
 	"github.com/imalimin/mass/internal/journal"
 	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
+	"github.com/imalimin/mass/internal/resource/trace"
 )
 
 func (r *Runtime) FindRuntimeRequest(ctx context.Context, actor, space, operation, key, digest string) (string, string, bool, error) {
@@ -430,6 +431,111 @@ func (r *Runtime) appendEventsLocked(ctx context.Context, batch journal.Batch) (
 
 func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID string) ([]any, *int64, int64, error) {
 	steps := r.Recorder.Steps(id)
+	subagents := r.Recorder.Subagents(id)
+	subByParent := make(map[string][]trace.SubagentRecord)
+	for _, rec := range subagents {
+		subByParent[rec.ParentCallID] = append(subByParent[rec.ParentCallID], rec)
+	}
+	emittedSubs := make(map[string]bool)
+	state := s.runs[id]
+	var emitSubagent func(rec trace.SubagentRecord, seq *int64, batch *[]any)
+	emitSubagent = func(rec trace.SubagentRecord, seq *int64, batch *[]any) {
+		if emittedSubs[rec.SubagentID] {
+			return
+		}
+		emittedSubs[rec.SubagentID] = true
+		summariesByModel := make(map[string][]trace.SubagentSummary)
+		for _, sm := range rec.Summaries {
+			summariesByModel[sm.ModelEventID] = append(summariesByModel[sm.ModelEventID], sm)
+		}
+		var subFinalSeq *int64
+		for _, st := range rec.Steps {
+			*seq++
+			subRow := sessionlog.Step{
+				Header:            sessionlog.Header{Seq: *seq, Type: sessionlog.ModelStep, Role: "assistant", RunID: id},
+				SubagentID:        rec.SubagentID,
+				ParentCallID:      rec.ParentCallID,
+				Step:              st.Step,
+				AttemptID:         st.AttemptID,
+				RetryOf:           st.RetryOf,
+				Purpose:           st.Purpose,
+				StartedAt:         st.StartedAt,
+				StartID:           st.StartID,
+				EventID:           st.EventID,
+				MessageID:         st.MessageID,
+				ProjectionEventID: st.ProjectionEventID,
+				Component:         st.Component,
+				Context:           st.Context,
+				NativeMessage:     st.NativeMessage,
+				Model:             st.Model,
+				Tools:             []sessionlog.Tool{},
+			}
+			for _, t := range st.Tools {
+				subRow.Tools = append(subRow.Tools, sessionlog.Tool{
+					Role:       "tool",
+					ToolCallID: t.NativeCallID,
+					CallID:     t.CallID,
+					Name:       t.Name,
+					Status:     t.Status,
+					DurationMS: t.DurationMS,
+					Result:     t.Result,
+				})
+			}
+			*batch = append(*batch, subRow)
+			if rec.FinalEventID != "" && st.EventID == rec.FinalEventID {
+				subFinalSeq = ptr(*seq)
+			}
+			modelSeq := *seq
+			for _, sm := range summariesByModel[st.EventID] {
+				*seq++
+				*batch = append(*batch, sessionlog.Summary{
+					Header:         sessionlog.Header{Seq: *seq, Type: sessionlog.ContextSummary, Role: "assistant", RunID: id},
+					SubagentID:     rec.SubagentID,
+					ParentCallID:   rec.ParentCallID,
+					ModelSeq:       modelSeq,
+					CoveredThrough: sm.CoveredThrough,
+					EventID:        sm.EventID,
+					ContentID:      sm.ContentID,
+					Metadata:       sm.Metadata,
+				})
+			}
+			for _, t := range st.Tools {
+				for _, nested := range subByParent[t.CallID] {
+					emitSubagent(nested, seq, batch)
+				}
+			}
+		}
+		*seq++
+		tools := rec.Tools
+		if tools == nil {
+			tools = []string{}
+		}
+		*batch = append(*batch, sessionlog.Subagent{
+			Header:           sessionlog.Header{Seq: *seq, Type: sessionlog.SubagentRun, Role: "system", RunID: id},
+			SubagentID:       rec.SubagentID,
+			ParentCallID:     rec.ParentCallID,
+			ParentSubagentID: rec.ParentSubagentID,
+			Depth:            rec.Depth,
+			SubagentRole:     rec.Role,
+			Mode:             rec.Mode,
+			Tools:            tools,
+			Task:             rec.Task,
+			Instructions:     rec.Instructions,
+			StartedAt:        rec.StartedAt,
+			FinishedAt:       rec.FinishedAt,
+			DurationMS:       rec.DurationMS,
+			Status:           rec.Status,
+			Error:            rec.Error,
+			SideEffect:       rec.SideEffect,
+			StepsUsed:        rec.StepsUsed,
+			FinalModelSeq:    subFinalSeq,
+			TouchedFiles:     rec.TouchedFiles,
+			Usage:            rec.Usage,
+		})
+		if state != nil && rec.Usage != nil {
+			state.subagentUsage = append(state.subagentUsage, stepUsage(rec.Usage))
+		}
+	}
 	starts := map[string]journal.Event{}
 	replies := map[string]journal.Event{}
 	artifacts := map[string]run.Artifact{}
@@ -524,6 +630,14 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 			batch = append(batch, sessionlog.Summary{Header: sessionlog.Header{Seq: seq, Type: sessionlog.ContextSummary, Role: "assistant", RunID: id},
 				ModelSeq: modelSeq, CoveredThrough: d.Through, EventID: e.EventID, ContentID: d.ContentID, Metadata: meta})
 		}
+		for _, t := range step.Tools {
+			for _, rec := range subByParent[t.CallID] {
+				emitSubagent(rec, &seq, &batch)
+			}
+		}
+	}
+	for _, rec := range subagents {
+		emitSubagent(rec, &seq, &batch)
 	}
 	return batch, finalSeq, seq, nil
 }

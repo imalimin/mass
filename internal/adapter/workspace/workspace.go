@@ -26,9 +26,82 @@ import (
 )
 
 type gate struct {
-	token chan struct{}
-	refs  int
+	mu      sync.Mutex
+	readers int
+	writer  bool
+	waiters int
+	changed chan struct{}
+	refs    int
 }
+
+func newGate() *gate {
+	return &gate{changed: make(chan struct{})}
+}
+
+func (g *gate) broadcastLocked() {
+	close(g.changed)
+	g.changed = make(chan struct{})
+}
+
+func (g *gate) acquireRead(ctx context.Context) error {
+	for {
+		g.mu.Lock()
+		if !g.writer && g.waiters == 0 {
+			g.readers++
+			g.mu.Unlock()
+			return nil
+		}
+		ch := g.changed
+		g.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ch:
+		}
+	}
+}
+
+func (g *gate) releaseRead() {
+	g.mu.Lock()
+	g.readers--
+	if g.readers == 0 {
+		g.broadcastLocked()
+	}
+	g.mu.Unlock()
+}
+
+func (g *gate) acquireWrite(ctx context.Context) error {
+	g.mu.Lock()
+	g.waiters++
+	for g.writer || g.readers > 0 {
+		ch := g.changed
+		g.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			g.mu.Lock()
+			g.waiters--
+			if !g.writer && g.waiters == 0 {
+				g.broadcastLocked()
+			}
+			g.mu.Unlock()
+			return ctx.Err()
+		case <-ch:
+		}
+		g.mu.Lock()
+	}
+	g.waiters--
+	g.writer = true
+	g.mu.Unlock()
+	return nil
+}
+
+func (g *gate) releaseWrite() {
+	g.mu.Lock()
+	g.writer = false
+	g.broadcastLocked()
+	g.mu.Unlock()
+}
+
 type Manager struct {
 	root   *os.Root
 	limits storage.Limits
@@ -76,15 +149,18 @@ const (
 )
 
 func (m *Manager) With(ctx context.Context, space, session string, fn func(resource.WorkspaceDir) error) error {
-	return m.with(ctx, space, session, openOrCreate, fn)
+	return m.with(ctx, space, session, openOrCreate, false, fn)
+}
+func (m *Manager) WithRead(ctx context.Context, space, session string, fn func(resource.WorkspaceDir) error) error {
+	return m.with(ctx, space, session, openOrCreate, true, fn)
 }
 func (m *Manager) WithExisting(ctx context.Context, space, session string, fn func(resource.WorkspaceDir) error) error {
-	return m.with(ctx, space, session, openExisting, fn)
+	return m.with(ctx, space, session, openExisting, false, fn)
 }
 func (m *Manager) WithMissing(ctx context.Context, space, session string, fn func(resource.WorkspaceDir) error) error {
-	return m.with(ctx, space, session, openMissing, fn)
+	return m.with(ctx, space, session, openMissing, false, fn)
 }
-func (m *Manager) with(ctx context.Context, space, session string, mode openMode, fn func(resource.WorkspaceDir) error) (result error) {
+func (m *Manager) with(ctx context.Context, space, session string, mode openMode, readOnly bool, fn func(resource.WorkspaceDir) error) (result error) {
 	if !storage.ValidShortID(space) || !storage.ValidShortID(session) {
 		return storage.ErrInvalid
 	}
@@ -92,8 +168,7 @@ func (m *Manager) with(ctx context.Context, space, session string, mode openMode
 	m.mu.Lock()
 	g := m.gates[name]
 	if g == nil {
-		g = &gate{token: make(chan struct{}, 1)}
-		g.token <- struct{}{}
+		g = newGate()
 		m.gates[name] = g
 	}
 	g.refs++
@@ -106,12 +181,17 @@ func (m *Manager) with(ctx context.Context, space, session string, mode openMode
 		}
 		m.mu.Unlock()
 	}()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-g.token:
+	if readOnly {
+		if err := g.acquireRead(ctx); err != nil {
+			return err
+		}
+		defer g.releaseRead()
+	} else {
+		if err := g.acquireWrite(ctx); err != nil {
+			return err
+		}
+		defer g.releaseWrite()
 	}
-	defer func() { g.token <- struct{}{} }()
 	if mode != openExisting {
 		err := m.root.Mkdir(name, 0700)
 		if errors.Is(err, fs.ErrExist) {

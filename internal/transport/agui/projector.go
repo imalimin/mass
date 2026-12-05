@@ -36,6 +36,7 @@ type State struct {
 	CancelRequested    bool                    `json:"cancel_requested"`
 	Messages           []MessageState          `json:"messages"`
 	Tools              []ToolState             `json:"tools"`
+	Subagents          []run.SubagentProgress  `json:"subagents,omitempty"`
 	Artifacts          []run.Artifact          `json:"artifacts"`
 	Usage              run.Usage               `json:"usage"`
 	Error              string                  `json:"error"`
@@ -141,7 +142,7 @@ func (p *Projector) CatchUp(ctx context.Context, actor, space, runID string) (Ch
 		if err != nil {
 			return old, err
 		}
-		if len(page.Events) == 0 && old.active == nil && len(old.State.Tools) == 0 {
+		if len(page.Events) == 0 && old.active == nil && len(old.State.Tools) == 0 && len(old.State.Subagents) == 0 {
 			return old, nil
 		}
 		old.responseText = make(map[string]string)
@@ -193,6 +194,28 @@ func (p *Projector) CatchUp(ctx context.Context, actor, space, runID string) (Ch
 				next, frames, err = updated, append(frames, output...), mapErr
 			}
 		}
+		if err == nil && p.Live != nil && !next.Closed {
+			if liveSubs := p.Live.Subagents(space + "/" + runID); len(liveSubs) > 0 {
+				existing := make(map[string]run.SubagentProgress, len(next.State.Subagents))
+				for _, s := range next.State.Subagents {
+					existing[s.SubagentID] = s
+				}
+				var subUpdates []journal.Event
+				for _, sub := range liveSubs {
+					prev, ok := existing[sub.SubagentID]
+					if ok && subagentProgressEqual(prev, sub) {
+						continue
+					}
+					event := journal.New(actor, liveSubagentEvent, runID, sub)
+					event.EventID = sub.SubagentID
+					subUpdates = append(subUpdates, journal.Event{Proposed: event, Sequence: next.Source})
+				}
+				if len(subUpdates) > 0 {
+					updated, output, mapErr := Map(next, runID, subUpdates)
+					next, frames, err = updated, append(frames, output...), mapErr
+				}
+			}
+		}
 		if err == nil && len(tail) > 0 {
 			updated, output, mapErr := Map(next, runID, tail)
 			next, frames, err = updated, append(frames, output...), mapErr
@@ -237,6 +260,24 @@ func (p *Projector) CatchUp(ctx context.Context, actor, space, runID string) (Ch
 
 const liveTextEvent = "live.model.text"
 const liveToolEvent = "live.tool.status"
+const liveSubagentEvent = "live.subagent.status"
+
+func subagentProgressEqual(a, b run.SubagentProgress) bool {
+	if a.Status != b.Status || a.StepsCompleted != b.StepsCompleted || a.ActiveTool != b.ActiveTool || a.Error != b.Error || a.Mode != b.Mode || a.Role != b.Role {
+		return false
+	}
+	return int64PtrEqual(a.Usage.Input, b.Usage.Input) &&
+		int64PtrEqual(a.Usage.Output, b.Usage.Output) &&
+		int64PtrEqual(a.Usage.CacheRead, b.Usage.CacheRead) &&
+		int64PtrEqual(a.Usage.CacheWrite, b.Usage.CacheWrite)
+}
+
+func int64PtrEqual(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
 
 func Map(old Checkpoint, runID string, input []journal.Event) (Checkpoint, []Frame, error) {
 	// Deep copy before mutating slices; a failed CAS cannot mutate the old checkpoint.
@@ -258,7 +299,7 @@ func Map(old Checkpoint, runID string, input []journal.Event) (Checkpoint, []Fra
 		if cp.Closed {
 			break
 		}
-		if source.Type != liveTextEvent && source.Type != liveToolEvent {
+		if source.Type != liveTextEvent && source.Type != liveToolEvent && source.Type != liveSubagentEvent {
 			if err := journal.Validate(source.Proposed); err != nil {
 				return cp, nil, err
 			}
@@ -453,6 +494,32 @@ func Map(old Checkpoint, runID string, input []journal.Event) (Checkpoint, []Fra
 				}
 			}
 			custom("mass.tool.status.v1", map[string]any{"toolCallId": d.CallID, "status": d.Status, "sideEffect": d.SideEffect, "payloadRef": d.ContentID})
+		case liveSubagentEvent:
+			var sub run.SubagentProgress
+			journal.Decode(source.Data, &sub)
+			updated := false
+			for i := range cp.State.Subagents {
+				if cp.State.Subagents[i].SubagentID == sub.SubagentID {
+					cp.State.Subagents[i] = sub
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				cp.State.Subagents = append(cp.State.Subagents, sub)
+			}
+			custom("mass.subagent.v1", map[string]any{
+				"subagentId":     sub.SubagentID,
+				"parentCallId":   sub.ParentCallID,
+				"role":           sub.Role,
+				"mode":           sub.Mode,
+				"status":         sub.Status,
+				"stepsCompleted": sub.StepsCompleted,
+				"activeTool":     sub.ActiveTool,
+				"usage":          sub.Usage,
+				"durationMs":     sub.DurationMS,
+				"error":          sub.Error,
+			})
 		case "plan.updated":
 			var plan run.Plan
 			journal.Decode(source.Data, &plan)

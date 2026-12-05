@@ -3,7 +3,9 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"sync"
 
 	"github.com/imalimin/mass/internal/diagnostic"
 	"github.com/imalimin/mass/internal/domain/run"
@@ -71,13 +73,8 @@ func (e *Executor) Execute(ctx context.Context, s run.Snapshot) (run.Outcome, er
 				regular = append(regular, call)
 			}
 		}
-		for _, call := range regular {
-			if err = e.Control.Check(ctx); err != nil {
-				return run.Outcome{}, err
-			}
-			if err = e.Tools.DispatchAndRecord(ctx, s, call); err != nil {
-				return run.Outcome{}, err
-			}
+		if err = e.dispatchRegular(ctx, s, regular); err != nil {
+			return run.Outcome{}, err
 		}
 		askCtx := ctx
 		if len(askCalls) > 1 {
@@ -102,4 +99,77 @@ func (e *Executor) Execute(ctx context.Context, s run.Snapshot) (run.Outcome, er
 		}
 	}
 	return run.Outcome{}, diagnostic.Failure(ctx, "run.limit_exceeded", run.ErrBudget, "limit=steps steps=%d max_steps=%d", s.Definition.MaxSteps, s.Definition.MaxSteps)
+}
+
+func isParallelSubagentCall(call run.Call) bool {
+	if call.Name != run.SubagentTool {
+		return false
+	}
+	var args struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
+		return false
+	}
+	return args.Mode == "" || args.Mode == run.SubagentModeReadOnly
+}
+
+func (e *Executor) dispatchRegular(ctx context.Context, s run.Snapshot, regular []run.Call) error {
+	for i := 0; i < len(regular); {
+		if !isParallelSubagentCall(regular[i]) {
+			if err := e.Control.Check(ctx); err != nil {
+				return err
+			}
+			if err := e.Tools.DispatchAndRecord(ctx, s, regular[i]); err != nil {
+				return err
+			}
+			i++
+			continue
+		}
+		end := i + 1
+		for end < len(regular) && isParallelSubagentCall(regular[end]) {
+			end++
+		}
+		batch := regular[i:end]
+		i = end
+		if len(batch) == 1 {
+			if err := e.Control.Check(ctx); err != nil {
+				return err
+			}
+			if err := e.Tools.DispatchAndRecord(ctx, s, batch[0]); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := e.Control.Check(ctx); err != nil {
+			return err
+		}
+		batchCtx, cancel := context.WithCancelCause(ctx)
+		errs := make([]error, len(batch))
+		var wg sync.WaitGroup
+		for idx, call := range batch {
+			wg.Add(1)
+			go func(pos int, c run.Call) {
+				defer wg.Done()
+				if err := e.Tools.DispatchAndRecord(batchCtx, s, c); err != nil {
+					errs[pos] = err
+					cancel(err)
+				}
+			}(idx, call)
+		}
+		wg.Wait()
+		cancel(nil)
+		if ctx.Err() != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			return ctx.Err()
+		}
+		for _, err := range errs {
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

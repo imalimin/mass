@@ -353,12 +353,16 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 					continue
 				}
 				text := string(raw)
-				if len(raw) > ExcerptBytes {
+				limit := ExcerptBytes
+				if call.Name == run.SubagentTool {
+					limit = 16384
+				}
+				if len(raw) > limit {
 					var tr run.ToolResult
 					if json.Unmarshal(raw, &tr) != nil {
 						return result, storage.ErrIntegrity
 					}
-					fields := map[string]any{"status": tr.Status, "side_effect": tr.SideEffect, "error": tr.Error, "complete": tr.Complete, "excerpt": prefix(string(tr.Data), ExcerptBytes), "truncated": true}
+					fields := map[string]any{"status": tr.Status, "side_effect": tr.SideEffect, "error": tr.Error, "complete": tr.Complete, "excerpt": prefix(string(tr.Data), limit), "truncated": true}
 					if call.Name == "run_code" || call.Name == "run_code_js" || call.Name == "run_code_go" {
 						var data struct {
 							NetworkFailure *run.NetworkFailure `json:"network_failure"`

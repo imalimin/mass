@@ -17,10 +17,15 @@ import (
 
 type scopeKey struct{}
 type attemptKey struct{}
+type subagentKey struct{}
 
 type scope struct {
 	store                 *Store
 	space, session, runID string
+}
+
+type subagentScope struct {
+	subagentID, parentCallID string
 }
 
 func WithRun(ctx context.Context, store *Store, s run.Snapshot) context.Context {
@@ -28,6 +33,13 @@ func WithRun(ctx context.Context, store *Store, s run.Snapshot) context.Context 
 		return ctx
 	}
 	return context.WithValue(ctx, scopeKey{}, scope{store, s.SpaceID, s.SessionID, s.ID})
+}
+
+func WithSubagent(ctx context.Context, subagentID, parentCallID string) context.Context {
+	if subagentID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, subagentKey{}, subagentScope{subagentID: subagentID, parentCallID: parentCallID})
 }
 
 func WithAttempt(ctx context.Context, id string) context.Context {
@@ -58,7 +70,19 @@ func ModelFailed(ctx context.Context, err error, stage, purpose string, status i
 
 func Record(ctx context.Context, level, event, msg string, args ...any) {
 	if value, ok := ctx.Value(scopeKey{}).(scope); ok {
-		value.store.Write(value.space, value.session, value.runID, level, event, fmt.Sprintf(msg, args...))
+		formatted := fmt.Sprintf(msg, args...)
+		if sub, ok := ctx.Value(subagentKey{}).(subagentScope); ok && sub.subagentID != "" {
+			prefix := "subagent_id=" + sub.subagentID
+			if sub.parentCallID != "" {
+				prefix += " parent_call_id=" + sub.parentCallID
+			}
+			if formatted != "" {
+				formatted = prefix + " " + formatted
+			} else {
+				formatted = prefix
+			}
+		}
+		value.store.Write(value.space, value.session, value.runID, level, event, formatted)
 	}
 }
 

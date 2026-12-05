@@ -182,7 +182,7 @@ func (f *FileService) withSearchRoot(ctx context.Context, s run.Snapshot, rawPat
 	if !valid {
 		return storage.ErrInvalid
 	}
-	return f.Workspaces.With(ctx, s.SpaceID, s.SessionID, func(dir WorkspaceDir) error {
+	return f.withRead(ctx, s.SpaceID, s.SessionID, func(dir WorkspaceDir) error {
 		if err := f.Check(ctx, s); err != nil {
 			return err
 		}

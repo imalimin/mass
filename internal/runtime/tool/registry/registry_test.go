@@ -11,8 +11,8 @@ import (
 
 func TestAllToolSchemasAndLegacyCompatibility(t *testing.T) {
 	specs := Specs()
-	if len(specs) != 8 {
-		t.Fatalf("expected 8 core tools, got %d", len(specs))
+	if len(specs) != 9 {
+		t.Fatalf("expected 9 core tools, got %d", len(specs))
 	}
 	validSamples := map[string][]map[string]any{
 		run.CommandTool: {
@@ -65,6 +65,10 @@ func TestAllToolSchemasAndLegacyCompatibility(t *testing.T) {
 					"required": true,
 				},
 			}},
+		},
+		run.SubagentTool: {
+			{"task": "Inspect the runtime package and list all exported types."},
+			{"task": "Refactor helper functions in utils.go", "role": "Code Editor", "instructions": "Preserve public API", "mode": "workspace"},
 		},
 	}
 	seen := map[string]bool{}

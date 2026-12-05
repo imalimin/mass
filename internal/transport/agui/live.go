@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/imalimin/mass/internal/domain/run"
 )
 
 type Live struct {
@@ -14,12 +15,14 @@ type Live struct {
 }
 
 type liveRun struct {
-	checkpoint Checkpoint
-	frames     []Frame
-	attempt    string
-	text       strings.Builder
-	lastUsed   time.Time
-	finished   bool
+	checkpoint    Checkpoint
+	frames        []Frame
+	attempt       string
+	text          strings.Builder
+	subagents     map[string]run.SubagentProgress
+	subagentOrder []string
+	lastUsed      time.Time
+	finished      bool
 }
 
 func (l *Live) stream(id string) *liveRun {
@@ -54,6 +57,33 @@ func (l *Live) Text(id, attempt string) string {
 		return s.text.String()
 	}
 	return ""
+}
+
+func (l *Live) Subagent(space, id string, p run.SubagentProgress) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.stream(space + "/" + id)
+	if s.subagents == nil {
+		s.subagents = make(map[string]run.SubagentProgress)
+	}
+	if _, exists := s.subagents[p.SubagentID]; !exists {
+		s.subagentOrder = append(s.subagentOrder, p.SubagentID)
+	}
+	s.subagents[p.SubagentID] = p
+}
+
+func (l *Live) Subagents(id string) []run.SubagentProgress {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.runs[id]
+	if s == nil || len(s.subagentOrder) == 0 {
+		return nil
+	}
+	out := make([]run.SubagentProgress, 0, len(s.subagentOrder))
+	for _, subID := range s.subagentOrder {
+		out = append(out, s.subagents[subID])
+	}
+	return out
 }
 
 func (l *Live) Checkpoint(id string) Checkpoint {

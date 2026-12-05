@@ -19,6 +19,7 @@ const (
 	maxProgressMessageBytes = 64 << 10
 	maxProgressArgsBytes    = 8 << 10
 	maxProgressResultBytes  = 4 << 10
+	maxProgressSubagents    = 64
 )
 
 func remoteStreamID(runID string) string {
@@ -150,8 +151,25 @@ func trimStepState(st agui.State) agui.State {
 		t.Result = truncateUTF8(t.Result, maxProgressResultBytes)
 		out.Tools[i] = t
 	}
+	if len(st.Subagents) > 0 {
+		subs := st.Subagents
+		if len(subs) > maxProgressSubagents {
+			subs = subs[len(subs)-maxProgressSubagents:]
+		}
+		out.Subagents = make([]run.SubagentProgress, len(subs))
+		for i, sub := range subs {
+			sub.Role = truncateUTF8(sub.Role, 64)
+			sub.Error = truncateUTF8(sub.Error, 128)
+			out.Subagents[i] = sub
+		}
+	}
 	copy(out.Artifacts, st.Artifacts)
 	return out
+}
+
+// SyncStepProgress pushes live step/subagent state into run_progress for remote observers.
+func (r *Runtime) SyncStepProgress(ctx context.Context, actor, space, runID string) {
+	r.syncStepProgress(ctx, actor, space, runID)
 }
 
 // syncStepProgress projects the latest discrete step state and persists it to

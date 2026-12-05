@@ -64,9 +64,59 @@ type RunFinished struct {
 	SnapshotID *string            `json:"snapshot_id"`
 }
 
+type SubagentStep struct {
+	Step              int             `json:"step"`
+	AttemptID         string          `json:"attempt_id"`
+	RetryOf           string          `json:"retry_of,omitempty"`
+	Purpose           string          `json:"purpose"`
+	StartedAt         time.Time       `json:"started_at"`
+	StartID           string          `json:"start_event_id"`
+	EventID           string          `json:"event_id"`
+	MessageID         string          `json:"message_id"`
+	ProjectionEventID string          `json:"projection_event_id"`
+	Component         string          `json:"component,omitempty"`
+	Context           *run.Prepared   `json:"context,omitempty"`
+	NativeMessage     json.RawMessage `json:"native_message,omitempty"`
+	Model             Model           `json:"model"`
+	Tools             []Tool          `json:"tools"`
+}
+
+type SubagentSummary struct {
+	ModelEventID   string             `json:"model_event_id"`
+	CoveredThrough int64              `json:"covered_through_seq"`
+	EventID        string             `json:"event_id"`
+	ContentID      string             `json:"content_id"`
+	Metadata       run.ContextSummary `json:"metadata"`
+}
+
+type SubagentRecord struct {
+	SubagentID       string            `json:"subagent_id"`
+	ParentCallID     string            `json:"parent_call_id"`
+	ParentSubagentID string            `json:"parent_subagent_id,omitempty"`
+	Depth            int               `json:"depth"`
+	Role             string            `json:"subagent_role,omitempty"`
+	Mode             string            `json:"mode"`
+	Tools            []string          `json:"tools"`
+	Task             string            `json:"task"`
+	Instructions     string            `json:"instructions,omitempty"`
+	StartedAt        time.Time         `json:"started_at"`
+	FinishedAt       time.Time         `json:"finished_at"`
+	DurationMS       int64             `json:"duration_ms"`
+	Status           string            `json:"status"`
+	Error            string            `json:"error,omitempty"`
+	SideEffect       string            `json:"side_effect"`
+	StepsUsed        int               `json:"steps_used"`
+	FinalEventID     string            `json:"final_event_id,omitempty"`
+	TouchedFiles     []string          `json:"touched_files,omitempty"`
+	Usage            *Usage            `json:"usage,omitempty"`
+	Steps            []SubagentStep    `json:"steps"`
+	Summaries        []SubagentSummary `json:"summaries,omitempty"`
+}
+
 type Recorder struct {
-	mu   sync.Mutex
-	runs map[string][]*ModelStep
+	mu        sync.Mutex
+	runs      map[string][]*ModelStep
+	subagents map[string][]SubagentRecord
 }
 
 func (r *Recorder) Start(s run.Snapshot, attempt, previous, purpose string, at time.Time) {
@@ -178,8 +228,30 @@ func (r *Recorder) Steps(id string) []ModelStep {
 	return steps
 }
 
+func (r *Recorder) AddSubagent(runID string, rec SubagentRecord) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.subagents == nil {
+		r.subagents = make(map[string][]SubagentRecord)
+	}
+	r.subagents[runID] = append(r.subagents[runID], rec)
+}
+
+func (r *Recorder) Subagents(runID string) []SubagentRecord {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	items := r.subagents[runID]
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]SubagentRecord, len(items))
+	copy(out, items)
+	return out
+}
+
 func (r *Recorder) Forget(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.runs, id)
+	delete(r.subagents, id)
 }

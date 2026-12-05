@@ -393,4 +393,84 @@ describe('buildTraceTree', () => {
     expect(projectedAfterCompression.kind).toBe('context')
     expect(projectedAfterCompression.badges).toContainEqual({ label: '压缩切换', tone: 'summary' })
   })
+
+  it('nests subagent_run and child model_step records under parent run_subagent tool node', () => {
+    const tree = buildTraceTree({
+      runID: 'rn_sub',
+      events: [],
+      diagnostics: [
+        { seq: 2, type: 'run_accepted', role: 'user', run_id: 'rn_sub', message: { text: '委派调研' } },
+        {
+          seq: 3,
+          type: 'model_step',
+          role: 'assistant',
+          run_id: 'rn_sub',
+          step: 1,
+          attempt_id: 'att-parent-1',
+          purpose: 'task',
+          model: {
+            id: 'test-model',
+            status: 'succeeded',
+            finish_reason: 'tool_calls',
+            tool_calls: [{ id: 'tc-1', type: 'function', function: { name: 'run_subagent', arguments: '{"task":"检查目录","role":"Explorer"}' } }],
+          },
+          tools: [{ call_id: 'call-parent-1', tool_call_id: 'tc-1', name: 'run_subagent', status: 'completed', duration_ms: 900 }],
+        },
+        {
+          seq: 4,
+          type: 'model_step',
+          role: 'assistant',
+          run_id: 'rn_sub',
+          subagent_id: 'sa1234567890abcd',
+          parent_call_id: 'call-parent-1',
+          step: 1,
+          attempt_id: 'att-child-1',
+          purpose: 'task',
+          model: {
+            id: 'test-model',
+            status: 'succeeded',
+            finish_reason: 'stop',
+            text: '子任务结果',
+            usage: { input_tokens: 400, output_tokens: 40, input_cached_tokens: 100, reasoning_tokens: 0 },
+          },
+          tools: [],
+        },
+        {
+          seq: 5,
+          type: 'subagent_run',
+          role: 'system',
+          run_id: 'rn_sub',
+          subagent_id: 'sa1234567890abcd',
+          parent_call_id: 'call-parent-1',
+          depth: 1,
+          subagent_role: 'Explorer',
+          mode: 'read_only',
+          tools: ['read_file', 'glob', 'grep'],
+          task: '检查目录',
+          status: 'succeeded',
+          side_effect: 'none',
+          steps_used: 1,
+          duration_ms: 900,
+          usage: { input_tokens: 400, output_tokens: 40, input_cached_tokens: 100, reasoning_tokens: 0 },
+        },
+      ],
+    })
+
+    // Only the parent model_step sits directly under the run root; child step does not leak.
+    expect(tree[0].children).toHaveLength(1)
+    const parentModel = tree[0].children[0]
+    expect(parentModel.kind).toBe('model')
+    expect(parentModel.children).toHaveLength(1)
+
+    const toolNode = parentModel.children[0]
+    expect(toolNode.kind).toBe('tool')
+    expect(toolNode.title).toBe('run_subagent')
+    expect(toolNode.children).toHaveLength(1)
+
+    const subNode = toolNode.children[0]
+    expect(subNode.kind).toBe('subagent')
+    expect(subNode.title).toBe('Sub-Agent · Explorer')
+    expect(subNode.children).toHaveLength(1)
+    expect(subNode.children[0].kind).toBe('model')
+  })
 })
