@@ -95,6 +95,10 @@ type SubagentRecord struct {
 	ParentSubagentID string            `json:"parent_subagent_id,omitempty"`
 	Depth            int               `json:"depth"`
 	Role             string            `json:"subagent_role,omitempty"`
+	AgentAlias       string            `json:"agent_alias,omitempty"`
+	AgentID          string            `json:"agent_id,omitempty"`
+	VersionID        string            `json:"version_id,omitempty"`
+	ResumedFrom      string            `json:"resumed_from,omitempty"`
 	Mode             string            `json:"mode"`
 	Tools            []string          `json:"tools"`
 	Task             string            `json:"task"`
@@ -111,6 +115,23 @@ type SubagentRecord struct {
 	Usage            *Usage            `json:"usage,omitempty"`
 	Steps            []SubagentStep    `json:"steps"`
 	Summaries        []SubagentSummary `json:"summaries,omitempty"`
+}
+
+type SubagentHistoryTurn struct {
+	Task  string
+	Steps []SubagentStep
+}
+
+type SubagentHistory struct {
+	SubagentID   string
+	Role         string
+	Mode         string
+	Tools        []string
+	Instructions string
+	AgentAlias   string
+	AgentID      string
+	VersionID    string
+	Turns        []SubagentHistoryTurn
 }
 
 type Recorder struct {

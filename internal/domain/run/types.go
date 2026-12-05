@@ -117,23 +117,37 @@ type DraftSkillPackage struct {
 	storage.Object
 	Key string `json:"key"`
 }
+type SubagentDefinition struct {
+	Alias        string     `json:"alias"`
+	AgentID      string     `json:"agent_id"`
+	AgentName    string     `json:"agent_name,omitempty"`
+	VersionID    string     `json:"version_id"`
+	Version      string     `json:"version"`
+	SHA256       string     `json:"sha256"`
+	Description  string     `json:"description,omitempty"`
+	Instructions string     `json:"instructions,omitempty"`
+	Skills       []Skill    `json:"skills,omitempty"`
+	Tools        []ToolSpec `json:"tools,omitempty"`
+}
+
 type Definition struct {
-	ModelAttempts   int         `json:"model_attempts,omitempty"`
-	VersionID       string      `json:"version_id"`
-	AgentID         string      `json:"agent_id"`
-	Debug           bool        `json:"debug"`
-	PlatformVersion string      `json:"platform_version"`
-	Platform        string      `json:"platform"`
-	Instructions    string      `json:"instructions"`
-	Skills          []Skill     `json:"skills"`
-	Model           ModelConfig `json:"model"`
-	Tools           []ToolSpec  `json:"tools"`
-	ToolPolicy      ToolPolicy  `json:"tool_policy,omitempty"`
-	Compression     string      `json:"compression,omitempty"`
-	MaxInputTokens  int         `json:"max_input_tokens"`
-	OutputTokens    int         `json:"output_tokens"`
-	MaxSteps        int         `json:"max_steps"`
-	TimeoutSeconds  int         `json:"timeout_seconds"`
+	ModelAttempts   int                  `json:"model_attempts,omitempty"`
+	VersionID       string               `json:"version_id"`
+	AgentID         string               `json:"agent_id"`
+	Debug           bool                 `json:"debug"`
+	PlatformVersion string               `json:"platform_version"`
+	Platform        string               `json:"platform"`
+	Instructions    string               `json:"instructions"`
+	Skills          []Skill              `json:"skills"`
+	Subagents       []SubagentDefinition `json:"subagents,omitempty"`
+	Model           ModelConfig          `json:"model"`
+	Tools           []ToolSpec           `json:"tools"`
+	ToolPolicy      ToolPolicy           `json:"tool_policy,omitempty"`
+	Compression     string               `json:"compression,omitempty"`
+	MaxInputTokens  int                  `json:"max_input_tokens"`
+	OutputTokens    int                  `json:"output_tokens"`
+	MaxSteps        int                  `json:"max_steps"`
+	TimeoutSeconds  int                  `json:"timeout_seconds"`
 }
 type Creativity struct {
 	TargetAgentID       string      `json:"target_agent_id,omitempty"`

@@ -69,6 +69,8 @@ func TestAllToolSchemasAndLegacyCompatibility(t *testing.T) {
 		run.SubagentTool: {
 			{"task": "Inspect the runtime package and list all exported types."},
 			{"task": "Refactor helper functions in utils.go", "role": "Code Editor", "instructions": "Preserve public API", "mode": "workspace"},
+			{"task": "Review the diff for concurrency bugs", "subagent": "reviewer", "mode": "read_only"},
+			{"task": "Check the edge case in handler.go too", "resume_id": "abcdef2345672345"},
 		},
 	}
 	seen := map[string]bool{}

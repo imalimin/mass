@@ -198,16 +198,24 @@ func (p *Projector) CatchUp(ctx context.Context, actor, space, runID string) (Ch
 			if liveSubs := p.Live.Subagents(space + "/" + runID); len(liveSubs) > 0 {
 				existing := make(map[string]run.SubagentProgress, len(next.State.Subagents))
 				for _, s := range next.State.Subagents {
-					existing[s.SubagentID] = s
+					key := s.ParentCallID
+					if key == "" {
+						key = s.SubagentID
+					}
+					existing[key] = s
 				}
 				var subUpdates []journal.Event
 				for _, sub := range liveSubs {
-					prev, ok := existing[sub.SubagentID]
+					key := sub.ParentCallID
+					if key == "" {
+						key = sub.SubagentID
+					}
+					prev, ok := existing[key]
 					if ok && subagentProgressEqual(prev, sub) {
 						continue
 					}
 					event := journal.New(actor, liveSubagentEvent, runID, sub)
-					event.EventID = sub.SubagentID
+					event.EventID = key
 					subUpdates = append(subUpdates, journal.Event{Proposed: event, Sequence: next.Source})
 				}
 				if len(subUpdates) > 0 {
@@ -263,7 +271,7 @@ const liveToolEvent = "live.tool.status"
 const liveSubagentEvent = "live.subagent.status"
 
 func subagentProgressEqual(a, b run.SubagentProgress) bool {
-	if a.Status != b.Status || a.StepsCompleted != b.StepsCompleted || a.ActiveTool != b.ActiveTool || a.Error != b.Error || a.Mode != b.Mode || a.Role != b.Role {
+	if a.Status != b.Status || a.StepsCompleted != b.StepsCompleted || a.ActiveTool != b.ActiveTool || a.Error != b.Error || a.Mode != b.Mode || a.Role != b.Role || a.AgentAlias != b.AgentAlias || a.ResumedFrom != b.ResumedFrom {
 		return false
 	}
 	return int64PtrEqual(a.Usage.Input, b.Usage.Input) &&
@@ -499,7 +507,7 @@ func Map(old Checkpoint, runID string, input []journal.Event) (Checkpoint, []Fra
 			journal.Decode(source.Data, &sub)
 			updated := false
 			for i := range cp.State.Subagents {
-				if cp.State.Subagents[i].SubagentID == sub.SubagentID {
+				if cp.State.Subagents[i].ParentCallID == sub.ParentCallID && (sub.ParentCallID != "" || cp.State.Subagents[i].SubagentID == sub.SubagentID) {
 					cp.State.Subagents[i] = sub
 					updated = true
 					break
@@ -508,7 +516,7 @@ func Map(old Checkpoint, runID string, input []journal.Event) (Checkpoint, []Fra
 			if !updated {
 				cp.State.Subagents = append(cp.State.Subagents, sub)
 			}
-			custom("mass.subagent.v1", map[string]any{
+			payload := map[string]any{
 				"subagentId":     sub.SubagentID,
 				"parentCallId":   sub.ParentCallID,
 				"role":           sub.Role,
@@ -519,7 +527,14 @@ func Map(old Checkpoint, runID string, input []journal.Event) (Checkpoint, []Fra
 				"usage":          sub.Usage,
 				"durationMs":     sub.DurationMS,
 				"error":          sub.Error,
-			})
+			}
+			if sub.AgentAlias != "" {
+				payload["agentAlias"] = sub.AgentAlias
+			}
+			if sub.ResumedFrom != "" {
+				payload["resumedFrom"] = sub.ResumedFrom
+			}
+			custom("mass.subagent.v1", payload)
 		case "plan.updated":
 			var plan run.Plan
 			journal.Decode(source.Data, &plan)

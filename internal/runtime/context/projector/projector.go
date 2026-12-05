@@ -194,6 +194,27 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 		skillsBlock.WriteString("\n</available_skills>")
 		system += skillsBlock.String()
 	}
+	if len(definition.Subagents) > 0 && hasToolSpec(tools, run.SubagentTool) {
+		var subBlock strings.Builder
+		subBlock.WriteString("\n\n<available_subagents>\nUse run_subagent with subagent=\"<alias>\" to delegate to a pre-configured Sub-Agent, or omit subagent for a general-purpose Sub-Agent. Pass resume_id=\"<subagent_id>\" to continue a previous Sub-Agent conversation in this session.")
+		for _, sub := range definition.Subagents {
+			toolNames := make([]string, 0, len(sub.Tools))
+			for _, t := range sub.Tools {
+				if t.Name != run.AskUserTool && t.Name != "update_plan" {
+					toolNames = append(toolNames, t.Name)
+				}
+			}
+			fmt.Fprintf(&subBlock, "\n- alias=%q version=%q", sub.Alias, sub.Version)
+			if len(toolNames) > 0 {
+				fmt.Fprintf(&subBlock, " tools=%q", strings.Join(toolNames, ","))
+			}
+			if sub.Description != "" {
+				fmt.Fprintf(&subBlock, "\n  description: %s", sub.Description)
+			}
+		}
+		subBlock.WriteString("\n</available_subagents>")
+		system += subBlock.String()
+	}
 	add := func(messages []run.Message, sources []journal.Event, reason string) {
 		b := run.ContextBlock{Start: len(result.Messages), End: len(result.Messages) + len(messages), Reason: reason, EventIDs: []string{}, Refs: []storage.Ref{}, Digest: journal.Digest(messages)}
 		for _, e := range sources {
@@ -557,6 +578,15 @@ func (p *Projector) Calibrate(ctx context.Context, s run.Snapshot, events []jour
 		}
 	}
 	return nil
+}
+
+func hasToolSpec(tools []run.ToolSpec, name string) bool {
+	for _, t := range tools {
+		if t.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func prefix(s string, n int) string {

@@ -25,6 +25,8 @@ const pendingInteraction = z.object({
 const subagent = z.object({
   subagent_id: z.string(),
   parent_call_id: z.string(),
+  agent_alias: z.string().optional(),
+  resumed_from: z.string().optional(),
   role: z.string().optional(),
   mode: z.string(),
   status: z.string(),

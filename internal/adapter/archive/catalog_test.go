@@ -236,3 +236,148 @@ func TestSkillUsageAndDelete(t *testing.T) {
 		t.Fatalf("expected ErrNotFound after agent delete, got %v", err)
 	}
 }
+
+func TestSubagentBindingDAGAndDeleteProtection(t *testing.T) {
+	ctx := t.Context()
+	space := storage.NewShortID()
+	blobs := fakes.NewBlobs()
+	objects := &Objects{Authorize: func(context.Context, string, string, bool) error { return nil }}
+	content := &resource.ContentStore{Repo: objects, Blobs: blobs, Prefix: "test", MaxBytes: 8 << 20}
+	model := identity.Model{
+		ID: "00000000-0000-4000-8000-000000000001", Name: "fixture", Provider: "ark",
+		ModelID: "fixture", BaseURL: identity.ArkEndpoint, ContextWindow: 32768, MaxOutputTokens: 4096, Enabled: true,
+	}
+	repo := &Catalog{
+		Blobs:   blobs,
+		Prefix:  "test",
+		Objects: objects,
+		Content: content,
+		Model:   func(context.Context, string, string, string) (identity.Model, error) { return model, nil },
+		Audit:   func(context.Context, string, string, string, string) error { return nil },
+	}
+	objects.Lookups = []ObjectLookup{repo.Lookup}
+	svc := &catalog.Service{Repo: repo, Content: content}
+
+	makeConfig := func(name string, subs []catalog.SubagentRef) string {
+		cfg := catalog.Config{
+			SchemaVersion: 1, Name: name, Model: model.ID,
+			Skills:    []catalog.SkillRef{},
+			Subagents: subs,
+			Tools:     []string{"read_file", "run_subagent"},
+			Context: catalog.ContextConfig{
+				MaxInputTokens: 20000, MaxTokens: 1024, Compression: "summary",
+			},
+		}
+		cfg.Limits.MaxSteps, cfg.Limits.TimeoutSeconds = 5, 30
+		raw, _ := json.Marshal(cfg)
+		return string(raw)
+	}
+
+	// Publish child agent B first.
+	agentB, err := svc.Create(ctx, "actor", space, "agent", "reviewer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentB, err = svc.Save(ctx, "actor", space, "agent", agentB.ID, agentB.Revision, catalog.Document{
+		Markdown:   "You are a code reviewer.",
+		ConfigYAML: makeConfig("reviewer", nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verB, err := svc.Publish(ctx, "actor", space, "agent", agentB.ID, "v1", agentB.Revision, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Parent agent A binds B@v1 and publishes cleanly.
+	agentA, err := svc.Create(ctx, "actor", space, "agent", "orchestrator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentA, err = svc.Save(ctx, "actor", space, "agent", agentA.ID, agentA.Revision, catalog.Document{
+		Markdown: "You orchestrate subagents.",
+		ConfigYAML: makeConfig("orchestrator", []catalog.SubagentRef{
+			{Alias: "reviewer", AgentID: agentB.ID, Version: "v1", Description: "Review diffs"},
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verA, err := svc.Publish(ctx, "actor", space, "agent", agentA.ID, "v1", agentA.Revision, false)
+	if err != nil {
+		t.Fatalf("expected valid subagent publish: %v", err)
+	}
+	if len(verA.Bundle.SubagentBindings) != 1 || verA.Bundle.SubagentBindings[0].VersionID != verB.ID || verA.Bundle.SubagentBindings[0].Alias != "reviewer" {
+		t.Fatalf("unexpected subagent bindings: %+v", verA.Bundle.SubagentBindings)
+	}
+
+	// DraftRuntime resolves version="latest" on draft without publishing.
+	agentA, err = svc.Save(ctx, "actor", space, "agent", agentA.ID, agentA.Revision, catalog.Document{
+		Markdown: "You orchestrate subagents.",
+		ConfigYAML: makeConfig("orchestrator", []catalog.SubagentRef{
+			{Alias: "reviewer", AgentID: agentB.ID, Version: "latest"},
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	draftSel, err := repo.CatalogDraftAgent(ctx, "actor", space, agentA.ID, agentA.Revision, nil)
+	if err != nil {
+		t.Fatalf("CatalogDraftAgent with latest subagent failed: %v", err)
+	}
+	if len(draftSel.Version.Bundle.SubagentBindings) != 1 || draftSel.Version.Bundle.SubagentBindings[0].VersionID != verB.ID {
+		t.Fatalf("CatalogDraftAgent did not resolve latest subagent: %+v", draftSel.Version.Bundle.SubagentBindings)
+	}
+
+	// Self-reference is rejected on publish.
+	agentSelf, err := svc.Create(ctx, "actor", space, "agent", "selfref")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentSelf, err = svc.Save(ctx, "actor", space, "agent", agentSelf.ID, agentSelf.Revision, catalog.Document{
+		Markdown:   "Self",
+		ConfigYAML: makeConfig("selfref", nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Publish(ctx, "actor", space, "agent", agentSelf.ID, "v1", agentSelf.Revision, false); err != nil {
+		t.Fatal(err)
+	}
+	agentSelf, err = svc.Save(ctx, "actor", space, "agent", agentSelf.ID, agentSelf.Revision, catalog.Document{
+		Markdown: "Self cycle",
+		ConfigYAML: makeConfig("selfref", []catalog.SubagentRef{
+			{Alias: "myself", AgentID: agentSelf.ID, Version: "v1"},
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Publish(ctx, "actor", space, "agent", agentSelf.ID, "v2", agentSelf.Revision, false); !errors.Is(err, catalog.ErrConfig) {
+		t.Fatalf("expected ErrConfig for self-reference, got %v", err)
+	}
+
+	// Transitive cycle (B -> A@v1 where A@v1 -> B@v1) is rejected on publish.
+	agentB, err = svc.Save(ctx, "actor", space, "agent", agentB.ID, agentB.Revision, catalog.Document{
+		Markdown: "Cycle back to A",
+		ConfigYAML: makeConfig("reviewer", []catalog.SubagentRef{
+			{Alias: "parent", AgentID: agentA.ID, Version: "v1"},
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Publish(ctx, "actor", space, "agent", agentB.ID, "v2", agentB.Revision, false); !errors.Is(err, catalog.ErrConfig) {
+		t.Fatalf("expected ErrConfig for transitive cycle B->A->B, got %v", err)
+	}
+
+	// Reverse reference lookup and delete protection on B while A@v1 references B@v1.
+	refs, err := repo.CatalogReferences(ctx, "actor", space, "agent", agentB.ID, verB.ID, identity.Query{Limit: 10})
+	if err != nil || len(refs) != 1 || refs[0].DefinitionID != agentA.ID {
+		t.Fatalf("expected agentA to reference agentB, got refs=%+v err=%v", refs, err)
+	}
+	if err := repo.CatalogState(ctx, "actor", space, "agent", agentB.ID, verB.ID, "delete", false); !errors.Is(err, catalog.ErrReferenced) {
+		t.Fatalf("expected ErrReferenced when deleting referenced subagent version, got %v", err)
+	}
+}

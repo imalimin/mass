@@ -17,12 +17,20 @@ type publicAgentRepository interface {
 	PublicAgentVersion(context.Context, string, string, string) (Definition, Version, storage.Object, error)
 	WithPublicAgent(context.Context, string, string, string, func() error) error
 	PublishedSkillObject(context.Context, string, string, string) (storage.Object, error)
+	PublishedAgentObject(context.Context, string, string, string) (storage.Object, error)
+}
+
+type PublicSubagent struct {
+	Binding SubagentBinding
+	Version Version
+	Skills  []Bundle
 }
 
 type PublicAgent struct {
-	Name    string
-	Version Version
-	Skills  []Bundle
+	Name      string
+	Version   Version
+	Skills    []Bundle
+	Subagents []PublicSubagent
 }
 
 func (s *Service) SetAgentVisibility(ctx context.Context, actor, space, id string, visibility Visibility) (Definition, error) {
@@ -110,6 +118,44 @@ func (s *Service) LoadPublicAgent(ctx context.Context, space, agent string) (Pub
 			return PublicAgent{}, storage.ErrIntegrity
 		}
 		result.Skills = append(result.Skills, bundle)
+	}
+	for _, sub := range version.Bundle.SubagentBindings {
+		subObj, err := repo.PublishedAgentObject(ctx, space, sub.AgentID, sub.VersionID)
+		if err != nil {
+			return PublicAgent{}, err
+		}
+		if subObj.SHA256 != sub.SHA256 {
+			return PublicAgent{}, storage.ErrIntegrity
+		}
+		subFile, err := s.Content.ReadVerified(ctx, subObj)
+		if err != nil {
+			return PublicAgent{}, err
+		}
+		subVer := Version{ID: sub.VersionID, DefinitionID: sub.AgentID, Label: sub.Version, ContentID: subObj.ID, SHA256: subObj.SHA256}
+		decErr := decodeAgentVersion(subFile, &subVer)
+		subFile.Close()
+		if decErr != nil {
+			return PublicAgent{}, decErr
+		}
+		if subVer.Bundle.DefinitionID != sub.AgentID || subVer.Bundle.Kind != "agent" || subVer.Bundle.Config == nil {
+			return PublicAgent{}, storage.ErrIntegrity
+		}
+		subSkills := make([]Bundle, 0, len(subVer.Bundle.Bindings))
+		for _, sb := range subVer.Bundle.Bindings {
+			skObj, err := repo.PublishedSkillObject(ctx, space, sb.SkillID, sb.VersionID)
+			if err != nil {
+				return PublicAgent{}, err
+			}
+			if skObj.SHA256 != sb.SHA256 {
+				return PublicAgent{}, storage.ErrIntegrity
+			}
+			skBundle, err := s.readPublishedSkill(ctx, skObj)
+			if err != nil {
+				return PublicAgent{}, err
+			}
+			subSkills = append(subSkills, skBundle)
+		}
+		result.Subagents = append(result.Subagents, PublicSubagent{Binding: sub, Version: subVer, Skills: subSkills})
 	}
 	return result, nil
 }

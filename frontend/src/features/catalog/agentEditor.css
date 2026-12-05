@@ -652,6 +652,71 @@
   flex: none;
 }
 
+.agent-skill-icon.is-subagent {
+  background: #2b2140;
+  color: #c8a2ff;
+}
+
+.agent-subagent-row {
+  display: grid;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-raised);
+}
+
+.agent-subagent-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.agent-subagent-fields {
+  display: grid;
+  grid-template-columns: minmax(110px, 140px) minmax(0, 1fr);
+  gap: 6px;
+}
+
+.agent-subagent-fields input {
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+  border-radius: 7px;
+  background: var(--bg);
+}
+
+.agent-subagent-fields input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.agent-subagent-err {
+  font-size: 11px;
+  color: var(--danger);
+}
+
+.agent-inline-link {
+  margin-left: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.agent-bind-subagent-option {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
 .agent-skill-text {
   display: grid;
   gap: 1px;

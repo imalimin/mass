@@ -473,4 +473,128 @@ describe('buildTraceTree', () => {
     expect(subNode.children).toHaveLength(1)
     expect(subNode.children[0].kind).toBe('model')
   })
+
+  it('nests multi-turn resumed named subagent steps under each parent call without duplication', () => {
+    const tree = buildTraceTree({
+      runID: 'rn_resume',
+      events: [],
+      diagnostics: [
+        { seq: 2, type: 'run_accepted', role: 'user', run_id: 'rn_resume', message: { text: '两轮代码审查' } },
+        {
+          seq: 3,
+          type: 'model_step',
+          role: 'assistant',
+          run_id: 'rn_resume',
+          step: 1,
+          attempt_id: 'att-parent-1',
+          purpose: 'task',
+          model: {
+            id: 'test-model',
+            status: 'succeeded',
+            finish_reason: 'tool_calls',
+            tool_calls: [{ id: 'tc-1', type: 'function', function: { name: 'run_subagent', arguments: '{"subagent":"reviewer","task":"检查 PR"}' } }],
+          },
+          tools: [{ call_id: 'call-turn-1', tool_call_id: 'tc-1', name: 'run_subagent', status: 'completed', duration_ms: 500 }],
+        },
+        {
+          seq: 4,
+          type: 'model_step',
+          role: 'assistant',
+          run_id: 'rn_resume',
+          subagent_id: 'sa22222222222222',
+          parent_call_id: 'call-turn-1',
+          step: 1,
+          attempt_id: 'att-child-turn1',
+          purpose: 'task',
+          model: { id: 'test-model', status: 'succeeded', finish_reason: 'stop', text: '第一轮结论' },
+          tools: [],
+        },
+        {
+          seq: 5,
+          type: 'subagent_run',
+          role: 'system',
+          run_id: 'rn_resume',
+          subagent_id: 'sa22222222222222',
+          parent_call_id: 'call-turn-1',
+          depth: 1,
+          agent_alias: 'reviewer',
+          agent_id: 'agreviewer123456',
+          version_id: '00000000-0000-0000-0000-000000000099',
+          subagent_role: 'reviewer',
+          mode: 'read_only',
+          task: '检查 PR',
+          status: 'succeeded',
+          steps_used: 1,
+          duration_ms: 500,
+        },
+        {
+          seq: 6,
+          type: 'model_step',
+          role: 'assistant',
+          run_id: 'rn_resume',
+          step: 2,
+          attempt_id: 'att-parent-2',
+          purpose: 'task',
+          model: {
+            id: 'test-model',
+            status: 'succeeded',
+            finish_reason: 'tool_calls',
+            tool_calls: [{ id: 'tc-2', type: 'function', function: { name: 'run_subagent', arguments: '{"resume_id":"sa22222222222222","task":"继续检查边界条件"}' } }],
+          },
+          tools: [{ call_id: 'call-turn-2', tool_call_id: 'tc-2', name: 'run_subagent', status: 'completed', duration_ms: 400 }],
+        },
+        {
+          seq: 7,
+          type: 'model_step',
+          role: 'assistant',
+          run_id: 'rn_resume',
+          subagent_id: 'sa22222222222222',
+          parent_call_id: 'call-turn-2',
+          step: 2,
+          attempt_id: 'att-child-turn2',
+          purpose: 'task',
+          model: { id: 'test-model', status: 'succeeded', finish_reason: 'stop', text: '第二轮补充结论' },
+          tools: [],
+        },
+        {
+          seq: 8,
+          type: 'subagent_run',
+          role: 'system',
+          run_id: 'rn_resume',
+          subagent_id: 'sa22222222222222',
+          parent_call_id: 'call-turn-2',
+          depth: 1,
+          agent_alias: 'reviewer',
+          agent_id: 'agreviewer123456',
+          version_id: '00000000-0000-0000-0000-000000000099',
+          resumed_from: 'sa22222222222222',
+          subagent_role: 'reviewer',
+          mode: 'read_only',
+          task: '继续检查边界条件',
+          status: 'succeeded',
+          steps_used: 1,
+          duration_ms: 400,
+        },
+      ],
+    })
+
+    // Only the 2 parent model_steps sit directly under the run root
+    expect(tree[0].children).toHaveLength(2)
+
+    const turn1Sub = tree[0].children[0].children[0].children[0]
+    expect(turn1Sub.kind).toBe('subagent')
+    expect(turn1Sub.badges.some(b => b.label === '@reviewer')).toBe(true)
+    expect(turn1Sub.badges.some(b => b.label === '续聊')).toBe(false)
+    expect(turn1Sub.children).toHaveLength(1)
+    expect(turn1Sub.children[0].sections.find(s => s.id === 'output')?.value).toBe('第一轮结论')
+
+    const turn2Sub = tree[0].children[1].children[0].children[0]
+    expect(turn2Sub.kind).toBe('subagent')
+    expect(turn2Sub.id).not.toBe(turn1Sub.id)
+    expect(turn2Sub.badges.some(b => b.label === '@reviewer')).toBe(true)
+    expect(turn2Sub.badges.some(b => b.label === '续聊')).toBe(true)
+    expect(turn2Sub.meta.some(m => m.label === '续聊自' && m.value === 'sa22222222222222')).toBe(true)
+    expect(turn2Sub.children).toHaveLength(1)
+    expect(turn2Sub.children[0].sections.find(s => s.id === 'output')?.value).toBe('第二轮补充结论')
+  })
 })

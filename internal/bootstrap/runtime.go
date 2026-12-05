@@ -271,12 +271,16 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			return func(spec subagent.ChildSpec) (subagent.ChildRunner, error) {
 				childBudget := parentBudget.SpawnChild(spec.SubagentID, spec.Snapshot.Definition.MaxSteps)
 				childBudget.DiagnosticContext = spec.Context
+				toolLookup := spec.ToolResult
+				if toolLookup == nil {
+					toolLookup = spec.Recorder.ToolResult
+				}
 				childPlanner := &planner.Planner{
 					Journal: spec.Journal,
 					Content: spec.Content,
 					Projector: &projector.Projector{
 						Content:           spec.Content,
-						ToolResult:        spec.Recorder.ToolResult,
+						ToolResult:        toolLookup,
 						MissingLocalFiles: missingLocalFiles,
 					},
 					Tools: registryService,
@@ -310,6 +314,10 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 				}, nil
 			}
 		}
+		var historyLoader subagent.HistoryLoader
+		if sessions != nil {
+			historyLoader = sessions
+		}
 		subRunner := &subagent.Runner{
 			RootRunID:      s.ID,
 			Depth:          0,
@@ -318,6 +326,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			Content:        runContent,
 			Budget:         budget,
 			ParentRecorder: recorder,
+			History:        historyLoader,
 			NewChild:       buildChildFactory(budget),
 			OnProgress: func(p run.SubagentProgress) {
 				if live != nil {

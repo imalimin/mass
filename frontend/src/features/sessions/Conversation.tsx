@@ -656,7 +656,10 @@ function SubagentToolCard({ tool, live }: { tool: Tool; live?: Schema['UISubagen
   const data = res && res.data && typeof res.data === 'object' && !Array.isArray(res.data)
     ? res.data as Record<string, unknown>
     : null
-  const role = live?.role || (typeof data?.role === 'string' && data.role) || (typeof args?.role === 'string' && args.role) || 'Sub-Agent'
+  const agentAlias = live?.agent_alias || (typeof data?.agent_alias === 'string' && data.agent_alias) || (typeof args?.subagent === 'string' && args.subagent) || ''
+  const resumedFrom = live?.resumed_from || (typeof data?.resumed_from === 'string' && data.resumed_from) || (typeof args?.resume_id === 'string' && args.resume_id) || ''
+  const subagentId = live?.subagent_id || (typeof data?.subagent_id === 'string' && data.subagent_id) || ''
+  const role = live?.role || (typeof data?.role === 'string' && data.role) || (typeof args?.role === 'string' && args.role) || (agentAlias ? `@${agentAlias}` : 'Sub-Agent')
   const mode = live?.mode || (typeof data?.mode === 'string' && data.mode) || (typeof args?.mode === 'string' && args.mode) || 'read_only'
   const task = typeof args?.task === 'string' ? args.task : ''
   const summary = typeof data?.summary === 'string' ? data.summary : ''
@@ -678,6 +681,8 @@ function SubagentToolCard({ tool, live }: { tool: Tool; live?: Schema['UISubagen
     <summary className="subagent-card-summary">
       <Icon name="bot" size={14} />
       <strong className="subagent-card-role">{role}</strong>
+      {agentAlias && role !== `@${agentAlias}` && <span className="subagent-mode-badge is-alias">@{agentAlias}</span>}
+      {resumedFrom && <span className="subagent-mode-badge is-resumed">续聊</span>}
       <span className={`subagent-mode-badge is-${mode}`}>{mode === 'workspace' ? '工作区' : '只读'}</span>
       <span className="subagent-card-meta">
         {statusText}
@@ -687,6 +692,10 @@ function SubagentToolCard({ tool, live }: { tool: Tool; live?: Schema['UISubagen
       </span>
     </summary>
     <div className="subagent-card-body">
+      {(subagentId || resumedFrom) && <div className="subagent-card-id-row">
+        {subagentId && <code>ID: {subagentId}</code>}
+        {resumedFrom && <span>续聊自 <code>{resumedFrom}</code></span>}
+      </div>}
       {task && <div className="subagent-card-section">
         <div className="subagent-card-label">委派任务</div>
         <div className="chat-plain">{task}</div>

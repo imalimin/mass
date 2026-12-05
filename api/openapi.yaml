@@ -4659,6 +4659,12 @@ components:
                 format: uuid
               version:
                 type: string
+        subagents:
+          type:
+            - array
+            - 'null'
+          items:
+            $ref: '#/components/schemas/SubagentRef'
         tools:
           type:
             - array
@@ -4693,6 +4699,22 @@ components:
               type: integer
             timeout_seconds:
               type: integer
+    SubagentRef:
+      type: object
+      additionalProperties: false
+      required:
+        - alias
+        - agent_id
+        - version
+      properties:
+        alias:
+          type: string
+        agent_id:
+          $ref: '#/components/schemas/DefinitionID'
+        version:
+          type: string
+        description:
+          type: string
     SkillBinding:
       type: object
       additionalProperties: false
@@ -4711,6 +4733,29 @@ components:
         version:
           type: string
         sha256:
+          type: string
+    SubagentBinding:
+      type: object
+      additionalProperties: false
+      required:
+        - alias
+        - agent_id
+        - version_id
+        - version
+        - sha256
+      properties:
+        alias:
+          type: string
+        agent_id:
+          $ref: '#/components/schemas/DefinitionID'
+        version_id:
+          type: string
+          format: uuid
+        version:
+          type: string
+        sha256:
+          type: string
+        description:
           type: string
     DefinitionBundle:
       type: object
@@ -4754,6 +4799,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/SkillBinding'
+        subagent_bindings:
+          type: array
+          items:
+            $ref: '#/components/schemas/SubagentBinding'
     DefinitionVersion:
       type: object
       additionalProperties: false
@@ -5631,6 +5680,41 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/SkillResource'
+    RuntimeSubagent:
+      type: object
+      additionalProperties: false
+      required:
+        - alias
+        - agent_id
+        - version_id
+        - version
+        - sha256
+      properties:
+        alias:
+          type: string
+        agent_id:
+          $ref: '#/components/schemas/DefinitionID'
+        agent_name:
+          type: string
+        version_id:
+          type: string
+          format: uuid
+        version:
+          type: string
+        sha256:
+          type: string
+        description:
+          type: string
+        instructions:
+          type: string
+        skills:
+          type: array
+          items:
+            $ref: '#/components/schemas/RuntimeSkill'
+        tools:
+          type: array
+          items:
+            $ref: '#/components/schemas/RuntimeTool'
     RuntimeDefinition:
       type: object
       additionalProperties: false
@@ -5673,6 +5757,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/RuntimeSkill'
+        subagents:
+          type: array
+          items:
+            $ref: '#/components/schemas/RuntimeSubagent'
         model:
           $ref: '#/components/schemas/RuntimeModel'
         tools:
@@ -6195,6 +6283,10 @@ components:
         subagent_id:
           type: string
         parent_call_id:
+          type: string
+        agent_alias:
+          type: string
+        resumed_from:
           type: string
         role:
           type: string

@@ -55,17 +55,18 @@ type Created struct {
 }
 
 type Definition struct {
-	Instructions    string      `json:"instructions"`
-	ModelConfigID   string      `json:"model_config_id"`
-	Skills          []run.Skill `json:"skills"`
-	Tools           []string    `json:"tools"`
-	Limits          Limits      `json:"limits"`
-	Compression     string      `json:"compression"`
-	MaxInputTokens  int         `json:"max_input_tokens"`
-	OutputTokens    int         `json:"reserved_output_tokens"`
-	Debug           bool        `json:"debug"`
-	Platform        string      `json:"platform"`
-	PlatformVersion string      `json:"platform_version"`
+	Instructions    string                   `json:"instructions"`
+	ModelConfigID   string                   `json:"model_config_id"`
+	Skills          []run.Skill              `json:"skills"`
+	Subagents       []run.SubagentDefinition `json:"subagents,omitempty"`
+	Tools           []string                 `json:"tools"`
+	Limits          Limits                   `json:"limits"`
+	Compression     string                   `json:"compression"`
+	MaxInputTokens  int                      `json:"max_input_tokens"`
+	OutputTokens    int                      `json:"reserved_output_tokens"`
+	Debug           bool                     `json:"debug"`
+	Platform        string                   `json:"platform"`
+	PlatformVersion string                   `json:"platform_version"`
 }
 
 type Limits struct {
@@ -78,7 +79,7 @@ func FixedDefinition(d run.Definition) Definition {
 	for _, t := range d.Tools {
 		tools = append(tools, t.Name)
 	}
-	return Definition{Instructions: d.Instructions, ModelConfigID: d.Model.ID, Skills: d.Skills,
+	return Definition{Instructions: d.Instructions, ModelConfigID: d.Model.ID, Skills: d.Skills, Subagents: d.Subagents,
 		Tools: tools, Limits: Limits{MaxSteps: d.MaxSteps, TimeoutSeconds: d.TimeoutSeconds},
 		Compression: d.Compression, MaxInputTokens: d.MaxInputTokens, OutputTokens: d.OutputTokens,
 		Debug: d.Debug, Platform: d.Platform, PlatformVersion: d.PlatformVersion}
@@ -90,7 +91,7 @@ func (d Definition) Runtime(agent, version string) run.Definition {
 		tools = append(tools, run.ToolSpec{Name: name, Version: "1"})
 	}
 	return run.Definition{AgentID: agent, VersionID: version, Model: run.ModelConfig{ID: d.ModelConfigID},
-		Instructions: d.Instructions, Skills: d.Skills, Tools: tools, MaxSteps: d.Limits.MaxSteps,
+		Instructions: d.Instructions, Skills: d.Skills, Subagents: d.Subagents, Tools: tools, MaxSteps: d.Limits.MaxSteps,
 		TimeoutSeconds: d.Limits.TimeoutSeconds, Compression: d.Compression, MaxInputTokens: d.MaxInputTokens,
 		OutputTokens: d.OutputTokens, Debug: d.Debug, Platform: d.Platform, PlatformVersion: d.PlatformVersion}
 }
@@ -206,6 +207,7 @@ type Subagent struct {
 	AgentAlias       string       `json:"agent_alias,omitempty"`
 	AgentID          string       `json:"agent_id,omitempty"`
 	VersionID        string       `json:"version_id,omitempty"`
+	ResumedFrom      string       `json:"resumed_from,omitempty"`
 	StartedAt        time.Time    `json:"started_at"`
 	FinishedAt       time.Time    `json:"finished_at"`
 	DurationMS       int64        `json:"duration_ms"`

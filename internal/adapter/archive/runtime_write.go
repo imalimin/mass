@@ -440,10 +440,11 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 	state := s.runs[id]
 	var emitSubagent func(rec trace.SubagentRecord, seq *int64, batch *[]any)
 	emitSubagent = func(rec trace.SubagentRecord, seq *int64, batch *[]any) {
-		if emittedSubs[rec.SubagentID] {
+		dedupKey := rec.SubagentID + ":" + rec.ParentCallID
+		if emittedSubs[dedupKey] {
 			return
 		}
-		emittedSubs[rec.SubagentID] = true
+		emittedSubs[dedupKey] = true
 		summariesByModel := make(map[string][]trace.SubagentSummary)
 		for _, sm := range rec.Summaries {
 			summariesByModel[sm.ModelEventID] = append(summariesByModel[sm.ModelEventID], sm)
@@ -521,6 +522,10 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 			Tools:            tools,
 			Task:             rec.Task,
 			Instructions:     rec.Instructions,
+			AgentAlias:       rec.AgentAlias,
+			AgentID:          rec.AgentID,
+			VersionID:        rec.VersionID,
+			ResumedFrom:      rec.ResumedFrom,
 			StartedAt:        rec.StartedAt,
 			FinishedAt:       rec.FinishedAt,
 			DurationMS:       rec.DurationMS,

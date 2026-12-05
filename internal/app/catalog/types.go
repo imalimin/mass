@@ -72,6 +72,13 @@ type SkillRef struct {
 	Version string `json:"version"`
 }
 
+type SubagentRef struct {
+	Alias       string `json:"alias"`
+	AgentID     string `json:"agent_id"`
+	Version     string `json:"version"`
+	Description string `json:"description,omitempty"`
+}
+
 const DefaultMaxTokens = 32000
 
 type ContextConfig struct {
@@ -105,6 +112,7 @@ type Config struct {
 	Name          string        `json:"name"`
 	Model         string        `json:"model"`
 	Skills        []SkillRef    `json:"skills"`
+	Subagents     []SubagentRef `json:"subagents,omitempty"`
 	Tools         []string      `json:"tools"`
 	Context       ContextConfig `json:"context"`
 	Limits        struct {
@@ -126,17 +134,26 @@ type Binding struct {
 	Version   string `json:"version"`
 	SHA256    string `json:"sha256"`
 }
+type SubagentBinding struct {
+	Alias       string `json:"alias"`
+	AgentID     string `json:"agent_id"`
+	VersionID   string `json:"version_id"`
+	Version     string `json:"version"`
+	SHA256      string `json:"sha256"`
+	Description string `json:"description,omitempty"`
+}
 type Bundle struct {
-	FormatVersion   int             `json:"format_version"`
-	DefinitionID    string          `json:"definition_id"`
-	Kind            string          `json:"kind"`
-	Name            string          `json:"name"`
-	Revision        int64           `json:"revision"`
-	Document        Document        `json:"document"`
-	Config          *Config         `json:"config"`
-	Model           *identity.Model `json:"model"`
-	Bindings        []Binding       `json:"bindings"`
-	PackageObjectID string          `json:"-"`
+	FormatVersion    int               `json:"format_version"`
+	DefinitionID     string            `json:"definition_id"`
+	Kind             string            `json:"kind"`
+	Name             string            `json:"name"`
+	Revision         int64             `json:"revision"`
+	Document         Document          `json:"document"`
+	Config           *Config           `json:"config"`
+	Model            *identity.Model   `json:"model"`
+	Bindings         []Binding         `json:"bindings"`
+	SubagentBindings []SubagentBinding `json:"subagent_bindings,omitempty"`
+	PackageObjectID  string            `json:"-"`
 }
 type Version struct {
 	ID           string    `json:"id"`

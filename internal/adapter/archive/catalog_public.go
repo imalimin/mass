@@ -67,3 +67,22 @@ func (c *Catalog) PublishedSkillObject(ctx context.Context, space, id, versionID
 	}
 	return selected.Object.Metadata(), nil
 }
+
+func (c *Catalog) PublishedAgentObject(ctx context.Context, space, id, versionID string) (storage.Object, error) {
+	index, err := c.load(ctx, space)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	agent, err := findDefinition(index, "agent", id)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	selected, err := findVersion(agent, versionID)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if selected.Debug {
+		return storage.Object{}, storage.ErrIntegrity
+	}
+	return selected.Object.Metadata(), nil
+}

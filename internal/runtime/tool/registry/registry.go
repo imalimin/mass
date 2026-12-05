@@ -120,11 +120,13 @@ func Specs() []run.ToolSpec {
 			}, "prompt", "type"),
 		},
 	}, "questions")
-	add(run.SubagentTool, "Delegate a focused sub-task to an isolated Sub-Agent with its own clean context window. Use mode='read_only' (default) for concurrent codebase/workspace research and analysis, or mode='workspace' for modifying files or running commands in the shared session workspace. Multiple consecutive read_only run_subagent calls in one response execute in parallel. Sub-Agents cannot call ask_user or update_plan and inherit the parent's model, step limit, and remaining timeout.", map[string]any{
+	add(run.SubagentTool, "Delegate a focused sub-task to an isolated Sub-Agent with its own clean context window. Omit 'subagent' for a general-purpose Sub-Agent, or pass subagent='<alias>' to invoke a pre-configured Sub-Agent listed in <available_subagents>. Pass resume_id='<subagent_id>' to continue a previous Sub-Agent conversation from this session with full prior history. Use mode='read_only' (default for general-purpose) for concurrent research/analysis, or mode='workspace' to modify files or run commands in the shared session workspace. Multiple consecutive read_only run_subagent calls (without resume_id) execute in parallel. Sub-Agents cannot call ask_user or update_plan and inherit the parent's model, step limit, and remaining timeout.", map[string]any{
 		"task":         map[string]any{"type": "string", "minLength": 1, "maxLength": 32768},
 		"role":         map[string]any{"type": "string", "minLength": 1, "maxLength": 64},
 		"instructions": map[string]any{"type": "string", "maxLength": 16384},
 		"mode":         map[string]any{"type": "string", "enum": []string{run.SubagentModeReadOnly, run.SubagentModeWorkspace}},
+		"subagent":     map[string]any{"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+		"resume_id":    map[string]any{"type": "string", "pattern": "^[a-z2-7]{16}$"},
 	}, "task")
 	return specs
 }

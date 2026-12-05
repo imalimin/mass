@@ -58,6 +58,8 @@ export function reduceEvent(previous: UIState, input: unknown, session: string, 
           const item: Schema['UISubagent'] = {
             subagent_id: v.subagentId,
             parent_call_id: v.parentCallId,
+            ...(typeof v.agentAlias === 'string' && v.agentAlias ? { agent_alias: v.agentAlias } : {}),
+            ...(typeof v.resumedFrom === 'string' && v.resumedFrom ? { resumed_from: v.resumedFrom } : {}),
             ...(typeof v.role === 'string' && v.role ? { role: v.role } : {}),
             mode: typeof v.mode === 'string' ? v.mode : 'read_only',
             status: v.status,
@@ -68,7 +70,9 @@ export function reduceEvent(previous: UIState, input: unknown, session: string, 
             ...(typeof v.error === 'string' && v.error ? { error: v.error } : {}),
           }
           state.subagents ??= []
-          const idx = state.subagents.findIndex(x => x.subagent_id === item.subagent_id)
+          const idx = state.subagents.findIndex(x =>
+            item.parent_call_id ? x.parent_call_id === item.parent_call_id : x.subagent_id === item.subagent_id,
+          )
           if (idx >= 0) state.subagents[idx] = item
           else state.subagents.push(item)
           break

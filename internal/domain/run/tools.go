@@ -63,6 +63,10 @@ const (
 type SubagentOutput struct {
 	SubagentID   string   `json:"subagent_id"`
 	Role         string   `json:"role,omitempty"`
+	AgentAlias   string   `json:"agent_alias,omitempty"`
+	AgentID      string   `json:"agent_id,omitempty"`
+	VersionID    string   `json:"version_id,omitempty"`
+	ResumedFrom  string   `json:"resumed_from,omitempty"`
 	Mode         string   `json:"mode"`
 	Status       string   `json:"status"`
 	Summary      string   `json:"summary,omitempty"`
@@ -79,6 +83,8 @@ type SubagentProgress struct {
 	SubagentID     string `json:"subagent_id"`
 	ParentCallID   string `json:"parent_call_id"`
 	Role           string `json:"role,omitempty"`
+	AgentAlias     string `json:"agent_alias,omitempty"`
+	ResumedFrom    string `json:"resumed_from,omitempty"`
 	Mode           string `json:"mode"`
 	Status         string `json:"status"`
 	StepsCompleted int    `json:"steps_completed"`

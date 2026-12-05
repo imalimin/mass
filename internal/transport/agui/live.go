@@ -66,10 +66,14 @@ func (l *Live) Subagent(space, id string, p run.SubagentProgress) {
 	if s.subagents == nil {
 		s.subagents = make(map[string]run.SubagentProgress)
 	}
-	if _, exists := s.subagents[p.SubagentID]; !exists {
-		s.subagentOrder = append(s.subagentOrder, p.SubagentID)
+	key := p.ParentCallID
+	if key == "" {
+		key = p.SubagentID
 	}
-	s.subagents[p.SubagentID] = p
+	if _, exists := s.subagents[key]; !exists {
+		s.subagentOrder = append(s.subagentOrder, key)
+	}
+	s.subagents[key] = p
 }
 
 func (l *Live) Subagents(id string) []run.SubagentProgress {

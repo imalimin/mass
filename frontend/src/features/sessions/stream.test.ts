@@ -118,4 +118,67 @@ describe('persisted AG-UI state application', () => {
     expect(cp.state.subagents).toHaveLength(1)
     expect(cp.state.subagents?.[0].active_tool).toBe('grep')
   })
+  it('tracks named subagent aliases and same-run resumed turns separately by parent_call_id', () => {
+    let state = empty()
+    state = reduceEvent(state, {
+      type: 'CUSTOM',
+      name: 'mass.subagent.v1',
+      value: {
+        schemaVersion: 1,
+        threadId: 's',
+        runId: 'r',
+        sourceEventIds: ['sa-1'],
+        subagentId: 'sa1234567890abcd',
+        parentCallId: 'call-turn-1',
+        agentAlias: 'reviewer',
+        role: 'reviewer',
+        mode: 'read_only',
+        status: 'succeeded',
+        stepsCompleted: 1,
+        usage: { input_tokens: 500, output_tokens: 80, cache_read_tokens: null, cache_write_tokens: null },
+        durationMs: 600,
+      },
+    }, 's', 'r')
+    state = reduceEvent(state, {
+      type: 'CUSTOM',
+      name: 'mass.subagent.v1',
+      value: {
+        schemaVersion: 1,
+        threadId: 's',
+        runId: 'r',
+        sourceEventIds: ['sa-2'],
+        subagentId: 'sa1234567890abcd',
+        parentCallId: 'call-turn-2',
+        agentAlias: 'reviewer',
+        resumedFrom: 'sa1234567890abcd',
+        role: 'reviewer',
+        mode: 'read_only',
+        status: 'succeeded',
+        stepsCompleted: 1,
+        usage: { input_tokens: 700, output_tokens: 90, cache_read_tokens: null, cache_write_tokens: null },
+        durationMs: 450,
+      },
+    }, 's', 'r')
+
+    expect(state.subagents).toHaveLength(2)
+    expect(state.subagents?.[0]).toMatchObject({
+      subagent_id: 'sa1234567890abcd',
+      parent_call_id: 'call-turn-1',
+      agent_alias: 'reviewer',
+    })
+    expect(state.subagents?.[1]).toMatchObject({
+      subagent_id: 'sa1234567890abcd',
+      parent_call_id: 'call-turn-2',
+      agent_alias: 'reviewer',
+      resumed_from: 'sa1234567890abcd',
+    })
+
+    const cp = parseCheckpoint({
+      session_id: 's', cursor: '4', source_sequence: '4',
+      protocol_profile: 'mass-agui-v1', mapper_version: 1, parser_version: 1,
+      closed: false, state,
+    }, 'sp', 's', 'r')
+    expect(cp.state.subagents).toHaveLength(2)
+    expect(cp.state.subagents?.[1].resumed_from).toBe('sa1234567890abcd')
+  })
 })

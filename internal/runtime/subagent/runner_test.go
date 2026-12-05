@@ -130,7 +130,7 @@ func newTestRunner(parent run.Snapshot, maxDepth int, transport modelgateway.Tra
 				Content: spec.Content,
 				Projector: &projector.Projector{
 					Content:    spec.Content,
-					ToolResult: spec.Recorder.ToolResult,
+					ToolResult: spec.ToolResult,
 				},
 				Tools: reg,
 			}
@@ -437,4 +437,246 @@ func TestSubagentNestedDepthAndParentCancel(t *testing.T) {
 			t.Fatalf("expected ErrCancelled, got %v", err)
 		}
 	})
+}
+
+func TestNamedSubagentExecutionAndToolIntersection(t *testing.T) {
+	parent := baseParentSnapshot(4, []string{"read_file", "grep", "write_file", run.SubagentTool})
+	reviewerID := storage.NewShortID()
+	reviewerVer := uuid.NewString()
+	parent.Definition.Subagents = []run.SubagentDefinition{
+		{
+			Alias:        "reviewer",
+			AgentID:      reviewerID,
+			AgentName:    "code-reviewer",
+			VersionID:    reviewerVer,
+			Version:      "v1",
+			Instructions: "You are a strict Go security reviewer.",
+			Tools: []run.ToolSpec{
+				{Name: "read_file", Version: "1"},
+				{Name: "glob", Version: "1"}, // NOT in parent -> must be intersected out
+			},
+		},
+		{
+			Alias:        "editor",
+			AgentID:      storage.NewShortID(),
+			AgentName:    "code-editor",
+			VersionID:    uuid.NewString(),
+			Version:      "v1",
+			Instructions: "You edit files carefully.",
+			Tools: []run.ToolSpec{
+				{Name: "read_file", Version: "1"},
+				{Name: "write_file", Version: "1"},
+			},
+		},
+	}
+
+	budget := control.New(parent, time.Now())
+	recorder := &trace.Recorder{}
+	var seenSystem string
+	transport := &scriptedTransport{
+		handler: func(_ int, _ run.Snapshot, p run.Prepared) (run.Reply, error) {
+			if len(p.Messages) > 0 {
+				seenSystem = p.Messages[0].Content
+			}
+			return run.Reply{
+				FinishReason: "stop",
+				Usage:        usagePtr(300, 40),
+				Message:      run.Message{Role: "assistant", Content: "Looks clean."},
+			}, nil
+		},
+	}
+
+	runner := newTestRunner(parent, 1, transport, &fakeFiles{}, budget, recorder, nil)
+
+	// 1. Unknown alias fails non-fatally with unknown_subagent.
+	res, err := runner.Execute(context.Background(), parent, run.Call{ID: uuid.NewString(), Name: run.SubagentTool}, map[string]any{
+		"subagent": "missing",
+		"task":     "review",
+	})
+	if err != nil || res.Status != "failed" || res.Error != "unknown_subagent" {
+		t.Fatalf("expected unknown_subagent failure, got res=%+v err=%v", res, err)
+	}
+
+	// 2. Named read-only subagent gets its own instructions, intersected tools, and defaults mode=read_only.
+	res, err = runner.Execute(context.Background(), parent, run.Call{ID: uuid.NewString(), Name: run.SubagentTool}, map[string]any{
+		"subagent": "reviewer",
+		"task":     "Audit auth.go",
+	})
+	if err != nil || res.Status != "completed" {
+		t.Fatalf("named subagent failed: res=%+v err=%v", res, err)
+	}
+	var out run.SubagentOutput
+	if err := json.Unmarshal(res.Data, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.AgentAlias != "reviewer" || out.AgentID != reviewerID || out.VersionID != reviewerVer || out.Mode != "read_only" {
+		t.Fatalf("unexpected named subagent output: %+v", out)
+	}
+	if len(transport.tools) != 1 || len(transport.tools[0]) != 1 || transport.tools[0][0] != "read_file" {
+		t.Fatalf("expected intersected tool [read_file], got %v", transport.tools)
+	}
+	if seenSystem == "" || !containsSubstring(seenSystem, "strict Go security reviewer") {
+		t.Fatalf("expected named subagent instructions in system prompt, got:\n%s", seenSystem)
+	}
+
+	// 3. Named subagent with write_file defaults mode=workspace when mode is omitted.
+	res, err = runner.Execute(context.Background(), parent, run.Call{ID: uuid.NewString(), Name: run.SubagentTool}, map[string]any{
+		"subagent": "editor",
+		"task":     "Fix typo",
+	})
+	if err != nil || res.Status != "completed" {
+		t.Fatalf("editor subagent failed: res=%+v err=%v", res, err)
+	}
+	var editorOut run.SubagentOutput
+	_ = json.Unmarshal(res.Data, &editorOut)
+	if editorOut.Mode != "workspace" {
+		t.Fatalf("expected editor default mode=workspace, got %q", editorOut.Mode)
+	}
+}
+
+type fakeHistoryLoader struct {
+	mu       sync.Mutex
+	recorder *trace.Recorder
+}
+
+func (f *fakeHistoryLoader) LoadSubagentHistory(_ context.Context, _, _, runID, subagentID string) (trace.SubagentHistory, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var h trace.SubagentHistory
+	for _, rec := range f.recorder.Subagents(runID) {
+		if rec.SubagentID != subagentID {
+			continue
+		}
+		if h.SubagentID == "" {
+			h.SubagentID = rec.SubagentID
+			h.AgentAlias = rec.AgentAlias
+			h.AgentID = rec.AgentID
+			h.VersionID = rec.VersionID
+			h.Role = rec.Role
+			h.Mode = rec.Mode
+			h.Instructions = rec.Instructions
+			h.Tools = append([]string(nil), rec.Tools...)
+		}
+		h.Turns = append(h.Turns, trace.SubagentHistoryTurn{
+			Task:  rec.Task,
+			Steps: rec.Steps,
+		})
+	}
+	return h, h.SubagentID != "", nil
+}
+
+func TestSubagentResumeReplaysHistoryAcrossTurns(t *testing.T) {
+	parent := baseParentSnapshot(4, []string{"read_file", "grep", run.SubagentTool})
+	budget := control.New(parent, time.Now())
+	recorder := &trace.Recorder{}
+	var capturedTurn2Messages []run.Message
+
+	transport := &scriptedTransport{
+		handler: func(step int, _ run.Snapshot, p run.Prepared) (run.Reply, error) {
+			switch step {
+			case 0:
+				return run.Reply{
+					FinishReason: "tool_calls",
+					Usage:        usagePtr(300, 30),
+					Message: run.Message{
+						Role: "assistant",
+						ToolCalls: []run.Call{{
+							ID:        "tc-turn1-read",
+							Name:      "read_file",
+							Arguments: `{"path":"main.go"}`,
+						}},
+					},
+				}, nil
+			case 1:
+				return run.Reply{
+					FinishReason: "stop",
+					Usage:        usagePtr(400, 40),
+					Message:      run.Message{Role: "assistant", Content: "Turn 1 summary: main.go says hello world."},
+				}, nil
+			default:
+				capturedTurn2Messages = append([]run.Message(nil), p.Messages...)
+				return run.Reply{
+					FinishReason: "stop",
+					Usage:        usagePtr(600, 50),
+					Message:      run.Message{Role: "assistant", Content: "Turn 2 follow-up complete."},
+				}, nil
+			}
+		},
+	}
+
+	runner := newTestRunner(parent, 1, transport, &fakeFiles{}, budget, recorder, nil)
+	runner.History = &fakeHistoryLoader{recorder: recorder}
+
+	// Unknown resume_id fails non-fatally with subagent_not_found.
+	missingRes, err := runner.Execute(context.Background(), parent, run.Call{ID: uuid.NewString(), Name: run.SubagentTool}, map[string]any{
+		"resume_id": "zzzzzzzzzzzzzzzz",
+		"task":      "follow up",
+	})
+	if err != nil || missingRes.Status != "failed" || missingRes.Error != "subagent_not_found" {
+		t.Fatalf("expected subagent_not_found, got res=%+v err=%v", missingRes, err)
+	}
+
+	// Turn 1
+	res1, err := runner.Execute(context.Background(), parent, run.Call{ID: "call-turn-1", Name: run.SubagentTool}, map[string]any{
+		"task": "Read main.go",
+		"role": "Inspector",
+	})
+	if err != nil || res1.Status != "completed" {
+		t.Fatalf("turn 1 failed: res=%+v err=%v", res1, err)
+	}
+	var out1 run.SubagentOutput
+	_ = json.Unmarshal(res1.Data, &out1)
+
+	// Turn 2: resume same subagent_id
+	res2, err := runner.Execute(context.Background(), parent, run.Call{ID: "call-turn-2", Name: run.SubagentTool}, map[string]any{
+		"resume_id": out1.SubagentID,
+		"task":      "Now check error handling in that file",
+	})
+	if err != nil || res2.Status != "completed" {
+		t.Fatalf("turn 2 failed: res=%+v err=%v", res2, err)
+	}
+	var out2 run.SubagentOutput
+	_ = json.Unmarshal(res2.Data, &out2)
+
+	if out2.SubagentID != out1.SubagentID || out2.ResumedFrom != out1.SubagentID || out2.Summary != "Turn 2 follow-up complete." {
+		t.Fatalf("unexpected turn 2 output: %+v (turn 1 id=%s)", out2, out1.SubagentID)
+	}
+
+	// Verify Turn 2 received the full replayed history: system + turn1 user + turn1 assistant(tool_call) + turn1 tool result + turn1 assistant(stop) + turn2 user.
+	if len(capturedTurn2Messages) != 6 {
+		t.Fatalf("expected 6 messages in resumed turn 2 prompt, got %d: %+v", len(capturedTurn2Messages), capturedTurn2Messages)
+	}
+	if capturedTurn2Messages[1].Role != "user" || !containsSubstring(capturedTurn2Messages[1].Content, "Read main.go") {
+		t.Fatalf("missing turn 1 user message: %+v", capturedTurn2Messages[1])
+	}
+	if capturedTurn2Messages[2].Role != "assistant" || len(capturedTurn2Messages[2].ToolCalls) != 1 {
+		t.Fatalf("missing turn 1 tool call message: %+v", capturedTurn2Messages[2])
+	}
+	if capturedTurn2Messages[3].Role != "tool" || !containsSubstring(capturedTurn2Messages[3].Content, "hello world") {
+		t.Fatalf("missing replayed turn 1 tool result: %+v", capturedTurn2Messages[3])
+	}
+	if capturedTurn2Messages[4].Role != "assistant" || capturedTurn2Messages[4].Content != "Turn 1 summary: main.go says hello world." {
+		t.Fatalf("missing turn 1 assistant summary: %+v", capturedTurn2Messages[4])
+	}
+	if capturedTurn2Messages[5].Role != "user" || !containsSubstring(capturedTurn2Messages[5].Content, "Now check error handling") {
+		t.Fatalf("missing turn 2 user message: %+v", capturedTurn2Messages[5])
+	}
+	// Recorder has 2 separate turn records sharing SubagentID with distinct ParentCallIDs, and Turn 2 only records its own step (no duplicated Turn 1 steps).
+	subs := recorder.Subagents(parent.ID)
+	if len(subs) != 2 || subs[0].ParentCallID != "call-turn-1" || subs[1].ParentCallID != "call-turn-2" || len(subs[1].Steps) != 1 {
+		t.Fatalf("unexpected recorder subagents: %+v", subs)
+	}
+}
+
+func containsSubstring(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && indexString(s, sub) >= 0)
+}
+
+func indexString(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
 }

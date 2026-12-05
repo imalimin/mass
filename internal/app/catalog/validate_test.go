@@ -101,3 +101,35 @@ func TestSkillDirectoryPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestSubagentConfigValidation(t *testing.T) {
+	withSubagents := func(raw string) string {
+		return `{"subagents":` + raw + `,` + reporterJSON[1:]
+	}
+	validPinned := `[{"alias":"reviewer","agent_id":"abcdef2345672345","version":"v1","description":"Reviews diffs"}]`
+	if cfg, err := ValidateDocument("agent", "reporter", Document{Markdown: "hello", ConfigYAML: withSubagents(validPinned)}, true); err != nil {
+		t.Fatalf("expected valid pinned subagent config: %v", err)
+	} else if len(cfg.Subagents) != 1 || cfg.Subagents[0].Alias != "reviewer" {
+		t.Fatalf("unexpected parsed subagents: %+v", cfg.Subagents)
+	}
+
+	validDraftLatest := `[{"alias":"reviewer","agent_id":"abcdef2345672345","version":"latest"}]`
+	if _, err := ValidateDocument("agent", "reporter", Document{Markdown: "hello", ConfigYAML: withSubagents(validDraftLatest)}, false); err != nil {
+		t.Fatalf("draft should allow version=latest: %v", err)
+	}
+	if _, err := ValidateDocument("agent", "reporter", Document{Markdown: "hello", ConfigYAML: withSubagents(validDraftLatest)}, true); err == nil {
+		t.Fatal("publish must reject moving version=latest on subagents")
+	}
+
+	for name, raw := range map[string]string{
+		"invalid alias":   `[{"alias":"Bad Alias","agent_id":"abcdef2345672345","version":"v1"}]`,
+		"duplicate alias": `[{"alias":"reviewer","agent_id":"abcdef2345672345","version":"v1"},{"alias":"reviewer","agent_id":"bcdefg2345672345","version":"v1"}]`,
+		"bad agent_id":    `[{"alias":"reviewer","agent_id":"not-an-id","version":"v1"}]`,
+		"bad version":     `[{"alias":"reviewer","agent_id":"abcdef2345672345","version":"bad version!"}]`,
+		"long desc":       `[{"alias":"reviewer","agent_id":"abcdef2345672345","version":"v1","description":"` + strings.Repeat("a", 301) + `"}]`,
+	} {
+		if _, err := ValidateDocument("agent", "reporter", Document{Markdown: "hello", ConfigYAML: withSubagents(raw)}, true); err == nil {
+			t.Errorf("accepted invalid subagent config %s", name)
+		}
+	}
+}

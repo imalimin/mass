@@ -1408,6 +1408,7 @@ export interface components {
                 id: string;
                 version: string;
             }[] | null;
+            subagents?: components["schemas"]["SubagentRef"][] | null;
             tools: string[] | null;
             context: {
                 max_input_tokens: number;
@@ -1421,6 +1422,12 @@ export interface components {
                 timeout_seconds: number;
             };
         };
+        SubagentRef: {
+            alias: string;
+            agent_id: components["schemas"]["DefinitionID"];
+            version: string;
+            description?: string;
+        };
         SkillBinding: {
             /** Format: uuid */
             skill_id: string;
@@ -1428,6 +1435,15 @@ export interface components {
             version_id: string;
             version: string;
             sha256: string;
+        };
+        SubagentBinding: {
+            alias: string;
+            agent_id: components["schemas"]["DefinitionID"];
+            /** Format: uuid */
+            version_id: string;
+            version: string;
+            sha256: string;
+            description?: string;
         };
         DefinitionBundle: {
             /** @constant */
@@ -1441,6 +1457,7 @@ export interface components {
             config: components["schemas"]["DefinitionConfig"] | null;
             model: components["schemas"]["Model"] | null;
             bindings: components["schemas"]["SkillBinding"][];
+            subagent_bindings?: components["schemas"]["SubagentBinding"][];
         };
         DefinitionVersion: {
             /** Format: uuid */
@@ -1755,6 +1772,19 @@ export interface components {
             markdown: string;
             resources?: components["schemas"]["SkillResource"][];
         };
+        RuntimeSubagent: {
+            alias: string;
+            agent_id: components["schemas"]["DefinitionID"];
+            agent_name?: string;
+            /** Format: uuid */
+            version_id: string;
+            version: string;
+            sha256: string;
+            description?: string;
+            instructions?: string;
+            skills?: components["schemas"]["RuntimeSkill"][];
+            tools?: components["schemas"]["RuntimeTool"][];
+        };
         RuntimeDefinition: {
             model_attempts?: number;
             /** @enum {string} */
@@ -1767,6 +1797,7 @@ export interface components {
             platform: string;
             instructions: string;
             skills: components["schemas"]["RuntimeSkill"][];
+            subagents?: components["schemas"]["RuntimeSubagent"][];
             model: components["schemas"]["RuntimeModel"];
             tools: components["schemas"]["RuntimeTool"][];
             max_input_tokens: number;
@@ -1981,6 +2012,8 @@ export interface components {
         UISubagent: {
             subagent_id: string;
             parent_call_id: string;
+            agent_alias?: string;
+            resumed_from?: string;
             role?: string;
             mode: string;
             status: string;

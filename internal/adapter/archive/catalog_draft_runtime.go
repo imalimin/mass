@@ -88,6 +88,44 @@ func (c *Catalog) CatalogDraftAgent(ctx context.Context, actor, space, id string
 		bundle.Bindings = append(bundle.Bindings, binding)
 		result.Skills = append(result.Skills, selected)
 	}
+	if len(config.Subagents) > 0 {
+		bundle.SubagentBindings = make([]catalog.SubagentBinding, 0, len(config.Subagents))
+		for _, ref := range config.Subagents {
+			if ref.AgentID == id {
+				return result, catalog.ErrConfig
+			}
+			target, err := findDefinition(index, "agent", ref.AgentID)
+			if err != nil {
+				return result, err
+			}
+			if target.Archived {
+				return result, catalog.ErrConfig
+			}
+			var versionID string
+			if ref.Version == catalog.Latest {
+				latest, _ := latestFormal(target)
+				versionID = latest.ID
+			}
+			position := slices.IndexFunc(target.Versions, func(v *version) bool {
+				return !v.Debug && !v.Archived && (v.ID == versionID || v.Label == ref.Version)
+			})
+			if position == -1 {
+				return result, catalog.ErrConfig
+			}
+			ver := target.Versions[position]
+			if err := c.checkSubagentDAG(ctx, index, ver, map[string]bool{id: true}); err != nil {
+				return result, err
+			}
+			bundle.SubagentBindings = append(bundle.SubagentBindings, catalog.SubagentBinding{
+				Alias:       ref.Alias,
+				AgentID:     target.ID,
+				VersionID:   ver.ID,
+				Version:     ver.Label,
+				SHA256:      ver.Object.SHA256,
+				Description: ref.Description,
+			})
+		}
+	}
 	result.Revision = draft.Revision
 	result.Version = catalog.Version{ID: agent.Draft.ID, DefinitionID: id, Debug: true, Bundle: bundle}
 	return result, nil

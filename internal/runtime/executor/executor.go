@@ -106,10 +106,18 @@ func isParallelSubagentCall(call run.Call) bool {
 		return false
 	}
 	var args struct {
-		Mode string `json:"mode"`
+		Mode     string `json:"mode"`
+		Subagent string `json:"subagent"`
+		ResumeID string `json:"resume_id"`
 	}
 	if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
 		return false
+	}
+	if args.ResumeID != "" {
+		return false
+	}
+	if args.Subagent != "" {
+		return args.Mode == run.SubagentModeReadOnly
 	}
 	return args.Mode == "" || args.Mode == run.SubagentModeReadOnly
 }

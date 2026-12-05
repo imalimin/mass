@@ -135,6 +135,7 @@ func (s *Service) Create(ctx context.Context, actor, space string, in CreateInpu
 	var agentName string
 	var version catalog.Version
 	var boundSkills []catalog.Bundle
+	var boundPublicSubagents []catalog.PublicSubagent
 	var draftRevision int64
 	var draftPackages []run.DraftSkillPackage
 	if shared {
@@ -142,7 +143,7 @@ func (s *Service) Create(ctx context.Context, actor, space string, in CreateInpu
 		if loadErr != nil {
 			return run.Session{}, loadErr
 		}
-		agentName, version, boundSkills = publicAgent.Name, publicAgent.Version, publicAgent.Skills
+		agentName, version, boundSkills, boundPublicSubagents = publicAgent.Name, publicAgent.Version, publicAgent.Skills, publicAgent.Subagents
 	} else if draftRequested {
 		var selection catalog.DraftAgentSelection
 		selection, boundSkills, draftPackages, err = s.Catalog.LoadDraftAgent(ctx, actor, space, in.AgentID, in.ExpectedDraftRevision, in.ExpectedSkillDrafts)
@@ -204,6 +205,73 @@ func (s *Service) Create(ctx context.Context, actor, space string, in CreateInpu
 	}
 	for _, name := range c.Tools {
 		d.Tools = append(d.Tools, run.ToolSpec{Name: name, Version: "1"})
+	}
+	if len(b.SubagentBindings) > 0 {
+		d.Subagents = make([]run.SubagentDefinition, 0, len(b.SubagentBindings))
+		for i, sub := range b.SubagentBindings {
+			var subVer catalog.Version
+			var subSkillBundles []catalog.Bundle
+			if shared {
+				subVer = boundPublicSubagents[i].Version
+				subSkillBundles = boundPublicSubagents[i].Skills
+			} else {
+				loaded, loadErr := s.Catalog.Version(ctx, actor, space, "agent", sub.AgentID, sub.VersionID)
+				if loadErr != nil {
+					return run.Session{}, loadErr
+				}
+				if loaded.SHA256 != sub.SHA256 || loaded.Bundle.Config == nil {
+					return run.Session{}, storage.ErrIntegrity
+				}
+				subVer = loaded
+			}
+			subSkills := make([]run.Skill, 0, len(subVer.Bundle.Bindings))
+			for j, sb := range subVer.Bundle.Bindings {
+				var skillBundle catalog.Bundle
+				if shared {
+					skillBundle = subSkillBundles[j]
+				} else {
+					sk, skErr := s.Catalog.Version(ctx, actor, space, "skill", sb.SkillID, sb.VersionID)
+					if skErr != nil {
+						return run.Session{}, skErr
+					}
+					if sk.SHA256 != sb.SHA256 {
+						return run.Session{}, storage.ErrIntegrity
+					}
+					skillBundle = sk.Bundle
+				}
+				resources := make([]run.SkillResource, 0, len(skillBundle.Document.Assets))
+				for _, a := range skillBundle.Document.Assets {
+					resources = append(resources, run.SkillResource{Path: a.Path, ObjectID: a.ObjectID, SHA256: a.SHA256, Size: a.Size, MediaType: a.MediaType, Package: a.Package})
+				}
+				subSkills = append(subSkills, run.Skill{
+					Resources:   resources,
+					ID:          sb.SkillID,
+					Name:        skillBundle.Name,
+					Description: catalog.ExtractSkillDescription(skillBundle.Document.Markdown),
+					ObjectID:    skillBundle.PackageObjectID,
+					VersionID:   sb.VersionID,
+					Version:     sb.Version,
+					SHA256:      sb.SHA256,
+					Markdown:    skillBundle.Document.Markdown,
+				})
+			}
+			subTools := make([]run.ToolSpec, 0, len(subVer.Bundle.Config.Tools))
+			for _, name := range subVer.Bundle.Config.Tools {
+				subTools = append(subTools, run.ToolSpec{Name: name, Version: "1"})
+			}
+			d.Subagents = append(d.Subagents, run.SubagentDefinition{
+				Alias:        sub.Alias,
+				AgentID:      sub.AgentID,
+				AgentName:    subVer.Bundle.Name,
+				VersionID:    sub.VersionID,
+				Version:      sub.Version,
+				SHA256:       sub.SHA256,
+				Description:  sub.Description,
+				Instructions: subVer.Bundle.Document.Markdown,
+				Skills:       subSkills,
+				Tools:        subTools,
+			})
+		}
 	}
 	if shared {
 		d.Model.Endpoint = ""
@@ -434,6 +502,13 @@ func (s *Service) submitNewRun(ctx context.Context, actor string, session run.Se
 		// The fixed version inventory is retained in the immutable definition and
 		// session.created references, rather than duplicated in the bounded event.
 		definition.Skills[i].Resources = nil
+	}
+	for i := range definition.Subagents {
+		definition.Subagents[i].Instructions = ""
+		for j := range definition.Subagents[i].Skills {
+			definition.Subagents[i].Skills[j].Markdown = ""
+			definition.Subagents[i].Skills[j].Resources = nil
+		}
 	}
 	interactive := session.Interactive
 	if in.Interactive != nil {

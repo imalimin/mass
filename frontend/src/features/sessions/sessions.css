@@ -1236,6 +1236,30 @@ select.composer-version:disabled { color: var(--subtle); background: var(--surfa
   background: color-mix(in srgb, var(--warning) 14%, transparent);
   color: var(--warning);
 }
+.subagent-mode-badge.is-alias {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+.subagent-mode-badge.is-resumed {
+  background: color-mix(in srgb, var(--success) 16%, transparent);
+  color: var(--success);
+}
+.subagent-card-id-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.subagent-card-id-row code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 11px;
+}
 .subagent-card-meta {
   margin-inline-start: auto;
   font-size: 12px;

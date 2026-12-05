@@ -185,6 +185,68 @@ func TestSkillResourcesInjectedIntoSystemPrompt(t *testing.T) {
 	}
 }
 
+func TestBoundSubagentsInjectedIntoSystemPrompt(t *testing.T) {
+	ctx := context.Background()
+	blobs := fakes.NewBlobs()
+	repo := objects{}
+	content := &resource.ContentStore{Repo: repo, Blobs: blobs, Prefix: "test", MaxBytes: 32 << 20}
+
+	makePrepared := func(tools []run.ToolSpec) string {
+		s := run.Snapshot{
+			ID: uuid.NewString(), ActorID: uuid.NewString(), SpaceID: storage.NewShortID(), SessionID: storage.NewShortID(),
+			Definition: run.Definition{
+				Platform: "platform", Instructions: "agent", MaxInputTokens: 100000, OutputTokens: 256,
+				Model: run.ModelConfig{ContextWindow: 120000},
+				Tools: tools,
+				Subagents: []run.SubagentDefinition{
+					{
+						Alias:       "reviewer",
+						AgentID:     storage.NewShortID(),
+						AgentName:   "code-reviewer",
+						VersionID:   uuid.NewString(),
+						Version:     "v1",
+						Description: "Reviews pull requests for correctness and security.",
+						Tools:       []run.ToolSpec{{Name: "read_file"}, {Name: "grep"}},
+					},
+				},
+			},
+		}
+		raw, _ := json.Marshal(s.Definition)
+		o, err := content.Put(ctx, s.ActorID, s.SpaceID, uuid.NewString(), "test", "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.DefinitionRef = storage.Ref{Role: "definition", ObjectID: o.ID, SHA256: o.SHA256}
+		ev := journal.New(s.ActorID, "session.created", "", journal.SessionData{DefinitionRef: &s.DefinitionRef, DefinitionID: storage.NewShortID(), VersionID: uuid.NewString()}, s.DefinitionRef)
+		history := []journal.Event{{Proposed: ev, SpaceID: s.SpaceID, SessionID: s.SessionID, Sequence: 1}}
+		p := &projector.Projector{Content: content}
+		prepared, err := p.Project(ctx, s, history, 1, tools)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return prepared.Messages[0].Content
+	}
+
+	withTool := makePrepared([]run.ToolSpec{{Name: "read_file"}, {Name: run.SubagentTool}})
+	for _, want := range []string{
+		"<available_subagents>",
+		`alias="reviewer"`,
+		`version="v1"`,
+		`tools="read_file,grep"`,
+		"Reviews pull requests for correctness and security.",
+		"</available_subagents>",
+	} {
+		if !strings.Contains(withTool, want) {
+			t.Fatalf("expected %q in system prompt, got:\n%s", want, withTool)
+		}
+	}
+
+	withoutTool := makePrepared([]run.ToolSpec{{Name: "read_file"}})
+	if strings.Contains(withoutTool, "<available_subagents>") {
+		t.Fatalf("expected <available_subagents> omitted when run_subagent is disabled:\n%s", withoutTool)
+	}
+}
+
 func TestCrossRunPreservesToolContextAndPrefix(t *testing.T) {
 	ctx := context.Background()
 	blobs := fakes.NewBlobs()

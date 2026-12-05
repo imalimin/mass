@@ -17,6 +17,7 @@ const CodeEditor = lazy(() => import('./CodeEditor'))
 type Draft = Schema['DefinitionDraft']
 type Doc = Schema['DefinitionDocument']
 type Version = Schema['DefinitionVersion']
+type SubagentRef = Schema['SubagentRef']
 type ConfigAction = 'draft' | 'publish' | 'debug'
 type StudioTab = 'config' | 'versions' | 'json'
 
@@ -47,7 +48,19 @@ const errorText = (e: unknown) => e instanceof Error ? e.message : '操作未完
 const displayVersion = (v: Version) => v.debug ? `调试快照 ${v.id.slice(0, 8)}` : v.label
 
 const definitionNamePattern = String.raw`[a-z][a-z0-9_\-]{0,63}`
+const definitionNameRegex = /^[a-z][a-z0-9_-]{0,63}$/
 const definitionNameHint = '以小写英文字母开头，最多 64 个字符，可使用小写英文字母、数字、连字符（-）和下划线（_）。'
+
+function suggestSubagentAlias(name: string, existingAliases: Set<string>): string {
+  const normalized = name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[^a-z]+/, '') || 'subagent'
+  const base = normalized.slice(0, 60)
+  if (!existingAliases.has(base)) return base
+  for (let i = 2; i < 100; i++) {
+    const candidate = `${base.slice(0, 63 - String(i).length - 1)}-${i}`
+    if (!existingAliases.has(candidate)) return candidate
+  }
+  return base
+}
 
 function parseConfig(value: string) {
   if (!value.trim()) return undefined
@@ -127,6 +140,7 @@ export function AgentEditor({
 type Selection = {
   model: string
   skills: Record<string, string>
+  subagents: SubagentRef[]
   tools: string[]
   input: number
   limits: Record<Limit, string>
@@ -135,6 +149,7 @@ type Selection = {
 type Overrides = {
   model?: string
   skills?: Record<string, string>
+  subagents?: SubagentRef[]
   tools?: string[]
   input?: number
   limits?: Partial<Record<Limit, string>>
@@ -172,6 +187,7 @@ function AgentEditorStudio({
   const [fromID, setFromID] = useState('')
   const [edits, setEdits] = useState<{ base: string; selection: Partial<Selection> }>()
   const [bindingSkill, setBindingSkill] = useState(false)
+  const [bindingSubagent, setBindingSubagent] = useState(false)
   const [copyDialogOpen, setCopyDialogOpen] = useState(false)
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
   const [copiedAgentId, setCopiedAgentId] = useState(false)
@@ -205,6 +221,22 @@ function AgentEditorStudio({
             ...d,
             versions: sortVersionsDesc(
               (await list<Version>(`/spaces/${space.id}/skills/${d.id}/versions`, signal)).filter(v => !v.archived),
+            ),
+          })),
+      )
+    },
+  })
+  const agents = useQuery({
+    queryKey: ['private', space.id, 'catalog-agents', id],
+    queryFn: async ({ signal }) => {
+      const definitions = await list<Schema['Definition']>(`/spaces/${space.id}/agents`, signal)
+      return Promise.all(
+        definitions
+          .filter(d => !d.archived && d.id !== id)
+          .map(async d => ({
+            ...d,
+            versions: sortVersionsDesc(
+              (await list<Version>(`/spaces/${space.id}/agents/${d.id}/versions`, signal)).filter(v => !v.archived),
             ),
           })),
       )
@@ -267,6 +299,9 @@ function AgentEditorStudio({
       }
       if (Object.keys(changed).length > 0) result.skills = changed
     }
+    if (sel.subagents && JSON.stringify(before?.subagents ?? []) === JSON.stringify(raw?.subagents ?? [])) {
+      result.subagents = sel.subagents
+    }
     if (sel.tools && JSON.stringify(before?.tools ?? []) === JSON.stringify(raw?.tools ?? [])) result.tools = sel.tools
     if (sel.input !== undefined && (before?.context?.max_input_tokens ?? 24000) === (raw?.context?.max_input_tokens ?? 24000)) {
       result.input = sel.input
@@ -291,6 +326,16 @@ function AgentEditorStudio({
         ? existing.skills.filter(skill => skill?.id).map(skill => [skill.id, skill.version])
         : [],
     ),
+    subagents: Array.isArray(existing?.subagents)
+      ? existing.subagents
+          .filter(sub => sub && typeof sub.agent_id === 'string')
+          .map(sub => ({
+            alias: sub.alias ?? '',
+            agent_id: sub.agent_id,
+            version: sub.version ?? '',
+            ...(sub.description ? { description: sub.description } : {}),
+          }))
+      : [],
     tools: existing
       ? (Array.isArray(existing.tools) ? existing.tools.filter(tool => toolIds.includes(tool)) : [])
       : ['read_file', 'write_file'],
@@ -309,10 +354,20 @@ function AgentEditorStudio({
   const selectedModel = models.data?.find(m => m.id === state.model)
   const configValid = !doc.config_yaml.trim() || !!existing
   const limitsValid = limitFields.every(key => validLimit(key, state.limits[key]))
+  const subagentAliasCounts = new Map<string, number>()
+  for (const sub of state.subagents) {
+    const alias = sub.alias.trim()
+    subagentAliasCounts.set(alias, (subagentAliasCounts.get(alias) ?? 0) + 1)
+  }
+  const subagentsValid = state.subagents.every(
+    sub => definitionNameRegex.test(sub.alias.trim())
+      && (subagentAliasCounts.get(sub.alias.trim()) ?? 0) === 1
+      && !!sub.version.trim(),
+  )
   const builderPending = !!overrides && Object.keys(overrides).length > 0
   const documentChanged = JSON.stringify(doc) !== JSON.stringify(draft.document)
   const changed = documentChanged || builderPending
-  const canSave = limitsValid && configValid && (!builderPending || !!selectedModel)
+  const canSave = limitsValid && subagentsValid && configValid && (!builderPending || !!selectedModel)
   const canPublish = canSave && (builderPending || !!doc.config_yaml.trim())
 
   const materializeConfig = (): string => {
@@ -323,6 +378,12 @@ function AgentEditorStudio({
       selectedModel.max_output_tokens,
       Math.floor(selectedModel.context_window / 2),
     )
+    const normalizedSubagents = state.subagents.map(sub => ({
+      alias: sub.alias.trim(),
+      agent_id: sub.agent_id,
+      version: sub.version.trim(),
+      ...(sub.description?.trim() ? { description: sub.description.trim() } : {}),
+    }))
     return JSON.stringify({
       schema_version: 1,
       name: draft.name,
@@ -330,6 +391,7 @@ function AgentEditorStudio({
       skills: Object.entries(state.skills)
         .filter(([, version]) => version)
         .map(([skillId, version]) => ({ id: skillId, version })),
+      ...(normalizedSubagents.length > 0 ? { subagents: normalizedSubagents } : {}),
       tools: state.tools,
       context: {
         max_input_tokens: Math.min(state.input, selectedModel.context_window - output),
@@ -487,6 +549,8 @@ function AgentEditorStudio({
   const boundSkillEntries = Object.entries(state.skills).filter(([, version]) => !!version)
   const skillsById = new Map((skills.data ?? []).map(s => [s.id, s]))
   const unboundSkills = (skills.data ?? []).filter(s => s.versions.length > 0 && !state.skills[s.id])
+  const agentsById = new Map((agents.data ?? []).map(a => [a.id, a]))
+  const availableSubagents = (agents.data ?? []).filter(a => a.versions.length > 0)
 
   const markdownLines = doc.markdown ? doc.markdown.split('\n').length : 0
   const markdownChars = doc.markdown.length
@@ -498,6 +562,7 @@ function AgentEditorStudio({
     visibility.error,
     models.error,
     skills.error,
+    agents.error,
     versions.error,
     snapshots.error,
     detail.error,
@@ -935,7 +1000,128 @@ function AgentEditorStudio({
               )}
             </section>
 
-            {/* Card 4: Visibility */}
+            {/* Card 4: Bound Sub-Agents */}
+            <section className="agent-config-card">
+              <div className="agent-card-head">
+                <span className="agent-card-title"><Icon name="bot" size={15} />绑定 Sub-Agents</span>
+                <button
+                  type="button"
+                  className="agent-add-skill-btn"
+                  disabled={builderDisabled || availableSubagents.length === 0 || state.subagents.length >= 16}
+                  title={availableSubagents.length === 0 ? '没有可绑定的已发布 Agent' : state.subagents.length >= 16 ? '最多绑定 16 个 Sub-Agent' : '绑定 Sub-Agent'}
+                  onClick={() => setBindingSubagent(true)}
+                >
+                  <Icon name="plus" size={13} />绑定 Sub-Agent
+                </button>
+              </div>
+
+              {state.subagents.length > 0 && !state.tools.includes('run_subagent') && (
+                <div className="agent-tool-warning">
+                  <Icon name="alert" size={14} />
+                  <span>
+                    已绑定专用 Sub-Agent，请启用内置工具 <code>run_subagent</code> 后主 Agent 才可调用。
+                    {!builderDisabled && (
+                      <button
+                        type="button"
+                        className="agent-inline-link"
+                        onClick={() => updateSelection({ tools: [...state.tools, 'run_subagent'] })}
+                      >
+                        立即启用
+                      </button>
+                    )}
+                  </span>
+                </div>
+              )}
+
+              {state.subagents.length === 0 ? (
+                <p className="muted" style={{ margin: 0 }}>
+                  {agents.isPending
+                    ? '正在读取空间 Agents…'
+                    : '尚未绑定专用 Sub-Agent，可将已发布的 Agent 绑定为命名子角色（@alias）。'}
+                </p>
+              ) : (
+                <div className="agent-skill-list">
+                  {state.subagents.map((sub, idx) => {
+                    const targetAgent = agentsById.get(sub.agent_id)
+                    const agentName = targetAgent?.name ?? sub.agent_id
+                    const versionOptions = targetAgent?.versions ?? []
+                    const hasCurrent = sub.version === 'latest' || versionOptions.some(v => v.label === sub.version)
+                    const aliasTrimmed = sub.alias.trim()
+                    const aliasInvalid = !definitionNameRegex.test(aliasTrimmed) || (subagentAliasCounts.get(aliasTrimmed) ?? 0) > 1
+                    const updateItem = (patch: Partial<SubagentRef>) => {
+                      const next = state.subagents.map((item, i) => i === idx ? { ...item, ...patch } : item)
+                      updateSelection({ subagents: next })
+                    }
+                    return (
+                      <div className="agent-subagent-row" key={`${sub.agent_id}-${idx}`}>
+                        <div className="agent-subagent-top">
+                          <div className="agent-skill-left">
+                            <span className="agent-skill-icon is-subagent" aria-hidden="true">
+                              <Icon name="bot" size={14} />
+                            </span>
+                            <div className="agent-skill-text">
+                              <strong title={agentName}>{agentName}</strong>
+                              <span>ID: {sub.agent_id}</span>
+                            </div>
+                          </div>
+                          <div className="agent-skill-right">
+                            <select
+                              aria-label={`Sub-Agent 版本：${agentName}`}
+                              disabled={builderDisabled}
+                              value={sub.version}
+                              onChange={e => updateItem({ version: e.target.value })}
+                            >
+                              {!hasCurrent && sub.version && <option value={sub.version}>{sub.version}</option>}
+                              <option value="latest">latest（发布时锁定最新）</option>
+                              {versionOptions.map(v => (
+                                <option key={v.id} value={v.label}>{v.label}</option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="icon-button"
+                              disabled={builderDisabled}
+                              aria-label={`移除 Sub-Agent ${sub.alias || agentName}`}
+                              title="解除绑定"
+                              onClick={() => updateSelection({
+                                subagents: state.subagents.filter((_, i) => i !== idx),
+                              })}
+                            >
+                              <Icon name="close" size={14} />
+                            </button>
+                          </div>
+                        </div>
+                        <div className="agent-subagent-fields">
+                          <input
+                            aria-label={`Sub-Agent 别名 #${idx + 1}`}
+                            aria-invalid={aliasInvalid}
+                            disabled={builderDisabled}
+                            placeholder="alias（如 reviewer）"
+                            value={sub.alias}
+                            onChange={e => updateItem({ alias: e.target.value })}
+                          />
+                          <input
+                            aria-label={`Sub-Agent 描述 #${idx + 1}`}
+                            disabled={builderDisabled}
+                            placeholder="职责说明（供主 Agent 决定何时委派，可选）"
+                            maxLength={300}
+                            value={sub.description ?? ''}
+                            onChange={e => updateItem({ description: e.target.value })}
+                          />
+                        </div>
+                        {aliasInvalid && (
+                          <small className="agent-subagent-err" role="alert">
+                            别名须唯一且符合 {definitionNameHint}
+                          </small>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Card 5: Visibility */}
             <section className="agent-config-card">
               <div className="agent-vis-row">
                 <div className="agent-vis-text">
@@ -1061,12 +1247,18 @@ function AgentEditorStudio({
                 <div className="agent-version-detail-body">
                   {detail.isPending && <p className="muted" role="status">正在读取版本快照…</p>}
 
-                  {detail.data && detail.data.bundle.bindings.length > 0 && (
+                  {detail.data && (detail.data.bundle.bindings.length > 0 || (detail.data.bundle.subagent_bindings?.length ?? 0) > 0) && (
                     <div className="agent-version-bindings">
                       {detail.data.bundle.bindings.map(b => (
-                        <span className="agent-binding-pill" key={b.skill_id}>
+                        <span className="agent-binding-pill" key={`skill-${b.skill_id}`}>
                           <Icon name="layers" size={13} />
                           {skillsById.get(b.skill_id)?.name ?? b.skill_id} @ {b.version}
+                        </span>
+                      ))}
+                      {(detail.data.bundle.subagent_bindings ?? []).map(b => (
+                        <span className="agent-binding-pill" key={`sub-${b.alias}`}>
+                          <Icon name="bot" size={13} />
+                          @{b.alias} → {agentsById.get(b.agent_id)?.name ?? b.agent_id} @ {b.version}
                         </span>
                       ))}
                     </div>
@@ -1146,6 +1338,25 @@ function AgentEditorStudio({
           onBind={(skillId, version) => {
             updateSelection({ skills: { ...state.skills, [skillId]: version } })
             setBindingSkill(false)
+          }}
+        />
+      )}
+
+      {/* Bind Sub-Agent Dialog */}
+      {bindingSubagent && (
+        <BindSubagentDialog
+          agents={availableSubagents}
+          existingAliases={new Set(state.subagents.map(s => s.alias.trim()))}
+          onClose={() => setBindingSubagent(false)}
+          onBind={entry => {
+            const nextTools = state.tools.includes('run_subagent')
+              ? state.tools
+              : [...state.tools, 'run_subagent']
+            updateSelection({
+              subagents: [...state.subagents, entry],
+              tools: nextTools,
+            })
+            setBindingSubagent(false)
           }}
         />
       )}
@@ -1354,6 +1565,98 @@ function BindSkillDialog({
                       >
                         <Icon name="plus" size={14} />绑定
                       </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+          <div className="dialog-actions">
+            <button type="button" className="secondary" onClick={dismiss}>关闭</button>
+          </div>
+        </div>
+      )}
+    </FormDialog>
+  )
+}
+
+function BindSubagentDialog({
+  agents,
+  existingAliases,
+  onClose,
+  onBind,
+}: {
+  agents: Array<Schema['Definition'] & { versions: Version[] }>
+  existingAliases: Set<string>
+  onClose: () => void
+  onBind: (entry: SubagentRef) => void
+}) {
+  const [selectedVersions, setSelectedVersions] = useState<Record<string, string>>(() =>
+    Object.fromEntries(agents.map(a => [a.id, a.versions[0]?.label ?? ''])),
+  )
+  const [aliases, setAliases] = useState<Record<string, string>>(() =>
+    Object.fromEntries(agents.map(a => [a.id, suggestSubagentAlias(a.name, existingAliases)])),
+  )
+  const [descriptions, setDescriptions] = useState<Record<string, string>>({})
+
+  return (
+    <FormDialog title="绑定 Sub-Agent" pending={false} close={onClose}>
+      {dismiss => (
+        <div className="openapi-form">
+          <p className="muted" style={{ margin: 0 }}>
+            选择当前空间内已发布的 Agent 绑定为命名 Sub-Agent。发布主 Agent 时将自动校验无环依赖并锁定确切版本。
+          </p>
+          {agents.length === 0 ? (
+            <p className="muted">没有可绑定的已发布 Agent。</p>
+          ) : (
+            <div className="agent-bind-skill-list">
+              {agents.map(agent => {
+                const chosen = selectedVersions[agent.id] ?? agent.versions[0]?.label ?? ''
+                const alias = (aliases[agent.id] ?? '').trim()
+                const valid = definitionNameRegex.test(alias) && !existingAliases.has(alias) && !!chosen
+                return (
+                  <div className="agent-bind-subagent-option" key={agent.id}>
+                    <div className="agent-bind-skill-option" style={{ border: 'none', padding: 0, background: 'transparent' }}>
+                      <strong>{agent.name}</strong>
+                      <div className="agent-bind-skill-controls">
+                        <select
+                          aria-label={`选择 ${agent.name} 版本`}
+                          value={chosen}
+                          onChange={e => setSelectedVersions(prev => ({ ...prev, [agent.id]: e.target.value }))}
+                        >
+                          <option value="latest">latest</option>
+                          {agent.versions.map(v => (
+                            <option key={v.id} value={v.label}>{v.label}</option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={!valid}
+                          onClick={() => onBind({
+                            alias,
+                            agent_id: agent.id,
+                            version: chosen,
+                            ...(descriptions[agent.id]?.trim() ? { description: descriptions[agent.id].trim() } : {}),
+                          })}
+                        >
+                          <Icon name="plus" size={14} />绑定
+                        </button>
+                      </div>
+                    </div>
+                    <div className="agent-subagent-fields">
+                      <input
+                        aria-label={`${agent.name} 别名`}
+                        placeholder="调用别名 alias"
+                        value={aliases[agent.id] ?? ''}
+                        onChange={e => setAliases(prev => ({ ...prev, [agent.id]: e.target.value }))}
+                      />
+                      <input
+                        aria-label={`${agent.name} 职责描述`}
+                        placeholder="职责说明（可选）"
+                        maxLength={300}
+                        value={descriptions[agent.id] ?? ''}
+                        onChange={e => setDescriptions(prev => ({ ...prev, [agent.id]: e.target.value }))}
+                      />
                     </div>
                   </div>
                 )

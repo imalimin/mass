@@ -151,6 +151,10 @@ type DiagnosticSubagentRun = DiagnosticRecord & {
   parent_call_id?: string
   parent_subagent_id?: string
   depth?: number
+  agent_alias?: string
+  agent_id?: string
+  version_id?: string
+  resumed_from?: string
   subagent_role?: string
   mode?: string
   tools?: string[]
@@ -498,9 +502,12 @@ export function buildTraceTree(input: {
   const stepByStartEvent = new Map<string, DiagnosticModelStep>()
   const stepByResponseEvent = new Map<string, DiagnosticModelStep>()
   const modelSteps: DiagnosticModelStep[] = []
-  const subStepsByID = new Map<string, DiagnosticModelStep[]>()
+  const subStepsByCall = new Map<string, DiagnosticModelStep[]>()
+  const subStepsByLegacyID = new Map<string, DiagnosticModelStep[]>()
   const subRunsByParentCall = new Map<string, DiagnosticSubagentRun[]>()
   const consumedSubagents = new Set<string>()
+  const subagentKey = (sub: DiagnosticSubagentRun) =>
+    `${sub.subagent_id || `sub-${sub.seq ?? 0}`}:${sub.parent_call_id || ''}`
   let acceptedDiag: DiagnosticRecord | undefined
   let finishedDiag: DiagnosticRecord | undefined
 
@@ -508,9 +515,16 @@ export function buildTraceTree(input: {
     if (record.type === 'model_step') {
       const step = record as DiagnosticModelStep
       if (step.subagent_id) {
-        const list = subStepsByID.get(step.subagent_id) ?? []
-        list.push(step)
-        subStepsByID.set(step.subagent_id, list)
+        if (step.parent_call_id) {
+          const callKey = `${step.subagent_id}:${step.parent_call_id}`
+          const list = subStepsByCall.get(callKey) ?? []
+          list.push(step)
+          subStepsByCall.set(callKey, list)
+        } else {
+          const list = subStepsByLegacyID.get(step.subagent_id) ?? []
+          list.push(step)
+          subStepsByLegacyID.set(step.subagent_id, list)
+        }
       } else {
         modelSteps.push(step)
         if (step.attempt_id) stepByAttempt.set(step.attempt_id, step)
@@ -753,7 +767,7 @@ export function buildTraceTree(input: {
         }
       }
       for (const sub of subRunsByParentCall.get(callID) ?? []) {
-        if (sub.subagent_id && consumedSubagents.has(sub.subagent_id)) continue
+        if (consumedSubagents.has(subagentKey(sub))) continue
         children.push(buildSubagentNode(sub))
       }
 
@@ -796,16 +810,24 @@ export function buildTraceTree(input: {
 
   function buildSubagentNode(sub: DiagnosticSubagentRun): TraceNode {
     const subID = sub.subagent_id || `sub-${sub.seq ?? 0}`
-    consumedSubagents.add(subID)
-    const subSteps = subStepsByID.get(subID) ?? []
+    const key = subagentKey(sub)
+    consumedSubagents.add(key)
+    const subSteps = (sub.parent_call_id ? subStepsByCall.get(key) : undefined)
+      ?? subStepsByLegacyID.get(subID)
+      ?? []
     const stepChildren = subSteps.map(st => buildModelNode(undefined, undefined, st))
     const mode = sub.mode || 'read_only'
-    const roleLabel = sub.subagent_role || shortID(subID)
+    const roleLabel = sub.subagent_role || (sub.agent_alias ? `@${sub.agent_alias}` : shortID(subID))
     const status = normalizeStatus(sub.status)
     const durationMs = typeof sub.duration_ms === 'number' ? sub.duration_ms : null
-    const badges: TraceBadge[] = [
-      { label: mode === 'workspace' ? '工作区' : '只读', tone: mode === 'workspace' ? 'warning' : 'accent' },
-    ]
+    const badges: TraceBadge[] = []
+    if (sub.agent_alias) {
+      badges.push({ label: `@${sub.agent_alias}`, tone: 'accent' })
+    }
+    if (sub.resumed_from) {
+      badges.push({ label: '续聊', tone: 'summary' })
+    }
+    badges.push({ label: mode === 'workspace' ? '工作区' : '只读', tone: mode === 'workspace' ? 'warning' : 'accent' })
     if (typeof sub.depth === 'number' && sub.depth > 1) {
       badges.push({ label: `深度 ${sub.depth}`, tone: 'neutral' })
     }
@@ -823,6 +845,10 @@ export function buildTraceTree(input: {
       { label: '模式', value: mode },
     ]
     if (sub.parent_call_id) meta.push({ label: 'Parent Call ID', value: sub.parent_call_id })
+    if (sub.agent_alias) meta.push({ label: 'Sub-Agent 别名', value: sub.agent_alias })
+    if (sub.agent_id) meta.push({ label: 'Agent ID', value: sub.agent_id })
+    if (sub.version_id) meta.push({ label: 'Version ID', value: sub.version_id })
+    if (sub.resumed_from) meta.push({ label: '续聊自', value: sub.resumed_from })
     if (sub.subagent_role) meta.push({ label: '角色', value: sub.subagent_role })
     if (typeof sub.depth === 'number') meta.push({ label: '嵌套深度', value: String(sub.depth) })
     if (Array.isArray(sub.tools) && sub.tools.length > 0) meta.push({ label: '允许工具', value: sub.tools.join(', ') })
@@ -841,7 +867,7 @@ export function buildTraceTree(input: {
 
     const usage = extractUsage(sub.usage)
     return {
-      id: `subagent-${subID}`,
+      id: `subagent-${subID}-${sub.parent_call_id || sub.seq || 0}`,
       kind: 'subagent',
       title: `Sub-Agent · ${roleLabel}`,
       subtitle: sub.task ? (sub.task.length > 100 ? `${sub.task.slice(0, 100)}…` : sub.task) : undefined,
@@ -1044,7 +1070,7 @@ export function buildTraceTree(input: {
   }
   for (const list of subRunsByParentCall.values()) {
     for (const sub of list) {
-      if (sub.subagent_id && consumedSubagents.has(sub.subagent_id)) continue
+      if (consumedSubagents.has(subagentKey(sub))) continue
       rootChildren.push(buildSubagentNode(sub))
     }
   }

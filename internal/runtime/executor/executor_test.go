@@ -272,4 +272,58 @@ func TestExecutorParallelReadOnlySubagentsAndSerialWorkspace(t *testing.T) {
 			t.Fatalf("leaked goroutines after error: inFlight=%d", tools.inFlight.Load())
 		}
 	})
+
+	t.Run("resume_id and default-mode named subagents stay serial", func(t *testing.T) {
+		m := &scriptedModelFake{results: []struct {
+			reply run.Reply
+			err   error
+		}{
+			{reply: run.Reply{
+				ResponseEventID: "step1",
+				FinishReason:    "tool_calls",
+				Message: run.Message{ToolCalls: []run.Call{
+					{ID: "r1", Name: run.SubagentTool, Arguments: `{"task":"a","resume_id":"abcdef2345672345"}`, ResponseEventID: "step1"},
+					{ID: "r2", Name: run.SubagentTool, Arguments: `{"task":"b","resume_id":"abcdef2345672345"}`, ResponseEventID: "step1"},
+					{ID: "n1", Name: run.SubagentTool, Arguments: `{"task":"c","subagent":"coder"}`, ResponseEventID: "step1"},
+					{ID: "n2", Name: run.SubagentTool, Arguments: `{"task":"d","subagent":"coder"}`, ResponseEventID: "step1"},
+				}},
+			}},
+			{reply: run.Reply{ResponseEventID: "step2", FinishReason: "stop"}},
+		}}
+		tools := &concurrencyTrackingTool{}
+		e := Executor{Planner: &plannerFake{}, Model: m, Tools: tools, Control: controlFake{}}
+		out, err := e.Execute(context.Background(), run.Snapshot{Definition: run.Definition{MaxSteps: 3}})
+		if err != nil || out.Status != "succeeded" {
+			t.Fatalf("unexpected outcome: out=%+v err=%v", out, err)
+		}
+		if tools.maxSeen.Load() != 1 {
+			t.Fatalf("expected serial execution, max in-flight=%d", tools.maxSeen.Load())
+		}
+	})
+
+	t.Run("named subagents with explicit read_only run in parallel", func(t *testing.T) {
+		m := &scriptedModelFake{results: []struct {
+			reply run.Reply
+			err   error
+		}{
+			{reply: run.Reply{
+				ResponseEventID: "step1",
+				FinishReason:    "tool_calls",
+				Message: run.Message{ToolCalls: []run.Call{
+					{ID: "p1", Name: run.SubagentTool, Arguments: `{"task":"a","subagent":"reviewer","mode":"read_only"}`, ResponseEventID: "step1"},
+					{ID: "p2", Name: run.SubagentTool, Arguments: `{"task":"b","subagent":"auditor","mode":"read_only"}`, ResponseEventID: "step1"},
+				}},
+			}},
+			{reply: run.Reply{ResponseEventID: "step2", FinishReason: "stop"}},
+		}}
+		tools := &concurrencyTrackingTool{barrier: make(chan struct{})}
+		e := Executor{Planner: &plannerFake{}, Model: m, Tools: tools, Control: controlFake{}}
+		out, err := e.Execute(context.Background(), run.Snapshot{Definition: run.Definition{MaxSteps: 3}})
+		if err != nil || out.Status != "succeeded" {
+			t.Fatalf("unexpected outcome: out=%+v err=%v", out, err)
+		}
+		if tools.maxSeen.Load() < 2 {
+			t.Fatalf("expected concurrent execution for explicit read_only named subagents, max in-flight=%d", tools.maxSeen.Load())
+		}
+	})
 }

@@ -84,7 +84,7 @@ func ValidateDocument(kind, name string, doc Document, publish bool) (*Config, e
 		return nil, nil
 	}
 	var c Config
-	if strictJSON(doc.ConfigYAML, &c) != nil || c.SchemaVersion != 1 || c.Name != name || !storage.ValidID(c.Model) || len(c.Skills) > 32 || len(c.Tools) > len(Tools) {
+	if strictJSON(doc.ConfigYAML, &c) != nil || c.SchemaVersion != 1 || c.Name != name || !storage.ValidID(c.Model) || len(c.Skills) > 32 || len(c.Subagents) > 16 || len(c.Tools) > len(Tools) {
 		return nil, ErrConfig
 	}
 	c.Context.Normalize()
@@ -145,6 +145,13 @@ func validateConfig(c Config, allowLatest bool) (*Config, error) {
 			return nil, ErrConfig
 		}
 		ids[r.ID] = true
+	}
+	aliases := map[string]bool{}
+	for _, r := range c.Subagents {
+		if !ValidName(r.Alias) || aliases[r.Alias] || (!storage.ValidShortID(r.AgentID) && !storage.ValidID(r.AgentID)) || (!ValidLabel(r.Version) && (!allowLatest || r.Version != Latest)) || len(r.Description) > 300 || !utf8.ValidString(r.Description) {
+			return nil, ErrConfig
+		}
+		aliases[r.Alias] = true
 	}
 	allowed := map[string]bool{}
 	for _, t := range Tools {

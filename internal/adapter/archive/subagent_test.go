@@ -160,4 +160,62 @@ func TestRehydrateSubagentRecordsIsolatesMainEventsAndSumsUsage(t *testing.T) {
 	if v.Usage.Input == nil || *v.Usage.Input != 2700 || v.Usage.Output == nil || *v.Usage.Output != 230 || v.Usage.CacheRead == nil || *v.Usage.CacheRead != 700 {
 		t.Fatalf("expected rolled-up usage (2700/230/700), got %+v", v.Usage)
 	}
+
+	// Verify LoadSubagentHistory merges persisted session.jsonl turns with active in-memory Recorder turns
+	// without duplicating turns that share the same parent_call_id.
+	rt.Recorder.AddSubagent(runID, trace.SubagentRecord{
+		SubagentID:   subID,
+		ParentCallID: "call-turn-2",
+		AgentAlias:   "reviewer",
+		ResumedFrom:  subID,
+		Role:         "Explorer",
+		Mode:         "read_only",
+		Tools:        []string{"read_file", "glob", "grep"},
+		Task:         "follow up in active run",
+		Status:       "succeeded",
+		Steps: []trace.SubagentStep{{
+			Step: 1, AttemptID: uuid.NewString(), Purpose: "task", StartedAt: now.Add(2 * time.Second),
+			StartID: uuid.NewString(), EventID: uuid.NewString(), MessageID: uuid.NewString(), ProjectionEventID: uuid.NewString(),
+			Model: trace.Model{Status: "succeeded", FinishReason: "stop", Text: "turn 2 answer"},
+		}},
+	})
+	hist, ok, err := rt.LoadSubagentHistory(t.Context(), spaceID, sessionID, runID, subID)
+	if err != nil || !ok {
+		t.Fatalf("LoadSubagentHistory failed: ok=%v err=%v", ok, err)
+	}
+	if hist.SubagentID != subID || len(hist.Turns) != 2 {
+		t.Fatalf("expected 2 merged history turns, got %+v", hist)
+	}
+	if hist.Turns[0].Task != "inspect" || len(hist.Turns[0].Steps) != 1 {
+		t.Fatalf("unexpected persisted turn 0: %+v", hist.Turns[0])
+	}
+	if hist.Turns[1].Task != "follow up in active run" || len(hist.Turns[1].Steps) != 1 {
+		t.Fatalf("unexpected active turn 1: %+v", hist.Turns[1])
+	}
+
+	// Verify same-run multi-turn resume emits two distinct subagent_run records without dedup collision.
+	rec := &trace.Recorder{}
+	rec.AddSubagent("rn_multi", trace.SubagentRecord{
+		SubagentID: subID, ParentCallID: "call-1", AgentAlias: "reviewer", Mode: "read_only", Task: "t1", Status: "succeeded",
+		Steps: []trace.SubagentStep{{Step: 1, AttemptID: "a1", Purpose: "task", Model: trace.Model{Status: "succeeded", Text: "r1"}}},
+	})
+	rec.AddSubagent("rn_multi", trace.SubagentRecord{
+		SubagentID: subID, ParentCallID: "call-2", AgentAlias: "reviewer", ResumedFrom: subID, Mode: "read_only", Task: "t2", Status: "succeeded",
+		Steps: []trace.SubagentStep{{Step: 1, AttemptID: "a2", Purpose: "task", Model: trace.Model{Status: "succeeded", Text: "r2"}}},
+	})
+	rt2 := &Runtime{Recorder: rec}
+	conv2 := newConversation()
+	conv2.runs["rn_multi"] = &runState{}
+	out, _, _, err := rt2.collectStepRecords(conv2, "rn_multi", "")
+	if err != nil {
+		t.Fatalf("collectStepRecords failed: %v", err)
+	}
+	if len(out) != 4 {
+		t.Fatalf("expected 4 emitted records (2 steps + 2 subagent_run), got %d", len(out))
+	}
+	sub1, ok1 := out[1].(sessionlog.Subagent)
+	sub2, ok2 := out[3].(sessionlog.Subagent)
+	if !ok1 || !ok2 || sub1.ParentCallID != "call-1" || sub2.ParentCallID != "call-2" || sub2.ResumedFrom != subID || sub2.AgentAlias != "reviewer" {
+		t.Fatalf("unexpected emitted subagent records: %#v / %#v", out[1], out[3])
+	}
 }

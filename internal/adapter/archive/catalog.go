@@ -291,7 +291,72 @@ func (c *Catalog) prepare(ctx context.Context, actor, space string, d *definitio
 		v := skill.Versions[i]
 		b.Bindings = append(b.Bindings, catalog.Binding{SkillID: skill.ID, VersionID: v.ID, Version: v.Label, SHA256: v.Object.SHA256})
 	}
+	if len(cfg.Subagents) > 0 {
+		b.SubagentBindings = make([]catalog.SubagentBinding, 0, len(cfg.Subagents))
+		for _, ref := range cfg.Subagents {
+			if ref.AgentID == d.ID {
+				return catalog.Bundle{}, catalog.ErrConfig
+			}
+			target, err := findDefinition(index, "agent", ref.AgentID)
+			if err != nil {
+				return catalog.Bundle{}, err
+			}
+			i := slices.IndexFunc(target.Versions, func(v *version) bool { return !v.Debug && !v.Archived && v.Label == ref.Version })
+			if target.Archived || i == -1 {
+				return catalog.Bundle{}, catalog.ErrConfig
+			}
+			v := target.Versions[i]
+			if err := c.checkSubagentDAG(ctx, index, v, map[string]bool{d.ID: true}); err != nil {
+				return catalog.Bundle{}, err
+			}
+			b.SubagentBindings = append(b.SubagentBindings, catalog.SubagentBinding{
+				Alias:       ref.Alias,
+				AgentID:     target.ID,
+				VersionID:   v.ID,
+				Version:     v.Label,
+				SHA256:      v.Object.SHA256,
+				Description: ref.Description,
+			})
+		}
+	}
 	return b, nil
+}
+
+func (c *Catalog) checkSubagentDAG(ctx context.Context, index catalogIndex, targetVersion *version, visiting map[string]bool) error {
+	if targetVersion == nil || targetVersion.Object.Key == "" {
+		return nil
+	}
+	var b struct {
+		DefinitionID     string                    `json:"definition_id"`
+		SubagentBindings []catalog.SubagentBinding `json:"subagent_bindings"`
+	}
+	if err := readJSON(ctx, c.Blobs, targetVersion.Object.Key, &b); err != nil {
+		return err
+	}
+	if b.DefinitionID != "" {
+		if visiting[b.DefinitionID] {
+			return catalog.ErrConfig
+		}
+		visiting[b.DefinitionID] = true
+		defer delete(visiting, b.DefinitionID)
+	}
+	for _, sub := range b.SubagentBindings {
+		if visiting[sub.AgentID] {
+			return catalog.ErrConfig
+		}
+		childDef, err := findDefinition(index, "agent", sub.AgentID)
+		if err != nil {
+			continue
+		}
+		childVer, err := findVersion(childDef, sub.VersionID)
+		if err != nil {
+			continue
+		}
+		if err := c.checkSubagentDAG(ctx, index, childVer, visiting); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *Catalog) CatalogPrepare(ctx context.Context, actor, space, id string, revision int64) (catalog.Bundle, error) {
@@ -479,12 +544,14 @@ func (c *Catalog) references(ctx context.Context, index catalogIndex, skillVersi
 			// Decode only bindings so historical Agent bundles with retired
 			// config fields (such as reserved_output_tokens) never fail scans.
 			var b struct {
-				Bindings []catalog.Binding `json:"bindings"`
+				Bindings         []catalog.Binding         `json:"bindings"`
+				SubagentBindings []catalog.SubagentBinding `json:"subagent_bindings"`
 			}
 			if err := readJSON(ctx, c.Blobs, v.Object.Key, &b); err != nil {
 				return nil, err
 			}
-			if slices.ContainsFunc(b.Bindings, func(binding catalog.Binding) bool { return binding.VersionID == skillVersion }) {
+			if slices.ContainsFunc(b.Bindings, func(binding catalog.Binding) bool { return binding.VersionID == skillVersion }) ||
+				slices.ContainsFunc(b.SubagentBindings, func(binding catalog.SubagentBinding) bool { return binding.VersionID == skillVersion }) {
 				result = append(result, catalog.Reference{ID: v.ID, DefinitionID: d.ID, Name: d.Name, Label: v.Label, Debug: v.Debug})
 			}
 		}
@@ -533,7 +600,7 @@ func (c *Catalog) CatalogState(ctx context.Context, actor, space, kind, id, vers
 		case "version.archive":
 			v.Archived = archived
 		case "delete":
-			if kind == "skill" {
+			if kind == "skill" || kind == "agent" {
 				refs, err := c.references(ctx, index, v.ID)
 				if err != nil {
 					return err
