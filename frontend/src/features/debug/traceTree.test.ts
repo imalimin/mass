@@ -152,7 +152,15 @@ describe('buildTraceTree', () => {
     expect(modelNode.eventTypes).toEqual(['model.attempt.started', 'model.response.completed'])
     expect(modelNode.metrics?.inputTokens).toBe(500)
     expect(modelNode.metrics?.cachedTokens).toBe(100)
-    expect(modelNode.sections.some(s => s.id === 'reasoning')).toBe(true)
+    const outputSection = modelNode.sections.find(s => s.id === 'output')
+    expect(outputSection?.kind).toBe('model_output')
+    expect(outputSection?.value).toEqual({
+      reasoning: 'Need to write notes first.',
+      text: 'Working on notes.txt',
+      finishReason: 'tool_calls',
+      toolCallCount: 2,
+    })
+    expect(modelNode.sections.some(s => s.id === 'reasoning')).toBe(false)
 
     // Tool calls nested under model call
     expect(modelNode.children).toHaveLength(2)
@@ -168,6 +176,93 @@ describe('buildTraceTree', () => {
     expect(summary.modelCalls).toBe(1)
     expect(summary.toolCalls).toBe(2)
     expect(summary.failedNodes).toBe(0)
+  })
+
+  it('merges reasoning into Output, ignores whitespace-only text, and builds step-by-step Input messages', () => {
+    const diagnostics: DiagnosticRecord[] = [
+      {
+        seq: 1,
+        type: 'run_accepted',
+        role: 'user',
+        run_id: 'rn_io',
+        message: { text: '检查日志并输出结论' },
+      },
+      {
+        seq: 2,
+        type: 'model_step',
+        role: 'assistant',
+        run_id: 'rn_io',
+        step: 1,
+        attempt_id: 'att-io-1',
+        purpose: 'task',
+        model: {
+          id: 'deepseek-pro',
+          status: 'succeeded',
+          http_status: 200,
+          duration_ms: 500,
+          finish_reason: 'tool_calls',
+          text: '\n\n   ',
+          reasoning: '先读取日志文件。',
+          tool_calls: [{ id: 'tc-1', type: 'function', function: { name: 'read_file', arguments: '{"path":"app.log"}' } }],
+          usage: { input_tokens: 1000, input_cached_tokens: 400, output_tokens: 80, reasoning_tokens: 30 },
+        },
+        tools: [
+          { call_id: 'call-1', tool_call_id: 'tc-1', name: 'read_file', status: 'completed', duration_ms: 15, result: { content: 'ERROR 500' } },
+        ],
+      },
+      {
+        seq: 3,
+        type: 'model_step',
+        role: 'assistant',
+        run_id: 'rn_io',
+        step: 2,
+        attempt_id: 'att-io-2',
+        purpose: 'task',
+        model: {
+          id: 'deepseek-pro',
+          status: 'succeeded',
+          http_status: 200,
+          duration_ms: 400,
+          finish_reason: 'stop',
+          text: '发现 500 错误。',
+          reasoning: '日志显示 HTTP 500。',
+          usage: { input_tokens: 1400, input_cached_tokens: 900, output_tokens: 50, reasoning_tokens: 20 },
+        },
+        tools: [],
+      },
+    ]
+
+    const tree = buildTraceTree({ events: [], diagnostics, runID: 'rn_io' })
+    const runRoot = tree[0]
+    expect(runRoot.children).toHaveLength(2)
+
+    const step1 = runRoot.children[0]
+    const step1Input = step1.sections.find(s => s.id === 'input')
+    expect(step1Input?.kind).toBe('model_input')
+    expect((step1Input?.value as { messages: Array<{ role: string; content?: string }> }).messages).toEqual([
+      { role: 'user', content: '检查日志并输出结论' },
+    ])
+    const step1Output = step1.sections.find(s => s.id === 'output')
+    expect(step1Output?.kind).toBe('model_output')
+    expect(step1Output?.value).toEqual({
+      reasoning: '先读取日志文件。',
+      finishReason: 'tool_calls',
+      toolCallCount: 1,
+    })
+
+    const step2 = runRoot.children[1]
+    const step2Input = step2.sections.find(s => s.id === 'input')
+    expect(step2Input?.kind).toBe('model_input')
+    const step2Msgs = (step2Input?.value as { messages: Array<{ role: string; label?: string }> }).messages
+    expect(step2Msgs.map(m => m.role)).toEqual(['user', 'assistant', 'tool'])
+    expect(step2Msgs[2].label).toBe('read_file')
+
+    const step2Output = step2.sections.find(s => s.id === 'output')
+    expect(step2Output?.value).toEqual({
+      reasoning: '日志显示 HTTP 500。',
+      text: '发现 500 错误。',
+      finishReason: 'stop',
+    })
   })
 
   it('filters tree by category while preserving ancestor paths and returning empty when unmatched', () => {
@@ -586,7 +681,7 @@ describe('buildTraceTree', () => {
     expect(turn1Sub.badges.some(b => b.label === '@reviewer')).toBe(true)
     expect(turn1Sub.badges.some(b => b.label === '续聊')).toBe(false)
     expect(turn1Sub.children).toHaveLength(1)
-    expect(turn1Sub.children[0].sections.find(s => s.id === 'output')?.value).toBe('第一轮结论')
+    expect((turn1Sub.children[0].sections.find(s => s.id === 'output')?.value as { text?: string } | undefined)?.text).toBe('第一轮结论')
 
     const turn2Sub = tree[0].children[1].children[0].children[0]
     expect(turn2Sub.kind).toBe('subagent')
@@ -595,6 +690,6 @@ describe('buildTraceTree', () => {
     expect(turn2Sub.badges.some(b => b.label === '续聊')).toBe(true)
     expect(turn2Sub.meta.some(m => m.label === '续聊自' && m.value === 'sa22222222222222')).toBe(true)
     expect(turn2Sub.children).toHaveLength(1)
-    expect(turn2Sub.children[0].sections.find(s => s.id === 'output')?.value).toBe('第二轮补充结论')
+    expect((turn2Sub.children[0].sections.find(s => s.id === 'output')?.value as { text?: string } | undefined)?.text).toBe('第二轮补充结论')
   })
 })

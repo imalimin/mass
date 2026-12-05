@@ -676,21 +676,21 @@ select.composer-version:disabled { color: var(--subtle); background: var(--surfa
 .run-details-dialog summary { cursor: pointer; }
 .run-details-dialog pre { max-height: 380px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-/* Right-to-left half-screen slide-over drawer for Run Details */
+/* Right-to-left wide slide-over drawer for split-pane Run Details */
 .run-details-drawer {
   inset: 0 0 0 auto;
   margin: 0;
-  width: 50vw;
-  min-width: min(560px, 100vw);
+  width: clamp(960px, 78vw, 1340px);
+  min-width: 0;
   max-width: 100vw;
   height: 100dvh;
   max-height: 100dvh;
   padding: 0;
   border-left: 1px solid var(--border);
-  border-radius: 16px 0 0 16px;
+  border-radius: 14px 0 0 14px;
   overflow: hidden;
   background: var(--bg);
-  box-shadow: -16px 0 48px #0008;
+  box-shadow: -20px 0 56px #0009;
 }
 .run-details-drawer[open] {
   display: flex;
@@ -711,7 +711,7 @@ select.composer-version:disabled { color: var(--subtle); background: var(--surfa
 }
 .run-drawer-header {
   flex: none;
-  padding: 16px 22px;
+  padding: 12px 18px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
@@ -719,7 +719,7 @@ select.composer-version:disabled { color: var(--subtle); background: var(--surfa
   margin-bottom: 0;
 }
 .run-drawer-header h2 {
-  font-size: 18px;
+  font-size: 16px;
 }
 .run-drawer-header h2 .icon {
   color: var(--accent-text);
@@ -727,26 +727,26 @@ select.composer-version:disabled { color: var(--subtle); background: var(--surfa
 .run-drawer-body {
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  padding: 16px 22px 28px;
-  scrollbar-gutter: stable;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
 }
 .run-details-drawer .trace {
   margin-top: 0;
 }
 
-@media (max-width: 760px) {
+@media (max-width: 1020px) {
   .run-details-drawer {
     width: 100vw;
-    min-width: 0;
     border-left: 0;
     border-radius: 0;
   }
+}
+@media (max-width: 760px) {
   .run-drawer-header {
-    padding: 14px;
-  }
-  .run-drawer-body {
-    padding: 14px 14px 24px;
+    padding: 12px 14px;
   }
 }
 @media (prefers-reduced-motion: reduce) {

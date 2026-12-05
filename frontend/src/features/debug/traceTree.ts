@@ -33,7 +33,28 @@ export type TraceDetailSection = {
   id: string
   label: string
   value: unknown
-  kind?: 'json' | 'text' | 'error'
+  kind?: 'json' | 'text' | 'error' | 'model_input' | 'model_output'
+}
+
+export type TraceModelInputMessage = {
+  role: 'system' | 'user' | 'assistant' | 'tool' | 'summary'
+  label?: string
+  content?: string
+  toolCalls?: unknown[]
+  attachments?: unknown[]
+}
+
+export type TraceModelInput = {
+  source: 'projection' | 'reconstructed'
+  messages: TraceModelInputMessage[]
+  context?: Record<string, unknown>
+}
+
+export type TraceModelOutput = {
+  reasoning?: string
+  text?: string
+  finishReason?: string
+  toolCallCount?: number
 }
 
 export type TraceMetrics = {
@@ -482,6 +503,57 @@ function tagRunID(nodes: TraceNode[], runID: string): TraceNode[] {
   }))
 }
 
+function stringifyPreviewValue(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value === undefined || value === null) return ''
+  try {
+    return JSON.stringify(value, null, 2)
+  } catch {
+    return String(value)
+  }
+}
+
+function normalizeInputRole(rawRole: unknown): TraceModelInputMessage['role'] {
+  const role = asString(rawRole).toLowerCase()
+  if (role === 'system' || role === 'user' || role === 'assistant' || role === 'tool' || role === 'summary') {
+    return role
+  }
+  return 'user'
+}
+
+function extractContextInputMessages(rawContext: unknown): TraceModelInputMessage[] {
+  const ctx = asRecord(rawContext)
+  if (!Array.isArray(ctx.messages) || ctx.messages.length === 0) return []
+  const out: TraceModelInputMessage[] = []
+  for (const item of ctx.messages) {
+    const rec = asRecord(item)
+    const role = normalizeInputRole(rec.role)
+    const content = asString(rec.content) || asString(rec.text)
+    const toolCalls = Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0 ? rec.tool_calls : undefined
+    const attachments = Array.isArray(rec.attachments) && rec.attachments.length > 0 ? rec.attachments : undefined
+    const label = asString(rec.name) || (role === 'tool' ? asString(rec.tool_call_id) : '') || undefined
+    out.push({
+      role,
+      ...(label ? { label } : {}),
+      ...(content ? { content } : {}),
+      ...(toolCalls ? { toolCalls } : {}),
+      ...(attachments ? { attachments } : {}),
+    })
+  }
+  return out
+}
+
+function extractContextMetadata(rawContext: unknown): Record<string, unknown> | undefined {
+  const ctx = asRecord(rawContext)
+  if (Object.keys(ctx).length === 0) return undefined
+  const meta: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(ctx)) {
+    if (k === 'messages' || k === 'tools') continue
+    if (v !== undefined && v !== null) meta[k] = v
+  }
+  return Object.keys(meta).length > 0 ? meta : undefined
+}
+
 export function buildTraceTree(input: {
   events: JournalEvent[]
   diagnostics?: DiagnosticRecord[]
@@ -490,6 +562,8 @@ export function buildTraceTree(input: {
   runIndex?: number
   defaultExpanded?: boolean
   focused?: boolean
+  priorMessages?: TraceModelInputMessage[]
+  onCollectedMessages?: (messages: TraceModelInputMessage[]) => void
 }): TraceNode[] {
   const events = input.events ?? []
   const diagnostics = input.diagnostics ?? []
@@ -544,16 +618,22 @@ export function buildTraceTree(input: {
     }
   }
 
-  // Index completion events for model attempts
+  // Index completion events for model attempts and context projections
   const completionByStartEvent = new Map<string, JournalEvent>()
   const completionByAttemptID = new Map<string, JournalEvent>()
+  const projectionByEventID = new Map<string, { id: string; contentRefs: ContentRef[] }>()
   const toolEventsByCallID = new Map<string, JournalEvent[]>()
   const artifactsByCallID = new Map<string, JournalEvent[]>()
   const plansByCallID = new Map<string, JournalEvent[]>()
 
   for (const event of events) {
     const data = asRecord(event.data)
-    if (event.event_type === 'model.response.completed' || event.event_type === 'model.attempt.failed') {
+    if (event.event_type === 'context.projected') {
+      const projID = asString(data.id)
+      if (projID) {
+        projectionByEventID.set(event.event_id, { id: projID, contentRefs: event.content_refs })
+      }
+    } else if (event.event_type === 'model.response.completed' || event.event_type === 'model.attempt.failed') {
       if (event.causation_event_id) completionByStartEvent.set(event.causation_event_id, event)
       const attemptID = asString(data.attempt_id)
       if (attemptID) completionByAttemptID.set(attemptID, event)
@@ -578,6 +658,22 @@ export function buildTraceTree(input: {
         list.push(event)
         plansByCallID.set(callID, list)
       }
+    }
+  }
+
+  const historyMessages: TraceModelInputMessage[] = [...(input.priorMessages ?? [])]
+  if (acceptedDiag) {
+    const acceptedRec = asRecord(acceptedDiag.message)
+    const userText = asString(acceptedRec.text)
+    const userAttachments = Array.isArray(acceptedRec.attachments) && acceptedRec.attachments.length > 0
+      ? acceptedRec.attachments
+      : undefined
+    if (userText || userAttachments) {
+      historyMessages.push({
+        role: 'user',
+        ...(userText ? { content: userText } : {}),
+        ...(userAttachments ? { attachments: userAttachments } : {}),
+      })
     }
   }
 
@@ -815,7 +911,12 @@ export function buildTraceTree(input: {
     const subSteps = (sub.parent_call_id ? subStepsByCall.get(key) : undefined)
       ?? subStepsByLegacyID.get(subID)
       ?? []
-    const stepChildren = subSteps.map(st => buildModelNode(undefined, undefined, st))
+    const subMessages: TraceModelInputMessage[] = []
+    if (sub.task || sub.instructions) {
+      const parts = [sub.task, sub.instructions].filter(Boolean)
+      subMessages.push({ role: 'user', label: '委派任务', content: parts.join('\n\n') })
+    }
+    const stepChildren = subSteps.map(st => buildModelNode(undefined, undefined, st, subMessages))
     const mode = sub.mode || 'read_only'
     const roleLabel = sub.subagent_role || (sub.agent_alias ? `@${sub.agent_alias}` : shortID(subID))
     const status = normalizeStatus(sub.status)
@@ -892,6 +993,7 @@ export function buildTraceTree(input: {
     startEvent: JournalEvent | undefined,
     endEvent: JournalEvent | undefined,
     diagStep: DiagnosticModelStep | undefined,
+    targetMessages?: TraceModelInputMessage[],
   ): TraceNode {
     modelIndex += 1
     if (startEvent) consumedEvents.add(startEvent.event_id)
@@ -944,21 +1046,49 @@ export function buildTraceTree(input: {
     if (durationMs !== null) meta.push({ label: '耗时', value: formatDurationMs(durationMs) })
     if (firstTokenMs !== null) meta.push({ label: '首字延迟', value: formatDurationMs(firstTokenMs) })
 
+    const activeMessageTimeline = targetMessages ?? historyMessages
+    const directContextMessages = extractContextInputMessages(diagStep?.context)
+    const contextMeta = extractContextMetadata(diagStep?.context)
+    const inputMessages = directContextMessages.length > 0 ? directContextMessages : [...activeMessageTimeline]
+    const modelInput: TraceModelInput | null =
+      inputMessages.length > 0 || contextMeta
+        ? {
+            source: directContextMessages.length > 0 ? 'projection' : 'reconstructed',
+            messages: inputMessages,
+            ...(contextMeta ? { context: contextMeta } : {}),
+          }
+        : null
+
+    const reasoningText = model?.reasoning && model.reasoning.trim() ? model.reasoning : ''
+    const rawModelText = model?.text && model.text.trim() ? model.text : ''
+    const rawPreviewText = asString(endData.preview).trim() ? asString(endData.preview) : ''
+    const outputText = rawModelText || rawPreviewText
+    const toolCalls: unknown[] = model?.tool_calls && model.tool_calls.length > 0
+      ? model.tool_calls
+      : (Array.isArray(endData.calls) && endData.calls.length > 0 ? endData.calls : [])
+
+    const modelOutput: TraceModelOutput = {
+      ...(reasoningText ? { reasoning: reasoningText } : {}),
+      ...(outputText ? { text: outputText } : {}),
+      ...(finishReason ? { finishReason } : {}),
+      ...(toolCalls.length > 0 ? { toolCallCount: toolCalls.length } : {}),
+    }
+
     const sections: TraceDetailSection[] = []
     if (modelError) {
       sections.push({ id: 'error', label: '调用错误', value: modelError, kind: 'error' })
     }
-    if (model?.reasoning) {
-      sections.push({ id: 'reasoning', label: '思考过程 (Reasoning)', value: model.reasoning, kind: 'text' })
+    if (modelInput) {
+      sections.push({ id: 'input', label: '模型输入 (Input)', value: modelInput, kind: 'model_input' })
     }
-    const outputText = model?.text ?? asString(endData.preview)
-    if (outputText) {
-      sections.push({ id: 'output', label: '模型输出 (Output)', value: outputText, kind: 'json' })
-    }
-    if (model?.tool_calls && model.tool_calls.length > 0) {
-      sections.push({ id: 'tool_calls', label: `工具调用请求 (${model.tool_calls.length})`, value: model.tool_calls, kind: 'json' })
-    } else if (Array.isArray(endData.calls) && endData.calls.length > 0) {
-      sections.push({ id: 'calls', label: `工具调用请求 (${endData.calls.length})`, value: endData.calls, kind: 'json' })
+    sections.push({ id: 'output', label: '模型输出 (Output)', value: modelOutput, kind: 'model_output' })
+    if (toolCalls.length > 0) {
+      sections.push({
+        id: model?.tool_calls && model.tool_calls.length > 0 ? 'tool_calls' : 'calls',
+        label: `工具调用请求 (${toolCalls.length})`,
+        value: toolCalls,
+        kind: 'json',
+      })
     }
     if (endEvent) {
       sections.push({ id: 'response_event', label: '响应事件数据', value: endData, kind: 'json' })
@@ -972,12 +1102,41 @@ export function buildTraceTree(input: {
     if (endEvent) eventTypes.push(endEvent.event_type)
     if (eventTypes.length === 0) eventTypes.push('model.step')
 
+    const projectionEventID = diagStep?.projection_event_id || asString(startData.projection_event_id)
+    const matchedProjection = projectionEventID ? projectionByEventID.get(projectionEventID) : undefined
+    const contextProjectionId = asString(asRecord(diagStep?.context).id) || matchedProjection?.id || undefined
+
     const contentRefs = dedupeRefs([
       ...(startEvent?.content_refs ?? []),
       ...(endEvent?.content_refs ?? []),
     ])
 
     const children = buildToolNodesForModel(endEvent, diagStep)
+
+    // Advance conversation timeline for subsequent model steps
+    if (status === 'succeeded') {
+      if (purpose === 'summary') {
+        if (outputText) {
+          activeMessageTimeline.push({ role: 'summary', label: '上下文摘要', content: outputText })
+        }
+      } else {
+        if (outputText || toolCalls.length > 0) {
+          activeMessageTimeline.push({
+            role: 'assistant',
+            ...(outputText ? { content: outputText } : {}),
+            ...(toolCalls.length > 0 ? { toolCalls } : {}),
+          })
+        }
+        for (const tool of diagStep?.tools ?? []) {
+          const resultText = stringifyPreviewValue(tool.result)
+          activeMessageTimeline.push({
+            role: 'tool',
+            label: tool.name || tool.call_id || 'tool',
+            ...(resultText ? { content: resultText } : {}),
+          })
+        }
+      }
+    }
 
     const rawPayload: Record<string, unknown> = {}
     if (startEvent) rawPayload.started = startEvent
@@ -1001,6 +1160,7 @@ export function buildTraceTree(input: {
       meta,
       sections,
       raw: rawPayload,
+      contextProjectionId,
       contentRefs,
       children,
       defaultExpanded: true,
@@ -1198,6 +1358,7 @@ export function buildTraceTree(input: {
     focused: input.focused,
   }
 
+  input.onCollectedMessages?.(historyMessages)
   return [rootNode]
 }
 
@@ -1569,8 +1730,14 @@ export function buildSessionTraceTree(
     sessionCreated: config?.sessionCreated,
     definition,
   })
+  let sessionMessages: TraceModelInputMessage[] = []
   if (configNode) {
     out.push(configNode)
+    const promptChild = configNode.children.find(child => child.id === 'session-config-system-prompt')
+    const assembledPrompt = asString(asRecord(promptChild?.raw).assembled_system_prompt)
+    if (assembledPrompt) {
+      sessionMessages.push({ role: 'system', label: 'System Prompt', content: assembledPrompt })
+    }
   }
 
   for (let i = 0; i < total; i++) {
@@ -1588,6 +1755,10 @@ export function buildSessionTraceTree(
       runIndex: total > 1 ? i + 1 : undefined,
       defaultExpanded,
       focused: isFocused,
+      priorMessages: sessionMessages,
+      onCollectedMessages: next => {
+        sessionMessages = next
+      },
     })
     out.push(...nodes)
   }

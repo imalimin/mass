@@ -1,14 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useMutation, useQueries, useQuery } from '@tanstack/react-query'
 import { Icon } from '../../components/Icon'
 import { request, payloadText, type Schema } from '../../lib/api'
-import { StructuredDataView, type DataViewMode } from './JsonViewer'
+import { JsonValue, StructuredDataView, type DataViewMode } from './JsonViewer'
+import { formatExactRaw, resolveJsonData } from './jsonData'
 import {
   buildSessionTraceTree,
   formatDurationMs,
   summarizeTraceTree,
   type DiagnosticRecord,
   type JournalEvent,
+  type TraceModelInput,
+  type TraceModelInputMessage,
+  type TraceModelOutput,
   type TraceNode,
   type TraceNodeKind,
   type TraceNodeStatus,
@@ -44,6 +48,48 @@ function nodeIcon(kind: TraceNodeKind): Parameters<typeof Icon>[0]['name'] {
   }
 }
 
+function formatCompactTokens(value: number): string {
+  if (!Number.isFinite(value)) return '—'
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1).replace(/\.0$/, '')}k`
+  return String(Math.round(value))
+}
+
+function formatExactTokens(value: number): string {
+  return Number.isFinite(value) ? Math.round(value).toLocaleString('en-US') : '—'
+}
+
+function calcCacheHitRate(inputTokens?: number | null, cachedTokens?: number | null): number | null {
+  if (inputTokens == null || !Number.isFinite(inputTokens) || inputTokens <= 0) return null
+  if (cachedTokens == null || !Number.isFinite(cachedTokens)) return null
+  return Math.min(1, Math.max(0, cachedTokens / inputTokens))
+}
+
+function formatPercent(ratio: number): string {
+  return `${(ratio * 100).toFixed(1).replace(/\.0$/, '')}%`
+}
+
+function findNodeById(nodes: TraceNode[], id: string): TraceNode | null {
+  for (const node of nodes) {
+    if (node.id === id) return node
+    if (node.children.length > 0) {
+      const child = findNodeById(node.children, id)
+      if (child) return child
+    }
+  }
+  return null
+}
+
+function findDefaultNodeId(nodes: TraceNode[], focusedRunID?: string): string | null {
+  const configNode = nodes.find(node => node.kind === 'config')
+  if (configNode) return configNode.id
+  if (focusedRunID) {
+    const focusedRun = nodes.find(node => node.eventType === 'run.trace' && node.runID === focusedRunID)
+    if (focusedRun) return focusedRun.id
+  }
+  return nodes[0]?.id ?? null
+}
+
 async function fetchRunTrace(space: string, runID: string, signal?: AbortSignal): Promise<{
   events: JournalEvent[]
   throughSequence: string
@@ -75,14 +121,17 @@ export default function Trace({
   session,
   runs,
   focusedRunID,
+  onClose,
 }: {
   space: string
   sessionID: string
   session?: Schema['RuntimeSession']
   runs: Schema['RuntimeRun'][]
   focusedRunID?: string
+  onClose?: () => void
 }) {
   const [treeExpandSignal, setTreeExpandSignal] = useState<{ version: number; expanded: boolean } | null>(null)
+  const [userSelectedId, setUserSelectedId] = useState<string | null>(null)
   const [objectID, setObjectID] = useState('')
   const [inspection, setInspection] = useState<Schema['ContextInspection'] | null>(null)
   const treeRef = useRef<HTMLUListElement>(null)
@@ -108,7 +157,10 @@ export default function Trace({
   const inspect = useMutation({
     mutationFn: ({ runID, id }: { runID: string; id: string }) =>
       request<Schema['ContextInspection']>(`/spaces/${space}/runs/${runID}/contexts/${id}`),
-    onSuccess: setInspection,
+    onSuccess: value => {
+      setObjectID('')
+      setInspection(value)
+    },
   })
 
   const payload = useQuery({
@@ -146,12 +198,20 @@ export default function Trace({
   )
 
   const summary = summarizeTraceTree(fullTree)
+  const defaultNodeId = useMemo(() => findDefaultNodeId(fullTree, focusedRunID), [fullTree, focusedRunID])
+  const selectedNode = useMemo(() => {
+    if (userSelectedId) {
+      const found = findNodeById(fullTree, userSelectedId)
+      if (found) return found
+    }
+    return defaultNodeId ? findNodeById(fullTree, defaultNodeId) : fullTree[0] ?? null
+  }, [fullTree, userSelectedId, defaultNodeId])
 
-  useEffect(() => {
-    if (!focusedRunID) return
-    const target = treeRef.current?.querySelector(`[data-run-id="${CSS.escape(focusedRunID)}"]`)
-    target?.scrollIntoView({ block: 'nearest' })
-  }, [focusedRunID, fullTree.length])
+  const selectNode = (id: string) => {
+    setUserSelectedId(id)
+    setInspection(null)
+    setObjectID('')
+  }
 
   const isLoading = orderedRuns.length > 0 && traceQueries.every(q => q.isPending)
   const isFetchingAny = traceQueries.some(q => q.isFetching) || diagnostics.isFetching
@@ -173,354 +233,803 @@ export default function Trace({
   ].filter((e): e is Error => Boolean(e))
 
   return (
-    <section className="trace trace-panel" aria-label="Trace 与上下文">
-      <div className="trace-header">
-        <div className="trace-heading-group">
-          <Icon name="branch" size={18} />
-          <h3>Trace 与上下文</h3>
+    <section className="trace trace-studio" aria-label="Trace 与上下文">
+      <header className="trace-studio-header">
+        <div className="trace-studio-header-left">
+          <h2 id="run-details-heading" className="trace-studio-title">
+            <Icon name="activity" size={18} />
+            <span>运行详情</span>
+          </h2>
+          <span className="trace-header-divider" aria-hidden="true" />
+          <div className="trace-summary-inline" aria-label="运行统计">
+            <span><strong>{summary.runCount}</strong> 轮</span>
+            <span>模型 <strong>{summary.modelCalls}</strong></span>
+            <span>工具 <strong>{summary.toolCalls}</strong></span>
+            {summary.totalDurationMs !== null && (
+              <span>总耗时 <strong>{formatDurationMs(summary.totalDurationMs)}</strong></span>
+            )}
+            {summary.failedNodes > 0 && (
+              <span className="is-danger">异常 <strong>{summary.failedNodes}</strong></span>
+            )}
+          </div>
         </div>
-        <div className="trace-header-actions">
-          <button type="button" className="secondary" onClick={() => toggleAllBranches(true)}>展开</button>
-          <button type="button" className="secondary" onClick={() => toggleAllBranches(false)}>收起</button>
-          <button type="button" className="secondary" disabled={isFetchingAny} onClick={refresh}>
-            <Icon name="refresh" size={14} className={isFetchingAny ? 'icon-spin' : undefined} />刷新
+
+        <div className="trace-studio-actions">
+          <button type="button" className="trace-tool-btn is-ghost" onClick={() => toggleAllBranches(true)}>展开</button>
+          <button type="button" className="trace-tool-btn is-ghost" onClick={() => toggleAllBranches(false)}>收起</button>
+          <button type="button" className="trace-tool-btn" disabled={isFetchingAny} onClick={refresh}>
+            <Icon name="refresh" size={13} className={isFetchingAny ? 'icon-spin' : undefined} />刷新
           </button>
+          {onClose && (
+            <button type="button" className="trace-tool-btn is-icon" aria-label="关闭运行详情" title="关闭" onClick={onClose}>
+              <Icon name="close" size={15} />
+            </button>
+          )}
         </div>
-      </div>
+      </header>
 
-      <div className="trace-summary-strip">
-        <span className="trace-stat-chip">
-          <Icon name="activity" size={14} />运行轮次 <strong>{summary.runCount}</strong>
-        </span>
-        <span className="trace-stat-chip is-model">
-          <Icon name="sparkle" size={14} />大模型调用 <strong>{summary.modelCalls}</strong>
-        </span>
-        <span className="trace-stat-chip is-tool">
-          <Icon name="wrench" size={14} />工具调用 <strong>{summary.toolCalls}</strong>
-        </span>
-        {summary.totalDurationMs !== null && (
-          <span className="trace-stat-chip">
-            <Icon name="clock" size={14} />总耗时 <strong>{formatDurationMs(summary.totalDurationMs)}</strong>
-          </span>
-        )}
-        {summary.failedNodes > 0 && (
-          <span className="trace-stat-chip is-danger">
-            <Icon name="alert" size={14} />异常节点 <strong>{summary.failedNodes}</strong>
-          </span>
-        )}
-      </div>
-
-      {isLoading && <p className="muted" role="status">读取日志…</p>}
-      {!isLoading && fullTree.length === 0 && (
-        <p className="muted">当前会话暂无 Trace 记录。</p>
+      {errors.length > 0 && (
+        <div className="trace-top-errors" role="alert">
+          {errors.map((err, i) => <span key={i}>{err.message}</span>)}
+        </div>
       )}
 
-      {fullTree.length > 0 && (
-        <ul className="trace-tree-root" ref={treeRef} role="tree" aria-label="Trace 执行树">
-          {fullTree.map(node => (
-            <TraceTreeBranch
-              key={node.id}
-              node={node}
+      <div className="trace-split-body">
+        <aside className="trace-tree-pane" aria-label="Trace 执行树">
+          <div className="trace-tree-scroll">
+            <div className="trace-tree-caption">Trace 执行树</div>
+            {isLoading && <p className="trace-tree-empty" role="status">正在读取 Trace…</p>}
+            {!isLoading && fullTree.length === 0 && (
+              <p className="trace-tree-empty">当前会话暂无 Trace 记录。</p>
+            )}
+            {fullTree.length > 0 && (
+              <ul className="trace-compact-tree" ref={treeRef} role="tree" aria-label="Trace 执行树">
+                {fullTree.map(node => (
+                  <TraceCompactBranch
+                    key={node.id}
+                    node={node}
+                    depth={0}
+                    selectedId={selectedNode?.id ?? null}
+                    expandSignal={treeExpandSignal}
+                    onSelect={selectNode}
+                  />
+                ))}
+              </ul>
+            )}
+          </div>
+        </aside>
+
+        <div className="trace-detail-pane" aria-label="节点详情">
+          {objectID ? (
+            <PayloadDetailView
               space={space}
-              runDurationMs={node.durationMs ?? summary.totalDurationMs}
-              expandSignal={treeExpandSignal}
+              objectID={objectID}
+              pending={payload.isPending}
+              data={payload.data}
+              onBack={() => setObjectID('')}
+            />
+          ) : inspection ? (
+            <ContextInspectionView
+              value={inspection}
+              load={id => setObjectID(id)}
+              onClose={() => setInspection(null)}
+            />
+          ) : selectedNode ? (
+            <TraceNodeDetail
+              key={selectedNode.id}
+              node={selectedNode}
+              space={space}
+              inspecting={inspect.isPending}
               onInspectContext={(runID, id) => inspect.mutate({ runID, id })}
               onLoadPayload={setObjectID}
             />
-          ))}
-        </ul>
-      )}
-
-      {inspection && (
-        <ContextInspectionView
-          value={inspection}
-          load={id => setObjectID(id)}
-          onClose={() => setInspection(null)}
-        />
-      )}
-
-      {objectID && (
-        <section className="trace-subpanel" aria-label="原始载荷">
-          <div className="trace-subpanel-head">
-            <h3>载荷详情</h3>
-            <div className="trace-inspector-actions">
-              <a className="trace-action-link" href={`/api/v1/spaces/${space}/payloads/${objectID}`} download>
-                <Icon name="download" size={14} />下载完整载荷
-              </a>
-              <button type="button" className="secondary" onClick={() => setObjectID('')}>关闭载荷</button>
+          ) : (
+            <div className="trace-detail-empty">
+              <Icon name="branch" size={22} />
+              <p>{isLoading ? '正在载入运行记录…' : '从左侧选择一个节点查看详细信息'}</p>
             </div>
-          </div>
-          {payload.isPending && <p className="muted" role="status">读取载荷…</p>}
-          {payload.data !== undefined && (
-            <StructuredDataView
-              key={objectID}
-              value={payload.data}
-              title={`载荷 ${objectID.slice(0, 8)}`}
-              defaultMode="rendered"
-              className="payload-view-card"
-            />
           )}
-        </section>
-      )}
-
-      {errors.map((err, i) => <p role="alert" key={i}>{err.message}</p>)}
+        </div>
+      </div>
     </section>
   )
 }
 
-function TraceTreeBranch({
+function TraceCompactBranch({
   node,
-  space,
-  runDurationMs,
+  depth,
+  selectedId,
   expandSignal,
-  onInspectContext,
-  onLoadPayload,
+  onSelect,
 }: {
   node: TraceNode
-  space: string
-  runDurationMs: number | null
+  depth: number
+  selectedId: string | null
   expandSignal: { version: number; expanded: boolean } | null
-  onInspectContext: (runID: string, id: string) => void
-  onLoadPayload: (objectID: string) => void
+  onSelect: (id: string) => void
 }) {
   const hasChildren = node.children.length > 0
   const [branchExpanded, setBranchExpanded] = useState(node.defaultExpanded ?? true)
   const [lastSignalVersion, setLastSignalVersion] = useState(0)
-  const [inspected, setInspected] = useState(false)
-  const [viewMode, setViewMode] = useState<DataViewMode>('rendered')
 
   if (expandSignal && expandSignal.version !== lastSignalVersion) {
     setLastSignalVersion(expandSignal.version)
     setBranchExpanded(expandSignal.expanded)
   }
 
-  const durationRatio = runDurationMs && runDurationMs > 0 && node.durationMs != null
-    ? Math.max(4, Math.min(100, Math.round((node.durationMs / runDurationMs) * 100)))
-    : null
+  const isSelected = selectedId === node.id
+  const isRun = node.eventType === 'run.trace'
+  const isFailed = node.status === 'failed'
+  const isSummary = node.kind === 'summary'
+  const inlineSubtitle = node.kind === 'config'
+    ? (hasChildren ? `${node.children.length} 项` : node.subtitle)
+    : node.subtitle
 
   return (
     <li
-      className="trace-branch"
+      className="trace-compact-item"
       role="treeitem"
+      aria-selected={isSelected}
       aria-expanded={hasChildren ? branchExpanded : undefined}
-      data-run-id={node.eventType === 'run.trace' ? node.runID : undefined}
+      data-run-id={isRun ? node.runID : undefined}
     >
-      <div className={`trace-node-card kind-${node.kind} status-${node.status}${inspected ? ' is-inspected' : ''}${node.focused ? ' is-focused' : ''}`}>
-        <div className="trace-node-row">
-          {hasChildren && (
-            <button
-              type="button"
-              className="trace-branch-toggle"
-              aria-label={branchExpanded ? `收起 ${node.title} 的子节点` : `展开 ${node.title} 的子节点`}
-              aria-expanded={branchExpanded}
-              onClick={() => setBranchExpanded(v => !v)}
-            >
-              <Icon name="chevron" size={14} />
-            </button>
-          )}
+      <div
+        className={[
+          'trace-compact-row',
+          `kind-${node.kind}`,
+          isRun ? 'is-run' : '',
+          isSummary ? 'is-summary' : '',
+          isFailed ? 'is-failed' : '',
+          node.focused ? 'is-focused' : '',
+          isSelected ? 'is-selected' : '',
+        ].filter(Boolean).join(' ')}
+        onClick={() => onSelect(node.id)}
+      >
+        {depth > 0 && (
+          <span className="trace-indent-guides" aria-hidden="true">
+            {Array.from({ length: depth }, (_, i) => <span key={i} className="trace-indent-guide" />)}
+          </span>
+        )}
+
+        {hasChildren ? (
           <button
             type="button"
-            className="trace-node-trigger"
-            aria-expanded={inspected}
-            onClick={() => setInspected(v => !v)}
+            className="trace-compact-chevron"
+            aria-label={branchExpanded ? `收起 ${node.title}` : `展开 ${node.title}`}
+            aria-expanded={branchExpanded}
+            onClick={event => {
+              event.stopPropagation()
+              setBranchExpanded(v => !v)
+            }}
           >
-            <span className={`trace-node-icon kind-${node.kind}`} aria-hidden="true">
-              <Icon name={nodeIcon(node.kind)} size={16} />
-            </span>
-
-            <div className="trace-node-body">
-              <div className="trace-node-head">
-                <div className="trace-node-head-left">
-                  <span className="trace-node-title">{node.title}</span>
-                  {node.subtitle && node.eventType !== 'run.trace' && (
-                    <span className="trace-node-subtitle" title={node.subtitle}>{node.subtitle}</span>
-                  )}
-                </div>
-
-                <div className="trace-node-right">
-                  <div className="trace-telemetry-row">
-                    {node.metrics?.inputTokens != null && (
-                      <span className="trace-metric-pill" title={node.eventType === 'run.trace' ? '累计输入 Token' : '输入 Token'}>
-                        ↑ {node.metrics.inputTokens}
-                      </span>
-                    )}
-                    {node.metrics?.maxInputTokens != null && (
-                      <span className="trace-metric-pill is-peak" title="本轮单次最大输入 Token">
-                        max ↑ {node.metrics.maxInputTokens}
-                      </span>
-                    )}
-                    {node.metrics?.outputTokens != null && (
-                      <span className="trace-metric-pill" title="输出 Token">↓ {node.metrics.outputTokens}</span>
-                    )}
-                    {node.metrics?.cachedTokens != null && node.metrics.cachedTokens > 0 && (
-                      <span className="trace-metric-pill is-cache" title="缓存读取 Token">⚡ {node.metrics.cachedTokens}</span>
-                    )}
-                    {node.durationMs != null && (
-                      <span className="trace-metric-pill" title="耗时">{formatDurationMs(node.durationMs)}</span>
-                    )}
-                    <Icon
-                      name="chevron"
-                      size={14}
-                      className={inspected ? 'trace-inspect-chevron is-open' : 'trace-inspect-chevron'}
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {node.subtitle && node.eventType === 'run.trace' && (
-                <div className="trace-node-prompt" title={node.subtitle}>{node.subtitle}</div>
-              )}
-
-              {(node.status !== 'info' || node.badges.length > 0 || (hasChildren && !branchExpanded)) && (
-                <div className="trace-node-badges">
-                  {node.status !== 'info' && (
-                    <span className={`trace-status-pill is-${node.status}`}>{statusLabels[node.status]}</span>
-                  )}
-                  {node.badges.map((badge, index) => (
-                    <span key={`${badge.label}-${index}`} className={`trace-badge tone-${badge.tone ?? 'neutral'}`}>
-                      {badge.label}
-                    </span>
-                  ))}
-                  {hasChildren && !branchExpanded && (
-                    <span className="trace-badge tone-neutral">{node.children.length} 个子节点</span>
-                  )}
-                </div>
-              )}
-
-              <div className="trace-node-subline">
-                {node.sequence && <span className="trace-seq">#{node.sequence}</span>}
-                {node.eventType && <span className="trace-event-type">{node.eventType}</span>}
-                {durationRatio !== null && node.eventType !== 'run.trace' && (
-                  <div className="trace-duration-bar" aria-hidden="true">
-                    <div className="trace-duration-fill" style={{ width: `${durationRatio}%` }} />
-                  </div>
-                )}
-              </div>
-            </div>
+            <Icon name="chevron" size={12} className={branchExpanded ? 'is-open' : undefined} />
           </button>
-        </div>
-
-        {inspected && (
-          <div className="trace-node-inspector">
-            <div className="trace-inspector-bar">
-              <div className="trace-meta-chips">
-                {node.meta.map((item, idx) => (
-                  <span key={`${item.label}-${idx}`} className="trace-meta-chip">
-                    <span>{item.label}</span>
-                    <code>{item.value}</code>
-                  </span>
-                ))}
-              </div>
-              <div className="trace-inspector-actions">
-                <div className="view-mode-toggle" role="group" aria-label={`${node.title} 视图切换`}>
-                  <button
-                    type="button"
-                    className={viewMode === 'rendered' ? 'is-active' : undefined}
-                    aria-pressed={viewMode === 'rendered'}
-                    onClick={() => setViewMode('rendered')}
-                  >
-                    渲染
-                  </button>
-                  <button
-                    type="button"
-                    className={viewMode === 'raw' ? 'is-active' : undefined}
-                    aria-pressed={viewMode === 'raw'}
-                    onClick={() => setViewMode('raw')}
-                  >
-                    Raw
-                  </button>
-                </div>
-                {node.contextProjectionId && node.runID && (
-                  <button
-                    type="button"
-                    className="secondary"
-                    onClick={() => onInspectContext(node.runID!, node.contextProjectionId!)}
-                  >
-                    检查上下文来源
-                  </button>
-                )}
-                {node.contentRefs.map(ref => (
-                  <span key={`${ref.role}-${ref.ordinal}-${ref.object_id}`} className="trace-inspector-actions">
-                    <button type="button" className="secondary" onClick={() => onLoadPayload(ref.object_id)}>
-                      <Icon name="eye" size={13} />查看 {ref.role} 载荷
-                    </button>
-                    <a className="trace-action-link" href={`/api/v1/spaces/${space}/payloads/${ref.object_id}`} download>
-                      <Icon name="download" size={13} />下载 {ref.role} 载荷
-                    </a>
-                  </span>
-                ))}
-              </div>
-            </div>
-
-            {viewMode === 'raw' ? (
-              <StructuredDataView value={node.raw} mode="raw" title="Raw 节点数据" />
-            ) : (
-              <>
-                {node.kind === 'model' && (node.metrics || node.durationMs != null || node.firstTokenMs != null) && (
-                  <div className="trace-model-kpis">
-                    {node.metrics?.inputTokens != null && (
-                      <div className="trace-kpi"><span>输入 Token</span><strong>{node.metrics.inputTokens}</strong></div>
-                    )}
-                    {node.metrics?.outputTokens != null && (
-                      <div className="trace-kpi"><span>输出 Token</span><strong>{node.metrics.outputTokens}</strong></div>
-                    )}
-                    {node.metrics?.cachedTokens != null && (
-                      <div className="trace-kpi"><span>缓存读取</span><strong>{node.metrics.cachedTokens}</strong></div>
-                    )}
-                    {node.metrics?.reasoningTokens != null && node.metrics.reasoningTokens > 0 && (
-                      <div className="trace-kpi"><span>思考 Token</span><strong>{node.metrics.reasoningTokens}</strong></div>
-                    )}
-                    {node.durationMs != null && (
-                      <div className="trace-kpi"><span>总耗时</span><strong>{formatDurationMs(node.durationMs)}</strong></div>
-                    )}
-                    {node.firstTokenMs != null && (
-                      <div className="trace-kpi"><span>首字延迟</span><strong>{formatDurationMs(node.firstTokenMs)}</strong></div>
-                    )}
-                    {node.metrics?.httpStatus != null && node.metrics.httpStatus > 0 && (
-                      <div className="trace-kpi"><span>HTTP 状态</span><strong>{node.metrics.httpStatus}</strong></div>
-                    )}
-                  </div>
-                )}
-
-                {node.sections.length === 0 ? (
-                  <StructuredDataView value={node.raw} title="节点数据" defaultMode="rendered" />
-                ) : (
-                  node.sections.map(section => section.kind === 'error' ? (
-                    <div key={section.id} className="trace-error-box" role="alert">
-                      <Icon name="alert" size={16} />
-                      <span>{String(section.value)}</span>
-                    </div>
-                  ) : (
-                    <StructuredDataView
-                      key={section.id}
-                      title={section.label}
-                      value={section.value}
-                      defaultMode="rendered"
-                    />
-                  ))
-                )}
-              </>
-            )}
-          </div>
+        ) : (
+          <span className="trace-compact-chevron is-placeholder" aria-hidden="true" />
         )}
+
+        <span className={`trace-compact-icon kind-${isFailed ? 'failed' : node.kind}`} aria-hidden="true">
+          <Icon name={nodeIcon(node.kind)} size={14} />
+        </span>
+
+        <button
+          type="button"
+          className="trace-compact-select"
+          title={inlineSubtitle ? `${node.title} — ${inlineSubtitle}` : node.title}
+          onClick={event => {
+            event.stopPropagation()
+            onSelect(node.id)
+          }}
+        >
+          <span className="trace-compact-title">{node.title}</span>
+          {inlineSubtitle && <span className="trace-compact-sub">{inlineSubtitle}</span>}
+        </button>
+
+        <span className="trace-compact-right">
+          {isRun && node.metrics?.maxInputTokens != null && (
+            <span className="trace-mini-tag is-peak" title="本轮单次最大输入 Token">
+              max ↑ {formatCompactTokens(node.metrics.maxInputTokens)}
+            </span>
+          )}
+          {isSummary && <span className="trace-mini-tag is-teal">压缩</span>}
+          {!isRun && node.kind === 'model' && node.metrics?.inputTokens != null && (
+            <span className="trace-mini-metric" title="输入 Token">↑ {formatCompactTokens(node.metrics.inputTokens)}</span>
+          )}
+          {isFailed && <span className="trace-mini-tag is-err">失败</span>}
+          {node.durationMs != null && (
+            <span className="trace-mini-metric" title="耗时">{formatDurationMs(node.durationMs)}</span>
+          )}
+          {isRun && node.status !== 'info' && (
+            <span className={`trace-status-dot is-${node.status}`} title={statusLabels[node.status]} />
+          )}
+        </span>
       </div>
 
       {hasChildren && branchExpanded && (
-        <ul className="trace-tree-children" role="group">
+        <ul className="trace-compact-children" role="group">
           {node.children.map(child => (
-            <TraceTreeBranch
+            <TraceCompactBranch
               key={child.id}
               node={child}
-              space={space}
-              runDurationMs={runDurationMs}
+              depth={depth + 1}
+              selectedId={selectedId}
               expandSignal={expandSignal}
-              onInspectContext={onInspectContext}
-              onLoadPayload={onLoadPayload}
+              onSelect={onSelect}
             />
           ))}
         </ul>
       )}
     </li>
+  )
+}
+
+function TraceNodeDetail({
+  node,
+  space,
+  inspecting,
+  onInspectContext,
+  onLoadPayload,
+}: {
+  node: TraceNode
+  space: string
+  inspecting: boolean
+  onInspectContext: (runID: string, id: string) => void
+  onLoadPayload: (objectID: string) => void
+}) {
+  const [viewMode, setViewMode] = useState<DataViewMode>('rendered')
+  const isRun = node.eventType === 'run.trace'
+  const isModel = node.kind === 'model'
+  const isFailed = node.status === 'failed'
+  const cacheHitRate = calcCacheHitRate(node.metrics?.inputTokens, node.metrics?.cachedTokens)
+
+  const showModelKpis = isModel && (node.metrics || node.durationMs != null || node.firstTokenMs != null)
+  const showRunKpis = isRun && (node.metrics || node.durationMs != null)
+
+  return (
+    <>
+      <header className="trace-detail-header">
+        <div className="trace-detail-header-top">
+          <div className="trace-detail-title-group">
+            <span className={`trace-detail-icon kind-${isFailed ? 'failed' : node.kind}`} aria-hidden="true">
+              <Icon name={nodeIcon(node.kind)} size={15} />
+            </span>
+            <h3 className="trace-detail-title" title={node.title}>{node.title}</h3>
+            {node.status !== 'info' && (
+              <span className={`trace-status-pill is-${node.status}`}>{statusLabels[node.status]}</span>
+            )}
+            {(node.sequence || node.eventType) && (
+              <span className="trace-detail-seq">
+                {node.sequence ? `#${node.sequence}` : ''}
+                {node.sequence && node.eventType ? ' · ' : ''}
+                {node.eventType ?? ''}
+              </span>
+            )}
+          </div>
+
+          <div className="trace-detail-controls">
+            {node.contextProjectionId && node.runID && (
+              <button
+                type="button"
+                className="trace-tool-btn"
+                disabled={inspecting}
+                onClick={() => onInspectContext(node.runID!, node.contextProjectionId!)}
+              >
+                {inspecting ? '读取中…' : '检查上下文来源'}
+              </button>
+            )}
+            {node.contentRefs.map(ref => (
+              <span key={`${ref.role}-${ref.ordinal}-${ref.object_id}`} className="trace-detail-ref-group">
+                <button type="button" className="trace-tool-btn" onClick={() => onLoadPayload(ref.object_id)}>
+                  <Icon name="eye" size={13} />查看 {ref.role}
+                </button>
+                <a className="trace-tool-link" href={`/api/v1/spaces/${space}/payloads/${ref.object_id}`} download>
+                  <Icon name="download" size={13} />下载
+                </a>
+              </span>
+            ))}
+            <div className="view-mode-toggle" role="group" aria-label={`${node.title} 视图切换`}>
+              <button
+                type="button"
+                className={viewMode === 'rendered' ? 'is-active' : undefined}
+                aria-pressed={viewMode === 'rendered'}
+                onClick={() => setViewMode('rendered')}
+              >
+                渲染
+              </button>
+              <button
+                type="button"
+                className={viewMode === 'raw' ? 'is-active' : undefined}
+                aria-pressed={viewMode === 'raw'}
+                onClick={() => setViewMode('raw')}
+              >
+                Raw
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {(node.meta.length > 0 || node.badges.length > 0) && (
+          <div className="trace-detail-meta-row">
+            {node.badges.map((badge, idx) => (
+              <span key={`${badge.label}-${idx}`} className={`trace-badge tone-${badge.tone ?? 'neutral'}`}>
+                {badge.label}
+              </span>
+            ))}
+            {node.meta.map((item, idx) => (
+              <span key={`${item.label}-${idx}`} className="trace-meta-inline">
+                <span>{item.label}</span>
+                <code>{item.value}</code>
+              </span>
+            ))}
+          </div>
+        )}
+      </header>
+
+      <div className="trace-detail-scroll">
+        {viewMode === 'raw' ? (
+          <StructuredDataView value={node.raw} mode="raw" title="Raw 节点数据" />
+        ) : (
+          <>
+            {isRun && node.subtitle && (
+              <div className="trace-run-prompt-box">
+                <span className="trace-run-prompt-label">本轮输入</span>
+                <p>{node.subtitle}</p>
+              </div>
+            )}
+
+            {showModelKpis && (
+              <div className="trace-model-kpis" aria-label="模型调用指标">
+                {node.metrics?.inputTokens != null && (
+                  <div className="trace-kpi">
+                    <span>输入 Token</span>
+                    <strong>{formatExactTokens(node.metrics.inputTokens)}</strong>
+                  </div>
+                )}
+                {node.metrics?.outputTokens != null && (
+                  <div className="trace-kpi">
+                    <span>输出 Token</span>
+                    <strong>{formatExactTokens(node.metrics.outputTokens)}</strong>
+                  </div>
+                )}
+                {node.metrics?.cachedTokens != null && (
+                  <div className={`trace-kpi${node.metrics.cachedTokens > 0 ? ' is-cache' : ''}`}>
+                    <span>缓存读取</span>
+                    <strong>{formatExactTokens(node.metrics.cachedTokens)}</strong>
+                  </div>
+                )}
+                {cacheHitRate !== null && (
+                  <div className={`trace-kpi${cacheHitRate > 0 ? ' is-cache' : ''}`} data-testid="model-cache-hit-rate">
+                    <span>输入缓存命中率</span>
+                    <strong>{formatPercent(cacheHitRate)}</strong>
+                  </div>
+                )}
+                {node.metrics?.reasoningTokens != null && node.metrics.reasoningTokens > 0 && (
+                  <div className="trace-kpi">
+                    <span>思考 Token</span>
+                    <strong>{formatExactTokens(node.metrics.reasoningTokens)}</strong>
+                  </div>
+                )}
+                {node.durationMs != null && (
+                  <div className="trace-kpi">
+                    <span>总耗时</span>
+                    <strong>{formatDurationMs(node.durationMs)}</strong>
+                  </div>
+                )}
+                {node.firstTokenMs != null && (
+                  <div className="trace-kpi">
+                    <span>首字延迟</span>
+                    <strong>{formatDurationMs(node.firstTokenMs)}</strong>
+                  </div>
+                )}
+                {node.metrics?.httpStatus != null && node.metrics.httpStatus > 0 && (
+                  <div className="trace-kpi">
+                    <span>HTTP 状态</span>
+                    <strong>{node.metrics.httpStatus}</strong>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {showRunKpis && (
+              <div className="trace-model-kpis" aria-label="本轮运行指标">
+                {node.metrics?.inputTokens != null && (
+                  <div className="trace-kpi">
+                    <span>累计输入 Token</span>
+                    <strong>{formatExactTokens(node.metrics.inputTokens)}</strong>
+                  </div>
+                )}
+                {node.metrics?.maxInputTokens != null && (
+                  <div className="trace-kpi is-peak">
+                    <span>单步峰值输入</span>
+                    <strong>{formatExactTokens(node.metrics.maxInputTokens)}</strong>
+                  </div>
+                )}
+                {node.metrics?.outputTokens != null && (
+                  <div className="trace-kpi">
+                    <span>输出 Token</span>
+                    <strong>{formatExactTokens(node.metrics.outputTokens)}</strong>
+                  </div>
+                )}
+                {node.metrics?.cachedTokens != null && (
+                  <div className={`trace-kpi${node.metrics.cachedTokens > 0 ? ' is-cache' : ''}`}>
+                    <span>缓存读取</span>
+                    <strong>{formatExactTokens(node.metrics.cachedTokens)}</strong>
+                  </div>
+                )}
+                {cacheHitRate !== null && (
+                  <div className={`trace-kpi${cacheHitRate > 0 ? ' is-cache' : ''}`}>
+                    <span>输入缓存命中率</span>
+                    <strong>{formatPercent(cacheHitRate)}</strong>
+                  </div>
+                )}
+                {node.durationMs != null && (
+                  <div className="trace-kpi">
+                    <span>总耗时</span>
+                    <strong>{formatDurationMs(node.durationMs)}</strong>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {node.sections.length === 0 ? (
+              <StructuredDataView value={node.raw} title="节点数据" defaultMode="rendered" />
+            ) : (
+              node.sections.map(section => {
+                if (section.kind === 'error') {
+                  return (
+                    <div key={section.id} className="trace-error-box" role="alert">
+                      <Icon name="alert" size={16} />
+                      <span>{String(section.value)}</span>
+                    </div>
+                  )
+                }
+                if (section.kind === 'model_input') {
+                  return (
+                    <ModelInputView
+                      key={section.id}
+                      title={section.label}
+                      input={section.value as TraceModelInput}
+                    />
+                  )
+                }
+                if (section.kind === 'model_output') {
+                  return (
+                    <ModelOutputView
+                      key={section.id}
+                      title={section.label}
+                      output={section.value as TraceModelOutput}
+                    />
+                  )
+                }
+                return (
+                  <StructuredDataView
+                    key={section.id}
+                    title={section.label}
+                    value={section.value}
+                    defaultMode="rendered"
+                  />
+                )
+              })
+            )}
+          </>
+        )}
+      </div>
+    </>
+  )
+}
+
+function ExpandableText({ text, limit = 1800, className }: { text: string; limit?: number; className?: string }) {
+  const [expanded, setExpanded] = useState(false)
+  const isLong = text.length > limit
+  const shown = isLong && !expanded ? `${text.slice(0, limit)}…` : text
+  return (
+    <div className={className ? `trace-expandable-text ${className}` : 'trace-expandable-text'}>
+      <pre className="data-view-text-pre">{shown}</pre>
+      {isLong && (
+        <button type="button" className="json-more-btn" onClick={() => setExpanded(v => !v)}>
+          {expanded ? '收起文本' : `展开全部 (${text.length} 字符)`}
+        </button>
+      )}
+    </div>
+  )
+}
+
+const inputRoleLabels: Record<TraceModelInputMessage['role'], string> = {
+  system: 'System',
+  summary: 'Summary',
+  user: 'User',
+  assistant: 'Assistant',
+  tool: 'Tool',
+}
+
+function ModelInputMessageRow({ message, defaultCollapsed = false }: { message: TraceModelInputMessage; defaultCollapsed?: boolean }) {
+  const [open, setOpen] = useState(!defaultCollapsed)
+  const content = message.content ?? ''
+  const resolved = content ? resolveJsonData(content) : null
+  const preview = content.trim().replace(/\s+/g, ' ').slice(0, 90)
+  const toolCount = message.toolCalls?.length ?? 0
+
+  return (
+    <div className={`model-io-msg role-${message.role}`}>
+      <button
+        type="button"
+        className="model-io-msg-head"
+        aria-expanded={open}
+        onClick={() => setOpen(v => !v)}
+      >
+        <Icon name="chevron" size={12} className={open ? 'json-chevron is-open' : 'json-chevron'} />
+        <span className={`model-io-role role-${message.role}`}>{inputRoleLabels[message.role]}</span>
+        {message.label && <span className="model-io-label">{message.label}</span>}
+        {toolCount > 0 && <span className="model-io-meta">{toolCount} 个工具调用</span>}
+        {!open && preview && (
+          <span className="model-io-preview">{preview}{content.length > 90 ? '…' : ''}</span>
+        )}
+        {content.length > 0 && <span className="model-io-chars">{content.length} 字符</span>}
+      </button>
+
+      {open && (
+        <div className="model-io-msg-body">
+          {content && (
+            resolved?.isJson ? (
+              <div className="json-tree"><JsonValue value={resolved.value} depth={0} /></div>
+            ) : (
+              <ExpandableText text={content} limit={1200} />
+            )
+          )}
+          {toolCount > 0 && (
+            <div className="model-io-subblock">
+              <div className="model-io-sublabel">Tool Calls ({toolCount})</div>
+              <div className="json-tree"><JsonValue value={message.toolCalls} depth={0} /></div>
+            </div>
+          )}
+          {message.attachments && message.attachments.length > 0 && (
+            <div className="model-io-subblock">
+              <div className="model-io-sublabel">附件 ({message.attachments.length})</div>
+              <div className="json-tree"><JsonValue value={message.attachments} depth={0} /></div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ModelInputView({ title, input }: { title: string; input: TraceModelInput }) {
+  const [mode, setMode] = useState<DataViewMode>('rendered')
+  const [showAllHistory, setShowAllHistory] = useState(false)
+  const [copied, setCopied] = useState(false)
+
+  const rawString = useMemo(() => formatExactRaw(input), [input])
+  const copyRaw = async () => {
+    try {
+      await navigator.clipboard.writeText(rawString)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1600)
+    } catch {
+      setCopied(false)
+    }
+  }
+
+  const messages = input.messages ?? []
+  const systemMessages = messages.filter(m => m.role === 'system')
+  const nonSystemMessages = messages.filter(m => m.role !== 'system')
+  const recentLimit = 4
+  const hiddenCount = !showAllHistory && nonSystemMessages.length > recentLimit
+    ? nonSystemMessages.length - recentLimit
+    : 0
+  const visibleNonSystem = hiddenCount > 0 ? nonSystemMessages.slice(-recentLimit) : nonSystemMessages
+
+  return (
+    <div className="data-view model-io-card" data-testid="model-input-card">
+      <div className="data-view-bar">
+        <div className="model-io-title-group">
+          <span className="data-view-title">{title}</span>
+          {messages.length > 0 && <span className="model-io-count">{messages.length} 条消息</span>}
+        </div>
+        <div className="data-view-controls">
+          <div className="view-mode-toggle" role="group" aria-label={`${title} 显示模式`}>
+            <button
+              type="button"
+              className={mode === 'rendered' ? 'is-active' : undefined}
+              aria-pressed={mode === 'rendered'}
+              onClick={() => setMode('rendered')}
+            >
+              渲染
+            </button>
+            <button
+              type="button"
+              className={mode === 'raw' ? 'is-active' : undefined}
+              aria-pressed={mode === 'raw'}
+              onClick={() => setMode('raw')}
+            >
+              Raw
+            </button>
+          </div>
+          <button type="button" className="data-view-copy" onClick={() => { void copyRaw() }}>
+            <Icon name={copied ? 'check' : 'copy'} size={13} />
+            <span>{copied ? '已复制' : '复制'}</span>
+          </button>
+        </div>
+      </div>
+
+      {mode === 'raw' ? (
+        <pre className="data-view-raw">{rawString}</pre>
+      ) : (
+        <div className="model-io-body">
+          {messages.length > 0 ? (
+            <div className="model-io-list">
+              {systemMessages.map((msg, i) => (
+                <ModelInputMessageRow key={`sys-${i}`} message={msg} defaultCollapsed />
+              ))}
+              {hiddenCount > 0 && (
+                <button
+                  type="button"
+                  className="model-io-history-toggle"
+                  onClick={() => setShowAllHistory(true)}
+                >
+                  展开更早的历史消息（{hiddenCount} 条）
+                </button>
+              )}
+              {visibleNonSystem.map((msg, i) => (
+                <ModelInputMessageRow key={`msg-${hiddenCount + i}`} message={msg} />
+              ))}
+            </div>
+          ) : (
+            <p className="model-io-empty">暂无可展示的输入消息记录。</p>
+          )}
+
+          {input.context && (
+            <details className="model-io-context-meta">
+              <summary>上下文投影元数据</summary>
+              <div className="json-tree"><JsonValue value={input.context} depth={0} /></div>
+            </details>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ModelOutputView({ title, output }: { title: string; output: TraceModelOutput }) {
+  const [mode, setMode] = useState<DataViewMode>('rendered')
+  const [copied, setCopied] = useState(false)
+
+  const reasoning = output.reasoning?.trim() ? output.reasoning : ''
+  const text = output.text?.trim() ? output.text : ''
+  const toolCallCount = output.toolCallCount ?? 0
+  const resolvedText = text ? resolveJsonData(text) : null
+
+  const rawString = useMemo(() => {
+    if (reasoning && text) return formatExactRaw({ reasoning, text, ...(output.finishReason ? { finish_reason: output.finishReason } : {}) })
+    if (text) return text
+    if (reasoning) return formatExactRaw({ reasoning, ...(output.finishReason ? { finish_reason: output.finishReason } : {}) })
+    return formatExactRaw(output)
+  }, [reasoning, text, output])
+
+  const copyRaw = async () => {
+    try {
+      await navigator.clipboard.writeText(rawString)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1600)
+    } catch {
+      setCopied(false)
+    }
+  }
+
+  return (
+    <div className="data-view model-io-card" data-testid="model-output-card">
+      <div className="data-view-bar">
+        <div className="model-io-title-group">
+          <span className="data-view-title">{title}</span>
+          {reasoning && <span className="model-io-count is-reasoning">含思考过程</span>}
+        </div>
+        <div className="data-view-controls">
+          <div className="view-mode-toggle" role="group" aria-label={`${title} 显示模式`}>
+            <button
+              type="button"
+              className={mode === 'rendered' ? 'is-active' : undefined}
+              aria-pressed={mode === 'rendered'}
+              onClick={() => setMode('rendered')}
+            >
+              渲染
+            </button>
+            <button
+              type="button"
+              className={mode === 'raw' ? 'is-active' : undefined}
+              aria-pressed={mode === 'raw'}
+              onClick={() => setMode('raw')}
+            >
+              Raw
+            </button>
+          </div>
+          <button type="button" className="data-view-copy" onClick={() => { void copyRaw() }}>
+            <Icon name={copied ? 'check' : 'copy'} size={13} />
+            <span>{copied ? '已复制' : '复制'}</span>
+          </button>
+        </div>
+      </div>
+
+      {mode === 'raw' ? (
+        <pre className="data-view-raw">{rawString}</pre>
+      ) : (
+        <div className="model-io-body">
+          {reasoning && (
+            <details className="model-reasoning-block" open>
+              <summary className="model-reasoning-summary">
+                <Icon name="chevron" size={12} className="model-reasoning-chevron" />
+                <span>思考过程 (Reasoning)</span>
+                <span className="model-io-chars">{reasoning.length} 字符</span>
+              </summary>
+              <ExpandableText text={reasoning} limit={1800} className="model-reasoning-text" />
+            </details>
+          )}
+
+          {text ? (
+            <div className={reasoning ? 'model-output-answer has-reasoning' : 'model-output-answer'}>
+              {reasoning && <div className="model-io-sublabel">回复正文</div>}
+              {resolvedText?.isJson ? (
+                <div className="json-tree"><JsonValue value={resolvedText.value} depth={0} /></div>
+              ) : (
+                <ExpandableText text={text} limit={2400} />
+              )}
+            </div>
+          ) : toolCallCount > 0 ? (
+            <p className="model-io-note">
+              本步未输出正文文本，直接发起了 {toolCallCount} 个工具调用（见下方工具调用请求）。
+            </p>
+          ) : !reasoning ? (
+            <p className="model-io-empty">本步模型未返回文本内容。</p>
+          ) : null}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function PayloadDetailView({
+  space,
+  objectID,
+  pending,
+  data,
+  onBack,
+}: {
+  space: string
+  objectID: string
+  pending: boolean
+  data?: string
+  onBack: () => void
+}) {
+  return (
+    <>
+      <header className="trace-detail-header">
+        <div className="trace-detail-header-top">
+          <div className="trace-detail-title-group">
+            <button type="button" className="trace-tool-btn is-ghost" onClick={onBack}>
+              <Icon name="arrowLeft" size={14} />返回节点
+            </button>
+            <h3 className="trace-detail-title">载荷详情</h3>
+            <span className="trace-detail-seq">{objectID.slice(0, 12)}</span>
+          </div>
+          <div className="trace-detail-controls">
+            <a className="trace-tool-link" href={`/api/v1/spaces/${space}/payloads/${objectID}`} download>
+              <Icon name="download" size={13} />下载完整载荷
+            </a>
+          </div>
+        </div>
+      </header>
+      <div className="trace-detail-scroll">
+        {pending && <p className="muted" role="status">读取载荷…</p>}
+        {data !== undefined && (
+          <StructuredDataView
+            key={objectID}
+            value={data}
+            title={`载荷 ${objectID.slice(0, 8)}`}
+            defaultMode="rendered"
+            className="payload-view-card"
+          />
+        )}
+      </div>
+    </>
   )
 }
 
@@ -535,55 +1044,67 @@ function ContextInspectionView({
 }) {
   const spec = value.projection.spec as Record<string, unknown> | undefined
   return (
-    <section className="trace-subpanel" aria-label="上下文来源检查">
-      <div className="trace-subpanel-head">
-        <h3>上下文来源检查</h3>
-        <button type="button" className="secondary" onClick={onClose}>关闭</button>
-      </div>
-      <p className="muted" style={{ margin: 0 }}>
-        用途 {String(spec?.purpose ?? 'task')} · Epoch {String(spec?.context_epoch ?? 1)} · 前缀变化 {String(spec?.prefix_change_reason ?? 'legacy')}
-      </p>
-      <p className="muted" style={{ margin: 0 }}>
-        公共前缀稳定不代表供应商缓存命中；实际缓存用量见运行记录。
-      </p>
-      <details open>
-        <summary>投影 Manifest 与保留的消息</summary>
-        <StructuredDataView value={value.projection} title="投影 Manifest" defaultMode="rendered" />
-      </details>
-      {value.summary && (
-        <details>
-          <summary>已保存的摘要及递归来源</summary>
-          <StructuredDataView value={value.summary} title="摘要来源" defaultMode="rendered" />
-        </details>
-      )}
-      <details>
-        <summary>来源事件 · {value.source_events.length}</summary>
-        {value.source_events.map(e => (
-          <details key={e.event_id}>
-            <summary>{e.sequence} · {e.event_type}</summary>
-            <StructuredDataView value={e} title={`${e.sequence} · ${e.event_type}`} defaultMode="rendered" />
-            {e.content_refs.map(r => (
-              <button key={r.object_id} type="button" className="secondary" onClick={() => load(r.object_id)}>
-                查看来源 {r.role}
-              </button>
+    <>
+      <header className="trace-detail-header">
+        <div className="trace-detail-header-top">
+          <div className="trace-detail-title-group">
+            <button type="button" className="trace-tool-btn is-ghost" onClick={onClose}>
+              <Icon name="arrowLeft" size={14} />返回节点
+            </button>
+            <h3 className="trace-detail-title">上下文来源检查</h3>
+          </div>
+        </div>
+        <div className="trace-detail-meta-row">
+          <span className="trace-meta-inline"><span>用途</span><code>{String(spec?.purpose ?? 'task')}</code></span>
+          <span className="trace-meta-inline"><span>Epoch</span><code>{String(spec?.context_epoch ?? 1)}</code></span>
+          <span className="trace-meta-inline"><span>前缀变化</span><code>{String(spec?.prefix_change_reason ?? 'legacy')}</code></span>
+        </div>
+      </header>
+      <div className="trace-detail-scroll">
+        <p className="muted" style={{ margin: 0 }}>
+          公共前缀稳定不代表供应商缓存命中；实际缓存用量见运行记录。
+        </p>
+        <div className="trace-subpanel">
+          <details open>
+            <summary>投影 Manifest 与保留的消息</summary>
+            <StructuredDataView value={value.projection} title="投影 Manifest" defaultMode="rendered" />
+          </details>
+          {value.summary && (
+            <details>
+              <summary>已保存的摘要及递归来源</summary>
+              <StructuredDataView value={value.summary} title="摘要来源" defaultMode="rendered" />
+            </details>
+          )}
+          <details>
+            <summary>来源事件 · {value.source_events.length}</summary>
+            {value.source_events.map(e => (
+              <details key={e.event_id}>
+                <summary>{e.sequence} · {e.event_type}</summary>
+                <StructuredDataView value={e} title={`${e.sequence} · ${e.event_type}`} defaultMode="rendered" />
+                {e.content_refs.map(r => (
+                  <button key={r.object_id} type="button" className="secondary" onClick={() => load(r.object_id)}>
+                    查看来源 {r.role}
+                  </button>
+                ))}
+              </details>
             ))}
           </details>
-        ))}
-      </details>
-      {value.requests.length > 0 && (
-        <details>
-          <summary>历史模型请求 · {value.requests.length}</summary>
-          {value.requests.map(e => (
-            <div key={e.event_id} className="actions">
-              {e.content_refs.map(r => (
-                <button type="button" className="secondary" key={r.object_id} onClick={() => load(r.object_id)}>
-                  查看历史请求 {e.sequence}
-                </button>
+          {value.requests.length > 0 && (
+            <details>
+              <summary>历史模型请求 · {value.requests.length}</summary>
+              {value.requests.map(e => (
+                <div key={e.event_id} className="actions">
+                  {e.content_refs.map(r => (
+                    <button type="button" className="secondary" key={r.object_id} onClick={() => load(r.object_id)}>
+                      查看历史请求 {e.sequence}
+                    </button>
+                  ))}
+                </div>
               ))}
-            </div>
-          ))}
-        </details>
-      )}
-    </section>
+            </details>
+          )}
+        </div>
+      </div>
+    </>
   )
 }

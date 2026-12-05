@@ -821,15 +821,29 @@ function RunDetails({ space, session, chosenRun, runs, current, onClose }: {
       }
     }}
   >
-    <div className="run-drawer-header">
-      <header>
-        <h2 id="run-details-heading" className="icon-link"><Icon name="activity" size={21} />运行详情</h2>
-        <button type="button" className="secondary" onClick={onClose}><Icon name="close" />关闭</button>
-      </header>
-    </div>
     <div className="run-drawer-body">
-      <Suspense fallback={<p role="status">正在载入 Trace…</p>}>
-        <Trace key={session.id} space={space} sessionID={session.id} session={session} runs={mergedRuns} focusedRunID={chosenRun || undefined} />
+      <Suspense
+        fallback={(
+          <>
+            <div className="run-drawer-header">
+              <header>
+                <h2 id="run-details-heading" className="icon-link"><Icon name="activity" size={21} />运行详情</h2>
+                <button type="button" className="secondary" onClick={onClose}><Icon name="close" />关闭</button>
+              </header>
+            </div>
+            <p className="session-loading" role="status">正在载入 Trace…</p>
+          </>
+        )}
+      >
+        <Trace
+          key={session.id}
+          space={space}
+          sessionID={session.id}
+          session={session}
+          runs={mergedRuns}
+          focusedRunID={chosenRun || undefined}
+          onClose={onClose}
+        />
       </Suspense>
     </div>
   </dialog>
