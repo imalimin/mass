@@ -105,13 +105,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             MassTheme {
-                MassHomeApp(
-                    initialConfig = initialConfig,
-                    onExitApp = {
-                        MassServerService.stop(this)
-                        finish()
-                    }
-                )
+                MassHomeApp(initialConfig = initialConfig)
             }
         }
     }
@@ -132,8 +126,7 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MassHomeApp(
-    initialConfig: MassConfig,
-    onExitApp: () -> Unit
+    initialConfig: MassConfig
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -143,12 +136,8 @@ private fun MassHomeApp(
     var config by remember { mutableStateOf(initialConfig) }
     var showSettings by remember { mutableStateOf(false) }
 
-    BackHandler {
-        if (showSettings) {
-            showSettings = false
-        } else {
-            onExitApp()
-        }
+    BackHandler(enabled = showSettings) {
+        showSettings = false
     }
 
     val baseUrl = config.effectiveApiBaseUrl(status)
