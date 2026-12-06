@@ -13,6 +13,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -75,20 +77,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-private data class LiveUiMessage(
+internal data class LiveUiMessage(
     val id: String,
     val text: String,
     val closed: Boolean,
     val incomplete: Boolean = false
 )
 
-private data class LiveRunState(
+internal data class LiveRunState(
     val runId: String,
     val status: String = "queued",
     val error: String = "",
     val cancelRequested: Boolean = false,
     val messages: List<LiveUiMessage> = emptyList(),
     val tools: List<ToolCallState> = emptyList(),
+    val subagents: List<SubagentState> = emptyList(),
     val plan: RunPlan? = null,
     val pendingInteraction: PendingInteraction? = null
 )
@@ -99,12 +102,28 @@ private data class SubmittedDraft(
     val attachments: List<AttachmentInfo>
 )
 
-private data class AssistantStep(
+private data class PendingSendDraft(
+    val text: String,
+    val images: List<PendingLocalImage>
+)
+
+internal data class AssistantStep(
     val id: String,
+    val sourceEventId: String = "",
     val text: String,
     val live: LiveUiMessage? = null,
     val truncated: Boolean = false,
     val tools: List<ToolCallState> = emptyList()
+)
+
+internal data class AssistantTurnModel(
+    val steps: List<AssistantStep>,
+    val processSteps: List<AssistantStep>,
+    val finalStep: AssistantStep?,
+    val unattached: List<ToolCallState>,
+    val collapseProcess: Boolean,
+    val reasoningCount: Int,
+    val toolCount: Int
 )
 
 private data class ConversationTurn(
@@ -168,16 +187,18 @@ fun SessionChatScreen(
 
     var inputText by remember(navKey) { mutableStateOf("") }
     var inputFocused by remember(navKey) { mutableStateOf(false) }
-    var pendingAttachments by remember(navKey) { mutableStateOf<List<AttachmentInfo>>(emptyList()) }
-    var uploadingAttachment by remember(navKey) { mutableStateOf(false) }
+    var pendingImages by remember(navKey) { mutableStateOf<List<PendingLocalImage>>(emptyList()) }
+    var localUriByObjectId by remember(navKey) { mutableStateOf<Map<String, Uri>>(emptyMap()) }
+    var lightboxImage by remember(navKey) { mutableStateOf<LightboxImage?>(null) }
     var sending by remember(navKey) { mutableStateOf(false) }
-    var pendingDraftText by remember(navKey) { mutableStateOf<String?>(null) }
+    var pendingDraft by remember(navKey) { mutableStateOf<PendingSendDraft?>(null) }
     var acceptedDraft by remember(navKey) { mutableStateOf<SubmittedDraft?>(null) }
 
     var liveState by remember(navKey) { mutableStateOf<LiveRunState?>(null) }
     var streamJob by remember(navKey) { mutableStateOf<Job?>(null) }
     var workspaceActionPending by remember(navKey) { mutableStateOf(false) }
     var answering by remember(navKey) { mutableStateOf(false) }
+    var answerError by remember(navKey) { mutableStateOf("") }
     var cancelling by remember(navKey) { mutableStateOf(false) }
 
     BackHandler {
@@ -292,6 +313,7 @@ fun SessionChatScreen(
                             )
                         },
                         tools = snap.tools,
+                        subagents = snap.subagents,
                         plan = snap.plan,
                         pendingInteraction = snap.pendingInteraction ?: polledRun?.pendingInteraction
                     )
@@ -425,47 +447,64 @@ fun SessionChatScreen(
         }
     }
 
-    val filePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    val imagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
-            uploadingAttachment = true
-            errorMessage = ""
-            try {
-                val ensuredSession = ensureSessionCreated()
-                val uploaded = withContext(Dispatchers.IO) {
-                    val cr = context.contentResolver
-                    val mime = cr.getType(uri) ?: "application/octet-stream"
-                    var fileName = "attachment"
-                    cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            val cr = context.contentResolver
+            val next = mutableListOf<PendingLocalImage>()
+            var fileErr = ""
+            var remaining = MAX_IMAGES_PER_TURN - pendingImages.size
+            withContext(Dispatchers.IO) {
+                for (uri in uris) {
+                    val mime = cr.getType(uri)
+                    var fileName = ""
+                    var sizeBytes = -1L
+                    cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
                         if (c.moveToFirst()) {
-                            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                            if (idx >= 0) {
-                                fileName = c.getString(idx).orEmpty().ifBlank { fileName }
-                            }
+                            val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (nameIdx >= 0) fileName = c.getString(nameIdx).orEmpty()
+                            val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                            if (sizeIdx >= 0 && !c.isNull(sizeIdx)) sizeBytes = c.getLong(sizeIdx)
                         }
                     }
-                    val bytes = cr.openInputStream(uri)?.use { it.readBytes() }
-                        ?: throw IllegalStateException("无法读取所选文件")
-                    if (bytes.size > 8 * 1024 * 1024) {
-                        throw IllegalStateException("附件大小超过 8 MiB 上限")
+                    val resolvedMime = resolveImageMediaType(mime, fileName)
+                    if (resolvedMime.isEmpty()) {
+                        fileErr = "仅支持 JPG、PNG、WebP、GIF 图片"
+                        continue
                     }
-                    MassOpenApiClient.uploadAttachment(
-                        baseUrl = baseUrl,
-                        token = token,
-                        spaceId = spaceId,
-                        sessionId = ensuredSession.id,
-                        name = fileName,
-                        mediaType = mime,
-                        bytes = bytes
+                    if (sizeBytes < 0L) {
+                        sizeBytes = runCatching {
+                            cr.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                        }.getOrDefault(-1L)
+                    }
+                    if (sizeBytes == 0L || sizeBytes > MAX_IMAGE_UPLOAD_BYTES) {
+                        fileErr = "单张图片不能超过 20 MB"
+                        continue
+                    }
+                    if (remaining <= 0) {
+                        fileErr = "单轮最多上传 $MAX_IMAGES_PER_TURN 张图片"
+                        break
+                    }
+                    val ext = resolvedMime.substringAfter('/', "jpg").replace("jpeg", "jpg")
+                    val safeName = fileName.ifBlank { "image.$ext" }
+                    remaining--
+                    next.add(
+                        PendingLocalImage(
+                            uri = uri,
+                            name = safeName,
+                            mediaType = resolvedMime,
+                            sizeBytes = sizeBytes.coerceAtLeast(0L)
+                        )
                     )
                 }
-                pendingAttachments = pendingAttachments + uploaded
-            } catch (t: Throwable) {
-                errorMessage = t.message ?: "上传附件失败"
-            } finally {
-                uploadingAttachment = false
+            }
+            if (fileErr.isNotBlank()) {
+                errorMessage = fileErr
+            }
+            if (next.isNotEmpty()) {
+                pendingImages = pendingImages + next
             }
         }
     }
@@ -502,6 +541,7 @@ fun SessionChatScreen(
         val currentSessionId = session?.id ?: return
         if (answering) return
         answering = true
+        answerError = ""
         errorMessage = ""
         scope.launch {
             try {
@@ -519,12 +559,14 @@ fun SessionChatScreen(
                 }
                 if (clearInput) {
                     inputText = ""
-                    pendingAttachments = emptyList()
+                    pendingImages = emptyList()
                 }
                 runs = listOf(resumed) + runs.filterNot { it.id == resumed.id }
                 startWatchingRun(currentSessionId, resumed)
             } catch (t: Throwable) {
-                errorMessage = t.message ?: "提交回复失败"
+                val msg = t.message ?: "提交回复失败"
+                answerError = msg
+                errorMessage = msg
             } finally {
                 answering = false
             }
@@ -583,22 +625,27 @@ fun SessionChatScreen(
         result
     }
 
+    val runsById = remember(sortedRuns) { sortedRuns.associateBy { it.id } }
+
     val scrollSignature = remember(
         turns.size,
         liveState?.messages?.size,
         liveState?.messages?.lastOrNull()?.text?.length,
         liveState?.tools?.size,
-        pendingDraftText
+        liveState?.subagents?.size,
+        liveState?.subagents?.lastOrNull()?.stepsCompleted,
+        pendingDraft
     ) {
-        "${turns.size}:${liveState?.messages?.size}:${liveState?.messages?.lastOrNull()?.text?.length}:${liveState?.tools?.size}:${pendingDraftText != null}"
+        "${turns.size}:${liveState?.messages?.size}:${liveState?.messages?.lastOrNull()?.text?.length}:${liveState?.tools?.size}:${liveState?.subagents?.size}:${liveState?.subagents?.lastOrNull()?.stepsCompleted}:${pendingDraft != null}"
     }
 
     LaunchedEffect(scrollSignature) {
         val totalItems = turns.size +
             (if (hasMoreOlder && session != null) 1 else 0) +
             (if (liveState?.plan != null) 1 else 0) +
+            (if (waiting && pendingInteraction != null) 1 else 0) +
             (if (latestRun != null || liveState != null) 1 else 0) +
-            (if (pendingDraftText != null) 1 else 0)
+            (if (pendingDraft != null) 1 else 0)
         if (totalItems > 0) {
             listState.scrollToItem(totalItems - 1)
         }
@@ -657,7 +704,7 @@ fun SessionChatScreen(
                     }
                 }
 
-                turns.isEmpty() && pendingDraftText == null -> {
+                turns.isEmpty() && pendingDraft == null -> {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -742,17 +789,29 @@ fun SessionChatScreen(
                         }
 
                         items(turns, key = { it.key }) { turn ->
+                            val isLatestTurn = turn.runId != null && turn.runId == latestRun?.id
+                            val turnRun = turn.runId?.let { runsById[it] }
                             val turnLiveState = if (turn.runId != null && turn.runId == liveState?.runId) liveState else null
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(16.dp)
                             ) {
                                 if (turn.user != null && (turn.user.content.isNotBlank() || turn.user.attachments.isNotEmpty())) {
-                                    UserMessageBubble(message = turn.user, pending = false)
+                                    UserMessageBubble(
+                                        message = turn.user,
+                                        pending = false,
+                                        baseUrl = baseUrl,
+                                        token = token,
+                                        spaceId = spaceId,
+                                        localUriByObjectId = localUriByObjectId,
+                                        onImageClick = { lightboxImage = it }
+                                    )
                                 }
                                 AssistantTurnView(
                                     messages = turn.assistant,
-                                    liveState = turnLiveState
+                                    liveState = turnLiveState,
+                                    run = turnRun,
+                                    isLatest = isLatestTurn
                                 )
                             }
                         }
@@ -766,9 +825,10 @@ fun SessionChatScreen(
 
                         if (waiting && pendingInteraction != null) {
                             item(key = "pending-interaction-${pendingInteraction.callId}") {
-                                PendingInteractionCard(
+                                AskUserCard(
                                     interaction = pendingInteraction,
                                     pending = answering,
+                                    error = answerError,
                                     onSubmit = { items -> submitAnswer(answers = items) },
                                     onSkip = { submitAnswer(skipped = true) }
                                 )
@@ -811,7 +871,8 @@ fun SessionChatScreen(
                             }
                         }
 
-                        if (pendingDraftText != null) {
+                        val sendingDraft = pendingDraft
+                        if (sendingDraft != null) {
                             item(key = "pending-user") {
                                 UserMessageBubble(
                                     message = ChatMessage(
@@ -819,10 +880,14 @@ fun SessionChatScreen(
                                         runId = "",
                                         role = "user",
                                         sequence = "",
-                                        content = pendingDraftText.orEmpty(),
-                                        attachments = pendingAttachments
+                                        content = sendingDraft.text
                                     ),
-                                    pending = true
+                                    pending = true,
+                                    baseUrl = baseUrl,
+                                    token = token,
+                                    spaceId = spaceId,
+                                    localImages = sendingDraft.images,
+                                    onImageClick = { lightboxImage = it }
                                 )
                             }
                         }
@@ -831,39 +896,54 @@ fun SessionChatScreen(
             }
         }
 
-        if (pendingAttachments.isNotEmpty()) {
+        if (pendingImages.isNotEmpty()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                pendingAttachments.forEach { att ->
+                pendingImages.forEach { img ->
                     Surface(
-                        color = MassColors.AccentSoft,
-                        shape = RoundedCornerShape(8.dp)
+                        color = MassColors.SurfaceRaised,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, MassColors.Border.copy(alpha = 0.75f))
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(start = 9.dp, end = 3.dp, top = 3.dp, bottom = 3.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(start = 5.dp, end = 4.dp, top = 5.dp, bottom = 5.dp)
                         ) {
+                            LocalUriThumbnail(
+                                uri = img.uri,
+                                contentDescription = img.name,
+                                modifier = Modifier.size(40.dp),
+                                onClick = {
+                                    lightboxImage = LightboxImage(name = img.name, localUri = img.uri)
+                                }
+                            )
                             Text(
-                                text = att.name,
-                                color = MassColors.AccentText,
+                                text = img.name,
+                                color = MassColors.Text,
                                 fontSize = 12.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.widthIn(max = 150.dp)
+                                modifier = Modifier.widthIn(max = 120.dp)
                             )
                             IconButton(
-                                onClick = { pendingAttachments = pendingAttachments.filterNot { it.id == att.id } },
-                                modifier = Modifier.size(22.dp)
+                                enabled = !sending,
+                                onClick = {
+                                    errorMessage = ""
+                                    pendingImages = pendingImages.filterNot { it.localId == img.localId }
+                                },
+                                modifier = Modifier.size(24.dp)
                             ) {
                                 Icon(
                                     Icons.Default.Close,
-                                    contentDescription = "移除附件",
-                                    tint = MassColors.AccentText,
-                                    modifier = Modifier.size(13.dp)
+                                    contentDescription = "移除图片",
+                                    tint = MassColors.Muted,
+                                    modifier = Modifier.size(14.dp)
                                 )
                             }
                         }
@@ -1036,23 +1116,40 @@ fun SessionChatScreen(
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            IconButton(
-                enabled = !uploadingAttachment && !busy && !waiting && !sending && !hasWorkspaceError,
-                onClick = { filePicker.launch(arrayOf("*/*")) },
-                modifier = Modifier.size(38.dp)
-            ) {
-                if (uploadingAttachment) {
-                    CircularProgressIndicator(
-                        color = MassColors.Focus,
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp
-                    )
-                } else {
+            Box(contentAlignment = Alignment.Center) {
+                IconButton(
+                    enabled = !busy && !waiting && !sending && !hasWorkspaceError && pendingImages.size < MAX_IMAGES_PER_TURN,
+                    onClick = {
+                        imagePicker.launch(arrayOf("image/jpeg", "image/png", "image/webp", "image/gif"))
+                    },
+                    modifier = Modifier.size(38.dp)
+                ) {
                     Icon(
                         Icons.Default.Add,
-                        contentDescription = "添加附件",
-                        tint = MassColors.Muted
+                        contentDescription = "添加图片",
+                        tint = if (pendingImages.size < MAX_IMAGES_PER_TURN && !waiting && !busy && !sending && !hasWorkspaceError) {
+                            MassColors.Muted
+                        } else {
+                            MassColors.Subtle.copy(alpha = 0.5f)
+                        }
                     )
+                }
+                if (pendingImages.isNotEmpty()) {
+                    Surface(
+                        color = MassColors.Accent,
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 2.dp, end = 2.dp)
+                    ) {
+                        Text(
+                            text = "${pendingImages.size}",
+                            color = Color.White,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 0.5.dp)
+                        )
+                    }
                 }
             }
 
@@ -1064,7 +1161,7 @@ fun SessionChatScreen(
             ) {
                 if (inputText.isEmpty()) {
                     Text(
-                        text = if (waiting) "也可以直接在这里输入回复，继续当前任务…" else "输入任务，继续对话…",
+                        text = if (waiting) "也可以直接在这里输入回复，继续当前任务…" else "输入任务，或添加图片…",
                         color = MassColors.Subtle,
                         fontSize = 14.5.sp
                     )
@@ -1121,7 +1218,7 @@ fun SessionChatScreen(
                 val canSend = if (waiting) {
                     inputText.isNotBlank() && !answering
                 } else {
-                    inputText.isNotBlank() && !sending && !uploadingAttachment && !hasWorkspaceError
+                    (inputText.isNotBlank() || pendingImages.isNotEmpty()) && !sending && !hasWorkspaceError
                 }
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -1132,21 +1229,59 @@ fun SessionChatScreen(
                         enabled = canSend,
                         onClick = {
                             val textToSend = inputText.trim()
-                            if (textToSend.isEmpty()) return@IconButton
                             if (waiting) {
+                                if (textToSend.isEmpty()) return@IconButton
                                 submitAnswer(note = textToSend, clearInput = true)
                                 return@IconButton
                             }
-                            val attachmentsToSend = pendingAttachments
+                            val imagesToSend = pendingImages
+                            if (textToSend.isEmpty() && imagesToSend.isEmpty()) return@IconButton
                             inputText = ""
-                            pendingAttachments = emptyList()
-                            pendingDraftText = textToSend
+                            pendingImages = emptyList()
+                            pendingDraft = PendingSendDraft(text = textToSend, images = imagesToSend)
                             sending = true
                             errorMessage = ""
 
                             scope.launch {
+                                val updatedImages = imagesToSend.toMutableList()
                                 try {
                                     val ensuredSession = ensureSessionCreated()
+                                    val uploadedAttachments = mutableListOf<AttachmentInfo>()
+                                    val newUriMapping = mutableMapOf<String, Uri>()
+                                    withContext(Dispatchers.IO) {
+                                        val cr = context.contentResolver
+                                        for (i in updatedImages.indices) {
+                                            val item = updatedImages[i]
+                                            val existingAtt = item.uploadedAttachment
+                                            val att = if (existingAtt != null) {
+                                                existingAtt
+                                            } else {
+                                                val bytes = cr.openInputStream(item.uri)?.use { it.readBytes() }
+                                                    ?: throw IllegalStateException("无法读取所选图片：${item.name}")
+                                                if (bytes.isEmpty() || bytes.size.toLong() > MAX_IMAGE_UPLOAD_BYTES) {
+                                                    throw IllegalStateException("单张图片不能超过 20 MB")
+                                                }
+                                                MassOpenApiClient.uploadAttachment(
+                                                    baseUrl = baseUrl,
+                                                    token = token,
+                                                    spaceId = spaceId,
+                                                    sessionId = ensuredSession.id,
+                                                    name = item.name,
+                                                    mediaType = item.mediaType,
+                                                    bytes = bytes
+                                                ).also { uploaded ->
+                                                    updatedImages[i] = item.copy(uploadedAttachment = uploaded)
+                                                }
+                                            }
+                                            if (att.objectId.isNotBlank()) {
+                                                newUriMapping[att.objectId] = item.uri
+                                            }
+                                            uploadedAttachments.add(att)
+                                        }
+                                    }
+                                    if (newUriMapping.isNotEmpty()) {
+                                        localUriByObjectId = localUriByObjectId + newUriMapping
+                                    }
                                     val run = withContext(Dispatchers.IO) {
                                         MassOpenApiClient.submitRun(
                                             baseUrl = baseUrl,
@@ -1154,17 +1289,17 @@ fun SessionChatScreen(
                                             spaceId = spaceId,
                                             sessionId = ensuredSession.id,
                                             text = textToSend,
-                                            attachmentIds = attachmentsToSend.map { it.id }
+                                            attachmentIds = uploadedAttachments.map { it.id }
                                         )
                                     }
-                                    pendingDraftText = null
-                                    acceptedDraft = SubmittedDraft(run, textToSend, attachmentsToSend)
+                                    pendingDraft = null
+                                    acceptedDraft = SubmittedDraft(run, textToSend, uploadedAttachments)
                                     runs = listOf(run) + runs.filterNot { it.id == run.id }
                                     startWatchingRun(ensuredSession.id, run)
                                 } catch (t: Throwable) {
-                                    pendingDraftText = null
+                                    pendingDraft = null
                                     inputText = textToSend
-                                    pendingAttachments = attachmentsToSend
+                                    pendingImages = updatedImages
                                     errorMessage = t.message ?: "发送消息失败"
                                 } finally {
                                     sending = false
@@ -1191,13 +1326,39 @@ fun SessionChatScreen(
             }
         }
     }
+
+    val previewTarget = lightboxImage
+    if (previewTarget != null) {
+        ImageLightboxDialog(
+            image = previewTarget,
+            baseUrl = baseUrl,
+            token = token,
+            spaceId = spaceId,
+            onDismiss = { lightboxImage = null }
+        )
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun UserMessageBubble(
     message: ChatMessage,
-    pending: Boolean
+    pending: Boolean,
+    baseUrl: String,
+    token: String,
+    spaceId: String,
+    localImages: List<PendingLocalImage> = emptyList(),
+    localUriByObjectId: Map<String, Uri> = emptyMap(),
+    onImageClick: (LightboxImage) -> Unit = {}
 ) {
+    val imageAttachments = remember(message.attachments) {
+        message.attachments.filter { it.isImage }
+    }
+    val fileAttachments = remember(message.attachments) {
+        message.attachments.filterNot { it.isImage }
+    }
+    val hasMedia = imageAttachments.isNotEmpty() || fileAttachments.isNotEmpty() || localImages.isNotEmpty()
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.End
@@ -1209,11 +1370,59 @@ private fun UserMessageBubble(
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 15.dp, vertical = 11.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (message.attachments.isNotEmpty()) {
+                if (imageAttachments.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val thumbSize = if (imageAttachments.size == 1) 168.dp else 96.dp
+                        imageAttachments.forEach { att ->
+                            val fallbackUri = localUriByObjectId[att.objectId]
+                            RemoteAttachmentThumbnail(
+                                baseUrl = baseUrl,
+                                token = token,
+                                spaceId = spaceId,
+                                attachment = att,
+                                fallbackUri = fallbackUri,
+                                modifier = Modifier.size(thumbSize),
+                                onClick = {
+                                    onImageClick(
+                                        LightboxImage(
+                                            name = att.name,
+                                            objectId = att.objectId,
+                                            localUri = fallbackUri,
+                                            width = att.width,
+                                            height = att.height
+                                        )
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+                if (localImages.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val thumbSize = if (localImages.size == 1) 168.dp else 96.dp
+                        localImages.forEach { img ->
+                            LocalUriThumbnail(
+                                uri = img.uri,
+                                contentDescription = img.name,
+                                modifier = Modifier.size(thumbSize),
+                                onClick = {
+                                    onImageClick(LightboxImage(name = img.name, localUri = img.uri))
+                                }
+                            )
+                        }
+                    }
+                }
+                if (fileAttachments.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        message.attachments.forEach { att ->
+                        fileAttachments.forEach { att ->
                             Text(
                                 text = "📎 ${att.name}",
                                 color = MassColors.AccentText,
@@ -1224,12 +1433,14 @@ private fun UserMessageBubble(
                         }
                     }
                 }
-                Text(
-                    text = message.content.ifEmpty { "(空消息)" },
-                    color = MassColors.Text,
-                    fontSize = 14.5.sp,
-                    lineHeight = 23.sp
-                )
+                if (message.content.isNotBlank() || !hasMedia) {
+                    Text(
+                        text = message.content.ifEmpty { "(空消息)" },
+                        color = MassColors.Text,
+                        fontSize = 14.5.sp,
+                        lineHeight = 23.sp
+                    )
+                }
                 if (pending) {
                     Text(
                         text = "正在发送…",
@@ -1245,12 +1456,15 @@ private fun UserMessageBubble(
 @Composable
 private fun AssistantTurnView(
     messages: List<ChatMessage>,
-    liveState: LiveRunState?
+    liveState: LiveRunState?,
+    run: RunSummary?,
+    isLatest: Boolean
 ) {
-    val (steps, unattachedTools) = remember(messages, liveState) {
-        buildAssistantSteps(messages, liveState)
+    val turn = remember(messages, liveState, run, isLatest) {
+        buildAssistantTurn(messages, liveState, run, isLatest)
     }
-    if (steps.isEmpty() && unattachedTools.isEmpty()) return
+    if (turn.steps.isEmpty() && turn.unattached.isEmpty()) return
+    val subagents = liveState?.subagents.orEmpty()
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1280,56 +1494,117 @@ private fun AssistantTurnView(
                 .padding(start = 30.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            steps.forEach { step ->
+            if (turn.collapseProcess && turn.finalStep != null) {
+                var processExpanded by remember(run?.id, turn.finalStep.id) { mutableStateOf(false) }
                 Column(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (step.text.isNotEmpty()) {
-                        val isLiveUnclosed = step.live != null && (!step.live.closed || step.live.incomplete)
-                        if (isLiveUnclosed) {
-                            val showCursor = !step.live!!.closed && !step.live.incomplete
-                            Text(
-                                text = if (showCursor) "${step.text} ▍" else step.text,
-                                color = MassColors.Text,
-                                fontSize = 14.5.sp,
-                                lineHeight = 23.sp
-                            )
-                        } else {
-                            MassMarkdown(text = step.text)
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { processExpanded = !processExpanded }
+                            .padding(vertical = 4.dp, horizontal = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (processExpanded) "▾" else "▸",
+                            color = MassColors.Muted,
+                            fontSize = 12.sp
+                        )
+                        Text(
+                            text = processSummaryLabel(turn.reasoningCount, turn.toolCount),
+                            color = MassColors.Muted,
+                            fontSize = 12.5.sp
+                        )
+                    }
+                    if (processExpanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            turn.processSteps.forEach { step ->
+                                AssistantStepBlock(step = step, subagents = subagents)
+                            }
+                            if (turn.unattached.isNotEmpty()) {
+                                ToolActivityCollapsible(tools = turn.unattached, subagents = subagents)
+                            }
                         }
                     }
-                    if (step.live?.incomplete == true) {
-                        Text(
-                            text = "输出未完成",
-                            color = MassColors.Warning,
-                            fontSize = 12.sp
-                        )
-                    }
-                    if (step.truncated) {
-                        Text(
-                            text = "（内容超过 8192 字节已在历史接口截断）",
-                            color = MassColors.Warning,
-                            fontSize = 12.sp
-                        )
-                    }
-                    if (step.tools.isNotEmpty()) {
-                        ToolActivityCollapsible(tools = step.tools)
-                    }
                 }
-            }
-
-            if (unattachedTools.isNotEmpty()) {
-                ToolActivityCollapsible(tools = unattachedTools)
+                AssistantStepBlock(step = turn.finalStep, subagents = subagents)
+            } else {
+                turn.steps.forEach { step ->
+                    AssistantStepBlock(step = step, subagents = subagents)
+                }
+                if (turn.unattached.isNotEmpty()) {
+                    ToolActivityCollapsible(tools = turn.unattached, subagents = subagents)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun ToolActivityCollapsible(tools: List<ToolCallState>) {
+private fun AssistantStepBlock(
+    step: AssistantStep,
+    subagents: List<SubagentState>
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        if (step.text.isNotEmpty()) {
+            val isLiveUnclosed = step.live != null && (!step.live.closed || step.live.incomplete)
+            if (isLiveUnclosed) {
+                val showCursor = !step.live!!.closed && !step.live.incomplete
+                Text(
+                    text = if (showCursor) "${step.text} ▍" else step.text,
+                    color = MassColors.Text,
+                    fontSize = 14.5.sp,
+                    lineHeight = 23.sp
+                )
+            } else {
+                MassMarkdown(text = step.text)
+            }
+        }
+        if (step.live?.incomplete == true) {
+            Text(
+                text = "输出未完成",
+                color = MassColors.Warning,
+                fontSize = 12.sp
+            )
+        }
+        if (step.truncated) {
+            Text(
+                text = "（内容超过 8192 字节已在历史接口截断）",
+                color = MassColors.Warning,
+                fontSize = 12.sp
+            )
+        }
+        if (step.tools.isNotEmpty()) {
+            ToolActivityCollapsible(tools = step.tools, subagents = subagents)
+        }
+    }
+}
+
+@Composable
+private fun ToolActivityCollapsible(
+    tools: List<ToolCallState>,
+    subagents: List<SubagentState> = emptyList()
+) {
     if (tools.isEmpty()) return
-    var expanded by remember { mutableStateOf(false) }
+    val hasRunningSubagent = tools.any { it.name == "run_subagent" && it.status == "running" }
+    var expanded by remember { mutableStateOf(hasRunningSubagent) }
+    LaunchedEffect(hasRunningSubagent) {
+        if (hasRunningSubagent) expanded = true
+    }
+    val subByCall = remember(subagents) {
+        subagents.filter { it.parentCallId.isNotBlank() }.associateBy { it.parentCallId }
+    }
     val runningCount = tools.count { it.status == "running" || it.status == "parameters" || it.status == "parameters_complete" }
 
     Column(
@@ -1364,7 +1639,11 @@ private fun ToolActivityCollapsible(tools: List<ToolCallState>) {
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 tools.forEach { tool ->
-                    SingleToolItem(tool = tool)
+                    if (tool.name == "run_subagent") {
+                        SubagentToolCard(tool = tool, live = subByCall[tool.id])
+                    } else {
+                        SingleToolItem(tool = tool)
+                    }
                 }
             }
         }
@@ -1455,7 +1734,7 @@ private fun ToolPayloadBox(label: String, content: String) {
                 .padding(10.dp)
         ) {
             Text(
-                text = content.take(4000),
+                text = content.take(12000),
                 color = MassColors.Text,
                 fontSize = 11.5.sp,
                 lineHeight = 18.sp,
@@ -1575,140 +1854,6 @@ private fun RunPlanCard(plan: RunPlan) {
 }
 
 @Composable
-private fun PendingInteractionCard(
-    interaction: PendingInteraction,
-    pending: Boolean,
-    onSubmit: (List<InteractionAnswerItem>) -> Unit,
-    onSkip: () -> Unit
-) {
-    var selections by remember(interaction.callId) {
-        mutableStateOf<Map<String, List<String>>>(emptyMap())
-    }
-    var texts by remember(interaction.callId) {
-        mutableStateOf<Map<String, String>>(emptyMap())
-    }
-    Surface(
-        color = MassColors.Surface,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, MassColors.Focus.copy(alpha = 0.6f)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text(
-                text = "需要你的确认",
-                color = MassColors.Focus,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            interaction.questions.forEach { q ->
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = q.prompt,
-                        color = MassColors.Text,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    if (q.options.isNotEmpty()) {
-                        val chosen = selections[q.id].orEmpty()
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            q.options.forEach { opt ->
-                                val selected = opt.label in chosen
-                                Surface(
-                                    color = if (selected) MassColors.Accent else MassColors.SurfaceRaised,
-                                    shape = RoundedCornerShape(8.dp),
-                                    border = BorderStroke(1.dp, if (selected) MassColors.Accent else MassColors.Border),
-                                    modifier = Modifier.clickable(enabled = !pending) {
-                                        val next = if (q.type == "multi_select") {
-                                            if (selected) chosen - opt.label else chosen + opt.label
-                                        } else {
-                                            listOf(opt.label)
-                                        }
-                                        selections = selections + (q.id to next)
-                                    }
-                                ) {
-                                    Text(
-                                        text = opt.label,
-                                        color = if (selected) Color.White else MassColors.Text,
-                                        fontSize = 12.5.sp,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    if (q.type == "text" || q.allowCustom) {
-                        val currentText = texts[q.id].orEmpty()
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(MassColors.SurfaceRaised)
-                                .border(1.dp, MassColors.Border, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 10.dp, vertical = 8.dp)
-                        ) {
-                            if (currentText.isEmpty()) {
-                                Text(
-                                    text = q.placeholder.ifBlank { "输入补充说明…" },
-                                    color = MassColors.Subtle,
-                                    fontSize = 13.sp
-                                )
-                            }
-                            BasicTextField(
-                                value = currentText,
-                                onValueChange = { texts = texts + (q.id to it) },
-                                textStyle = TextStyle(color = MassColors.Text, fontSize = 13.sp),
-                                cursorBrush = SolidColor(MassColors.Focus),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                    }
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    enabled = !pending,
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MassColors.Accent,
-                        contentColor = Color.White
-                    ),
-                    onClick = {
-                        val items = interaction.questions.mapNotNull { q ->
-                            val sel = selections[q.id].orEmpty()
-                            val txt = texts[q.id].orEmpty().trim()
-                            when (q.type) {
-                                "text" -> if (txt.isNotEmpty()) InteractionAnswerItem(questionId = q.id, text = txt) else null
-                                else -> if (sel.isNotEmpty() || txt.isNotEmpty()) {
-                                    InteractionAnswerItem(questionId = q.id, selected = sel, customText = txt)
-                                } else null
-                            }
-                        }
-                        if (items.isNotEmpty()) onSubmit(items)
-                    }
-                ) {
-                    Text(if (pending) "提交中…" else "提交回答", fontSize = 12.5.sp)
-                }
-                TextButton(enabled = !pending, onClick = onSkip) {
-                    Text("跳过", color = MassColors.Muted, fontSize = 12.5.sp)
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun RunStatusRow(
     status: String,
     busy: Boolean,
@@ -1783,15 +1928,39 @@ private fun RunStatusRow(
     }
 }
 
+private fun isCompleteFinalCandidate(step: AssistantStep?): Boolean {
+    return step != null &&
+        step.tools.isEmpty() &&
+        step.live?.incomplete != true &&
+        (step.live == null || step.live.closed) &&
+        (step.text.isNotEmpty() || step.truncated)
+}
+
+internal fun processSummaryLabel(reasoningCount: Int, toolCount: Int): String {
+    val parts = buildList {
+        if (reasoningCount > 0) add("${reasoningCount} 段思考")
+        if (toolCount > 0) add("${toolCount} 次工具调用")
+    }
+    val title = when {
+        reasoningCount > 0 && toolCount > 0 -> "思考与工具过程"
+        toolCount > 0 -> "工具执行过程"
+        else -> "思考过程"
+    }
+    return if (parts.isNotEmpty()) "$title · ${parts.joinToString(" · ")}" else title
+}
+
 /**
- * Mirrors frontend Conversation.tsx AssistantTurn step-merging logic:
+ * Mirrors frontend assistantTurn.ts buildAssistantTurn():
  * merges persisted messages and live streamed messages by message ID,
- * attaches tools via parentMessageId, and folds textless tool steps into the previous step.
+ * attaches tools via parentMessageId, folds textless tool steps into the previous step,
+ * and identifies collapsible intermediate process steps once a final response is ready.
  */
-private fun buildAssistantSteps(
+internal fun buildAssistantTurn(
     messages: List<ChatMessage>,
-    liveState: LiveRunState?
-): Pair<List<AssistantStep>, List<ToolCallState>> {
+    liveState: LiveRunState?,
+    run: RunSummary? = null,
+    isLatest: Boolean = false
+): AssistantTurnModel {
     val positions = messages.mapIndexed { idx, msg -> msg.id to idx }.toMap()
     val liveToolsById = liveState?.tools?.associateBy { it.id }.orEmpty()
     val toolsByMessage = linkedMapOf<String, MutableList<ToolCallState>>()
@@ -1841,6 +2010,7 @@ private fun buildAssistantSteps(
         steps.add(
             AssistantStep(
                 id = id,
+                sourceEventId = saved?.sourceEventId.orEmpty(),
                 text = text,
                 live = live,
                 truncated = truncated,
@@ -1866,19 +2036,53 @@ private fun buildAssistantSteps(
     }
 
     val unattached = liveToolsById.values.filter { it.id !in attachedIds }
-    return steps to unattached
+    val runStatus = if (run != null && !run.isNonTerminal) {
+        run.status
+    } else {
+        liveState?.status?.ifBlank { null } ?: run?.status
+    }
+    var finalIndex = -1
+    if (!run?.finalResponseEventId.isNullOrBlank()) {
+        val matched = steps.indexOfFirst { it.sourceEventId == run?.finalResponseEventId }
+        if (matched >= 0 && isCompleteFinalCandidate(steps[matched])) {
+            finalIndex = matched
+        }
+    }
+    if (finalIndex == -1 && (runStatus == "succeeded" || (!isLatest && runStatus.isNullOrBlank()))) {
+        val last = steps.lastOrNull()
+        if (isCompleteFinalCandidate(last)) {
+            finalIndex = steps.lastIndex
+        }
+    }
+
+    val finalStep = if (finalIndex >= 0) steps[finalIndex] else null
+    val processSteps = if (finalIndex >= 0) steps.filterIndexed { index, _ -> index != finalIndex } else steps
+    val reasoningCount = processSteps.count { it.text.trim().isNotEmpty() || it.truncated }
+    val toolCount = processSteps.sumOf { it.tools.size } + unattached.size
+    val collapseProcess = finalStep != null && (processSteps.isNotEmpty() || unattached.isNotEmpty())
+
+    return AssistantTurnModel(
+        steps = steps,
+        processSteps = processSteps,
+        finalStep = finalStep,
+        unattached = unattached,
+        collapseProcess = collapseProcess,
+        reasoningCount = reasoningCount,
+        toolCount = toolCount
+    )
 }
 
 /**
  * Mirrors frontend stream.ts reduceEvent() for AG-UI SSE events.
  */
-private fun reduceAguiEvent(
+internal fun reduceAguiEvent(
     previous: LiveRunState,
     type: String,
     payload: JSONObject
 ): LiveRunState {
     val msgs = previous.messages.toMutableList()
     val tools = previous.tools.toMutableList()
+    val subagents = previous.subagents.toMutableList()
     var status = previous.status
     var error = previous.error
     var cancelRequested = previous.cancelRequested
@@ -2024,6 +2228,23 @@ private fun reduceAguiEvent(
                             pendingInteraction = null
                         }
                     }
+                    "mass.subagent.v1" -> {
+                        val item = MassOpenApiClient.parseSubagent(v)
+                        if (item != null && item.status.isNotBlank()) {
+                            val idx = subagents.indexOfFirst { existing ->
+                                if (item.parentCallId.isNotBlank()) {
+                                    existing.parentCallId == item.parentCallId
+                                } else {
+                                    existing.subagentId == item.subagentId
+                                }
+                            }
+                            if (idx >= 0) {
+                                subagents[idx] = item
+                            } else {
+                                subagents.add(item)
+                            }
+                        }
+                    }
                     "mass.plan.v1" -> {
                         val planObj = v.optJSONObject("plan")
                         if (planObj != null) {
@@ -2059,6 +2280,7 @@ private fun reduceAguiEvent(
         cancelRequested = cancelRequested,
         messages = msgs,
         tools = tools,
+        subagents = subagents,
         plan = plan,
         pendingInteraction = pendingInteraction
     )

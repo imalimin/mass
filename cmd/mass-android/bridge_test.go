@@ -128,4 +128,33 @@ func TestServerManagerVMImageStatusAndConfigPropagation(t *testing.T) {
 		cfg.Tools.Command.AndroidVM.IdleTimeout != 10*time.Minute {
 		t.Fatalf("unexpected AndroidVM config: %+v", cfg.Tools.Command.AndroidVM)
 	}
+	if cfg.Runtime.Subagent.MaxDepth != 1 || cfg.Runtime.Subagent.MaxSummaryTokens != 4000 {
+		t.Fatalf("unexpected Subagent defaults: %+v", cfg.Runtime.Subagent)
+	}
+	if cfg.Tools.Output.ContextExcerptBytes <= 0 || cfg.Tools.Output.InlineBytes <= 0 || cfg.Tools.Output.MaxSpillBytes <= 0 || cfg.Tools.Output.CacheTTL <= 0 {
+		t.Fatalf("unexpected Tools.Output defaults: %+v", cfg.Tools.Output)
+	}
+	getenv := func(key string) string {
+		switch key {
+		case "MASS_MARIADB_DSN":
+			return "user:pass@tcp(127.0.0.1:3306)/mass"
+		case "MASS_TOS_ENDPOINT":
+			return "https://tos.example.com"
+		case "MASS_TOS_REGION":
+			return "cn-guangzhou"
+		case "MASS_TOS_BUCKET":
+			return "mass-bucket"
+		case "MASS_TOS_ACCESS_KEY":
+			return "ak"
+		case "MASS_TOS_SECRET_KEY":
+			return "sk"
+		case "MASS_MASTER_KEY":
+			return "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+		default:
+			return ""
+		}
+	}
+	if err := cfg.ValidateService(getenv); err != nil {
+		t.Fatalf("default Android config failed ValidateService: %v", err)
+	}
 }

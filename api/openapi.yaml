@@ -740,6 +740,7 @@ paths:
       operationId: downloadPayload
       security:
         - SessionCookie: []
+        - BearerAuth: []
       parameters:
         - name: space_id
           in: path

@@ -52,6 +52,7 @@ data class InteractionOption(
 
 data class InteractionQuestion(
     val id: String,
+    val header: String = "",
     val prompt: String,
     val type: String,
     val options: List<InteractionOption> = emptyList(),
@@ -75,6 +76,28 @@ data class InteractionAnswerItem(
     val text: String = ""
 )
 
+data class RuntimeUsage(
+    val inputTokens: Long? = null,
+    val outputTokens: Long? = null,
+    val cacheReadTokens: Long? = null,
+    val cacheWriteTokens: Long? = null
+)
+
+data class SubagentState(
+    val subagentId: String,
+    val parentCallId: String,
+    val agentAlias: String = "",
+    val resumedFrom: String = "",
+    val role: String = "",
+    val mode: String = "read_only",
+    val status: String = "",
+    val stepsCompleted: Int = 0,
+    val activeTool: String = "",
+    val usage: RuntimeUsage? = null,
+    val durationMs: Long = 0L,
+    val error: String = ""
+)
+
 data class RunSummary(
     val id: String,
     val status: String,
@@ -82,6 +105,7 @@ data class RunSummary(
     val cancelRequested: Boolean,
     val createdAt: String,
     val userEventId: String = "",
+    val finalResponseEventId: String = "",
     val ownedLocally: Boolean = true,
     val ownerStale: Boolean = false,
     val pendingInteraction: PendingInteraction? = null
@@ -107,6 +131,7 @@ data class UiSnapshotResult(
     val cancelRequested: Boolean,
     val messages: List<UiSnapshotMessage>,
     val tools: List<ToolCallState>,
+    val subagents: List<SubagentState> = emptyList(),
     val plan: RunPlan? = null,
     val pendingInteraction: PendingInteraction? = null
 )
@@ -126,8 +151,14 @@ data class AttachmentInfo(
     val id: String,
     val name: String,
     val mediaType: String,
-    val sizeBytes: Long
-)
+    val sizeBytes: Long,
+    val objectId: String = "",
+    val path: String = "",
+    val width: Int = 0,
+    val height: Int = 0
+) {
+    val isImage: Boolean get() = isSupportedImageMediaType(mediaType)
+}
 
 data class ToolCallState(
     val id: String,
@@ -265,11 +296,13 @@ object MassOpenApiClient {
         token: String,
         spaceId: String,
         agentId: String,
-        title: String = ""
+        title: String = "",
+        interactive: Boolean = true
     ): SessionSummary {
         val body = JSONObject().apply {
             put("idempotency_key", "android-sess-${UUID.randomUUID()}")
             put("agent_id", agentId)
+            put("interactive", interactive)
             if (title.isNotBlank()) {
                 put("title", title.trim())
             }
@@ -354,14 +387,59 @@ object MassOpenApiClient {
             token = token,
             method = "POST",
             path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}/attachments",
-            body = body
+            body = body,
+            readTimeoutMs = 60_000
         )
-        return AttachmentInfo(
-            id = json.optString("id"),
-            name = json.optString("name", name),
-            mediaType = json.optString("media_type", mediaType),
-            sizeBytes = json.optLong("size_bytes", bytes.size.toLong())
-        )
+        return parseAttachment(json, fallbackName = name, fallbackMediaType = mediaType, fallbackSize = bytes.size.toLong())
+    }
+
+    fun downloadPayloadBytes(
+        baseUrl: String,
+        token: String,
+        spaceId: String,
+        objectId: String,
+        inline: Boolean = true
+    ): ByteArray {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        if (cleanBase.isEmpty()) {
+            throw OpenApiException(0, "missing_base_url", "Backend base URL is empty")
+        }
+        val cleanToken = token.trim()
+        if (cleanToken.isEmpty()) {
+            throw OpenApiException(401, "missing_token", "OpenAPI Bearer token is empty")
+        }
+        val query = if (inline) "?inline=1" else ""
+        val url = URL("$cleanBase/api/v1/spaces/${enc(spaceId)}/payloads/${enc(objectId)}$query")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = 30_000
+            setRequestProperty("Authorization", "Bearer $cleanToken")
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw parseError(code, readBody(conn.errorStream))
+            }
+            return conn.inputStream.use { input ->
+                val maxBytes = 24 * 1024 * 1024
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > maxBytes) {
+                        throw OpenApiException(413, "payload_too_large", "Image payload exceeds 24 MiB limit")
+                    }
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+        } finally {
+            conn.disconnect()
+        }
     }
 
     fun submitRun(
@@ -442,6 +520,15 @@ object MassOpenApiClient {
                 }
             }
         }
+        val subagentsArr = state.optJSONArray("subagents")
+        val subagents = buildList {
+            if (subagentsArr != null) {
+                for (i in 0 until subagentsArr.length()) {
+                    val s = subagentsArr.optJSONObject(i) ?: continue
+                    parseSubagent(s)?.let { add(it) }
+                }
+            }
+        }
         return UiSnapshotResult(
             streamId = json.optString("stream_id"),
             cursor = json.optString("cursor", "0"),
@@ -451,6 +538,7 @@ object MassOpenApiClient {
             cancelRequested = state.optBoolean("cancel_requested", false),
             messages = messages,
             tools = tools,
+            subagents = subagents,
             plan = parsePlan(state.optJSONObject("plan")),
             pendingInteraction = parsePendingInteraction(state.optJSONObject("pending_interaction"))
         )
@@ -600,7 +688,8 @@ object MassOpenApiClient {
         token: String,
         method: String,
         path: String,
-        body: JSONObject? = null
+        body: JSONObject? = null,
+        readTimeoutMs: Int = READ_TIMEOUT_MS
     ): JSONObject {
         val cleanBase = baseUrl.trim().trimEnd('/')
         if (cleanBase.isEmpty()) {
@@ -613,7 +702,7 @@ object MassOpenApiClient {
         val conn = (URL(cleanBase + path).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
+            readTimeout = readTimeoutMs
             setRequestProperty("Authorization", "Bearer $cleanToken")
             setRequestProperty("Accept", "application/json")
             if (body != null) {
@@ -678,9 +767,46 @@ object MassOpenApiClient {
             cancelRequested = obj.optBoolean("cancel_requested", false),
             createdAt = obj.optString("created_at"),
             userEventId = obj.optString("user_event_id"),
+            finalResponseEventId = obj.optString("final_response_event_id"),
             ownedLocally = if (obj.has("owned_locally")) obj.optBoolean("owned_locally", true) else true,
             ownerStale = obj.optBoolean("owner_stale", false),
             pendingInteraction = parsePendingInteraction(obj.optJSONObject("pending_interaction"))
+        )
+    }
+
+    fun parseUsage(obj: JSONObject?): RuntimeUsage? {
+        if (obj == null) return null
+        fun optNullableLong(key: String): Long? =
+            if (obj.has(key) && !obj.isNull(key)) obj.optLong(key) else null
+        return RuntimeUsage(
+            inputTokens = optNullableLong("input_tokens"),
+            outputTokens = optNullableLong("output_tokens"),
+            cacheReadTokens = optNullableLong("cache_read_tokens"),
+            cacheWriteTokens = optNullableLong("cache_write_tokens")
+        )
+    }
+
+    fun parseSubagent(obj: JSONObject?): SubagentState? {
+        if (obj == null) return null
+        val subagentId = obj.optString("subagent_id").ifBlank { obj.optString("subagentId") }
+        val parentCallId = obj.optString("parent_call_id").ifBlank { obj.optString("parentCallId") }
+        val status = obj.optString("status")
+        if (subagentId.isBlank() && parentCallId.isBlank()) return null
+        val steps = if (obj.has("steps_completed")) obj.optInt("steps_completed", 0) else obj.optInt("stepsCompleted", 0)
+        val duration = if (obj.has("duration_ms")) obj.optLong("duration_ms", 0L) else obj.optLong("durationMs", 0L)
+        return SubagentState(
+            subagentId = subagentId,
+            parentCallId = parentCallId,
+            agentAlias = obj.optString("agent_alias").ifBlank { obj.optString("agentAlias") },
+            resumedFrom = obj.optString("resumed_from").ifBlank { obj.optString("resumedFrom") },
+            role = obj.optString("role"),
+            mode = obj.optString("mode").ifBlank { "read_only" },
+            status = status,
+            stepsCompleted = steps,
+            activeTool = obj.optString("active_tool").ifBlank { obj.optString("activeTool") },
+            usage = parseUsage(obj.optJSONObject("usage")),
+            durationMs = duration,
+            error = obj.optString("error")
         )
     }
 
@@ -732,6 +858,7 @@ object MassOpenApiClient {
                     add(
                         InteractionQuestion(
                             id = q.optString("id"),
+                            header = q.optString("header"),
                             prompt = q.optString("prompt"),
                             type = q.optString("type", "text"),
                             options = options,
@@ -752,20 +879,37 @@ object MassOpenApiClient {
         )
     }
 
+    private fun parseAttachment(
+        a: JSONObject,
+        fallbackName: String = "",
+        fallbackMediaType: String = "",
+        fallbackSize: Long = 0L
+    ): AttachmentInfo {
+        val size = when {
+            a.has("size") -> a.optLong("size", fallbackSize)
+            a.has("size_bytes") -> a.optLong("size_bytes", fallbackSize)
+            else -> fallbackSize
+        }
+        val refObj = a.optJSONObject("ref")
+        return AttachmentInfo(
+            id = a.optString("id"),
+            name = a.optString("name").ifBlank { fallbackName },
+            mediaType = a.optString("media_type").ifBlank { fallbackMediaType },
+            sizeBytes = size,
+            objectId = refObj?.optString("object_id").orEmpty(),
+            path = a.optString("path"),
+            width = a.optInt("width", 0),
+            height = a.optInt("height", 0)
+        )
+    }
+
     private fun parseMessage(obj: JSONObject): ChatMessage {
         val attachmentsArr = obj.optJSONArray("attachments")
         val attachments = buildList {
             if (attachmentsArr != null) {
                 for (i in 0 until attachmentsArr.length()) {
                     val a = attachmentsArr.optJSONObject(i) ?: continue
-                    add(
-                        AttachmentInfo(
-                            id = a.optString("id"),
-                            name = a.optString("name"),
-                            mediaType = a.optString("media_type"),
-                            sizeBytes = a.optLong("size_bytes", 0L)
-                        )
-                    )
+                    add(parseAttachment(a))
                 }
             }
         }

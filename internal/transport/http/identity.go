@@ -596,13 +596,45 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 			writeJSON(w, 200, snapshot)
 			return nil
 		})
-		register("GET /api/v1/spaces/{space_id}/payloads/{id}", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
-			ctx, release, err := svc.WatchAccess(r.Context(), u.ID, r.PathValue("space_id"))
-			if err != nil {
-				return err
+		registerOpenAPIBearer("GET /api/v1/spaces/{space_id}/payloads/{id}", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+			space, id := r.PathValue("space_id"), r.PathValue("id")
+			bearer, hasAuth, authErr := parseBearerHeader(r)
+			var (
+				ctx     context.Context
+				release func()
+				check   func(context.Context) error
+				err     error
+			)
+			if hasAuth {
+				if authErr != nil {
+					return authErr
+				}
+				var principal identity.BearerPrincipal
+				principal, err = svc.AuthenticateBearer(r.Context(), bearer, space, identity.BearerScopeOpenAPI)
+				if err != nil {
+					return err
+				}
+				ctx, release, err = svc.WatchBearerAccess(r.Context(), bearer, space, principal)
+				if err != nil {
+					return err
+				}
+				check = func(ctx context.Context) error {
+					_, e := svc.AuthenticateBearer(ctx, bearer, space, identity.BearerScopeOpenAPI)
+					return e
+				}
+			} else {
+				ctx, release, err = svc.WatchAccess(r.Context(), u.ID, space)
+				if err != nil {
+					return err
+				}
+				check = func(ctx context.Context) error {
+					if _, err := svc.Me(ctx, token(r)); err != nil {
+						return err
+					}
+					return svc.CheckAccess(ctx, u.ID, space)
+				}
 			}
 			defer release()
-			space, id := r.PathValue("space_id"), r.PathValue("id")
 			var reader io.Reader
 			var size int64
 			var mediaType string
@@ -620,12 +652,6 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 				}
 				defer file.Close()
 				reader, size, mediaType = file, object.Size, object.MediaType
-			}
-			check := func(ctx context.Context) error {
-				if _, err := svc.Me(ctx, token(r)); err != nil {
-					return err
-				}
-				return svc.CheckAccess(ctx, u.ID, r.PathValue("space_id"))
 			}
 			if err = check(ctx); err != nil {
 				return err

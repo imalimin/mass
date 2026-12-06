@@ -26,6 +26,7 @@ import (
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/journal"
+	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/transport/agui"
 )
 
@@ -577,4 +578,123 @@ func (p *pipeResponseWriter) Write(b []byte) (int, error) {
 func (p *pipeResponseWriter) Flush() {}
 func (p *pipeResponseWriter) SetWriteDeadline(time.Time) error {
 	return nil
+}
+
+type stubInlinePayloadStore struct {
+	obj  storage.Object
+	data []byte
+}
+
+func (s *stubInlinePayloadStore) StoreInline(context.Context, storage.Object, []byte) error {
+	return nil
+}
+
+func (s *stubInlinePayloadStore) OpenInline(_ context.Context, _, space, id string) (storage.Object, io.ReadCloser, error) {
+	if space != s.obj.SpaceID || id != s.obj.ID {
+		return storage.Object{}, nil, identity.ErrNotFound
+	}
+	return s.obj, io.NopCloser(bytes.NewReader(s.data)), nil
+}
+
+func TestPayloadInlineBearerAuth(t *testing.T) {
+	repo := newOpenAPITestRepo()
+	owner := identity.User{ID: uuid.NewString(), Username: "owner"}
+	spaceA := storage.NewShortID()
+	spaceB := storage.NewShortID()
+	repo.owners[spaceA] = map[string]bool{owner.ID: true}
+	repo.members[spaceA] = map[string]bool{owner.ID: true}
+	repo.owners[spaceB] = map[string]bool{owner.ID: true}
+	repo.members[spaceB] = map[string]bool{owner.ID: true}
+	ownerCookie := repo.addCookieSession(owner)
+
+	cipher, err := secrets.New(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := identity.New(repo, cipher, time.Hour, []byte("payload-bearer-test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	objectID := uuid.NewString()
+	pngData := []byte("\x89PNG\r\n\x1a\nfake-png-payload")
+	pngSum := sha256.Sum256(pngData)
+	inlineStore := &stubInlinePayloadStore{
+		obj: storage.Object{
+			ID:        objectID,
+			SpaceID:   spaceA,
+			Kind:      "attachment",
+			MediaType: "image/png",
+			Size:      int64(len(pngData)),
+			SHA256:    hex.EncodeToString(pngSum[:]),
+		},
+		data: pngData,
+	}
+	handler := NewHandler(fstest.MapFS{"index.html": {Data: []byte("MASS")}}, "test", slog.New(slog.NewTextHandler(io.Discard, nil)), IdentityOptions{
+		Service: svc,
+		Origin:  "http://mass.test",
+		Storage: &StorageOptions{
+			Content: &resource.ContentStore{Inline: inlineStore},
+		},
+	})
+
+	do := func(method, target string, headers map[string]string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://mass.test"+target, nil)
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+
+	// Create OpenAPI bearer token for spaceA.
+	createReq := httptest.NewRequest("POST", "http://mass.test/api/v1/spaces/"+spaceA+"/openapi/tokens", strings.NewReader(`{"name":"android"}`))
+	createReq.Header.Set("Cookie", ownerCookie)
+	createReq.Header.Set("Origin", "http://mass.test")
+	createReq.Header.Set("Content-Type", "application/json")
+	createRec := httptest.NewRecorder()
+	handler.ServeHTTP(createRec, createReq)
+	if createRec.Code != 201 {
+		t.Fatalf("create token: got %d %s", createRec.Code, createRec.Body.String())
+	}
+	var created struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bearer token fetches inline image payload with image/png Content-Type.
+	w := do("GET", "/api/v1/spaces/"+spaceA+"/payloads/"+objectID+"?inline=1", map[string]string{
+		"Authorization": "Bearer " + created.Token,
+	})
+	if w.Code != 200 {
+		t.Fatalf("bearer inline payload: got %d %s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "image/png" {
+		t.Fatalf("inline content-type: got %q want image/png", ct)
+	}
+	if cd := w.Header().Get("Content-Disposition"); cd != "inline" {
+		t.Fatalf("inline content-disposition: got %q want inline", cd)
+	}
+	if !bytes.Equal(w.Body.Bytes(), pngData) {
+		t.Fatalf("inline payload body mismatch")
+	}
+
+	// Cross-space Bearer is forbidden (403).
+	w = do("GET", "/api/v1/spaces/"+spaceB+"/payloads/"+objectID+"?inline=1", map[string]string{
+		"Authorization": "Bearer " + created.Token,
+	})
+	if w.Code != 403 {
+		t.Fatalf("cross-space bearer payload: got %d want 403", w.Code)
+	}
+
+	// Cookie auth continues to work.
+	w = do("GET", "/api/v1/spaces/"+spaceA+"/payloads/"+objectID+"?inline=1", map[string]string{
+		"Cookie": ownerCookie,
+	})
+	if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), pngData) {
+		t.Fatalf("cookie inline payload: got %d", w.Code)
+	}
 }
