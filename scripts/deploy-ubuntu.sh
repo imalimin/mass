@@ -19,7 +19,8 @@ SERVICE_USER="mass"
 INSTALL_DIR="/usr/local/bin"
 CONFIG_DIR="/etc/mass"
 DATA_DIR="/var/lib/mass"
-ENV_FILE="/etc/environment"
+ENV_FILE=""
+DEFAULT_ENV_FILES=("/etc/environment" "/etc/default/mass")
 SOURCE_CONFIG=""
 OVERWRITE_CONFIG=0
 SKIP_BUILD=0
@@ -34,7 +35,8 @@ Options:
   --config <path>        Path to mass.yaml (required on first deploy if ./mass.yaml does not exist;
                          ignored on updates unless --overwrite-config is also set)
   --overwrite-config     Replace existing /etc/mass/mass.yaml with --config (backs up the old file)
-  --env-file <path>      Environment file loaded by systemd and migrate (default: /etc/environment)
+  --env-file <path>      Environment file loaded by systemd and migrate
+                         (default: /etc/environment and /etc/default/mass if present)
   --skip-build           Skip frontend/Go build and deploy existing bin/mass
   --skip-migrate         Skip automatic 'mass migrate' before starting the service
   --extra-args "<args>"  Extra flags appended to 'mass serve' in systemd (e.g. "--lan --port 8080")
@@ -144,15 +146,28 @@ TARGET_BIN="${INSTALL_DIR}/${SERVICE_NAME}"
 BACKUP_BIN="${INSTALL_DIR}/${SERVICE_NAME}.prev"
 UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 
-# Build PATH for compiling under sudo so user-installed go/node/nvm toolchains are found.
-build_path() {
-  local p="$PATH:/usr/local/go/bin:/usr/local/bin"
+# Build PATH and proxy env for compiling under sudo so user-installed toolchains & GOPROXY are preserved.
+BUILD_ENV_ARGS=()
+collect_builder_env() {
+  local p="$PATH:/usr/local/go/bin:/opt/go/bin:/usr/local/bin"
   if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-    local sudo_home
+    local sudo_home user_path
     sudo_home="$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)"
+    user_path="$(sudo -u "$SUDO_USER" -H bash -lc 'printf "%s" "$PATH"' 2>/dev/null || true)"
+    [[ -n "$user_path" ]] && p="$user_path:$p"
+    user_path="$(sudo -u "$SUDO_USER" -H bash -ic 'printf "%s" "$PATH"' 2>/dev/null | tail -n 1 || true)"
+    [[ -n "$user_path" ]] && p="$user_path:$p"
     if [[ -n "$sudo_home" ]]; then
       [[ -d "$sudo_home/go/bin" ]] && p="$sudo_home/go/bin:$p"
       [[ -d "$sudo_home/.local/bin" ]] && p="$sudo_home/.local/bin:$p"
+      [[ -d "$sudo_home/.g/go/bin" ]] && p="$sudo_home/.g/go/bin:$p"
+      [[ -d "$sudo_home/.asdf/shims" ]] && p="$sudo_home/.asdf/shims:$p"
+      [[ -d "$sudo_home/.mise/shims" ]] && p="$sudo_home/.mise/shims:$p"
+      if [[ -d "$sudo_home/sdk" ]]; then
+        local latest_sdk
+        latest_sdk="$(find "$sudo_home/sdk" -maxdepth 2 -type d -name bin 2>/dev/null | sort -V | tail -n 1 || true)"
+        [[ -n "$latest_sdk" ]] && p="$latest_sdk:$p"
+      fi
       if [[ -d "$sudo_home/.nvm/versions/node" ]]; then
         local latest_nvm
         latest_nvm="$(find "$sudo_home/.nvm/versions/node" -maxdepth 2 -type d -name bin 2>/dev/null | sort -V | tail -n 1 || true)"
@@ -160,16 +175,25 @@ build_path() {
       fi
     fi
   fi
-  printf '%s' "$p"
+  BUILD_PATH="$p"
+  BUILD_ENV_ARGS=("PATH=$BUILD_PATH")
+  local k val
+  for k in GOPROXY GOSUMDB GONOPROXY GONOSUMDB GOPRIVATE HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+    val="${!k:-}"
+    if [[ -z "$val" && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+      val="$(sudo -u "$SUDO_USER" -H bash -ic "printf '%s' \"\${$k:-}\"" 2>/dev/null | tail -n 1 || true)"
+    fi
+    [[ -n "$val" ]] && BUILD_ENV_ARGS+=("${k}=${val}")
+  done
 }
 
-BUILD_PATH="$(build_path)"
+collect_builder_env
 
 run_as_builder() {
   if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-    sudo -u "$SUDO_USER" -H env PATH="$BUILD_PATH" "$@"
+    sudo -u "$SUDO_USER" -H env "${BUILD_ENV_ARGS[@]}" "$@"
   else
-    env PATH="$BUILD_PATH" "$@"
+    env "${BUILD_ENV_ARGS[@]}" "$@"
   fi
 }
 
@@ -204,6 +228,7 @@ load_env_args() {
   local file="$1"
   [[ -r "$file" ]] || return 0
   while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -z "$line" || "${line:0:1}" == "#" ]] && continue
     [[ "$line" == export[[:space:]]* ]] && line="${line#export}" && line="${line#"${line%%[![:space:]]*}"}"
@@ -211,6 +236,8 @@ load_env_args() {
     local k="${line%%=*}"
     local v="${line#*=}"
     k="${k%"${k##*[![:space:]]}"}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
     [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
     # Strip matching surrounding single or double quotes.
     if [[ ( "${v:0:1}" == '"' && "${v: -1}" == '"' ) || ( "${v:0:1}" == "'" && "${v: -1}" == "'" ) ]]; then
@@ -220,11 +247,18 @@ load_env_args() {
   done < "$file"
 }
 
-# Run a command as SERVICE_USER with variables loaded from ENV_FILE plus any *_env
-# variables already present in the current shell environment.
+# Run a command as SERVICE_USER with variables loaded from ENV_FILE (or default
+# Ubuntu system env files) plus any *_env variables present in the current shell.
 run_as_service_user() {
   local -a SERVICE_ENV_ARGS=()
-  load_env_args "$ENV_FILE"
+  if [[ -n "$ENV_FILE" ]]; then
+    load_env_args "$ENV_FILE"
+  else
+    local f
+    for f in "${DEFAULT_ENV_FILES[@]}"; do
+      load_env_args "$f"
+    done
+  fi
   local var_name
   while IFS= read -r var_name; do
     [[ -n "$var_name" && "$var_name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
@@ -279,8 +313,15 @@ fi
 STAGED_BIN="$REPO_ROOT/bin/mass"
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   log "Checking build toolchain (go, node, npm)..."
-  run_as_builder bash -c 'command -v go >/dev/null && command -v node >/dev/null && command -v npm >/dev/null' \
-    || die "Build requires go, node, and npm in PATH (checked: $BUILD_PATH)."
+  missing_tools=()
+  for tool in go node npm; do
+    if ! run_as_builder bash -c "command -v $tool >/dev/null 2>&1"; then
+      missing_tools+=("$tool")
+    fi
+  done
+  if [[ "${#missing_tools[@]}" -gt 0 ]]; then
+    die "Missing required build tool(s): ${missing_tools[*]} (checked PATH: $BUILD_PATH). You can also run: sudo env \"PATH=\$PATH\" $0 ..."
+  fi
 
   cd "$REPO_ROOT"
   LOCK_HASH_FILE="$REPO_ROOT/.cache/deploy-npm-lock.sha256"
@@ -289,9 +330,9 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   [[ -f "$LOCK_HASH_FILE" ]] && PREV_LOCK_HASH="$(cat "$LOCK_HASH_FILE" || true)"
 
   if [[ ! -d "$REPO_ROOT/frontend/node_modules" || "$CURRENT_LOCK_HASH" != "$PREV_LOCK_HASH" ]]; then
-    log "Installing frontend dependencies (npm ci)..."
+    log "Installing frontend dependencies (npm ci --include=dev --engine-strict=false)..."
     run_as_builder mkdir -p "$REPO_ROOT/.cache/npm"
-    run_as_builder env NPM_CONFIG_CACHE="$REPO_ROOT/.cache/npm" npm --prefix "$REPO_ROOT/frontend" ci
+    run_as_builder env NPM_CONFIG_CACHE="$REPO_ROOT/.cache/npm" npm --prefix "$REPO_ROOT/frontend" ci --include=dev --engine-strict=false
     run_as_builder bash -c "printf '%s\n' '$CURRENT_LOCK_HASH' > '$LOCK_HASH_FILE'"
   else
     log "Frontend dependencies up to date; skipping npm ci."
@@ -350,8 +391,11 @@ NEW_BIN="${TARGET_BIN}.new"
 trap 'rm -f "$NEW_BIN"' EXIT
 install -m 0755 -o root -g root "$STAGED_BIN" "$NEW_BIN"
 
-log "Validating $TARGET_CONFIG with system environment ($ENV_FILE)..."
-run_as_service_user "$NEW_BIN" check-config --config "$TARGET_CONFIG"
+ENV_DESC="${ENV_FILE:-/etc/environment, /etc/default/mass}"
+log "Validating $TARGET_CONFIG with system environment ($ENV_DESC)..."
+if ! run_as_service_user "$NEW_BIN" check-config --config "$TARGET_CONFIG"; then
+  die "Config validation failed. Ensure all *_env variables referenced by $TARGET_CONFIG are defined as KEY=VALUE (without 'export') in $ENV_DESC, or pass --env-file <path>."
+fi
 
 # 5. Stop running service (if active), apply DB migrations, and atomically swap binary.
 WAS_ACTIVE=0
@@ -364,7 +408,7 @@ fi
 if [[ "$SKIP_MIGRATE" -eq 0 ]]; then
   log "Running automatic database migration..."
   if ! run_as_service_user "$NEW_BIN" migrate --config "$TARGET_CONFIG"; then
-    die "Database migration failed! Service was NOT restarted. Check database.migration_dsn_env in $ENV_FILE and database logs."
+    die "Database migration failed! Service was NOT restarted. Check database.migration_dsn_env in $ENV_DESC and database logs."
   fi
 else
   log "Skipping database migration (--skip-migrate)."
@@ -385,6 +429,13 @@ if [[ -n "$EXTRA_ARGS" ]]; then
   EXEC_START="$EXEC_START $EXTRA_ARGS"
 fi
 
+ENV_UNIT_LINES=""
+if [[ -n "$ENV_FILE" ]]; then
+  ENV_UNIT_LINES="EnvironmentFile=-${ENV_FILE}"
+else
+  ENV_UNIT_LINES="$(printf 'EnvironmentFile=-%s\nEnvironmentFile=-%s' "/etc/environment" "/etc/default/mass")"
+fi
+
 cat > "$UNIT_FILE" <<EOF
 [Unit]
 Description=MASS Agent Service
@@ -396,7 +447,7 @@ Type=simple
 User=${SERVICE_USER}
 Group=${SERVICE_USER}
 WorkingDirectory=${DATA_DIR}
-EnvironmentFile=-${ENV_FILE}
+${ENV_UNIT_LINES}
 ExecStart=${EXEC_START}
 Restart=on-failure
 RestartSec=3
@@ -482,7 +533,7 @@ log "Deployment succeeded!"
 log "  Service  : ${SERVICE_NAME}.service (active & enabled)"
 log "  Binary   : ${TARGET_BIN}"
 log "  Config   : ${TARGET_CONFIG}"
-log "  EnvFile  : ${ENV_FILE}"
+log "  EnvFile  : ${ENV_DESC}"
 log "  Health   : ${HEALTH_URL} (ready)"
 [[ -n "$INSTALLED_INFO" ]] && log "  Build    : ${INSTALLED_INFO}"
 log "Useful commands:"
