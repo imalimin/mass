@@ -1,9 +1,11 @@
 package com.afinn.mass
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.util.Base64
 import org.json.JSONObject
 import java.io.File
+import java.net.Inet4Address
 import java.security.SecureRandom
 
 data class MassConfig(
@@ -78,6 +80,10 @@ data class MassConfig(
             put("MASS_TOS_ACCESS_KEY", tosAccessKey.trim())
             put("MASS_TOS_SECRET_KEY", tosSecretKey.trim())
             put("MASS_MASTER_KEY", masterKey.trim())
+            val hostDns = detectHostIpv4DnsServers(context)
+            if (hostDns.isNotEmpty()) {
+                put("MASS_ANDROID_VM_DNS", hostDns)
+            }
         }
         return JSONObject().apply {
             put("mode", mode)
@@ -99,6 +105,22 @@ data class MassConfig(
         const val DEFAULT_OPENAPI_TOKEN = "em20AY9FDKesjPOgWPyLVzWrJah8Hy2cq_wvHdPJFHU"
         const val DEFAULT_SPACE_ID = "4lca4gankkuxip2p"
         const val DEFAULT_AGENT_ID = "szqcoir3iaxi6ay4"
+
+        fun detectHostIpv4DnsServers(context: Context): String {
+            return runCatching {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    ?: return@runCatching ""
+                val active = cm.activeNetwork ?: return@runCatching ""
+                val props = cm.getLinkProperties(active) ?: return@runCatching ""
+                props.dnsServers
+                    .filterIsInstance<Inet4Address>()
+                    .filter { !it.isLoopbackAddress && !it.isAnyLocalAddress && !it.isLinkLocalAddress }
+                    .mapNotNull { it.hostAddress }
+                    .filterNot { it.startsWith("10.0.2.") }
+                    .distinct()
+                    .joinToString(",")
+            }.getOrDefault("")
+        }
 
         fun generateMasterKey(): String {
             val bytes = ByteArray(32)

@@ -396,7 +396,7 @@ ip addr add 10.0.2.15/24 dev eth0 || true
 ip route add default via 10.0.2.2 dev eth0 || true
 /bin/busybox ping -c 1 -W 1 10.0.2.2 >/dev/null 2>&1 || true
 mkdir -p /newroot/etc
-printf 'nameserver 10.0.2.3\\n' > /newroot/etc/resolv.conf
+printf 'nameserver 223.5.5.5\\nnameserver 8.8.8.8\\nnameserver 119.29.29.29\\n' > /newroot/etc/resolv.conf
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 exec switch_root /newroot /sbin/mass-guest-agent

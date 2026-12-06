@@ -40,6 +40,52 @@ func TestRewriteAndroidVMAPIURL(t *testing.T) {
 	}
 }
 
+func TestBuildAndroidVMResolvConf(t *testing.T) {
+	if got, want := buildAndroidVMResolvConf(""), "nameserver 223.5.5.5\nnameserver 8.8.8.8\nnameserver 119.29.29.29\n"; got != want {
+		t.Fatalf("empty host dns: got %q want %q", got, want)
+	}
+	if got, want := buildAndroidVMResolvConf("127.0.0.1,10.0.2.3,2001:4860:4860::8888,192.168.31.1,8.8.8.8;rm -rf /"), "nameserver 192.168.31.1\nnameserver 223.5.5.5\nnameserver 8.8.8.8\n"; got != want {
+		t.Fatalf("filtered host dns: got %q want %q", got, want)
+	}
+	if got, want := buildAndroidVMResolvConf("223.5.5.5"), "nameserver 223.5.5.5\nnameserver 8.8.8.8\nnameserver 119.29.29.29\n"; got != want {
+		t.Fatalf("dedup host dns: got %q want %q", got, want)
+	}
+}
+
+func TestConfigureGuestDNS(t *testing.T) {
+	t.Setenv(androidVMDNSEnvKey, "192.168.1.1")
+	wsRoot := t.TempDir()
+	var gotReq guestExecRequest
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != "/exec" {
+				t.Fatalf("unexpected path %s", r.URL.Path)
+			}
+			_ = json.NewDecoder(r.Body).Decode(&gotReq)
+			code := 0
+			raw, _ := json.Marshal(guestExecResponse{Started: true, ExitCode: &code})
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(raw))}, nil
+		}),
+	}
+	mgr := newAndroidVMManager(androidVMConfig{
+		WorkspaceRoot: wsRoot,
+		httpClient:    client,
+	})
+	vm := &runningAndroidVM{baseURL: "http://guest.test", token: "tok"}
+	mgr.configureGuestDNS(context.Background(), vm, wsRoot)
+
+	if gotReq.WorkspaceRel != ".vm-init" || gotReq.Command != "sh" {
+		t.Fatalf("unexpected dns exec req: %+v", gotReq)
+	}
+	wantConf := "nameserver 192.168.1.1\nnameserver 223.5.5.5\nnameserver 8.8.8.8\n"
+	if len(gotReq.Args) != 4 || gotReq.Args[3] != wantConf {
+		t.Fatalf("unexpected dns exec args: %#v", gotReq.Args)
+	}
+	if _, err := os.Stat(filepath.Join(wsRoot, ".vm-init")); !os.IsNotExist(err) {
+		t.Fatalf("expected .vm-init temp dir to be cleaned up, stat err=%v", err)
+	}
+}
+
 func TestBuildAndroidQEMUArgs(t *testing.T) {
 	libDir := t.TempDir()
 	vmDir := t.TempDir()

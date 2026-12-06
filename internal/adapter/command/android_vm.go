@@ -29,7 +29,11 @@ const (
 	androidQEMUBinaryName    = "libqemu-system-aarch64.so"
 	androidVMInstalledFile   = "installed.json"
 	androidVMGuestHost       = "10.0.2.2"
+	androidVMDNSEnvKey       = "MASS_ANDROID_VM_DNS"
+	androidVMMaxNameservers  = 3
 )
+
+var androidVMFallbackDNS = []string{"223.5.5.5", "8.8.8.8", "119.29.29.29"}
 
 type AndroidVMArtifact struct {
 	Key    string `json:"key"`
@@ -112,6 +116,58 @@ func loadInstalledAndroidVM(vmDir string) (AndroidVMInstalled, error) {
 		}
 	}
 	return inst, nil
+}
+
+// buildAndroidVMResolvConf constructs a musl-compatible /etc/resolv.conf
+// (at most 3 IPv4 nameservers queried in parallel). Termux's libslirp hardcodes
+// /data/data/com.termux/files/usr/etc/resolv.conf, which does not exist in our
+// APK, making 10.0.2.3 DNS forwarding fail. Writing direct IPv4 upstream DNS
+// servers (active host DNS + public fallbacks) bypasses 10.0.2.3 cleanly.
+func buildAndroidVMResolvConf(rawHostDNS string) string {
+	seen := make(map[string]bool, androidVMMaxNameservers)
+	servers := make([]string, 0, androidVMMaxNameservers)
+	addIPv4 := func(raw string, maxTotal int) {
+		if len(servers) >= maxTotal {
+			return
+		}
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil {
+			return
+		}
+		v4 := ip.To4()
+		if v4 == nil || v4.IsLoopback() || v4.IsUnspecified() || v4.IsMulticast() || v4.IsLinkLocalUnicast() {
+			return
+		}
+		// Skip QEMU SLiRP virtual subnet (10.0.2.0/24), especially broken 10.0.2.3.
+		if v4[0] == 10 && v4[1] == 0 && v4[2] == 2 {
+			return
+		}
+		s := v4.String()
+		if seen[s] {
+			return
+		}
+		seen[s] = true
+		servers = append(servers, s)
+	}
+
+	// Include at most one active host IPv4 DNS so local/intranet names resolve
+	// while leaving 2 slots for public DNS queried in parallel by musl libc.
+	for _, token := range strings.FieldsFunc(rawHostDNS, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	}) {
+		addIPv4(token, 1)
+	}
+	for _, fallback := range androidVMFallbackDNS {
+		addIPv4(fallback, androidVMMaxNameservers)
+	}
+
+	var b strings.Builder
+	for _, s := range servers {
+		b.WriteString("nameserver ")
+		b.WriteString(s)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 // rewriteAndroidVMAPIURL rewrites host loopback MASS_API_URL entries to QEMU's
@@ -538,8 +594,42 @@ func (m *androidVMManager) startQEMUProcess(ctx context.Context, installed Andro
 		}
 		return nil, fmt.Errorf("Android Linux VM failed to boot: %w", err)
 	}
+	m.configureGuestDNS(readyCtx, vm, workspaceRoot)
 	m.cfg.Logger.Info("Android Linux VM ready", "version", installed.Version, "port", hostPort)
 	return vm, nil
+}
+
+func (m *androidVMManager) configureGuestDNS(ctx context.Context, vm *runningAndroidVM, workspaceRoot string) {
+	resolvConf := buildAndroidVMResolvConf(os.Getenv(androidVMDNSEnvKey))
+	if resolvConf == "" || workspaceRoot == "" {
+		return
+	}
+	initRel := ".vm-init"
+	initDir := filepath.Join(workspaceRoot, initRel)
+	if err := os.MkdirAll(initDir, 0700); err != nil {
+		m.cfg.Logger.Warn("skip Android VM DNS setup: create init dir failed", "error", err)
+		return
+	}
+	defer os.RemoveAll(initDir)
+
+	dnsCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	resp, err := m.postExec(dnsCtx, vm, guestExecRequest{
+		WorkspaceRel:   initRel,
+		Command:        "sh",
+		Args:           []string{"-c", `printf '%s' "$1" > /etc/resolv.conf`, "sh", resolvConf},
+		TimeoutMS:      3000,
+		MaxOutputBytes: 1024,
+	})
+	if err != nil {
+		m.cfg.Logger.Warn("Android VM DNS setup request failed", "error", err)
+		return
+	}
+	if resp.Error != "" || resp.ExitCode == nil || *resp.ExitCode != 0 {
+		m.cfg.Logger.Warn("Android VM DNS setup command failed", "error", resp.Error, "stderr", strings.TrimSpace(resp.Stderr))
+		return
+	}
+	m.cfg.Logger.Info("configured Android Linux VM DNS", "resolv_conf", strings.ReplaceAll(strings.TrimSpace(resolvConf), "\n", ", "))
 }
 
 func (m *androidVMManager) waitForGuestHealth(ctx context.Context, vm *runningAndroidVM) error {
