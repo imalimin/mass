@@ -218,6 +218,7 @@ func (l *RuntimeLease) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if l.multiNode {
+		_, _ = l.store.DB.ExecContext(ctx, "UPDATE runs SET owner_node_id=NULL,lease_expires_at=NULL WHERE owner_node_id=? AND status='queued'", l.ID)
 		_, _ = l.store.DB.ExecContext(ctx, "UPDATE runs SET lease_expires_at=UTC_TIMESTAMP(6) WHERE owner_node_id=? AND status='running'", l.ID)
 		_, _ = l.store.DB.ExecContext(ctx, "UPDATE evaluation_experiments SET lease_expires_at=UTC_TIMESTAMP(6) WHERE owner_node_id=? AND completed_at IS NULL", l.ID)
 		_, err := l.store.DB.ExecContext(ctx, "DELETE FROM runtime_nodes WHERE node_id=?", l.ID)

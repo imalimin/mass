@@ -397,6 +397,17 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		tools := &dispatcher.Dispatcher{Registry: registryService, Handler: &builtin.Handler{Files: fileService, Command: commands, Journal: runJournal, Subagent: subRunner}, Control: budget, Journal: runJournal, Trace: recorder}
 		return &executor.Executor{Planner: contextPlanner, Model: gateway, Tools: tools, Control: budget}, nil
 	}
+	finalizeInterrupted := func(rctx context.Context, s run.Snapshot, reason string) error {
+		plan := run.CleanupPlan{Outcome: run.Outcome{Status: "failed", Error: "interrupted"}, At: time.Now().UTC().Truncate(time.Microsecond), WorkspaceReady: false}
+		diagnostic.Record(diagnostic.WithRun(rctx, diagnosticLog, s), "warn", "run.interrupted", "reason=%s state=running", reason)
+		if err := scope(s).SavePlan(rctx, plan); err != nil {
+			return err
+		}
+		cleanup, stop := context.WithTimeout(rctx, c.Runtime.SnapshotTimeout)
+		err := finisher.Finish(cleanup, s, plan)
+		stop()
+		return err
+	}
 	recoverExpired := func(rctx context.Context) error {
 		interrupted, err := coordinator.RecoveryCandidates(rctx)
 		if err != nil {
@@ -414,19 +425,44 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			} else if err = lease.AdoptInterrupted(rctx, s); err != nil {
 				return err
 			}
-			plan := run.CleanupPlan{Outcome: run.Outcome{Status: "failed", Error: "interrupted"}, At: time.Now().UTC().Truncate(time.Microsecond), WorkspaceReady: false}
-			diagnostic.Record(diagnostic.WithRun(rctx, diagnosticLog, s), "warn", "run.interrupted", "reason=recovery state=running")
-			if err = scope(s).SavePlan(rctx, plan); err != nil {
-				return err
-			}
-			cleanup, stop := context.WithTimeout(rctx, c.Runtime.SnapshotTimeout)
-			err = finisher.Finish(cleanup, s, plan)
-			stop()
-			if err != nil {
+			if err = finalizeInterrupted(rctx, s, "recovery"); err != nil {
 				return err
 			}
 		}
 		return nil
+	}
+	recoverStaleRemote := func(rctx context.Context) (int, error) {
+		if sessions == nil {
+			return 0, nil
+		}
+		stale, err := sessions.StaleRecoveryCandidates(rctx)
+		if err != nil {
+			return 0, err
+		}
+		recovered := 0
+		for _, s := range stale {
+			if rctx.Err() != nil {
+				break
+			}
+			done, err := sessions.RecoverStale(rctx, s)
+			if err != nil {
+				if rctx.Err() == nil {
+					logger.Warn("stale run recovery claim pending", "run_id", s.ID, "error", err)
+				}
+				continue
+			}
+			if done {
+				continue
+			}
+			if err := finalizeInterrupted(rctx, s, "stale_remote_recovery"); err != nil {
+				if rctx.Err() == nil {
+					logger.Warn("stale run recovery finish pending", "run_id", s.ID, "error", err)
+				}
+				continue
+			}
+			recovered++
+		}
+		return recovered, nil
 	}
 	if err := recoverExpired(ctx); err != nil {
 		cancel()
@@ -495,6 +531,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		lastExpiry := time.Time{}
+		lastStaleRecovery := time.Now()
 		lastCacheSweep := time.Time{}
 		for {
 			ready := saveTraces(ctx)
@@ -553,6 +590,18 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 					logger.Warn("waiting run expiry pending", "error", err)
 				} else if resumed > 0 {
 					schedulerService.Notify()
+				}
+			}
+			if sessions != nil && time.Since(lastStaleRecovery) >= 30*time.Second {
+				lastStaleRecovery = time.Now()
+				recTimeout := max(30*time.Second, c.Runtime.SnapshotTimeout+15*time.Second)
+				recCtx, stop := context.WithTimeout(ctx, recTimeout)
+				recovered, err := recoverStaleRemote(recCtx)
+				stop()
+				if err != nil && ctx.Err() == nil {
+					logger.Warn("stale run recovery pending", "error", err)
+				} else if recovered > 0 {
+					logger.Info("recovered stale remote runs", "count", recovered)
 				}
 			}
 			select {

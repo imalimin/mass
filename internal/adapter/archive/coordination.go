@@ -65,18 +65,53 @@ func (r *Runtime) candidates(ctx context.Context, where string, limit int, where
 }
 func (r *Runtime) Candidates(ctx context.Context, limit int) ([]run.Snapshot, error) {
 	if r.Lease != nil && r.Lease.ID != "" {
-		return r.candidates(ctx, "r.status='queued' AND (r.owner_node_id=? OR r.owner_node_id IS NULL)", limit, r.Lease.ID)
+		return r.candidates(
+			ctx,
+			"r.status='queued' AND (r.owner_node_id=? OR r.owner_node_id IS NULL OR r.lease_expires_at IS NULL OR r.lease_expires_at < UTC_TIMESTAMP(6))",
+			limit,
+			r.Lease.ID,
+		)
 	}
 	return r.candidates(ctx, "r.status='queued'", limit)
 }
 func (r *Runtime) RecoveryCandidates(ctx context.Context) ([]run.Snapshot, error) {
 	if r.Lease != nil && r.Lease.ID != "" {
-		return r.candidates(ctx, "r.status='running' AND r.owner_node_id=?", 1<<31-1, r.Lease.ID)
+		return r.candidates(
+			ctx,
+			"r.status='running' AND (r.owner_node_id=? OR r.lease_expires_at IS NULL OR r.lease_expires_at < DATE_SUB(UTC_TIMESTAMP(6), INTERVAL ? SECOND))",
+			1<<31-1,
+			r.Lease.ID, r.staleGraceSeconds(),
+		)
 	}
 	return r.candidates(ctx, "r.status='running' AND (r.lease_expires_at IS NULL OR r.lease_expires_at < UTC_TIMESTAMP(6))", 1<<31-1)
 }
 
+// StaleRecoveryCandidates selects running runs owned by other nodes (or unowned)
+// whose lease has expired past the stale grace window. It never selects runs
+// owned by the current node, making it safe to poll periodically alongside active work.
+func (r *Runtime) StaleRecoveryCandidates(ctx context.Context) ([]run.Snapshot, error) {
+	if r.Lease == nil || r.Lease.ID == "" {
+		return []run.Snapshot{}, nil
+	}
+	return r.candidates(
+		ctx,
+		"r.status='running' AND (r.owner_node_id IS NULL OR r.owner_node_id<>?) AND (r.lease_expires_at IS NULL OR r.lease_expires_at < DATE_SUB(UTC_TIMESTAMP(6), INTERVAL ? SECOND))",
+		50,
+		r.Lease.ID, r.staleGraceSeconds(),
+	)
+}
+
 func (r *Runtime) Recover(ctx context.Context, snapshot run.Snapshot) (bool, error) {
+	return r.recoverRun(ctx, snapshot, true)
+}
+
+// RecoverStale atomically claims an abandoned running run from another node whose
+// lease expired past the stale grace window so the caller can finalize it as interrupted.
+func (r *Runtime) RecoverStale(ctx context.Context, snapshot run.Snapshot) (bool, error) {
+	return r.recoverRun(ctx, snapshot, false)
+}
+
+func (r *Runtime) recoverRun(ctx context.Context, snapshot run.Snapshot, includeOwn bool) (bool, error) {
 	if err := r.Check(ctx); err != nil {
 		return false, err
 	}
@@ -87,11 +122,21 @@ func (r *Runtime) Recover(ctx context.Context, snapshot run.Snapshot) (bool, err
 	var res sql.Result
 	var err error
 	if r.Lease != nil && r.Lease.ID != "" {
-		res, err = r.DB.DB.ExecContext(ctx,
-			"UPDATE runs SET owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='running' AND owner_node_id=?",
-			r.Lease.ID, leaseSec, snapshot.ID, r.Lease.ID,
-		)
+		if includeOwn {
+			res, err = r.DB.DB.ExecContext(ctx,
+				"UPDATE runs SET owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='running' AND (owner_node_id=? OR lease_expires_at IS NULL OR lease_expires_at < DATE_SUB(UTC_TIMESTAMP(6), INTERVAL ? SECOND))",
+				r.Lease.ID, leaseSec, snapshot.ID, r.Lease.ID, r.staleGraceSeconds(),
+			)
+		} else {
+			res, err = r.DB.DB.ExecContext(ctx,
+				"UPDATE runs SET owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='running' AND (owner_node_id IS NULL OR owner_node_id<>?) AND (lease_expires_at IS NULL OR lease_expires_at < DATE_SUB(UTC_TIMESTAMP(6), INTERVAL ? SECOND))",
+				r.Lease.ID, leaseSec, snapshot.ID, r.Lease.ID, r.staleGraceSeconds(),
+			)
+		}
 	} else {
+		if !includeOwn {
+			return true, nil
+		}
 		res, err = r.DB.DB.ExecContext(ctx,
 			"UPDATE runs SET owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='running' AND (lease_expires_at IS NULL OR lease_expires_at < UTC_TIMESTAMP(6))",
 			r.Lease.ID, leaseSec, snapshot.ID,
@@ -137,6 +182,8 @@ func (r *Runtime) Recover(ctx context.Context, snapshot run.Snapshot) (bool, err
 		}
 		state.view.Status = "running"
 		state.view.OwnerID = r.Lease.ID
+		state.view.OwnedLocally = true
+		state.view.OwnerStale = false
 		state.view.StartedAt = &start.Time
 		return nil
 	})
@@ -147,43 +194,47 @@ func (r *Runtime) Claim(ctx context.Context, snapshot run.Snapshot) (run.View, e
 	if err := r.Check(ctx); err != nil {
 		return run.View{}, err
 	}
-	s, err := r.lock(ctx, snapshot.SpaceID, snapshot.SessionID)
+	var out run.View
+	err := r.withSessionLock(ctx, snapshot.SessionID, func(ctx context.Context) error {
+		s, err := r.lock(ctx, snapshot.SpaceID, snapshot.SessionID)
+		if err != nil {
+			return err
+		}
+		defer s.Unlock()
+		state := s.runs[snapshot.ID]
+		if state == nil || state.final != nil || state.view.Status != "queued" || state.view.CancelRequested {
+			return run.ErrState
+		}
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		leaseSec := 30
+		if r.Lease != nil {
+			leaseSec = max(1, int(r.Lease.LeaseDuration()/time.Second))
+		}
+		result, err := r.DB.DB.ExecContext(ctx,
+			"UPDATE runs SET status='running',started_at=COALESCE(started_at,?),owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='queued' AND (owner_node_id=? OR owner_node_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at < UTC_TIMESTAMP(6))",
+			now, r.Lease.ID, leaseSec, snapshot.ID, r.Lease.ID,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := result.RowsAffected(); n != 1 {
+			return run.ErrState
+		}
+		state.view.Status, state.view.OwnerID = "running", r.Lease.ID
+		state.view.OwnedLocally, state.view.OwnerStale = true, false
+		if state.view.StartedAt == nil {
+			state.view.StartedAt = &now
+		}
+		diagnostic.Record(diagnostic.WithRun(ctx, r.DiagnosticLog, snapshot), "info", "run.claimed", "queue_ms=%d", now.Sub(snapshot.CreatedAt).Milliseconds())
+		event := journal.New(snapshot.ActorID, "run.started", snapshot.ID, journal.StartData{OwnerID: r.Lease.ID})
+		event.OccurredAt = now
+		s.append(event)
+		out = state.view
+		return nil
+	})
 	if err != nil {
 		return run.View{}, err
 	}
-	state := s.runs[snapshot.ID]
-	if state == nil || state.final != nil || state.view.Status != "queued" || state.view.CancelRequested {
-		s.Unlock()
-		return run.View{}, run.ErrState
-	}
-	now := time.Now().UTC().Truncate(time.Microsecond)
-	leaseSec := 30
-	if r.Lease != nil {
-		leaseSec = max(1, int(r.Lease.LeaseDuration()/time.Second))
-	}
-	result, err := r.DB.DB.ExecContext(ctx,
-		"UPDATE runs SET status='running',started_at=COALESCE(started_at,?),owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='queued' AND (owner_node_id=? OR owner_node_id IS NULL)",
-		now, r.Lease.ID, leaseSec, snapshot.ID, r.Lease.ID,
-	)
-	if err != nil {
-		s.Unlock()
-		return run.View{}, err
-	}
-	if n, _ := result.RowsAffected(); n != 1 {
-		s.Unlock()
-		return run.View{}, run.ErrState
-	}
-	state.view.Status, state.view.OwnerID = "running", r.Lease.ID
-	state.view.OwnedLocally, state.view.OwnerStale = true, false
-	if state.view.StartedAt == nil {
-		state.view.StartedAt = &now
-	}
-	diagnostic.Record(diagnostic.WithRun(ctx, r.DiagnosticLog, snapshot), "info", "run.claimed", "queue_ms=%d", now.Sub(snapshot.CreatedAt).Milliseconds())
-	event := journal.New(snapshot.ActorID, "run.started", snapshot.ID, journal.StartData{OwnerID: r.Lease.ID})
-	event.OccurredAt = now
-	s.append(event)
-	out := state.view
-	s.Unlock()
 	r.syncStepProgress(ctx, snapshot.ActorID, snapshot.SpaceID, snapshot.ID)
 	return out, nil
 }
