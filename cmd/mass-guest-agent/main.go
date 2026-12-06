@@ -32,6 +32,7 @@ type execRequest struct {
 	Args           []string          `json:"args"`
 	Env            []string          `json:"env"`
 	SkillMounts    map[string]string `json:"skill_mounts,omitempty"`
+	ToolOutputRel  string            `json:"tool_output_rel,omitempty"`
 	TimeoutMS      int64             `json:"timeout_ms,omitempty"`
 	MaxOutputBytes int               `json:"max_output_bytes,omitempty"`
 }
@@ -246,6 +247,20 @@ func (a *agentServer) execute(ctx context.Context, req execRequest) execResponse
 			}
 		}
 		env = append(env, "MASS_SKILLS_DIR="+skillsDir)
+	}
+	if req.ToolOutputRel != "" {
+		target, err := safeSubpath(a.mountRoot, req.ToolOutputRel)
+		if err != nil {
+			return execResponse{Error: fmt.Sprintf("invalid tool output path: %v", err)}
+		}
+		sessionDir := filepath.Join(tmp, "session")
+		if err := os.Mkdir(sessionDir, 0700); err != nil {
+			return execResponse{Error: err.Error()}
+		}
+		if err := os.Symlink(target, filepath.Join(sessionDir, "tool-outputs")); err != nil {
+			return execResponse{Error: err.Error()}
+		}
+		env = append(env, "MASS_SESSION_DIR="+sessionDir)
 	}
 	env = append(env, req.Env...)
 

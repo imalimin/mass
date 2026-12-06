@@ -270,6 +270,44 @@ func (r *Recorder) Subagents(runID string) []SubagentRecord {
 	return out
 }
 
+// SpilledOutputs collects all spilled tool outputs recorded so far for runID
+// (including completed subagent steps).
+func (r *Recorder) SpilledOutputs(runID string) []run.SpilledOutput {
+	if r == nil || runID == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []run.SpilledOutput
+	seen := map[string]bool{}
+	collect := func(tools []Tool) {
+		for _, tl := range tools {
+			if len(tl.Result) == 0 {
+				continue
+			}
+			var tr run.ToolResult
+			if json.Unmarshal(tl.Result, &tr) != nil {
+				continue
+			}
+			for _, sp := range tr.SpilledOutputs {
+				if sp.Path != "" && !seen[sp.Path] {
+					seen[sp.Path] = true
+					out = append(out, sp)
+				}
+			}
+		}
+	}
+	for _, step := range r.runs[runID] {
+		collect(step.Tools)
+	}
+	for _, sub := range r.subagents[runID] {
+		for _, step := range sub.Steps {
+			collect(step.Tools)
+		}
+	}
+	return out
+}
+
 func (r *Recorder) Forget(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

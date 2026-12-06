@@ -35,9 +35,10 @@ type Repository interface {
 	RuntimeArtifact(context.Context, string, string, string) (run.Artifact, error)
 }
 type Service struct {
-	ModelAttempts int
-	ToolPolicy    run.ToolPolicy
-	ResolveTools  func([]run.ToolSpec) ([]run.ToolSpec, error)
+	ModelAttempts       int
+	ContextExcerptBytes int
+	ToolPolicy          run.ToolPolicy
+	ResolveTools        func([]run.ToolSpec) ([]run.ToolSpec, error)
 	Repo          Repository
 	Catalog       *catalog.Service
 	Identity      *identity.Service
@@ -166,7 +167,7 @@ func (s *Service) Create(ctx context.Context, actor, space string, in CreateInpu
 	b := version.Bundle
 	c := b.Config
 	c.Context.Normalize()
-	d := run.Definition{VersionID: version.ID, AgentID: in.AgentID, Debug: version.Debug, PlatformVersion: run.PlatformVersion, Platform: run.PlatformInstructions, Instructions: b.Document.Markdown, Skills: []run.Skill{}, Model: Model(*b.Model), Tools: []run.ToolSpec{}, Compression: c.Context.Compression, MaxInputTokens: c.Context.MaxInputTokens, OutputTokens: c.Context.MaxTokens, MaxSteps: c.Limits.MaxSteps, TimeoutSeconds: c.Limits.TimeoutSeconds}
+	d := run.Definition{VersionID: version.ID, AgentID: in.AgentID, Debug: version.Debug, PlatformVersion: run.PlatformVersion, Platform: run.FormatPlatformInstructions(s.ContextExcerptBytes), Instructions: b.Document.Markdown, Skills: []run.Skill{}, Model: Model(*b.Model), Tools: []run.ToolSpec{}, Compression: c.Context.Compression, MaxInputTokens: c.Context.MaxInputTokens, OutputTokens: c.Context.MaxTokens, MaxSteps: c.Limits.MaxSteps, TimeoutSeconds: c.Limits.TimeoutSeconds}
 	var refs []storage.Ref
 	if !shared && draftRevision == 0 {
 		refs = append(refs, storage.Ref{Role: "agent_version", ObjectID: version.ContentID, SHA256: version.SHA256})

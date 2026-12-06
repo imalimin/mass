@@ -67,7 +67,7 @@ func TestCompleteGroupsAndExplicitFailures(t *testing.T) {
 	e := add("model.response.completed", journal.ResponseData{AttemptID: attempt, MessageID: uuid.NewString(), ContentID: ref.ObjectID, FinishReason: "tool_calls", Calls: calls}, ref)
 	history[len(history)-1].EventID = responseID
 	_ = e
-	result := run.ToolResult{CallID: calls[0].ID, Status: "completed", Complete: true, SideEffect: "none", Data: json.RawMessage(`{"text":"` + strings.Repeat("中", 5000) + `"}`)}
+	result := run.ToolResult{CallID: calls[0].ID, Status: "completed", Complete: true, SideEffect: "none", Data: json.RawMessage(`{"text":"` + strings.Repeat("中", 7000) + `"}`)}
 	ref = put(result)
 	add("tool.execution.completed", journal.ToolData{CallID: calls[0].ID, ResponseEventID: responseID, Name: "read_file", Version: "1", ArgumentsSHA256: journal.Digest(calls[0].Arguments), ContentID: ref.ObjectID, Status: "completed", SideEffect: "none"}, ref)
 	p := &projector.Projector{Content: content}
@@ -86,7 +86,7 @@ func TestCompleteGroupsAndExplicitFailures(t *testing.T) {
 	if len(a.Messages) != 5 || a.Messages[1].Role != "assistant" || a.Messages[2].ToolCallID != "wire-1" || a.Messages[3].ToolCallID != "wire-2" || !strings.Contains(a.Messages[3].Content, "committed") {
 		t.Fatal("complete failed-run facts dropped or reordered")
 	}
-	if a.Spec.Blocks[1].Reason != "fixed_result_excerpt" || !strings.Contains(a.Messages[2].Content, "original_content_id") || len(a.Messages[2].Content) > 6000 {
+	if a.Spec.Blocks[1].Reason != "fixed_result_excerpt" || !strings.Contains(a.Messages[2].Content, "original_content_id") || len(a.Messages[2].Content) > 20000 {
 		t.Fatal("large result excerpt")
 	}
 	if !bytes.Equal(a.Messages[1].Native, response.Message.Native) {
@@ -589,5 +589,103 @@ func TestUsageCalibrationAndLegacyCounterReplay(t *testing.T) {
 	legacy, err := p.Build(ctx, s, history, nil, legacySpec)
 	if err != nil || legacy.Spec.Counter != projector.LegacyCounter {
 		t.Fatalf("legacy counter replay failed: err=%v counter=%s", err, legacy.Spec.Counter)
+	}
+}
+
+func TestProjectorV4HeadTailAndSpilledOutputsAndV3Compat(t *testing.T) {
+	ctx := context.Background()
+	blobs := fakes.NewBlobs()
+	repo := objects{}
+	content := &resource.ContentStore{Repo: repo, Blobs: blobs, Prefix: "test", MaxBytes: 32 << 20}
+	s := run.Snapshot{
+		ID: uuid.NewString(), ActorID: uuid.NewString(), SpaceID: storage.NewShortID(), SessionID: storage.NewShortID(),
+		Definition: run.Definition{Platform: "p", Instructions: "i", MaxInputTokens: 100000, OutputTokens: 256, Model: run.ModelConfig{ContextWindow: 120000}},
+	}
+	put := func(v any) storage.Ref {
+		raw, _ := json.Marshal(v)
+		o, e := content.Put(ctx, s.ActorID, s.SpaceID, uuid.NewString(), "test", "application/json", bytes.NewReader(raw))
+		if e != nil {
+			t.Fatal(e)
+		}
+		return storage.Ref{Role: "content", ObjectID: o.ID, SHA256: o.SHA256}
+	}
+	s.DefinitionRef = put(s.Definition)
+	var history []journal.Event
+	add := func(kind string, v any, refs ...storage.Ref) journal.Event {
+		e := journal.New(s.ActorID, kind, s.ID, v, refs...)
+		ev := journal.Event{Proposed: e, SpaceID: s.SpaceID, SessionID: s.SessionID, Sequence: int64(len(history) + 1)}
+		history = append(history, ev)
+		return ev
+	}
+	attempt := uuid.NewString()
+	add("model.attempt.started", journal.AttemptData{ID: attempt, ProjectionEventID: uuid.NewString(), MessageID: uuid.NewString(), Purpose: "task", Source: "fake"})
+	responseID := uuid.NewString()
+	calls := []run.Call{{ID: uuid.NewString(), NativeID: "wire-1", Name: "run_command", Arguments: `{"command":"echo hi"}`, ResponseEventID: responseID}}
+	resp := run.Reply{Message: run.Message{Role: "assistant", ToolCalls: calls}, FinishReason: "tool_calls"}
+	ref := put(resp)
+	add("model.response.completed", journal.ResponseData{AttemptID: attempt, MessageID: uuid.NewString(), ContentID: ref.ObjectID, FinishReason: "tool_calls", Calls: calls}, ref)
+	history[len(history)-1].EventID = responseID
+
+	bigData := `{"stdout":"HEAD_MARKER_` + strings.Repeat("x", 10000) + `_TAIL_MARKER"}`
+	tr := run.ToolResult{
+		CallID: calls[0].ID, Status: "completed", Complete: false, Truncated: true, SideEffect: "committed",
+		Data: json.RawMessage(bigData),
+		SpilledOutputs: []run.SpilledOutput{{
+			Field: "stdout", Path: "tool-outputs/call1.stdout.txt", Bytes: 200000, Lines: 5000,
+		}},
+	}
+	rawTR, _ := json.Marshal(tr)
+
+	// 1. v4 with configured ExcerptBytes=6000 triggers head+tail excerpt and preserves spilled_outputs.
+	p := &projector.Projector{
+		Content:      content,
+		ExcerptBytes: 6000,
+		ToolResult:   func(_, _ string) json.RawMessage { return rawTR },
+	}
+	v4, err := p.Project(ctx, s, history, int64(len(history)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolMsg := v4.Messages[2].Content
+	if v4.Spec.Blocks[1].Reason != "fixed_result_excerpt" {
+		t.Fatalf("expected fixed_result_excerpt, got %s", v4.Spec.Blocks[1].Reason)
+	}
+	if !strings.Contains(toolMsg, "HEAD_MARKER") || !strings.Contains(toolMsg, "TAIL_MARKER") {
+		t.Fatalf("expected both head and tail preserved in v4 excerpt, got: %s", toolMsg)
+	}
+	if !strings.Contains(toolMsg, `"$MASS_SESSION_DIR/tool-outputs/call1.stdout.txt"`) {
+		t.Fatalf("expected spilled_outputs path prefixed with $MASS_SESSION_DIR in v4 excerpt, got: %s", toolMsg)
+	}
+
+	// 2. v4 with default 16 KiB preserves the 10 KiB tool result without fixed_result_excerpt,
+	// and still renders spilled_outputs[].path with $MASS_SESSION_DIR/ for the model.
+	pDefault := &projector.Projector{
+		Content:    content,
+		ToolResult: func(_, _ string) json.RawMessage { return rawTR },
+	}
+	v4Full, err := pDefault.Project(ctx, s, history, int64(len(history)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v4Full.Spec.Blocks[1].Reason == "fixed_result_excerpt" {
+		t.Fatalf("expected 10 KiB result preserved under 16 KiB limit")
+	}
+	if !strings.Contains(v4Full.Messages[2].Content, `"$MASS_SESSION_DIR/tool-outputs/call1.stdout.txt"`) {
+		t.Fatalf("expected model-visible spilled_outputs path prefixed with $MASS_SESSION_DIR, got: %s", v4Full.Messages[2].Content)
+	}
+	// Stored raw ToolResult stays pure relative path.
+	if strings.Contains(string(rawTR), "$MASS_SESSION_DIR") {
+		t.Fatalf("stored raw tool result must remain relative path, got: %s", rawTR)
+	}
+
+	// 3. Legacy v3 spec replays with 4096 B prefix-only truncation.
+	v3Spec := v4.Spec
+	v3Spec.Renderer = projector.LegacyRendererV3
+	v3, err := pDefault.Build(ctx, s, history, nil, v3Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v3.Spec.Blocks[1].Reason != "fixed_result_excerpt" || strings.Contains(v3.Messages[2].Content, "TAIL_MARKER") {
+		t.Fatalf("expected v3 legacy prefix-only behavior, got reason=%s", v3.Spec.Blocks[1].Reason)
 	}
 }

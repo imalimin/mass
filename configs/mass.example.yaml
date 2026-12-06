@@ -50,3 +50,9 @@ tools:
     max_network_body_bytes: 2097152
   command:
     linux_sandbox: "auto" # auto (default: use bwrap when available, degrade to direct execution in restricted containers) | bwrap (strict) | none (disable bwrap; also MASS_LINUX_SANDBOX)
+  output:
+    context_excerpt_bytes: 16384 # Projector fallback excerpt limit & read_file default preview limit (default 16 KiB).
+    inline_bytes: 12288 # Tool inline preview / spill-to-disk trigger threshold (default 12 KiB).
+    stderr_reserve_bytes: 4096 # Minimum preview budget reserved for non-empty run_command stderr (default 4 KiB).
+    max_spill_bytes: 16777216 # Per-file spill capture and grep limit (default 16 MiB).
+    cache_ttl: "24h" # Local cold cache eviction TTL for TOS-uploaded spilled outputs.

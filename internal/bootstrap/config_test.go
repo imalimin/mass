@@ -239,3 +239,53 @@ func TestSubagentConfigValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestToolOutputConfiguration(t *testing.T) {
+	data, err := os.ReadFile("../../configs/mass.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := ParseConfig(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Tools.Output.ContextExcerptBytes != 16384 ||
+		base.Tools.Output.InlineBytes != 12288 ||
+		base.Tools.Output.StderrReserveBytes != 4096 ||
+		base.Tools.Output.MaxSpillBytes != 16<<20 ||
+		base.Tools.Output.CacheTTL != 24*time.Hour {
+		t.Fatalf("unexpected default tools.output: %+v", base.Tools.Output)
+	}
+	// Omitting tools.output section uses defaults cleanly.
+	idx := strings.Index(string(data), "  output:\n")
+	if idx < 0 {
+		t.Fatal("expected tools.output in mass.example.yaml")
+	}
+	parsed, err := ParseConfig(data[:idx])
+	if err != nil || parsed.Tools.Output != base.Tools.Output {
+		t.Fatalf("omitted tools.output = %+v, want %+v, err = %v", parsed.Tools.Output, base.Tools.Output, err)
+	}
+	// Invalid relationships are rejected.
+	cases := []struct {
+		name string
+		mut  func(*Config)
+	}{
+		{"excerpt_too_small", func(c *Config) { c.Tools.Output.ContextExcerptBytes = 2048 }},
+		{"inline_exceeds_excerpt", func(c *Config) { c.Tools.Output.InlineBytes = c.Tools.Output.ContextExcerptBytes + 1 }},
+		{"inline_too_small", func(c *Config) { c.Tools.Output.InlineBytes = 512 }},
+		{"stderr_exceeds_inline", func(c *Config) { c.Tools.Output.StderrReserveBytes = c.Tools.Output.InlineBytes + 1 }},
+		{"stderr_negative", func(c *Config) { c.Tools.Output.StderrReserveBytes = -1 }},
+		{"max_spill_below_inline", func(c *Config) { c.Tools.Output.MaxSpillBytes = int64(c.Tools.Output.InlineBytes - 1) }},
+		{"max_spill_above_limit", func(c *Config) { c.Tools.Output.MaxSpillBytes = (256 << 20) + 1 }},
+		{"nonpositive_ttl", func(c *Config) { c.Tools.Output.CacheTTL = 0 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			tc.mut(&c)
+			if err := c.ValidateService(fixtureEnv); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}

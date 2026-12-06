@@ -3,11 +3,14 @@ package resource
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -18,24 +21,27 @@ import (
 )
 
 const (
-	defaultGlobLimit   = 200
-	maxGlobLimit       = 500
-	defaultGrepLimit   = 100
-	maxGrepLimit       = 500
-	maxGrepContext     = 5
-	maxSearchWalkCount = 50000
-	maxGrepFileBytes   = 2 << 20
-	maxGrepLineBytes   = 1024
-	maxGrepOutputBytes = 128 << 10
+	defaultGlobLimit         = 200
+	maxGlobLimit             = 500
+	defaultGrepLimit         = 100
+	maxGrepLimit             = 500
+	maxGrepContext           = 5
+	maxSearchWalkCount       = 50000
+	maxGrepFileBytes         = 2 << 20
+	maxGrepLineBytes         = 1024
+	maxGrepOutputBytes       = 128 << 10
+	maxGrepSpillCollectBytes = 4 << 20
 )
 
 type GlobInput struct {
+	CallID  string `json:"-"`
 	Pattern string `json:"pattern"`
 	Path    string `json:"path,omitempty"`
 	Limit   int    `json:"limit,omitempty"`
 }
 
 type GrepInput struct {
+	CallID        string `json:"-"`
 	Pattern       string `json:"pattern"`
 	Path          string `json:"path,omitempty"`
 	Include       string `json:"include,omitempty"`
@@ -151,6 +157,65 @@ func matchIncludeFilter(pattern []string, matchBasename bool, rel string) bool {
 	return matchGlobPath(pattern, rel)
 }
 
+func splitToolOutputSearchTarget(raw string) (relPath string, isDir bool, explicit bool, ok bool) {
+	trimmed := strings.TrimSuffix(raw, "/")
+	var rest string
+	switch {
+	case strings.HasPrefix(trimmed, "$"+run.SessionDirEnv+"/"):
+		rest = strings.TrimPrefix(trimmed, "$"+run.SessionDirEnv+"/")
+		explicit = true
+	case strings.HasPrefix(trimmed, "${"+run.SessionDirEnv+"}/"):
+		rest = strings.TrimPrefix(trimmed, "${"+run.SessionDirEnv+"}/")
+		explicit = true
+	default:
+		return "", false, false, false
+	}
+	if rest == run.ToolOutputDirName {
+		return "", true, true, true
+	}
+	if run.ValidRelativeToolOutputPath(rest) {
+		return rest, false, true, true
+	}
+	return "", false, true, false
+}
+
+func (f *FileService) withToolOutputSearchRoot(ctx context.Context, s run.Snapshot, relPath string, isDir bool, fn func(root *os.Root, target, displayPrefix string, maxFileBytes int64) error) error {
+	if err := f.Check(ctx, s); err != nil {
+		return err
+	}
+	if f.ToolOutputs == nil {
+		return run.ToolFailure("tool_output_not_found", "none")
+	}
+	maxFile := max(int64(maxGrepFileBytes), f.ToolOutputs.maxSpillBytes())
+	if isDir {
+		dir, err := f.ToolOutputs.Dir(s.SpaceID, s.SessionID)
+		if err != nil {
+			return err
+		}
+		if _, statErr := os.Stat(dir); errors.Is(statErr, os.ErrNotExist) {
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				return err
+			}
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		return fn(root, ".", "$"+run.SessionDirEnv+"/"+run.ToolOutputDirName, maxFile)
+	}
+	localPath, err := f.ToolOutputs.EnsureLocal(ctx, s.SpaceID, s.SessionID, relPath, "")
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(filepath.Dir(localPath))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return fn(root, filepath.Base(localPath), "$"+run.SessionDirEnv+"/"+run.ToolOutputDirName, maxFile)
+}
+
 func (f *FileService) withSearchRoot(ctx context.Context, s run.Snapshot, rawPath string, fn func(root *os.Root, target, displayPrefix string) error) error {
 	if skillName, rel, ok := splitSkillTarget(rawPath); ok {
 		if err := f.Check(ctx, s); err != nil {
@@ -177,6 +242,14 @@ func (f *FileService) withSearchRoot(ctx context.Context, s run.Snapshot, rawPat
 		}
 		defer root.Close()
 		return fn(root, target, "$"+SkillsDirEnv+"/"+skillName)
+	}
+	if relOut, isDir, explicit, ok := splitToolOutputSearchTarget(rawPath); explicit {
+		if !ok {
+			return storage.ErrInvalid
+		}
+		return f.withToolOutputSearchRoot(ctx, s, relOut, isDir, func(root *os.Root, target, displayPrefix string, _ int64) error {
+			return fn(root, target, displayPrefix)
+		})
 	}
 	target, valid := normalizeSearchDir(rawPath)
 	if !valid {
@@ -298,16 +371,81 @@ func (f *FileService) Glob(ctx context.Context, s run.Snapshot, in GlobInput) (r
 		return run.ToolResult{}, err
 	}
 	sort.Strings(matches)
-	res := dataResult(map[string]any{
+	payload := map[string]any{
 		"path":      displayPath,
 		"pattern":   in.Pattern,
 		"matches":   matches,
 		"count":     len(matches),
 		"truncated": truncated,
-	}, "none")
+	}
+	res := dataResult(payload, "none")
+	if f.ToolOutputs != nil && len(res.Data) > f.inlineLimit() && len(matches) > 0 {
+		fullBody := []byte(strings.Join(matches, "\n") + "\n")
+		if sp, saveErr := f.ToolOutputs.SaveBytes(ctx, s.SpaceID, s.SessionID, in.CallID, "matches", fullBody, truncated); saveErr == nil {
+			inlineMatches := trimGlobMatches(matches, f.inlineLimit()-512)
+			truncated = true
+			payload["matches"] = inlineMatches
+			payload["count"] = len(inlineMatches)
+			payload["total_count"] = len(matches)
+			payload["truncated"] = true
+			res = dataResult(payload, "none")
+			res.SpilledOutputs = []run.SpilledOutput{sp}
+		}
+	}
 	res.Complete = !truncated
 	res.Truncated = truncated
 	return res, nil
+}
+
+func trimGlobMatches(matches []string, budget int) []string {
+	if budget < 256 {
+		budget = 256
+	}
+	out := make([]string, 0, len(matches))
+	used := 0
+	for _, m := range matches {
+		cost := len(m) + 4
+		if len(out) > 0 && used+cost > budget {
+			break
+		}
+		out = append(out, m)
+		used += cost
+	}
+	return out
+}
+
+func formatGrepSpillText(matches []GrepMatch) []byte {
+	var b strings.Builder
+	for _, m := range matches {
+		for i, before := range m.Before {
+			lineNo := m.Line - len(m.Before) + i
+			fmt.Fprintf(&b, "%s-%d-%s\n", m.Path, lineNo, before)
+		}
+		fmt.Fprintf(&b, "%s:%d:%s\n", m.Path, m.Line, m.Text)
+		for i, after := range m.After {
+			lineNo := m.Line + 1 + i
+			fmt.Fprintf(&b, "%s-%d-%s\n", m.Path, lineNo, after)
+		}
+	}
+	return []byte(b.String())
+}
+
+func trimGrepMatches(matches []GrepMatch, budget int) []GrepMatch {
+	if budget < 512 {
+		budget = 512
+	}
+	out := make([]GrepMatch, 0, len(matches))
+	used := 0
+	for _, m := range matches {
+		raw, _ := json.Marshal(m)
+		cost := len(raw) + 2
+		if len(out) > 0 && used+cost > budget {
+			break
+		}
+		out = append(out, m)
+		used += cost
+	}
+	return out
 }
 
 func truncateUTF8Line(line string, maxBytes int) string {
@@ -373,8 +511,12 @@ func (f *FileService) Grep(ctx context.Context, s run.Snapshot, in GrepInput) (r
 	skippedFiles := 0
 	outputBytes := 0
 	truncated := false
+	maxOutputCollect := maxGrepOutputBytes
+	if f.ToolOutputs != nil {
+		maxOutputCollect = maxGrepSpillCollectBytes
+	}
 
-	scanFile := func(root *os.Root, entryPath, displayPrefix string) error {
+	scanFile := func(root *os.Root, entryPath, displayPrefix string, maxFileBytes int64) error {
 		fi, err := root.Lstat(entryPath)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -385,7 +527,7 @@ func (f *FileService) Grep(ctx context.Context, s run.Snapshot, in GrepInput) (r
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || hasMultipleLinks(fi) {
 			return nil
 		}
-		if fi.Size() > maxGrepFileBytes {
+		if fi.Size() > maxFileBytes {
 			skippedFiles++
 			return nil
 		}
@@ -401,12 +543,12 @@ func (f *FileService) Grep(ctx context.Context, s run.Snapshot, in GrepInput) (r
 		if err != nil {
 			return err
 		}
-		raw, readErr := io.ReadAll(io.LimitReader(storage.ContextReader{Context: ctx, Reader: file}, maxGrepFileBytes+1))
+		raw, readErr := io.ReadAll(io.LimitReader(storage.ContextReader{Context: ctx, Reader: file}, maxFileBytes+1))
 		file.Close()
 		if readErr != nil {
 			return readErr
 		}
-		if int64(len(raw)) > maxGrepFileBytes {
+		if int64(len(raw)) > maxFileBytes {
 			skippedFiles++
 			return nil
 		}
@@ -455,7 +597,7 @@ func (f *FileService) Grep(ctx context.Context, s run.Snapshot, in GrepInput) (r
 					entryCost += len(sLine) + 4
 				}
 			}
-			if len(matches) > 0 && outputBytes+entryCost > maxGrepOutputBytes {
+			if len(matches) > 0 && outputBytes+entryCost > maxOutputCollect {
 				truncated = true
 				return fs.SkipAll
 			}
@@ -469,7 +611,7 @@ func (f *FileService) Grep(ctx context.Context, s run.Snapshot, in GrepInput) (r
 		return nil
 	}
 
-	err = f.withSearchRoot(ctx, s, in.Path, func(root *os.Root, target, displayPrefix string) error {
+	runSearch := func(root *os.Root, target, displayPrefix string, maxFileBytes int64) error {
 		if target != "." {
 			if err := checkParents(root, target); err != nil {
 				return err
@@ -486,7 +628,7 @@ func (f *FileService) Grep(ctx context.Context, s run.Snapshot, in GrepInput) (r
 			if !matchIncludeFilter(includeParts, includeBasename, target) {
 				return nil
 			}
-			scanErr := scanFile(root, target, displayPrefix)
+			scanErr := scanFile(root, target, displayPrefix, maxFileBytes)
 			if errors.Is(scanErr, fs.SkipAll) {
 				return nil
 			}
@@ -531,13 +673,25 @@ func (f *FileService) Grep(ctx context.Context, s run.Snapshot, in GrepInput) (r
 			if !matchIncludeFilter(includeParts, includeBasename, rel) {
 				return nil
 			}
-			return scanFile(root, entryPath, displayPrefix)
+			return scanFile(root, entryPath, displayPrefix, maxFileBytes)
 		})
-	})
+	}
+
+	relOut, isOutDir, explicitOut, validOut := splitToolOutputSearchTarget(in.Path)
+	if explicitOut {
+		if !validOut {
+			return run.ToolResult{}, storage.ErrInvalid
+		}
+		err = f.withToolOutputSearchRoot(ctx, s, relOut, isOutDir, runSearch)
+	} else {
+		err = f.withSearchRoot(ctx, s, in.Path, func(root *os.Root, target, displayPrefix string) error {
+			return runSearch(root, target, displayPrefix, maxGrepFileBytes)
+		})
+	}
 	if err != nil {
 		return run.ToolResult{}, err
 	}
-	res := dataResult(map[string]any{
+	payload := map[string]any{
 		"path":           displayPath,
 		"pattern":        in.Pattern,
 		"matches":        matches,
@@ -546,7 +700,21 @@ func (f *FileService) Grep(ctx context.Context, s run.Snapshot, in GrepInput) (r
 		"files_matched":  filesMatched,
 		"skipped_files":  skippedFiles,
 		"truncated":      truncated,
-	}, "none")
+	}
+	res := dataResult(payload, "none")
+	if f.ToolOutputs != nil && len(res.Data) > f.inlineLimit() && len(matches) > 0 {
+		fullBody := formatGrepSpillText(matches)
+		if sp, saveErr := f.ToolOutputs.SaveBytes(ctx, s.SpaceID, s.SessionID, in.CallID, "matches", fullBody, truncated); saveErr == nil {
+			inlineMatches := trimGrepMatches(matches, f.inlineLimit()-512)
+			truncated = true
+			payload["matches"] = inlineMatches
+			payload["count"] = len(inlineMatches)
+			payload["total_matches"] = len(matches)
+			payload["truncated"] = true
+			res = dataResult(payload, "none")
+			res.SpilledOutputs = []run.SpilledOutput{sp}
+		}
+	}
 	res.Complete = !truncated
 	res.Truncated = truncated
 	return res, nil

@@ -44,13 +44,13 @@ func (r *Runner) executePlatform(ctx context.Context, workspace, name string, ar
 	defer prep.cleanup()
 
 	pathEnv := os.Getenv("PATH")
-	profile, params := sandbox(workspace, prep.tmp, program, pathEnv, prep.readOnlyDirs...)
+	profile, params := sandboxWithData(workspace, prep.tmp, program, pathEnv, prep.readOnlyDirs, prep.dataReadOnlyDirs)
 	argv := append([]string{"-p", profile}, params...)
 	argv = append(argv, "--", path)
 	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", append(argv, args...)...)
 	cmd.Dir = workspace
 	cmd.Env = prep.env
-	return runCommandProcess(ctx, cmd, maxOutput)
+	return runCommandProcessWithOptions(ctx, cmd, maxOutput, opts)
 }
 
 const basePolicy = `
@@ -89,6 +89,10 @@ const basePolicy = `
 `
 
 func sandbox(workspace, tmp, program, pathEnv string, readOnlyDirs ...string) (string, []string) {
+	return sandboxWithData(workspace, tmp, program, pathEnv, readOnlyDirs, nil)
+}
+
+func sandboxWithData(workspace, tmp, program, pathEnv string, readOnlyDirs, dataReadOnlyDirs []string) (string, []string) {
 	var profile strings.Builder
 	profile.WriteString(basePolicy)
 	var params []string
@@ -130,6 +134,9 @@ func sandbox(workspace, tmp, program, pathEnv string, readOnlyDirs ...string) (s
 	}
 	for _, dir := range readOnlyDirs {
 		rule("allow file-read* file-map-executable", "subpath", dir)
+	}
+	for _, dir := range dataReadOnlyDirs {
+		rule("allow file-read*", "subpath", dir)
 	}
 	return profile.String(), params
 }

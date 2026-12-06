@@ -64,6 +64,7 @@ type guestExecRequest struct {
 	Args           []string          `json:"args"`
 	Env            []string          `json:"env"`
 	SkillMounts    map[string]string `json:"skill_mounts,omitempty"`
+	ToolOutputRel  string            `json:"tool_output_rel,omitempty"`
 	TimeoutMS      int64             `json:"timeout_ms,omitempty"`
 	MaxOutputBytes int               `json:"max_output_bytes,omitempty"`
 }
@@ -293,6 +294,15 @@ func (m *androidVMManager) Execute(ctx context.Context, workspace, name string, 
 		}
 	}
 
+	var toolOutputRel string
+	if opts.ToolOutputDir != "" {
+		rel, err := relativeVMPath(workspaceRoot, opts.ToolOutputDir)
+		if err != nil {
+			return out, fmt.Errorf("tool_outputs: %w", err)
+		}
+		toolOutputRel = rel
+	}
+
 	var timeoutMS int64
 	if deadline, ok := ctx.Deadline(); ok {
 		rem := time.Until(deadline).Milliseconds()
@@ -308,6 +318,7 @@ func (m *androidVMManager) Execute(ctx context.Context, workspace, name string, 
 		Args:           args,
 		Env:            rewriteAndroidVMAPIURL(opts.Env),
 		SkillMounts:    skillMounts,
+		ToolOutputRel:  toolOutputRel,
 		TimeoutMS:      timeoutMS,
 		MaxOutputBytes: maxOutput,
 	}

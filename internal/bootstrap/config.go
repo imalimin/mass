@@ -15,6 +15,7 @@ import (
 
 	einoadapter "github.com/imalimin/mass/internal/adapter/eino"
 	"github.com/imalimin/mass/internal/domain/run"
+	"github.com/imalimin/mass/internal/domain/storage"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -93,6 +94,13 @@ type Config struct {
 				IdleTimeout  time.Duration `yaml:"idle_timeout"`
 			} `yaml:"android_vm"`
 		} `yaml:"command"`
+		Output struct {
+			ContextExcerptBytes int           `yaml:"context_excerpt_bytes"`
+			InlineBytes         int           `yaml:"inline_bytes"`
+			StderrReserveBytes  int           `yaml:"stderr_reserve_bytes"`
+			MaxSpillBytes       int64         `yaml:"max_spill_bytes"`
+			CacheTTL            time.Duration `yaml:"cache_ttl"`
+		} `yaml:"output"`
 	} `yaml:"tools"`
 }
 
@@ -117,6 +125,11 @@ func ParseConfig(data []byte) (Config, error) {
 	c.LLM.Timeout = einoadapter.DefaultModelTimeout
 	c.Runtime.Subagent.MaxDepth = 1
 	c.Runtime.Subagent.MaxSummaryTokens = run.DefaultSubagentMaxSummaryTokens
+	c.Tools.Output.ContextExcerptBytes = run.DefaultToolContextExcerptBytes
+	c.Tools.Output.InlineBytes = run.DefaultToolInlineBytes
+	c.Tools.Output.StderrReserveBytes = run.DefaultToolStderrReserveBytes
+	c.Tools.Output.MaxSpillBytes = run.DefaultToolMaxSpillBytes
+	c.Tools.Output.CacheTTL = run.DefaultToolCacheTTL
 	if len(data) > 1<<20 {
 		return c, errors.New("configuration exceeds 1 MiB")
 	}
@@ -207,6 +220,22 @@ func (c Config) ValidateService(getenv func(string) string) error {
 	}
 	if mode := strings.ToLower(strings.TrimSpace(c.Tools.Command.LinuxSandbox)); mode != "" && mode != "auto" && mode != "bwrap" && mode != "none" {
 		return errors.New("tools.command.linux_sandbox must be auto, bwrap, or none")
+	}
+	out := c.Tools.Output
+	if out.ContextExcerptBytes < 4096 || out.ContextExcerptBytes > 1<<20 {
+		return errors.New("tools.output.context_excerpt_bytes must be between 4096 and 1048576")
+	}
+	if out.InlineBytes < 1024 || out.InlineBytes > out.ContextExcerptBytes {
+		return errors.New("tools.output.inline_bytes must be between 1024 and tools.output.context_excerpt_bytes")
+	}
+	if out.StderrReserveBytes < 0 || out.StderrReserveBytes > out.InlineBytes {
+		return errors.New("tools.output.stderr_reserve_bytes must be between 0 and tools.output.inline_bytes")
+	}
+	if out.MaxSpillBytes < int64(out.InlineBytes) || out.MaxSpillBytes > storage.MaxContentObjectBytes {
+		return errors.New("tools.output.max_spill_bytes must be between tools.output.inline_bytes and 268435456")
+	}
+	if out.CacheTTL <= 0 {
+		return errors.New("tools.output.cache_ttl must be positive")
 	}
 	refs := []struct{ field, name string }{
 		{"database.dsn_env", c.Database.DSNEnv}, {"tos.endpoint_env", c.TOS.EndpointEnv}, {"tos.region_env", c.TOS.RegionEnv}, {"tos.bucket_env", c.TOS.BucketEnv}, {"tos.access_key_env", c.TOS.AccessKeyEnv}, {"tos.secret_key_env", c.TOS.SecretKeyEnv}, {"secrets.master_key_env", c.Secrets.MasterKeyEnv},

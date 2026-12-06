@@ -64,9 +64,9 @@ func (h *Handler) Execute(ctx context.Context, s run.Snapshot, call run.Call, ar
 			for i, value := range values {
 				argv[i] = value.(string)
 			}
-			result, err = h.Command.Run(ctx, s, cmd, argv)
+			result, err = h.Command.RunCall(ctx, s, call.ID, cmd, argv)
 		} else {
-			result, err = h.Command.Run(ctx, s, "sh", []string{"-c", cmd})
+			result, err = h.Command.RunCall(ctx, s, call.ID, "sh", []string{"-c", cmd})
 		}
 	case "read_file":
 		result, err = h.Files.Read(ctx, s, resource.ReadFileInput{Path: text("path"), Range: span})
@@ -85,6 +85,7 @@ func (h *Handler) Execute(ctx context.Context, s run.Snapshot, call run.Call, ar
 			limit = int(n)
 		}
 		result, err = h.Files.Glob(ctx, s, resource.GlobInput{
+			CallID:  call.ID,
 			Pattern: text("pattern"),
 			Path:    text("path"),
 			Limit:   limit,
@@ -104,6 +105,7 @@ func (h *Handler) Execute(ctx context.Context, s run.Snapshot, call run.Call, ar
 			limit = int(n)
 		}
 		result, err = h.Files.Grep(ctx, s, resource.GrepInput{
+			CallID:        call.ID,
 			Pattern:       text("pattern"),
 			Path:          text("path"),
 			Include:       text("include"),

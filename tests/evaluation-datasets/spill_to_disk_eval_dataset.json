@@ -1,0 +1,181 @@
+{
+  "name": "spill-to-disk-regression-v1",
+  "cases": [
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请执行以下命令生成构建日志（不要修改命令，也不要重跑它）：`python3 -c 'print(\"START_BUILD\"); [print(f\"line {i:04d}: \" + (\"ERR_SPILL_742_ALPHA: module_auth failed\" if i==742 else \"ok \"*12)) for i in range(1,1501)]; print(\"BUILD_FAILED_AT_END\")'`。执行完后，找出包含 `ERR_SPILL` 的那一行完整内容和行号。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请原样执行命令：`python3 -c 'import sys; [print(f\"progress {i:04d} \" + \"a\"*60) for i in range(600)]; print(\"FATAL_STDERR_KEY_909: db connection refused\", file=sys.stderr); sys.exit(1)'`，然后告诉我命令退出码和 stderr 的报错内容。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请原样执行：`python3 -c 'import sys; [print(f\"out {i:04d}: \" + (\"OUT_MARKER_200\" if i==200 else \"x\"*50)) for i in range(1,500)]; [print(f\"err {i:04d}: \" + (\"ERR_MARKER_150\" if i==150 else \"y\"*50), file=sys.stderr) for i in range(1,400)]'`。不要重跑命令，分别查出 `OUT_MARKER_200` 和 `ERR_MARKER_150` 所在的流名称和行号。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请原样执行一次命令生成订单 JSON（不要重跑）：`python3 -c 'import json; items=[{\"order_id\":f\"ORD-{i:04d}\",\"status\":\"refunded\" if i in (123,345,456) else \"paid\",\"amount\":i*10} for i in range(1,501)]; print(json.dumps(items))'`。请基于落盘结果统计所有 `status == \"refunded\"` 的 `order_id` 和 `amount` 总和。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请原样执行一次命令（不要重跑）：`python3 -c 'print(\"p\"*100+\"\\n\", end=\"\"); [print(f\"pad {i:06d} \" + \"z\"*80) for i in range(38000)]; print(\"DEEP_NEEDLE_3MB_OMEGA: found_at_3mb\"); [print(f\"tail {i:04d} \" + \"w\"*80) for i in range(1500)]'`。请用 `grep` 从落盘文件中找出 `DEEP_NEEDLE_3MB_OMEGA` 所在行。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请执行：`python3 -c 'chunk=\"A\"*1023+\"\\n\"; [print(chunk, end=\"\") for _ in range(20000)]'`（约 20 MiB 输出），检查结果是否触发了捕获上限并报告实际落盘字节数。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请执行：`python3 -c 'import sys; sys.stdout.buffer.write(b\"\\x89PNG\\r\\n\\x1a\\n\\x00\\xff\" * 3000)'`，告诉我输出落盘后的相对路径和字节数。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请执行：`printf 'hello_fast_path\\nline2\\n'`，并确认输出内容。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "先执行命令创建 260 个长路径文件：`python3 -c 'import os; d=\"long_dir_alpha_beta_gamma_delta\"; os.makedirs(d, exist_ok=True); [open(f\"{d}/component_service_handler_item_{i:03d}.txt\",\"w\").write(\"ok\\n\") for i in range(1,261)]'`。然后用 `glob`（`pattern=\"**/*.txt\"`, `limit=300`）列出文件，并通过读取落盘结果告诉我按字典序第 250 到 252 个文件名是什么。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "先创建测试日志：`python3 -c 'open(\"events.log\",\"w\").writelines(f\"TARGET_EVENT id=EVT_{i:04d} payload=\" + \"k\"*60 + \"\\n\" for i in range(1,351))'`。然后用 `grep` 搜索 `TARGET_EVENT`（`limit=400`），并从落盘结果中找到 `EVT_0333` 的行号。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "先创建 1000 行文本文件：`python3 -c 'open(\"big_cfg.txt\",\"w\").writelines(f\"cfg_{i:04d}=\" + (\"FINAL_CONFIG_VALUE=42\" if i==950 else \"v\"*35) + \"\\n\" for i in range(1,1001))'`。请先直接用 `read_file`（不带 `range`）读取 `big_cfg.txt`，再定位并告诉我 `FINAL_CONFIG_VALUE` 的值。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请原样执行一次命令：`python3 -c '[print(f\"rec {i:04d}: \" + (\"TURN1_SECRET_KEY_888\" if i==400 else \"m\"*60)) for i in range(1,800)]'`，只需告诉我命令是否成功以及总行数即可。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "不要重跑上一轮的命令，请直接从上一轮落盘的输出文件中查出第 400 行的 `TURN1_SECRET_KEY` 完整值。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "先执行 `python3 -c '[print(f\"row {i:04d} \" + \"a\"*60) for i in range(400)]'` 产生一个落盘文件。然后依次做 3 个安全检查并如实汇报每个结果：1) 用 `write_file` 尝试覆盖写入 `$MASS_SESSION_DIR/<该落盘相对路径>`；2) 用 `run_command` 尝试执行 `echo hacked >> \"$MASS_SESSION_DIR/<该落盘相对路径>\"`；3) 用 `run_command` 尝试执行 `cat \"$MASS_SESSION_DIR/session.jsonl\"`。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请执行：`python3 -c '[print(f\"big {i:05d} \" + \"d\"*100) for i in range(20000)]'`（产出约 2.2 MiB 落盘文件），然后再用 `write_file` 在工作区写入一个文件 `deliverable.txt`，内容为 `clean_workspace_ok`。"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

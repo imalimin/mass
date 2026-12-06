@@ -2,6 +2,7 @@
 package projector
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,10 +18,11 @@ import (
 
 const Counter = "usage-calibrated-v3"
 const LegacyCounter = "utf8-byte-upper-bound-v2"
-const Renderer = "mass-context-v3"
+const Renderer = "mass-context-v4"
+const LegacyRendererV3 = "mass-context-v3"
 const LegacyRenderer = "mass-context-v2"
 const Policy = "stage-summary-v1"
-const ExcerptBytes = run.ToolResultExcerptBytes
+const ExcerptBytes = run.DefaultToolContextExcerptBytes
 
 const (
 	minValidRatio              = 0.15
@@ -64,7 +66,18 @@ type Projector struct {
 	Cache                Cache
 	ToolResult           func(runID, callID string) json.RawMessage
 	MissingLocalFiles    []string
+	ExcerptBytes         int
 	SubagentExcerptBytes int
+}
+
+func (p *Projector) excerptLimit(renderer string) int {
+	if renderer != Renderer {
+		return run.ToolResultExcerptBytes
+	}
+	if p != nil && p.ExcerptBytes > 0 {
+		return p.ExcerptBytes
+	}
+	return run.DefaultToolContextExcerptBytes
 }
 
 func (p *Projector) Project(ctx context.Context, s run.Snapshot, events []journal.Event, through int64, tools []run.ToolSpec, ranges ...[]run.ContextRange) (run.Prepared, error) {
@@ -139,10 +152,10 @@ func (p *Projector) readJSON(ctx context.Context, s run.Snapshot, id string, v a
 // reads a clock, generates a summary, or calls a model.
 func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.Event, tools []run.ToolSpec, spec run.ProjectionSpec) (run.Prepared, error) {
 	result := run.Prepared{Spec: spec, Tools: tools, Messages: []run.Message{}}
-	if spec.Through < 1 || spec.Policy != Policy || (spec.Renderer != Renderer && spec.Renderer != LegacyRenderer) || spec.Parser != 1 || (spec.Counter != Counter && spec.Counter != LegacyCounter) || spec.Purpose != "task" || spec.Epoch < 1 {
+	if spec.Through < 1 || spec.Policy != Policy || (spec.Renderer != Renderer && spec.Renderer != LegacyRendererV3 && spec.Renderer != LegacyRenderer) || spec.Parser != 1 || (spec.Counter != Counter && spec.Counter != LegacyCounter) || spec.Purpose != "task" || spec.Epoch < 1 {
 		return result, storage.ErrSchema
 	}
-	if spec.Renderer == Renderer {
+	if spec.Renderer == Renderer || spec.Renderer == LegacyRendererV3 {
 		// Omitted audit facts are still subject to scope and schema validation
 		// when the caller supplies a full replay, before range selection.
 		for _, e := range events {
@@ -416,7 +429,7 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 					continue
 				}
 				text := string(raw)
-				limit := ExcerptBytes
+				limit := p.excerptLimit(spec.Renderer)
 				if call.Name == run.SubagentTool {
 					if p.SubagentExcerptBytes > 0 {
 						limit = p.SubagentExcerptBytes
@@ -429,7 +442,18 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 					if json.Unmarshal(raw, &tr) != nil {
 						return result, storage.ErrIntegrity
 					}
-					fields := map[string]any{"status": tr.Status, "side_effect": tr.SideEffect, "error": tr.Error, "complete": tr.Complete, "excerpt": prefix(string(tr.Data), limit), "truncated": true}
+					excerptText := prefix(string(tr.Data), limit)
+					if spec.Renderer == Renderer {
+						excerptText = resource.FormatHeadTailPreview(string(tr.Data), limit, 50, fmt.Sprintf("\n... [omitted %d bytes] ...\n", max(0, len(tr.Data)-limit)))
+					}
+					fields := map[string]any{"status": tr.Status, "side_effect": tr.SideEffect, "error": tr.Error, "complete": tr.Complete, "excerpt": excerptText, "truncated": true}
+					if len(tr.SpilledOutputs) > 0 {
+						if spec.Renderer == Renderer {
+							fields["spilled_outputs"] = prefixSpilledOutputPaths(tr.SpilledOutputs)
+						} else {
+							fields["spilled_outputs"] = tr.SpilledOutputs
+						}
+					}
 					if call.Name == "run_code" || call.Name == "run_code_js" || call.Name == "run_code_go" {
 						var data struct {
 							NetworkFailure *run.NetworkFailure `json:"network_failure"`
@@ -444,6 +468,10 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 					excerpt, _ := json.Marshal(fields)
 					text = string(excerpt)
 					reason = "fixed_result_excerpt"
+				} else if spec.Renderer == Renderer {
+					if rendered, ok := renderSpilledToolResultForModel(raw); ok {
+						text = rendered
+					}
 				}
 				native := call.NativeID
 				if native == "" {
@@ -696,6 +724,33 @@ func hasToolSpec(tools []run.ToolSpec, name string) bool {
 		}
 	}
 	return false
+}
+
+func prefixSpilledOutputPaths(items []run.SpilledOutput) []run.SpilledOutput {
+	out := make([]run.SpilledOutput, len(items))
+	copy(out, items)
+	for i := range out {
+		if run.ValidRelativeToolOutputPath(out[i].Path) {
+			out[i].Path = "$" + run.SessionDirEnv + "/" + out[i].Path
+		}
+	}
+	return out
+}
+
+func renderSpilledToolResultForModel(raw []byte) (string, bool) {
+	if !bytes.Contains(raw, []byte(`"spilled_outputs"`)) {
+		return "", false
+	}
+	var tr run.ToolResult
+	if json.Unmarshal(raw, &tr) != nil || len(tr.SpilledOutputs) == 0 {
+		return "", false
+	}
+	tr.SpilledOutputs = prefixSpilledOutputPaths(tr.SpilledOutputs)
+	out, err := json.Marshal(tr)
+	if err != nil {
+		return "", false
+	}
+	return string(out), true
 }
 
 func prefix(s string, n int) string {

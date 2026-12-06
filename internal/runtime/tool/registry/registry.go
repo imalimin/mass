@@ -47,11 +47,11 @@ func Specs() []run.ToolSpec {
 		raw, _ := json.Marshal(object(props, required...))
 		specs = append(specs, run.ToolSpec{Name: name, Version: "1", Description: description, Schema: raw})
 	}
-	add(run.CommandTool, "Run a command in the current session workspace (isolated workspace sandbox). By default command is executed as a shell script via sh -c (supporting pipes, redirects, &&, globs, file management, CLI tools, Python/Node/Go, network access, and read-only bound skills under $MASS_SKILLS_DIR). Optionally pass args to execute an installed binary from PATH directly without a shell.", map[string]any{
+	add(run.CommandTool, "Run a command in the current session workspace (isolated workspace sandbox). By default command is executed as a shell script via sh -c (supporting pipes, redirects, &&, globs, file management, CLI tools, Python/Node/Go, network access, read-only bound skills under $MASS_SKILLS_DIR, and read-only spilled tool outputs under $MASS_SESSION_DIR/tool-outputs). Optionally pass args to execute an installed binary from PATH directly without a shell.", map[string]any{
 		"command": map[string]any{"type": "string", "minLength": 1, "maxLength": 65536},
 		"args":    map[string]any{"type": "array", "items": str()},
 	}, "command")
-	add("read_file", "Read a workspace file or read-only bound skill file ($MASS_SKILLS_DIR/<skill>/<path>), returning content and SHA-256 (bounded 64 KiB UTF-8 or base64 view). Optional byte or line range.", map[string]any{
+	add("read_file", "Read a workspace file, read-only bound skill file ($MASS_SKILLS_DIR/<skill>/<path>), or spilled tool output ($MASS_SESSION_DIR/tool-outputs/<file>), returning content and SHA-256. Optional byte or line range.", map[string]any{
 		"path":  path,
 		"range": ranges,
 	}, "path")
@@ -76,7 +76,7 @@ func Specs() []run.ToolSpec {
 		"path":    path,
 		"limit":   integer(1, 500),
 	}, "pattern")
-	add("grep", "Search UTF-8 file contents by regular expression (RE2) or literal text in the session workspace or a read-only bound skill ($MASS_SKILLS_DIR/<skill>), returning matching file paths, line numbers, and lines.", map[string]any{
+	add("grep", "Search UTF-8 file contents by regular expression (RE2) or literal text in the session workspace, a read-only bound skill ($MASS_SKILLS_DIR/<skill>), or spilled tool outputs ($MASS_SESSION_DIR/tool-outputs/<file>), returning matching file paths, line numbers, and lines.", map[string]any{
 		"pattern":        map[string]any{"type": "string", "minLength": 1, "maxLength": 512},
 		"path":           path,
 		"include":        map[string]any{"type": "string", "minLength": 1, "maxLength": 256},

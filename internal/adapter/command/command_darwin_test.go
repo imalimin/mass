@@ -218,6 +218,61 @@ process.stdout.write(JSON.stringify({ ok: true }));'`, outside)
 			t.Fatalf("read of unbound skill cache succeeded: %+v", out)
 		}
 	})
+
+	t.Run("tool_outputs_read_only_and_session_jsonl_isolated", func(t *testing.T) {
+		sessionDir := filepath.Join(t.TempDir(), "sessions", "sess1")
+		toolOutDir := filepath.Join(sessionDir, "tool-outputs")
+		if err := os.MkdirAll(toolOutDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sessionDir, "session.jsonl"), []byte(`{"secret":"session-log"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(toolOutDir, "call1.stdout.txt"), []byte("spilled-ok\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		opts := resource.CommandOptions{ToolOutputDir: toolOutDir}
+		out, err := ExecuteWithOptions(ctx, workspace, "sh", []string{"-c", `cat "$MASS_SESSION_DIR/tool-outputs/call1.stdout.txt"`}, opts, 4096)
+		if err != nil || out.Stdout != "spilled-ok\n" {
+			t.Fatalf("reading spilled output failed: err=%v out=%+v", err, out)
+		}
+		// Writing to mounted tool-outputs must be denied by Seatbelt.
+		out, err = ExecuteWithOptions(ctx, workspace, "sh", []string{"-c", `echo bad > "$MASS_SESSION_DIR/tool-outputs/call1.stdout.txt"`}, opts, 2048)
+		if err == nil || out.ExitCode == nil || *out.ExitCode == 0 {
+			t.Fatalf("write to tool-outputs succeeded: %+v", out)
+		}
+		// Sibling session.jsonl in parent directory must stay denied.
+		out, err = ExecuteWithOptions(ctx, workspace, "sh", []string{"-c", `cat "$MASS_SESSION_DIR/session.jsonl"`}, opts, 2048)
+		if err == nil || out.ExitCode == nil || *out.ExitCode == 0 {
+			t.Fatalf("read via $MASS_SESSION_DIR/session.jsonl succeeded: %+v", out)
+		}
+		out, err = ExecuteWithOptions(ctx, workspace, "cat", []string{filepath.Join(sessionDir, "session.jsonl")}, opts, 2048)
+		if err == nil || out.ExitCode == nil || *out.ExitCode == 0 {
+			t.Fatalf("direct read of sibling session.jsonl succeeded: %+v", out)
+		}
+		// Streaming spill captures full output into temp file while keeping head+tail.
+		spillDir := t.TempDir()
+		spillOpts := resource.CommandOptions{
+			ToolOutputDir: toolOutDir,
+			SpillTempDir:  spillDir,
+			InlineLimit:   256,
+		}
+		out, err = ExecuteWithOptions(ctx, workspace, "sh", []string{"-c", `printf 'HEAD_0123456789\n'; i=0; while [ $i -lt 80 ]; do printf 'middle_line_%02d_aaaaaaaaaa\n' $i; i=$((i+1)); done; printf 'TAIL_9876543210\n'`}, spillOpts, 65536)
+		if err != nil {
+			t.Fatalf("streaming spill command failed: %v stderr=%s", err, out.Stderr)
+		}
+		if out.StdoutSpillFile == "" {
+			t.Fatalf("expected StdoutSpillFile to be set, got %+v", out)
+		}
+		defer os.Remove(out.StdoutSpillFile)
+		raw, err := os.ReadFile(out.StdoutSpillFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if int64(len(raw)) != out.StdoutBytes || !strings.Contains(out.StdoutHead, "HEAD_0123456789") || !strings.Contains(out.StdoutTail, "TAIL_9876543210") {
+			t.Fatalf("unexpected spill capture: bytes=%d len=%d head=%q tail=%q", out.StdoutBytes, len(raw), out.StdoutHead, out.StdoutTail)
+		}
+	})
 }
 
 func TestToolchainRootsAutoDetection(t *testing.T) {

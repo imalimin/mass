@@ -23,6 +23,9 @@ func (f *FileService) Edit(ctx context.Context, s run.Snapshot, in EditInput) (r
 	if _, _, isSkill := splitSkillPath(in.Path); isSkill {
 		return result, run.ToolFailure("skill_read_only", "none")
 	}
+	if isSessionDirPath(in.Path) {
+		return result, run.ToolFailure("tool_output_read_only", "none")
+	}
 	if !filePath(in.Path) || len(in.Edits) < 1 || len(in.Edits) > 100 {
 		return result, storage.ErrInvalid
 	}

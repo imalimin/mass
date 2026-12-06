@@ -219,6 +219,26 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		Root:               filepath.Join(traceRoot, ".skill-cache"),
 		SharedSkillPackage: catalogue.OpenPublicAgentSkillPackage,
 	}
+	toolOutputRoot := filepath.Join(traceRoot, ".sessions")
+	toolOutputPrefix := content.Prefix
+	toolOutputBlobs := content.Blobs
+	if sessions != nil && sessions.Log != nil {
+		if sessions.Log.Root != "" {
+			toolOutputRoot = sessions.Log.Root
+		}
+		toolOutputPrefix = sessions.Log.Prefix
+		if sessions.Log.Blobs != nil {
+			toolOutputBlobs = sessions.Log.Blobs
+		}
+	}
+	toolOutputs := &resource.ToolOutputStore{
+		Root:          toolOutputRoot,
+		Prefix:        toolOutputPrefix,
+		Blobs:         toolOutputBlobs,
+		MaxSpillBytes: c.Tools.Output.MaxSpillBytes,
+		CacheTTL:      c.Tools.Output.CacheTTL,
+		Logger:        logger,
+	}
 	commandRunner := command.NewRunner(command.Config{
 		WorkspaceRoot:       traceRoot,
 		LinuxSandbox:        c.Tools.Command.LinuxSandbox,
@@ -236,8 +256,9 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			runJournal, runContent = sessions.RunServices(s, content)
 		}
 		subagentExcerptBytes := run.SubagentResultExcerptBytes(c.Runtime.Subagent.MaxSummaryTokens)
+		contextExcerptBytes := c.Tools.Output.ContextExcerptBytes
 		contextPlanner := &planner.Planner{Journal: runJournal, Content: runContent, Projector: &projector.Projector{
-			Content: runContent, ToolResult: toolResult, MissingLocalFiles: missingLocalFiles, SubagentExcerptBytes: subagentExcerptBytes,
+			Content: runContent, ToolResult: toolResult, MissingLocalFiles: missingLocalFiles, ExcerptBytes: contextExcerptBytes, SubagentExcerptBytes: subagentExcerptBytes,
 		}, Tools: registryService}
 		var credentials modelgateway.Credentials = auth
 		if s.AgentSourceSpaceID != "" {
@@ -245,11 +266,42 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		}
 		gateway := &modelgateway.Gateway{Journal: runJournal, Content: runContent, Transport: transport, Credentials: credentials, Control: budget, Trace: recorder, Delta: store.LiveUI.Delta}
 		contextPlanner.Model = gateway
-		fileService := &resource.FileService{Workspaces: workspaces, Content: runContent, Skills: skillCache, MaxBytes: 1 << 20, Limits: storage.Limits{MaxArchiveFileBytes: c.Storage.MaxObjectBytes, MaxTotalBytes: c.Storage.MaxWorkspaceBytes}, Check: func(ctx context.Context, _ run.Snapshot) error { return budget.Check(ctx) }}
+		fileService := &resource.FileService{
+			Workspaces:       workspaces,
+			Content:          runContent,
+			Skills:           skillCache,
+			ToolOutputs:      toolOutputs,
+			ReadPreviewBytes: contextExcerptBytes,
+			InlineBytes:      c.Tools.Output.InlineBytes,
+			MaxBytes:         1 << 20,
+			Limits:           storage.Limits{MaxArchiveFileBytes: c.Storage.MaxObjectBytes, MaxTotalBytes: c.Storage.MaxWorkspaceBytes},
+			Check:            func(ctx context.Context, _ run.Snapshot) error { return budget.Check(ctx) },
+		}
 		commands := &resource.CommandService{
 			Workspaces:         workspaces,
 			Content:            runContent,
 			Skills:             skillCache,
+			ToolOutputs:        toolOutputs,
+			InlineBytes:        c.Tools.Output.InlineBytes,
+			StderrReserveBytes: c.Tools.Output.StderrReserveBytes,
+			MaxSpillBytes:      c.Tools.Output.MaxSpillBytes,
+			SpilledRefs: func(spaceID, sessionID string) []run.SpilledOutput {
+				var refs []run.SpilledOutput
+				seen := map[string]bool{}
+				add := func(list []run.SpilledOutput) {
+					for _, item := range list {
+						if item.Path != "" && !seen[item.Path] {
+							seen[item.Path] = true
+							refs = append(refs, item)
+						}
+					}
+				}
+				if sessions != nil {
+					add(sessions.SpilledOutputs(spaceID, sessionID))
+				}
+				add(recorder.SpilledOutputs(s.ID))
+				return refs
+			},
 			ExecuteWithOptions: commandRunner.ExecuteWithOptions,
 			Env: func(s run.Snapshot) ([]string, func(), error) {
 				apiURL := localAPIBaseURL(c)
@@ -283,6 +335,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 						Content:              spec.Content,
 						ToolResult:           toolLookup,
 						MissingLocalFiles:    missingLocalFiles,
+						ExcerptBytes:         contextExcerptBytes,
 						SubagentExcerptBytes: subagentExcerptBytes,
 					},
 					Tools: registryService,
@@ -325,6 +378,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			Depth:            0,
 			MaxDepth:         max(1, c.Runtime.Subagent.MaxDepth),
 			MaxSummaryTokens: c.Runtime.Subagent.MaxSummaryTokens,
+			ExcerptBytes:     contextExcerptBytes,
 			Tools:            registryService,
 			Content:          runContent,
 			Budget:           budget,
@@ -384,11 +438,14 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			return nil, nil, err
 		}
 	}
-	service := &sessionapp.Service{ModelAttempts: max(1, c.LLM.MaxAttempts), ToolPolicy: policy, Repo: repo, Catalog: catalogue, Identity: auth, Content: content, Workspaces: workspaceService, Build: build, Ready: schedulerService.Ready, Notify: schedulerService.Notify, ResolveTools: registryService.Describe}
+	service := &sessionapp.Service{ModelAttempts: max(1, c.LLM.MaxAttempts), ContextExcerptBytes: c.Tools.Output.ContextExcerptBytes, ToolPolicy: policy, Repo: repo, Catalog: catalogue, Identity: auth, Content: content, Workspaces: workspaceService, Build: build, Ready: schedulerService.Ready, Notify: schedulerService.Notify, ResolveTools: registryService.Describe}
 	options = &httptransport.RuntimeOptions{Service: service, Repo: repo, UI: &agui.Projector{Repo: repo, Live: live, ResponseText: responseText, ToolState: toolState}, Trace: archive, Workspaces: workspaceService, Snapshots: snapshots, Finisher: finisher, Cancel: supervisorService.Cancel, DiagnosticLog: diagnosticLog}
 	options.CreativityAgentID = c.Creativity.AgentID
 	options.CreativityAgentSpace = c.Creativity.AgentWorkspaceID
 	saveTraces := func(ctx context.Context) map[string][]run.View {
+		if err := toolOutputs.RetryUploads(ctx); err != nil && ctx.Err() == nil {
+			logger.Warn("tool output upload pending", "error", err)
+		}
 		if sessions != nil {
 			if err := sessions.RetryUploads(ctx); err != nil && ctx.Err() == nil {
 				logger.Warn("session upload pending", "error", err)
@@ -438,8 +495,13 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		lastExpiry := time.Time{}
+		lastCacheSweep := time.Time{}
 		for {
 			ready := saveTraces(ctx)
+			if time.Since(lastCacheSweep) >= 10*time.Minute {
+				lastCacheSweep = time.Now()
+				toolOutputs.SweepCache(lastCacheSweep)
+			}
 			for _, runs := range ready {
 				jobCtx, stop := context.WithTimeout(ctx, 45*time.Second)
 				err := archive.Upload(jobCtx, runs[0].Snapshot)

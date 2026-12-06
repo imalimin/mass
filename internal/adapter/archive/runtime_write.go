@@ -477,6 +477,7 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 				Tools:             []sessionlog.Tool{},
 			}
 			for _, t := range st.Tools {
+				r.recordSpilledOutputs(s, t.CallID, t.Result)
 				subRow.Tools = append(subRow.Tools, sessionlog.Tool{
 					Role:       "tool",
 					ToolCallID: t.NativeCallID,
@@ -622,6 +623,7 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 			}
 			row.Tools = append(row.Tools, tool)
 			r.tools.Store(id+"/"+t.CallID, t)
+			r.recordSpilledOutputs(s, t.CallID, t.Result)
 		}
 		batch = append(batch, row)
 		if finalResponseEventID != "" && reply.EventID == finalResponseEventID {

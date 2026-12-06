@@ -53,9 +53,10 @@ type conversation struct {
 	definition    run.Definition
 	runs          map[string]*runState
 	events        []journal.Event
-	attachments   map[string]run.Attachment
-	blobs         map[string]Ref
-	snapshots     map[string]storage.Snapshot
+	attachments    map[string]run.Attachment
+	blobs          map[string]Ref
+	spilledOutputs []run.SpilledOutput
+	snapshots      map[string]storage.Snapshot
 	draftPackages map[string]Ref
 	publishPlans  map[string]run.CreativityPublishPlan
 	publications  []run.CreativityPublication
@@ -616,6 +617,7 @@ func (r *Runtime) restoreStep(s *conversation, d sessionlog.Step) {
 	for _, tool := range d.Tools {
 		r.tools.Store(d.RunID+"/"+tool.CallID, trace.Tool{CallID: tool.CallID, NativeCallID: tool.ToolCallID, Name: tool.Name,
 			Status: tool.Status, DurationMS: tool.DurationMS, Result: tool.Result})
+		r.recordSpilledOutputs(s, tool.CallID, tool.Result)
 		if tool.Artifact != nil {
 			v := *tool.Artifact
 			ref := r.fileRef(s, v.ObjectID, "artifact", v.MediaType, v.SHA256, tool.ArtifactSize)
@@ -848,6 +850,58 @@ func (r *Runtime) attachmentRef(s *conversation, a run.Attachment) (Ref, error) 
 		ref.URI = r.Log.Blobs.URI(ref.Key)
 	}
 	return ref, nil
+}
+
+func (r *Runtime) recordSpilledOutputs(s *conversation, callID string, raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	result := fromJSON[run.ToolResult](raw)
+	for _, sp := range result.SpilledOutputs {
+		if !run.ValidRelativeToolOutputPath(sp.Path) {
+			continue
+		}
+		ref := r.spilledOutputRef(s, callID, sp)
+		if _, exists := s.blobs[ref.ID]; !exists {
+			s.blobs[ref.ID] = ref
+			s.spilledOutputs = append(s.spilledOutputs, sp)
+		}
+	}
+}
+
+func (r *Runtime) spilledOutputRef(s *conversation, callID string, sp run.SpilledOutput) Ref {
+	media := "text/plain; charset=utf-8"
+	if strings.HasSuffix(sp.Path, ".json") {
+		media = "application/json"
+	} else if strings.HasSuffix(sp.Path, ".bin") {
+		media = "application/octet-stream"
+	}
+	id := stable(callID, "tool_output:"+s.session.SpaceID+"/"+s.session.ID+"/"+sp.Path)
+	ref := r.fileRef(s, id, "tool.output", media, sp.SHA256, sp.Bytes)
+	ref.Key = Key(r.Log.Prefix, s.session.SpaceID, "sessions", s.session.ID, sp.Path)
+	if r.Log != nil && r.Log.Blobs != nil {
+		ref.URI = r.Log.Blobs.URI(ref.Key)
+	}
+	return ref
+}
+
+// SpilledOutputs returns spilled tool outputs known from committed session
+// history so run_command can hydrate any missing local cache entries from TOS.
+func (r *Runtime) SpilledOutputs(space, session string) []run.SpilledOutput {
+	if r == nil {
+		return nil
+	}
+	value, ok := r.sessions.Load(space + "/" + session)
+	if !ok {
+		return nil
+	}
+	s := value.(*conversation)
+	s.Lock()
+	defer s.Unlock()
+	if len(s.spilledOutputs) == 0 {
+		return nil
+	}
+	return append([]run.SpilledOutput(nil), s.spilledOutputs...)
 }
 
 func (r *Runtime) workspaceKey(s *conversation, id string) string {

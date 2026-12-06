@@ -60,7 +60,7 @@ func (r *Runner) executePlatform(ctx context.Context, workspace, name string, ar
 			r.logger().Warn("Linux run_command sandbox explicitly disabled; running child processes without bubblewrap isolation",
 				"linux_sandbox", LinuxSandboxNone)
 		})
-		return runDirect(ctx, workspace, path, args, prep.env, maxOutput)
+		return runDirect(ctx, workspace, path, args, prep.env, maxOutput, opts)
 	}
 
 	bwrapBin, useUserNS, err := r.probeBwrap()
@@ -71,27 +71,28 @@ func (r *Runner) executePlatform(ctx context.Context, workspace, name string, ar
 					"linux_sandbox", LinuxSandboxAuto,
 					"reason", err.Error())
 			})
-			return runDirect(ctx, workspace, path, args, prep.env, maxOutput)
+			return runDirect(ctx, workspace, path, args, prep.env, maxOutput, opts)
 		}
 		return out, err
 	}
 
 	pathEnv := os.Getenv("PATH")
-	argv := buildBwrapArgs(workspace, prep.tmp, program, pathEnv, useUserNS, prep.readOnlyDirs...)
+	roDirs := append(append([]string(nil), prep.readOnlyDirs...), prep.dataReadOnlyDirs...)
+	argv := buildBwrapArgs(workspace, prep.tmp, program, pathEnv, useUserNS, roDirs...)
 	argv = append(argv, "--", path)
 	argv = append(argv, args...)
 
 	cmd := exec.CommandContext(ctx, bwrapBin, argv...)
 	cmd.Dir = workspace
 	cmd.Env = prep.env
-	return runCommandProcess(ctx, cmd, maxOutput)
+	return runCommandProcessWithOptions(ctx, cmd, maxOutput, opts)
 }
 
-func runDirect(ctx context.Context, workspace, path string, args, env []string, maxOutput int) (resource.CommandOutput, error) {
+func runDirect(ctx context.Context, workspace, path string, args, env []string, maxOutput int, opts resource.CommandOptions) (resource.CommandOutput, error) {
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Dir = workspace
 	cmd.Env = env
-	return runCommandProcess(ctx, cmd, maxOutput)
+	return runCommandProcessWithOptions(ctx, cmd, maxOutput, opts)
 }
 
 func (r *Runner) probeBwrap() (string, bool, error) {

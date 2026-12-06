@@ -11,6 +11,7 @@ import (
 	"mime"
 	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"unicode/utf8"
@@ -22,13 +23,39 @@ import (
 )
 
 type FileService struct {
-	ReadBudget func(int64) error
-	Workspaces Workspaces
-	Content    *ContentStore
-	Skills     *SkillCache
-	MaxBytes   int64
-	Limits     storage.Limits
-	Check      func(context.Context, run.Snapshot) error
+	ReadBudget       func(int64) error
+	Workspaces       Workspaces
+	Content          *ContentStore
+	Skills           *SkillCache
+	ToolOutputs      *ToolOutputStore
+	ReadPreviewBytes int
+	InlineBytes      int
+	MaxBytes         int64
+	Limits           storage.Limits
+	Check            func(context.Context, run.Snapshot) error
+}
+
+func (f *FileService) readPreviewLimit() int64 {
+	if f != nil && f.ReadPreviewBytes > 0 {
+		// Leave headroom for JSON metadata and escaping so the serialized
+		// ToolResult stays below context_excerpt_bytes.
+		limit := int64(f.ReadPreviewBytes)
+		if limit > 2048 {
+			limit -= 2048
+		}
+		if limit > PreviewBytes {
+			return PreviewBytes
+		}
+		return limit
+	}
+	return PreviewBytes
+}
+
+func (f *FileService) inlineLimit() int {
+	if f != nil && f.InlineBytes > 0 {
+		return f.InlineBytes
+	}
+	return run.DefaultToolInlineBytes
 }
 type ReadFileInput struct {
 	Path  string     `json:"path"`
@@ -162,6 +189,60 @@ func splitSkillPath(raw string) (skillName, rel string, ok bool) {
 	return name, rest, true
 }
 
+func isSessionDirPath(raw string) bool {
+	return strings.HasPrefix(raw, "$"+run.SessionDirEnv+"/") || strings.HasPrefix(raw, "${"+run.SessionDirEnv+"}/")
+}
+
+func splitToolOutputPath(raw string) (relPath string, explicit bool, ok bool) {
+	switch {
+	case strings.HasPrefix(raw, "$"+run.SessionDirEnv+"/"):
+		trimmed := strings.TrimPrefix(raw, "$"+run.SessionDirEnv+"/")
+		if run.ValidRelativeToolOutputPath(trimmed) {
+			return trimmed, true, true
+		}
+		return "", true, false
+	case strings.HasPrefix(raw, "${"+run.SessionDirEnv+"}/"):
+		trimmed := strings.TrimPrefix(raw, "${"+run.SessionDirEnv+"}/")
+		if run.ValidRelativeToolOutputPath(trimmed) {
+			return trimmed, true, true
+		}
+		return "", true, false
+	default:
+		return "", false, false
+	}
+}
+
+func (f *FileService) readToolOutputFile(ctx context.Context, s run.Snapshot, in ReadFileInput, relPath string) (run.ToolResult, error) {
+	if err := f.Check(ctx, s); err != nil {
+		return run.ToolResult{}, err
+	}
+	if f.ToolOutputs == nil {
+		return run.ToolResult{}, run.ToolFailure("tool_output_not_found", "none")
+	}
+	localPath, err := f.ToolOutputs.EnsureLocal(ctx, s.SpaceID, s.SessionID, relPath, "")
+	if err != nil {
+		return run.ToolResult{}, err
+	}
+	root, err := os.OpenRoot(filepath.Dir(localPath))
+	if err != nil {
+		return run.ToolResult{}, err
+	}
+	defer root.Close()
+	raw, err := f.readRoot(ctx, root, filepath.Base(localPath))
+	if err != nil {
+		return run.ToolResult{}, err
+	}
+	view, err := rangeDataWithLimit(raw, in.Range, f.readPreviewLimit())
+	if err != nil {
+		return run.ToolResult{}, err
+	}
+	view["path"] = in.Path
+	result := dataResult(view, "none")
+	result.Complete = view["complete"].(bool)
+	result.Truncated = !result.Complete
+	return result, nil
+}
+
 func (f *FileService) readRoot(ctx context.Context, root *os.Root, p string) ([]byte, error) {
 	if !filePath(p) {
 		return nil, storage.ErrInvalid
@@ -231,7 +312,7 @@ func (f *FileService) readSkillFile(ctx context.Context, s run.Snapshot, in Read
 	if err != nil {
 		return run.ToolResult{}, err
 	}
-	view, err := rangeData(raw, in.Range)
+	view, err := rangeDataWithLimit(raw, in.Range, f.readPreviewLimit())
 	if err != nil {
 		return run.ToolResult{}, err
 	}
@@ -257,6 +338,13 @@ func (f *FileService) Read(ctx context.Context, s run.Snapshot, in ReadFileInput
 	if skillName, rel, ok := splitSkillPath(in.Path); ok {
 		return f.readSkillFile(ctx, s, in, skillName, rel)
 	}
+	relOutput, explicitOutput, validOutput := splitToolOutputPath(in.Path)
+	if explicitOutput {
+		if !validOutput {
+			return run.ToolResult{}, storage.ErrInvalid
+		}
+		return f.readToolOutputFile(ctx, s, in, relOutput)
+	}
 	var result run.ToolResult
 	err := f.withRead(ctx, s.SpaceID, s.SessionID, func(dir WorkspaceDir) error {
 		if err := f.Check(ctx, s); err != nil {
@@ -266,7 +354,7 @@ func (f *FileService) Read(ctx context.Context, s run.Snapshot, in ReadFileInput
 		if err != nil {
 			return err
 		}
-		view, err := rangeData(raw, in.Range)
+		view, err := rangeDataWithLimit(raw, in.Range, f.readPreviewLimit())
 		if err != nil {
 			return err
 		}
@@ -281,6 +369,9 @@ func (f *FileService) Read(ctx context.Context, s run.Snapshot, in ReadFileInput
 func (f *FileService) Write(ctx context.Context, s run.Snapshot, in WriteFileInput) (result run.ToolResult, err error) {
 	if _, _, isSkill := splitSkillPath(in.Path); isSkill {
 		return result, run.ToolFailure("skill_read_only", "none")
+	}
+	if isSessionDirPath(in.Path) {
+		return result, run.ToolFailure("tool_output_read_only", "none")
 	}
 	if !filePath(in.Path) || !utf8.ValidString(in.Content) || int64(len(in.Content)) > f.MaxBytes || (in.MediaType != "" && !validMediaType(in.MediaType)) {
 		return result, storage.ErrInvalid
