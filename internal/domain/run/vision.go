@@ -17,7 +17,7 @@ import (
 const (
 	MaxImageBytes        = 3 << 20
 	MaxImageUploadBytes  = 20 << 20
-	MaxImageDecodePixels = 100_000_000
+	MaxImageDecodePixels = 16_000_000
 	MaxImagesPerTurn     = 8
 	MaxImageDimension    = 16384
 	ImageDirName         = "images"

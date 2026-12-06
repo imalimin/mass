@@ -264,3 +264,116 @@ func TestPrepareImageFlattensTransparencyOntoWhite(t *testing.T) {
 		t.Fatalf("expected white background for transparent PNG, got rgb(%d,%d,%d)", r>>8, g>>8, b>>8)
 	}
 }
+
+func TestPrepareImageRejectsPixelsAboveDecodeLimit(t *testing.T) {
+	if MaxImageDecodePixels != 16_000_000 {
+		t.Fatalf("MaxImageDecodePixels = %d, want 16000000", MaxImageDecodePixels)
+	}
+	// Construct a tiny valid PNG header claiming 4500x4000 (18M pixels > 16M limit)
+	// by encoding a solid 4500x4000 Gray image (compresses to ~25 KB).
+	img := image.NewGray(image.Rect(0, 0, 4500, 4000))
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.Bytes()
+	if _, _, _, _, _, err := prepareImageWithLimit(raw, "image/png", int64(len(raw))-1); err == nil {
+		t.Fatal("expected 18M-pixel image exceeding limit to be rejected before decode")
+	}
+}
+
+func injectJPEGExifOrientation(t *testing.T, jpegBytes []byte, orient uint16) []byte {
+	t.Helper()
+	if len(jpegBytes) < 2 || jpegBytes[0] != 0xff || jpegBytes[1] != 0xd8 {
+		t.Fatal("not a JPEG")
+	}
+	// Minimal little-endian TIFF with 1 IFD entry (Orientation tag 0x0112).
+	tiff := make([]byte, 26)
+	copy(tiff[0:2], "II")
+	binary.LittleEndian.PutUint16(tiff[2:4], 42)
+	binary.LittleEndian.PutUint32(tiff[4:8], 8)
+	binary.LittleEndian.PutUint16(tiff[8:10], 1)
+	binary.LittleEndian.PutUint16(tiff[10:12], 0x0112)
+	binary.LittleEndian.PutUint16(tiff[12:14], 3)
+	binary.LittleEndian.PutUint32(tiff[14:18], 1)
+	binary.LittleEndian.PutUint16(tiff[18:20], orient)
+
+	payload := append([]byte("Exif\x00\x00"), tiff...)
+	seg := make([]byte, 4+len(payload))
+	seg[0], seg[1] = 0xff, 0xe1
+	binary.BigEndian.PutUint16(seg[2:4], uint16(len(payload)+2))
+	copy(seg[4:], payload)
+
+	out := make([]byte, 0, len(jpegBytes)+len(seg))
+	out = append(out, jpegBytes[:2]...)
+	out = append(out, seg...)
+	out = append(out, jpegBytes[2:]...)
+	return out
+}
+
+func TestPrepareImagePostDownscaleEXIFOrientation(t *testing.T) {
+	// Source 4000x2000 (landscape) with bright red top-left quadrant and EXIF Orientation=6 (90° CW -> portrait 2000x4000 -> 4K 1920x3840).
+	src := image.NewRGBA(image.Rect(0, 0, 4000, 2000))
+	for y := 0; y < 2000; y++ {
+		for x := 0; x < 4000; x++ {
+			off := y*src.Stride + x*4
+			if x < 1000 && y < 1000 {
+				src.Pix[off], src.Pix[off+1], src.Pix[off+2], src.Pix[off+3] = 250, 10, 10, 255
+			} else {
+				src.Pix[off], src.Pix[off+1], src.Pix[off+2], src.Pix[off+3] = 10, 10, 240, 255
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, src, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatal(err)
+	}
+	raw := injectJPEGExifOrientation(t, buf.Bytes(), 6)
+
+	out, media, ext, w, h, err := prepareImageWithLimit(raw, "image/jpeg", int64(len(raw))-1)
+	if err != nil {
+		t.Fatalf("prepareImageWithLimit with EXIF failed: %v", err)
+	}
+	if media != "image/jpeg" || ext != ".jpg" {
+		t.Fatalf("unexpected format: %s %s", media, ext)
+	}
+	// After 90° CW rotation, 4000x2000 becomes portrait 2000x4000; fitted to 4K portrait (2160x3840) => 1920x3840.
+	if w != 1920 || h != 3840 {
+		t.Fatalf("oriented 4k dims = %dx%d, want 1920x3840", w, h)
+	}
+	dec, _, err := image.Decode(bytes.NewReader(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Top-left red quadrant moves to top-right after 90° CW rotation.
+	r, g, b, _ := dec.At(w-100, 100).RGBA()
+	if r>>8 < 200 || g>>8 > 60 || b>>8 > 60 {
+		t.Fatalf("expected rotated top-right pixel to be red, got rgb(%d,%d,%d)", r>>8, g>>8, b>>8)
+	}
+	r2, _, b2, _ := dec.At(100, 100).RGBA()
+	if b2>>8 < 180 || r2>>8 > 60 {
+		t.Fatalf("expected rotated top-left pixel to be blue, got rgb(%d,_,%d)", r2>>8, b2>>8)
+	}
+}
+
+func TestBoxDownscaleImageMatchesFlattenedNRGBA(t *testing.T) {
+	src := image.NewNRGBA(image.Rect(0, 0, 120, 80))
+	for y := 0; y < 80; y++ {
+		for x := 0; x < 120; x++ {
+			src.SetNRGBA(x, y, color.NRGBA{
+				R: uint8((x * 7) % 256),
+				G: uint8((y * 11) % 256),
+				B: 100,
+				A: uint8(((x + y) * 3) % 256),
+			})
+		}
+	}
+	direct := boxDownscaleImage(src, 45, 30)
+	ref := boxDownscaleRGBA(flattenOpaqueRGBA(src), 45, 30)
+	for i := range direct.Pix {
+		diff := int(direct.Pix[i]) - int(ref.Pix[i])
+		if diff < -1 || diff > 1 {
+			t.Fatalf("pixel byte %d mismatch: direct=%d ref=%d", i, direct.Pix[i], ref.Pix[i])
+		}
+	}
+}

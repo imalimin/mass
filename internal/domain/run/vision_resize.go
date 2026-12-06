@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"image"
+	"image/color"
 	"image/draw"
 	"image/jpeg"
 	"math"
@@ -46,27 +47,52 @@ func prepareImageWithLimit(raw []byte, expectedMedia string, maxBytes int64) (ou
 	if int64(w)*int64(h) > MaxImageDecodePixels {
 		return nil, "", "", 0, 0, errors.New("image pixel count exceeds decode limit")
 	}
+	orient := 1
+	if detectedMedia == "image/jpeg" {
+		orient = readJPEGExifOrientation(raw)
+	}
 	decoded, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return nil, "", "", 0, 0, err
 	}
-	rgba := flattenOpaqueRGBA(decoded)
-	if detectedMedia == "image/jpeg" {
-		if orient := readJPEGExifOrientation(raw); orient > 1 && orient <= 8 {
-			rgba = applyOrientationRGBA(rgba, orient)
-		}
+	// Stream-downscale directly from decoded onto opaque white RGBA and apply
+	// EXIF orientation only AFTER downscaling to <= 4K, avoiding extra full-size
+	// RGBA copies and full-height float32 intermediate matrices.
+	srcBounds := decoded.Bounds()
+	srcW, srcH := srcBounds.Dx(), srcBounds.Dy()
+	orientedW, orientedH := srcW, srcH
+	swapDims := orient >= 5 && orient <= 8
+	if swapDims {
+		orientedW, orientedH = srcH, srcW
 	}
-	srcW, srcH := rgba.Bounds().Dx(), rgba.Bounds().Dy()
 	lastW, lastH := 0, 0
 	for _, tier := range ImageDowngradeTiers {
-		tw, th := fitWithinTier(srcW, srcH, tier)
+		tw, th := fitWithinTier(orientedW, orientedH, tier)
 		if tw == lastW && th == lastH {
 			continue
 		}
 		lastW, lastH = tw, th
-		candidate := rgba
-		if tw != srcW || th != srcH {
-			candidate = boxDownscaleRGBA(rgba, tw, th)
+		rawW, rawH := tw, th
+		if swapDims {
+			rawW, rawH = th, tw
+		}
+		var candidate image.Image
+		if rawW == srcW && rawH == srcH {
+			if orient <= 1 && isOpaqueZeroOriginImage(decoded) {
+				candidate = decoded
+			} else {
+				rgba := flattenOpaqueRGBA(decoded)
+				if orient > 1 && orient <= 8 {
+					rgba = applyOrientationRGBA(rgba, orient)
+				}
+				candidate = rgba
+			}
+		} else {
+			rgba := boxDownscaleImage(decoded, rawW, rawH)
+			if orient > 1 && orient <= 8 {
+				rgba = applyOrientationRGBA(rgba, orient)
+			}
+			candidate = rgba
 		}
 		var buf bytes.Buffer
 		if err := jpeg.Encode(&buf, candidate, &jpeg.Options{Quality: jpegDowngradeQuality}); err != nil {
@@ -77,6 +103,20 @@ func prepareImageWithLimit(raw []byte, expectedMedia string, maxBytes int64) (ou
 		}
 	}
 	return nil, "", "", 0, 0, errors.New("image exceeds size limit after resolution downgrade")
+}
+
+func isOpaqueZeroOriginImage(src image.Image) bool {
+	if src.Bounds().Min != (image.Point{}) {
+		return false
+	}
+	switch v := src.(type) {
+	case *image.YCbCr, *image.Gray:
+		return true
+	case interface{ Opaque() bool }:
+		return v.Opaque()
+	default:
+		return false
+	}
 }
 
 func fitWithinTier(srcW, srcH int, tier ImageDowngradeTier) (int, int) {
@@ -111,14 +151,25 @@ func flattenOpaqueRGBA(src image.Image) *image.RGBA {
 }
 
 // boxDownscaleRGBA performs exact two-pass separable area-averaging downscale
-// for sharp, anti-aliased text and chart legibility, using cache-friendly
-// row-major traversal.
+// for sharp, anti-aliased text and chart legibility.
 func boxDownscaleRGBA(src *image.RGBA, dstW, dstH int) *image.RGBA {
-	srcW, srcH := src.Bounds().Dx(), src.Bounds().Dy()
-	if srcW == dstW && srcH == dstH {
+	if src.Bounds().Dx() == dstW && src.Bounds().Dy() == dstH {
 		return src
 	}
-	// Precompute horizontal span bounds and normalized weights once.
+	return boxDownscaleImage(src, dstW, dstH)
+}
+
+// boxDownscaleImage streams source rows one at a time directly from src
+// (compositing any transparency onto opaque white) and performs exact separable
+// area-averaging into a dstW x dstH RGBA buffer using O(srcW + dstW) scratch memory
+// instead of full-size RGBA copies or a dstW x srcH float32 intermediate matrix.
+func boxDownscaleImage(src image.Image, dstW, dstH int) *image.RGBA {
+	bounds := src.Bounds()
+	srcW, srcH := bounds.Dx(), bounds.Dy()
+	if srcW == dstW && srcH == dstH {
+		return flattenOpaqueRGBA(src)
+	}
+
 	type span struct {
 		start, end int
 		weights    []float32
@@ -148,31 +199,13 @@ func boxDownscaleRGBA(src *image.RGBA, dstW, dstH int) *image.RGBA {
 		xSpans[dx] = span{start: ix0, end: ix1, weights: ws}
 	}
 
-	// Pass 1: horizontal area average (row-major for sequential memory access).
-	tmp := make([]float32, dstW*srcH*3)
-	for y := 0; y < srcH; y++ {
-		srcRow := src.Pix[y*src.Stride : y*src.Stride+srcW*4]
-		tmpRow := tmp[y*dstW*3 : (y+1)*dstW*3]
-		for dx := 0; dx < dstW; dx++ {
-			sp := xSpans[dx]
-			var r, g, b float32
-			for i, w := range sp.weights {
-				off := (sp.start + i) * 4
-				r += float32(srcRow[off]) * w
-				g += float32(srcRow[off+1]) * w
-				b += float32(srcRow[off+2]) * w
-			}
-			tOff := dx * 3
-			tmpRow[tOff] = r
-			tmpRow[tOff+1] = g
-			tmpRow[tOff+2] = b
-		}
-	}
-
-	// Pass 2: vertical area average (row-major accumulation).
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	srcRowRGB := make([]uint8, srcW*3)
+	cachedHRow := make([]float32, dstW*3)
+	cachedY := -1
 	rowAcc := make([]float32, dstW*3)
 	scaleY := float64(srcH) / float64(dstH)
+
 	for dy := 0; dy < dstH; dy++ {
 		sy0 := float64(dy) * scaleY
 		sy1 := min(float64(srcH), float64(dy+1)*scaleY)
@@ -186,9 +219,26 @@ func boxDownscaleRGBA(src *image.RGBA, dstW, dstH int) *image.RGBA {
 				continue
 			}
 			sum += wy
+			if iy != cachedY {
+				flattenRowToRGB(src, bounds.Min.Y+iy, bounds.Min.X, srcW, srcRowRGB)
+				for dx := 0; dx < dstW; dx++ {
+					sp := xSpans[dx]
+					var r, g, b float32
+					for i, w := range sp.weights {
+						off := (sp.start + i) * 3
+						r += float32(srcRowRGB[off]) * w
+						g += float32(srcRowRGB[off+1]) * w
+						b += float32(srcRowRGB[off+2]) * w
+					}
+					tOff := dx * 3
+					cachedHRow[tOff] = r
+					cachedHRow[tOff+1] = g
+					cachedHRow[tOff+2] = b
+				}
+				cachedY = iy
+			}
 			w := float32(wy)
-			tmpRow := tmp[iy*dstW*3 : (iy+1)*dstW*3]
-			for i, v := range tmpRow {
+			for i, v := range cachedHRow {
 				rowAcc[i] += v * w
 			}
 		}
@@ -207,6 +257,77 @@ func boxDownscaleRGBA(src *image.RGBA, dstW, dstH int) *image.RGBA {
 		}
 	}
 	return dst
+}
+
+// flattenRowToRGB extracts a single row of src composited onto opaque white into
+// out (length srcW*3, RGB byte triplets) without allocating per-pixel objects.
+func flattenRowToRGB(src image.Image, y, minX, srcW int, out []uint8) {
+	switch img := src.(type) {
+	case *image.YCbCr:
+		for x := 0; x < srcW; x++ {
+			sx := minX + x
+			r, g, b := color.YCbCrToRGB(
+				img.Y[img.YOffset(sx, y)],
+				img.Cb[img.COffset(sx, y)],
+				img.Cr[img.COffset(sx, y)],
+			)
+			off := x * 3
+			out[off], out[off+1], out[off+2] = r, g, b
+		}
+	case *image.RGBA:
+		rowOff := img.PixOffset(minX, y)
+		row := img.Pix[rowOff : rowOff+srcW*4]
+		for x := 0; x < srcW; x++ {
+			s := x * 4
+			a := row[s+3]
+			off := x * 3
+			if a == 255 {
+				out[off], out[off+1], out[off+2] = row[s], row[s+1], row[s+2]
+				continue
+			}
+			inv := 255 - a
+			out[off] = row[s] + inv
+			out[off+1] = row[s+1] + inv
+			out[off+2] = row[s+2] + inv
+		}
+	case *image.NRGBA:
+		rowOff := img.PixOffset(minX, y)
+		row := img.Pix[rowOff : rowOff+srcW*4]
+		for x := 0; x < srcW; x++ {
+			s := x * 4
+			a := uint32(row[s+3])
+			off := x * 3
+			if a == 255 {
+				out[off], out[off+1], out[off+2] = row[s], row[s+1], row[s+2]
+				continue
+			}
+			if a == 0 {
+				out[off], out[off+1], out[off+2] = 255, 255, 255
+				continue
+			}
+			inv := 255 * (255 - a)
+			out[off] = uint8((uint32(row[s])*a + inv) / 255)
+			out[off+1] = uint8((uint32(row[s+1])*a + inv) / 255)
+			out[off+2] = uint8((uint32(row[s+2])*a + inv) / 255)
+		}
+	case *image.Gray:
+		rowOff := img.PixOffset(minX, y)
+		row := img.Pix[rowOff : rowOff+srcW]
+		for x := 0; x < srcW; x++ {
+			v := row[x]
+			off := x * 3
+			out[off], out[off+1], out[off+2] = v, v, v
+		}
+	default:
+		for x := 0; x < srcW; x++ {
+			r, g, b, a := src.At(minX+x, y).RGBA()
+			inv := 0xffff - a
+			off := x * 3
+			out[off] = uint8((r + inv) >> 8)
+			out[off+1] = uint8((g + inv) >> 8)
+			out[off+2] = uint8((b + inv) >> 8)
+		}
+	}
 }
 
 func clampByte(v float64) uint8 {
