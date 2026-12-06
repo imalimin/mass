@@ -10,11 +10,12 @@ import {
   MAX_DATASET_BYTES,
   MAX_DATASET_CASES,
   MAX_IMAGES_PER_TURN,
-  MAX_IMAGE_UPLOAD_BYTES,
   addTurnImages,
   buildExportJSON,
+  collectExternalImageURLs,
   estimateDatasetBytes,
   formatBytes,
+  isExternalHttpImageURL,
   isValidEvaluationImageURL,
   makeCase,
   makeTurn,
@@ -31,48 +32,17 @@ import {
   type DatasetPart,
   type ImportFormat,
 } from './datasetImport'
+import {
+  IMAGE_ACCEPT,
+  resolveImageMediaType,
+  transloadDatasetImages,
+  uploadEvaluationImage,
+  uploadEvaluationImageFromURL,
+} from './evaluationImages'
 import { turnPreview } from './experimentMetrics'
 import './datasetEditor.css'
 
 type Dataset = Schema['EvaluationDataset']
-type EvaluationImage = Schema['EvaluationImage']
-
-const IMAGE_ACCEPT = 'image/jpeg,image/png,image/webp,image/gif'
-const IMAGE_MEDIA_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
-const IMAGE_EXT_MEDIA_TYPES: Record<string, string> = {
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  png: 'image/png',
-  webp: 'image/webp',
-  gif: 'image/gif',
-}
-
-function resolveImageMediaType(file: File): string {
-  const raw = file.type.split(';')[0]?.trim().toLowerCase() ?? ''
-  if (raw === 'image/jpg') return 'image/jpeg'
-  if (IMAGE_MEDIA_TYPES.has(raw)) return raw
-  const ext = file.name.split('.').at(-1)?.toLowerCase() ?? ''
-  return IMAGE_EXT_MEDIA_TYPES[ext] ?? ''
-}
-
-async function uploadEvaluationImage(space: string, file: File): Promise<EvaluationImage> {
-  const mediaType = resolveImageMediaType(file)
-  if (!mediaType) throw new Error('仅支持 JPG、PNG、WebP、GIF 图片')
-  if (file.size === 0 || file.size > MAX_IMAGE_UPLOAD_BYTES) {
-    throw new Error(`图片「${file.name || '未命名'}」超过 20 MB 上传上限`)
-  }
-  const bytes = new Uint8Array(await file.arrayBuffer())
-  let binary = ''
-  for (let i = 0; i < bytes.length; i += 32768) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + 32768))
-  }
-  const ext = mediaType.split('/')[1] === 'jpeg' ? 'jpg' : mediaType.split('/')[1]
-  return request<EvaluationImage>(`/spaces/${space}/evaluation/images`, 'POST', {
-    name: file.name || `image.${ext}`,
-    media_type: mediaType,
-    content_base64: btoa(binary),
-  })
-}
 
 function imageLabel(url: string, index: number): string {
   if (url.startsWith('/api/v1/spaces/')) return `已上传图片 ${index + 1}`
@@ -100,7 +70,7 @@ function issueDetail(kind: DatasetIssue['kind']): string {
     case 'empty': return '请填写本轮用户输入或添加图片，或移除此空轮次'
     case 'oversized': return '本轮文本超过 256 KB 限制'
     case 'too_many_images': return `单轮最多支持 ${MAX_IMAGES_PER_TURN} 张图片`
-    case 'invalid_image': return '包含无效的图片 URL（仅支持当前空间已上传图片或 http/https 链接）'
+    case 'invalid_image': return '包含无效的图片链接（仅支持当前空间已上传到 TOS 的图片）'
     case 'unsupported_media': return '暂不支持视频输入 (video_url)'
   }
 }
@@ -435,14 +405,17 @@ export function DatasetEditor({ space }: { space: string }) {
     }
   }
 
-  const handleAddImageURL = (caseIndex: number, turnIndex: number) => {
+  const handleAddImageURL = async (caseIndex: number, turnIndex: number) => {
+    if (disabled) return
     const trimmed = urlDraft.trim()
     if (!trimmed) {
       setUrlError('请输入图片 URL')
       return
     }
-    if (!isValidEvaluationImageURL(trimmed, space)) {
-      setUrlError('请输入有效的 http/https 图片链接')
+    const isSpaceURL = isValidEvaluationImageURL(trimmed, space)
+    const isExternalURL = !isSpaceURL && isExternalHttpImageURL(trimmed)
+    if (!isSpaceURL && !isExternalURL) {
+      setUrlError('请输入当前空间已上传图片路径或有效的 http/https 图片链接')
       return
     }
     const currentCase = draft.cases[caseIndex]
@@ -451,17 +424,37 @@ export function DatasetEditor({ space }: { space: string }) {
       setUrlError(`单轮最多支持 ${MAX_IMAGES_PER_TURN} 张图片`)
       return
     }
+
+    let finalURL = trimmed
+    if (isExternalURL) {
+      const turnKey = `${caseIndex}:${turnIndex}`
+      setUploadingTurnKey(turnKey)
+      setUrlError('')
+      try {
+        const uploaded = await uploadEvaluationImageFromURL(space, trimmed)
+        finalURL = uploaded.url
+      } catch (err) {
+        setUrlError(err instanceof Error ? err.message : '图片转存到 TOS 失败')
+        return
+      } finally {
+        setUploadingTurnKey(current => (current === turnKey ? null : current))
+      }
+    }
+
     setDraft(prev => ({
       ...prev,
       cases: prev.cases.map((c, ci) => (
         ci === caseIndex
-          ? { turns: c.turns.map((t, ti) => (ti === turnIndex ? addTurnImages(t, [trimmed]) : t)) }
+          ? { turns: c.turns.map((t, ti) => (ti === turnIndex ? addTurnImages(t, [finalURL]) : t)) }
           : c
       )),
     }))
     setUrlDraft('')
     setUrlError('')
     setUrlInputTurnKey(null)
+    if (isExternalURL) {
+      showSnackbar({ title: '图片已转存到空间 TOS', icon: 'check' })
+    }
   }
 
   const addCase = () => {
@@ -1095,7 +1088,7 @@ export function DatasetEditor({ space }: { space: string }) {
                                 <button
                                   type="button"
                                   className={`ghost sm${urlOpenThisTurn ? ' is-active' : ''}`}
-                                  disabled={disabled || images.length >= MAX_IMAGES_PER_TURN}
+                                  disabled={disabled || uploadingThisTurn || images.length >= MAX_IMAGES_PER_TURN}
                                   onClick={() => {
                                     if (urlOpenThisTurn) {
                                       setUrlInputTurnKey(null)
@@ -1121,14 +1114,15 @@ export function DatasetEditor({ space }: { space: string }) {
                                   type="url"
                                   className="dataset-turn-url-input"
                                   aria-label={`用例 ${safeIndex + 1} 第 ${turnIndex + 1} 轮图片 URL`}
-                                  placeholder="粘贴外部图片 URL（https://...）"
+                                  placeholder="粘贴公网图片 URL（https://...，将自动转存到当前空间 TOS）"
+                                  disabled={disabled || uploadingThisTurn}
                                   value={urlDraft}
                                   onChange={event => { setUrlDraft(event.target.value); setUrlError('') }}
                                   onKeyDown={event => {
                                     if (event.key === 'Enter') {
                                       event.preventDefault()
-                                      handleAddImageURL(safeIndex, turnIndex)
-                                    } else if (event.key === 'Escape') {
+                                      void handleAddImageURL(safeIndex, turnIndex)
+                                    } else if (event.key === 'Escape' && !uploadingThisTurn) {
                                       setUrlInputTurnKey(null)
                                       setUrlError('')
                                     }
@@ -1137,9 +1131,10 @@ export function DatasetEditor({ space }: { space: string }) {
                                 <button
                                   type="button"
                                   className="secondary sm"
-                                  onClick={() => handleAddImageURL(safeIndex, turnIndex)}
+                                  disabled={disabled || uploadingThisTurn}
+                                  onClick={() => void handleAddImageURL(safeIndex, turnIndex)}
                                 >
-                                  添加
+                                  {uploadingThisTurn ? '转存中…' : '转存添加'}
                                 </button>
                                 {urlError && <span className="dataset-turn-url-err">{urlError}</span>}
                               </div>
@@ -1299,6 +1294,9 @@ function BatchImportDialog({
   const [raw, setRaw] = useState('')
   const [mode, setMode] = useState<'append' | 'replace'>('append')
   const [fileError, setFileError] = useState('')
+  const [importing, setImporting] = useState(false)
+  const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null)
+  const [importError, setImportError] = useState('')
 
   useEffect(() => {
     const node = dialogRef.current
@@ -1307,9 +1305,10 @@ function BatchImportDialog({
   }, [])
 
   const parsed = useMemo(() => parseImportedCases(raw, format, space), [raw, format, space])
+  const externalURLs = useMemo(() => collectExternalImageURLs(parsed.cases), [parsed.cases])
   const mergedCount = mode === 'append' ? existingCount + parsed.cases.length : parsed.cases.length
   const exceedsLimit = mergedCount > MAX_DATASET_CASES
-  const canConfirm = parsed.cases.length > 0 && !parsed.error && !exceedsLimit
+  const canConfirm = parsed.cases.length > 0 && !parsed.error && !exceedsLimit && !importing
 
   const handleFile = async (file?: File) => {
     if (!file) return
@@ -1318,10 +1317,33 @@ function BatchImportDialog({
       return
     }
     setFileError('')
+    setImportError('')
     const text = await file.text()
     setRaw(text)
     if (file.name.endsWith('.txt')) setFormat('lines')
     else setFormat('json')
+  }
+
+  const handleConfirmImport = async () => {
+    if (!canConfirm) return
+    if (externalURLs.length === 0) {
+      onImport(parsed.cases, mode, parsed.name)
+      return
+    }
+    setImporting(true)
+    setImportError('')
+    setImportProgress({ done: 0, total: externalURLs.length })
+    try {
+      const { cases: transloaded } = await transloadDatasetImages(space, parsed.cases, {
+        onProgress: (done, total) => setImportProgress({ done, total }),
+      })
+      onImport(transloaded, mode, parsed.name)
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : '外部图片转存 TOS 失败')
+    } finally {
+      setImporting(false)
+      setImportProgress(null)
+    }
   }
 
   return (
@@ -1329,8 +1351,9 @@ function BatchImportDialog({
       ref={dialogRef}
       className="dataset-import-dialog"
       aria-labelledby="dataset-import-heading"
-      onCancel={event => { event.preventDefault(); onClose() }}
+      onCancel={event => { event.preventDefault(); if (!importing) onClose() }}
       onClick={event => {
+        if (importing) return
         if (event.target === event.currentTarget) {
           const rect = event.currentTarget.getBoundingClientRect()
           if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) {
@@ -1341,7 +1364,7 @@ function BatchImportDialog({
     >
       <header className="dataset-import-head">
         <h3 id="dataset-import-heading">批量导入用例</h3>
-        <button type="button" className="ghost icon-only" aria-label="关闭导入弹窗" onClick={onClose}>
+        <button type="button" className="ghost icon-only" aria-label="关闭导入弹窗" disabled={importing} onClick={onClose}>
           <Icon name="close" size={15} />
         </button>
       </header>
@@ -1388,14 +1411,16 @@ function BatchImportDialog({
           className="dataset-import-textarea"
           aria-label="批量导入内容"
           rows={8}
+          disabled={importing}
           value={raw}
           placeholder={format === 'json'
             ? '{"turns": ["检查 config.yaml 是否存在明文密钥", "给出脱敏修改补丁"]}\n{"turns": [{"text": "识别图中的报错信息", "images": ["https://example.com/error.png"]}]}'
             : '每行输入一条单轮测试任务，空行会自动忽略…'}
-          onChange={event => { setFileError(''); setRaw(event.target.value) }}
+          onChange={event => { setFileError(''); setImportError(''); setRaw(event.target.value) }}
         />
 
         {fileError && <p className="dataset-import-alert" role="alert"><Icon name="alert" size={14} />{fileError}</p>}
+        {importError && <p className="dataset-import-alert" role="alert"><Icon name="alert" size={14} />{importError}</p>}
         {parsed.error && <p className="dataset-import-alert" role="alert"><Icon name="alert" size={14} />{parsed.error}</p>}
         {exceedsLimit && !parsed.error && (
           <p className="dataset-import-alert" role="alert">
@@ -1411,7 +1436,9 @@ function BatchImportDialog({
               </span>
             </div>
             <div className="dataset-import-summary-sub">
-              支持本系统导出的完整 JSON（含 image_url）、简写多轮 JSONL：{`{"turns": ["第1轮", "第2轮"]}`} 及图片简写：{`{"text": "...", "images": ["https://..."]}`}
+              {externalURLs.length > 0
+                ? `检测到 ${externalURLs.length} 张外部图片链接，确认导入时将自动转存到当前空间 TOS（仅支持可公开访问的图片链接；内网或私有图片请下载后本地上传）。`
+                : `支持本系统导出的完整 JSON（含 image_url）、简写多轮 JSONL：{"turns": ["第1轮", "第2轮"]} 及图片简写：{"text": "...", "images": ["https://..."]}（外部公网图片将自动转存到 TOS）`}
             </div>
           </div>
         )}
@@ -1419,21 +1446,25 @@ function BatchImportDialog({
         <div className="dataset-import-mode" role="radiogroup" aria-label="导入方式">
           <span className="dataset-import-mode-label">导入方式：</span>
           <label className="dataset-radio-option">
-            <input type="radio" name="import-mode" checked={mode === 'append'} onChange={() => setMode('append')} />
+            <input type="radio" name="import-mode" disabled={importing} checked={mode === 'append'} onChange={() => setMode('append')} />
             <span>追加到当前列表末尾（合并后 {existingCount + parsed.cases.length} / {MAX_DATASET_CASES} 条）</span>
           </label>
           <label className="dataset-radio-option">
-            <input type="radio" name="import-mode" checked={mode === 'replace'} onChange={() => setMode('replace')} />
+            <input type="radio" name="import-mode" disabled={importing} checked={mode === 'replace'} onChange={() => setMode('replace')} />
             <span>覆盖当前全部用例</span>
           </label>
         </div>
       </div>
 
       <footer className="dataset-import-foot">
-        <button type="button" className="ghost" onClick={onClose}>取消</button>
-        <button type="button" disabled={!canConfirm} onClick={() => onImport(parsed.cases, mode, parsed.name)}>
-          <Icon name="plus" size={14} />
-          {parsed.cases.length > 0 ? `确认导入 ${parsed.cases.length} 条用例` : '确认导入'}
+        <button type="button" className="ghost" disabled={importing} onClick={onClose}>取消</button>
+        <button type="button" disabled={!canConfirm} onClick={() => void handleConfirmImport()}>
+          <Icon name={importing ? 'loader' : 'plus'} size={14} className={importing ? 'icon-spin' : undefined} />
+          {importing && importProgress
+            ? `正在转存图片 (${importProgress.done}/${importProgress.total})…`
+            : parsed.cases.length > 0
+              ? (externalURLs.length > 0 ? `转存图片并导入 ${parsed.cases.length} 条用例` : `确认导入 ${parsed.cases.length} 条用例`)
+              : '确认导入'}
         </button>
       </footer>
     </dialog>

@@ -10,7 +10,8 @@ import { list, request, type Schema } from '../../lib/api'
 import { sortVersionsDesc } from '../../lib/versions'
 import { DatasetEditor } from './DatasetEditor'
 import { ExperimentDetail } from './ExperimentDetail'
-import { parseImportedDatasetFile } from './datasetImport'
+import { parseImportedDatasetFile, validateDatasetDraft } from './datasetImport'
+import { transloadDatasetImages } from './evaluationImages'
 import './evaluation.css'
 
 type Dataset = Schema['EvaluationDataset']
@@ -48,7 +49,13 @@ function Datasets({ workspace }: { workspace: Schema['Space'] }) {
       const raw = await file.text()
       const parsed = parseImportedDatasetFile(file.name, raw, space)
       if (parsed.error || !parsed.input) throw new Error(parsed.error || '无法解析评测集 JSON 文件。')
-      return request<Dataset>(`${base}/datasets`, 'POST', parsed.input)
+      const { cases: transloadedCases } = await transloadDatasetImages(space, parsed.input.cases)
+      const finalInput = { ...parsed.input, cases: transloadedCases }
+      const check = validateDatasetDraft(finalInput, space)
+      if (!check.valid) {
+        throw new Error(check.sizeError || check.caseCountError || check.nameError || '评测集图片链接校验未通过。')
+      }
+      return request<Dataset>(`${base}/datasets`, 'POST', finalInput)
     },
     onSuccess: created => {
       client.setQueryData(['private', space, 'evaluation', 'dataset', created.id, null], created)

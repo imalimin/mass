@@ -4206,6 +4206,36 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/AttachmentUploadInput'
+  /api/v1/spaces/{space_id}/evaluation/images/import-url:
+    post:
+      operationId: importEvaluationImageFromURL
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: space_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+      responses:
+        '201':
+          description: Successful operation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EvaluationImage'
+        default:
+          description: Request rejected or dependency unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EvaluationImageImportURLInput'
   /api/v1/spaces/{space_id}/evaluation/images/{filename}:
     get:
       operationId: getEvaluationImage
@@ -6803,6 +6833,16 @@ components:
           type: integer
         sha256:
           type: string
+    EvaluationImageImportURLInput:
+      type: object
+      additionalProperties: false
+      required:
+        - url
+      properties:
+        url:
+          type: string
+          minLength: 1
+          maxLength: 4096
     EvaluationPart:
       oneOf:
         - type: object

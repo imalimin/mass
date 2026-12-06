@@ -11,8 +11,6 @@ import (
 	"image/png"
 	"io"
 	"math/rand/v2"
-	"net/http"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -60,10 +58,6 @@ func (m *memoryBlobStore) Open(_ context.Context, key, _ string) (io.ReadCloser,
 
 func (m *memoryBlobStore) URI(key string) string       { return "tos://test/" + key }
 func (m *memoryBlobStore) Check(context.Context) error { return nil }
-
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func makeTestPNG(t *testing.T, w, h int) []byte {
 	t.Helper()
@@ -158,15 +152,15 @@ func TestUploadAndOpenEvaluationImage(t *testing.T) {
 	}
 }
 
-func TestRunCaseUploadsSpaceAndExternalImages(t *testing.T) {
+func TestRunCaseUploadsSpaceImagesAndRejectsExternalURLs(t *testing.T) {
 	blobs := newMemoryBlobStore()
 	space := storage.NewShortID()
 	actor := uuid.NewString()
 	agentID := storage.NewShortID()
 	versionID := uuid.NewString()
 
-	spacePNG := makeTestPNG(t, 32, 24)
-	extPNG := makeTestPNG(t, 40, 30)
+	firstPNG := makeTestPNG(t, 32, 24)
+	secondPNG := makeTestPNG(t, 40, 30)
 
 	repo := newMemoryRepository()
 	var mu sync.Mutex
@@ -191,24 +185,6 @@ func TestRunCaseUploadsSpaceAndExternalImages(t *testing.T) {
 		Prefix: "mass",
 		CheckAccess: func(context.Context, string, string, bool) error {
 			return nil
-		},
-		HTTPClient: &http.Client{
-			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				switch req.URL.String() {
-				case "https://example.test/chart.png":
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": []string{"image/png"}},
-						Body:       io.NopCloser(bytes.NewReader(extPNG)),
-					}, nil
-				default:
-					return &http.Response{
-						StatusCode: http.StatusNotFound,
-						Header:     http.Header{},
-						Body:       io.NopCloser(strings.NewReader("not found")),
-					}, nil
-				}
-			}),
 		},
 		Calls: Calls{
 			CheckAgent: func(context.Context, string, string, string, string) error { return nil },
@@ -242,10 +218,15 @@ func TestRunCaseUploadsSpaceAndExternalImages(t *testing.T) {
 		pollInterval: 2 * time.Millisecond,
 	}
 
-	uploaded, err := svc.UploadImage(context.Background(), actor, space, "local.png", "image/png", bytes.NewReader(spacePNG))
+	uploaded1, err := svc.UploadImage(context.Background(), actor, space, "local.png", "image/png", bytes.NewReader(firstPNG))
 	if err != nil {
 		t.Fatal(err)
 	}
+	uploaded2, err := svc.UploadImage(context.Background(), actor, space, "chart.png", "image/png", bytes.NewReader(secondPNG))
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingSpaceURL := ImagePath(space, uuid.NewString()+".png")
 
 	repo.dataset = Dataset{
 		ID:      storage.NewShortID(),
@@ -257,18 +238,26 @@ func TestRunCaseUploadsSpaceAndExternalImages(t *testing.T) {
 				Turns: []Turn{
 					{Content: []Part{
 						{Type: "text", Text: "描述本地图"},
-						{Type: "image_url", ImageURL: &URL{URL: uploaded.URL}},
+						{Type: "image_url", ImageURL: &URL{URL: uploaded1.URL}},
 					}},
 					{Content: []Part{
-						{Type: "image_url", ImageURL: &URL{URL: "https://example.test/chart.png"}},
+						{Type: "image_url", ImageURL: &URL{URL: uploaded2.URL}},
 					}},
 				},
 			},
 			{
 				Turns: []Turn{
 					{Content: []Part{
-						{Type: "text", Text: "失效外链"},
-						{Type: "image_url", ImageURL: &URL{URL: "https://example.test/missing.png"}},
+						{Type: "text", Text: "历史外部链接不再由服务端拉取"},
+						{Type: "image_url", ImageURL: &URL{URL: "http://169.254.169.254/latest/meta-data/"}},
+					}},
+				},
+			},
+			{
+				Turns: []Turn{
+					{Content: []Part{
+						{Type: "text", Text: "缺失的 TOS 对象"},
+						{Type: "image_url", ImageURL: &URL{URL: missingSpaceURL}},
 					}},
 				},
 			},
@@ -291,16 +280,20 @@ func TestRunCaseUploadsSpaceAndExternalImages(t *testing.T) {
 		t.Fatalf("CreateExperiment failed: %v", err)
 	}
 	done := awaitExperiment(t, svc, actor, space, exp.ID, "completed")
-	if done.Succeeded != 1 || done.Failed != 1 {
-		t.Fatalf("expected 1 succeeded + 1 failed, got %+v", done)
+	if done.Succeeded != 1 || done.Failed != 2 {
+		t.Fatalf("expected 1 succeeded + 2 failed, got %+v", done)
 	}
 	case1 := done.Result["1"]
 	case2 := done.Result["2"]
+	case3 := done.Result["3"]
 	if case1.Status != "succeeded" || len(case1.RunIDs) != 2 {
 		t.Fatalf("unexpected case 1 progress: %+v", case1)
 	}
 	if case2.Status != "failed" || case2.FailureStage != "submit_run" || case2.FailureCode != ErrImageFetch.Error() {
 		t.Fatalf("unexpected case 2 progress: %+v", case2)
+	}
+	if case3.Status != "failed" || case3.FailureStage != "submit_run" || case3.FailureCode != ErrImageFetch.Error() {
+		t.Fatalf("unexpected case 3 progress: %+v", case3)
 	}
 
 	mu.Lock()
@@ -308,11 +301,11 @@ func TestRunCaseUploadsSpaceAndExternalImages(t *testing.T) {
 	if len(uploads) != 2 {
 		t.Fatalf("expected 2 attachment uploads, got %d", len(uploads))
 	}
-	if !bytes.Equal(uploads[0].bytes, spacePNG) || uploads[0].media != "image/png" {
+	if !bytes.Equal(uploads[0].bytes, firstPNG) || uploads[0].media != "image/png" {
 		t.Fatalf("first upload mismatch: media=%s len=%d", uploads[0].media, len(uploads[0].bytes))
 	}
-	if !bytes.Equal(uploads[1].bytes, extPNG) || uploads[1].name != "chart.png" || uploads[1].media != "image/png" {
-		t.Fatalf("second upload mismatch: name=%s media=%s len=%d", uploads[1].name, uploads[1].media, len(uploads[1].bytes))
+	if !bytes.Equal(uploads[1].bytes, secondPNG) || uploads[1].media != "image/png" {
+		t.Fatalf("second upload mismatch: media=%s len=%d", uploads[1].media, len(uploads[1].bytes))
 	}
 	if len(submits) != 2 {
 		t.Fatalf("expected 2 submits, got %d", len(submits))

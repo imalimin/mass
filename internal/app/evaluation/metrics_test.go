@@ -48,7 +48,7 @@ func TestDatasetValidation(t *testing.T) {
 	valid := DatasetInput{Name: "测试", Cases: []Case{
 		{Turns: []Turn{
 			text("  原文\n"),
-			{Content: []Part{{Type: "text", Text: "看图回答"}, img("https://example.test/a.png"), img(spaceAImg)}},
+			{Content: []Part{{Type: "text", Text: "看图回答"}, img(spaceAImg)}},
 			{Content: []Part{img(spaceAImg)}},
 		}},
 	}}
@@ -66,7 +66,7 @@ func TestDatasetValidation(t *testing.T) {
 
 	tooMany := make([]Part, 0, 9)
 	for range 9 {
-		tooMany = append(tooMany, img("https://example.test/p.png"))
+		tooMany = append(tooMany, img(spaceAImg))
 	}
 	for _, badImg := range []DatasetInput{
 		{Name: "bad1", Cases: []Case{{Turns: []Turn{{Content: []Part{{Type: "image_url"}}}}}}},
@@ -74,6 +74,9 @@ func TestDatasetValidation(t *testing.T) {
 		{Name: "bad3", Cases: []Case{{Turns: []Turn{{Content: []Part{img("file:///etc/passwd")}}}}}},
 		{Name: "bad4", Cases: []Case{{Turns: []Turn{{Content: []Part{img(spaceBImg)}}}}}},
 		{Name: "bad5", Cases: []Case{{Turns: []Turn{{Content: tooMany}}}}},
+		{Name: "bad_external_https", Cases: []Case{{Turns: []Turn{{Content: []Part{img("https://example.test/a.png")}}}}}},
+		{Name: "bad_metadata_ssrf", Cases: []Case{{Turns: []Turn{{Content: []Part{img("http://169.254.169.254/latest/meta-data/")}}}}}},
+		{Name: "bad_loopback_ssrf", Cases: []Case{{Turns: []Turn{{Content: []Part{img("http://127.0.0.1:8080/internal.png")}}}}}},
 	} {
 		if err := ValidateDatasetForSpace(spaceA, badImg); !errors.Is(err, identity.ErrInvalid) {
 			t.Fatalf("invalid image dataset accepted: %s -> %v", badImg.Name, err)

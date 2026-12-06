@@ -139,9 +139,9 @@ func (s *Service) runCase(t *task, index int) {
 				return
 			}
 			attachmentIDs = make([]string, 0, len(imageURLs))
-			for imgIdx, rawURL := range imageURLs {
+			for _, rawURL := range imageURLs {
 				att, attachErr := call(s, t.writeCtx, func(ctx context.Context) (run.Attachment, error) {
-					name, mediaType, data, loadErr := s.loadTurnImage(ctx, e.SpaceID, rawURL, imgIdx)
+					name, mediaType, data, loadErr := s.loadTurnImage(ctx, e.SpaceID, rawURL)
 					if loadErr != nil {
 						return run.Attachment{}, loadErr
 					}

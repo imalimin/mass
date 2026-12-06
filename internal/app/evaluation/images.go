@@ -6,25 +6,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"path"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/imalimin/mass/internal/app/identity"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
-)
-
-const (
-	maxImageURLLength  = 4096
-	maxImageRedirects  = 5
-	defaultFetchExpiry = 30 * time.Second
 )
 
 var ErrImageFetch = errors.New("image_fetch_failed")
@@ -88,29 +78,12 @@ func ParseSpaceImageURL(rawURL string) (space, filename, mediaType string, ok bo
 	return space, tail, mediaType, true
 }
 
-func ValidExternalImageURL(rawURL string) bool {
-	if rawURL == "" || len(rawURL) > maxImageURLLength || !utf8.ValidString(rawURL) {
-		return false
-	}
-	for i := 0; i < len(rawURL); i++ {
-		c := rawURL[i]
-		if c <= 0x20 || c == 0x7f {
-			return false
-		}
-	}
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Opaque != "" {
-		return false
-	}
-	scheme := strings.ToLower(u.Scheme)
-	return scheme == "http" || scheme == "https"
-}
-
 func ValidateImageURL(space, rawURL string) bool {
-	if imgSpace, _, _, ok := ParseSpaceImageURL(rawURL); ok {
-		return space == "" || imgSpace == space
+	imgSpace, _, _, ok := ParseSpaceImageURL(rawURL)
+	if !ok {
+		return false
 	}
-	return ValidExternalImageURL(rawURL)
+	return space == "" || imgSpace == space
 }
 
 func (s *Service) UploadImage(ctx context.Context, actor, space, name, media string, source io.Reader) (Image, error) {
@@ -190,97 +163,35 @@ func (s *Service) OpenImage(ctx context.Context, actor, space, filename string) 
 	return r, mediaType, nil
 }
 
-func (s *Service) imageHTTPClient() *http.Client {
-	if s.HTTPClient != nil {
-		return s.HTTPClient
+func (s *Service) loadTurnImage(ctx context.Context, space, rawURL string) (name, mediaType string, data []byte, err error) {
+	imgSpace, filename, _, ok := ParseSpaceImageURL(rawURL)
+	if !ok || imgSpace != space {
+		return "", "", nil, ErrImageFetch
 	}
-	return &http.Client{
-		Timeout: defaultFetchExpiry,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= maxImageRedirects {
-				return errors.New("too many redirects")
-			}
-			scheme := strings.ToLower(req.URL.Scheme)
-			if scheme != "http" && scheme != "https" {
-				return errors.New("unsupported redirect scheme")
-			}
-			return nil
-		},
+	if s.Blobs == nil {
+		return "", "", nil, ErrImageFetch
 	}
-}
-
-func (s *Service) loadTurnImage(ctx context.Context, space, rawURL string, index int) (name, mediaType string, data []byte, err error) {
-	if imgSpace, filename, _, ok := ParseSpaceImageURL(rawURL); ok {
-		if imgSpace != space {
-			return "", "", nil, ErrImageFetch
-		}
-		if s.Blobs == nil {
-			return "", "", nil, ErrImageFetch
-		}
-		r, err := s.Blobs.Open(ctx, ImageObjectKey(s.Prefix, space, filename), "")
-		if errors.Is(err, storage.ErrBlobNotFound) {
-			return "", "", nil, ErrImageFetch
-		}
-		if err != nil {
-			return "", "", nil, err
-		}
-		raw, readErr := io.ReadAll(io.LimitReader(r, run.MaxImageUploadBytes+1))
-		closeErr := r.Close()
-		if readErr != nil {
-			return "", "", nil, readErr
-		}
-		if closeErr != nil {
-			return "", "", nil, closeErr
-		}
-		if len(raw) == 0 || int64(len(raw)) > run.MaxImageUploadBytes {
-			return "", "", nil, ErrImageFetch
-		}
-		detected, _, _, _, inspectErr := run.InspectImageWithLimit(raw, run.MaxImageUploadBytes)
-		if inspectErr != nil {
-			return "", "", nil, ErrImageFetch
-		}
-		return filename, detected, raw, nil
+	r, err := s.Blobs.Open(ctx, ImageObjectKey(s.Prefix, space, filename), "")
+	if errors.Is(err, storage.ErrBlobNotFound) {
+		return "", "", nil, ErrImageFetch
 	}
-	if !ValidExternalImageURL(rawURL) {
-		return "", "", nil, identity.ErrInvalid
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
+		return "", "", nil, err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(r, run.MaxImageUploadBytes+1))
+	closeErr := r.Close()
+	if readErr != nil {
+		return "", "", nil, readErr
+	}
+	if closeErr != nil {
+		return "", "", nil, closeErr
+	}
+	if len(raw) == 0 || int64(len(raw)) > run.MaxImageUploadBytes {
 		return "", "", nil, ErrImageFetch
 	}
-	req.Header.Set("Accept", "image/jpeg,image/png,image/webp,image/gif,image/*;q=0.8")
-	resp, err := s.imageHTTPClient().Do(req)
-	if err != nil {
-		if s.Logger != nil {
-			s.Logger.Warn("evaluation image fetch failed", "url", rawURL, "error", err)
-		}
+	detected, _, _, _, inspectErr := run.InspectImageWithLimit(raw, run.MaxImageUploadBytes)
+	if inspectErr != nil {
 		return "", "", nil, ErrImageFetch
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		if s.Logger != nil {
-			s.Logger.Warn("evaluation image fetch rejected status", "url", rawURL, "status", resp.StatusCode)
-		}
-		return "", "", nil, ErrImageFetch
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, run.MaxImageUploadBytes+1))
-	if err != nil || len(raw) == 0 || int64(len(raw)) > run.MaxImageUploadBytes {
-		return "", "", nil, ErrImageFetch
-	}
-	detected, ext, _, _, err := run.InspectImageWithLimit(raw, run.MaxImageUploadBytes)
-	if err != nil {
-		return "", "", nil, ErrImageFetch
-	}
-	name = externalImageFilename(rawURL, index, ext)
-	return name, detected, raw, nil
-}
-
-func externalImageFilename(rawURL string, index int, ext string) string {
-	if u, err := url.Parse(rawURL); err == nil {
-		base := path.Base(u.Path)
-		if base != "" && base != "." && base != "/" && len(base) <= 160 && utf8.ValidString(base) && !strings.ContainsAny(base, "/\\\r\n\x00") {
-			return base
-		}
-	}
-	return fmt.Sprintf("eval-image-%d%s", index+1, ext)
+	return filename, detected, raw, nil
 }

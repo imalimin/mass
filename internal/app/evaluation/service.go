@@ -32,7 +32,6 @@ type Service struct {
 	Blobs           storage.BlobStore
 	Prefix          string
 	CheckAccess     func(ctx context.Context, actor, space string, owner bool) error
-	HTTPClient      *http.Client
 	NodeID          string
 	SnapshotTimeout time.Duration
 	Logger          *slog.Logger
@@ -48,6 +47,7 @@ type Service struct {
 	callTimeout     time.Duration
 	queueTimeout    time.Duration
 	grace           time.Duration
+	importClient    *http.Client
 }
 
 func (s *Service) Start(parent context.Context) {

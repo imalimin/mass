@@ -40,8 +40,15 @@ export function isValidEvaluationImageURL(rawURL: string, space?: string): boole
     if (code <= 0x20 || code === 0x7f) return false
   }
   const spaceMatch = SPACE_IMAGE_PATH_RE.exec(rawURL)
-  if (spaceMatch) {
-    return !space || spaceMatch[1] === space
+  if (!spaceMatch) return false
+  return !space || spaceMatch[1] === space
+}
+
+export function isExternalHttpImageURL(rawURL: string): boolean {
+  if (!rawURL || rawURL.length > MAX_IMAGE_URL_LENGTH) return false
+  for (let i = 0; i < rawURL.length; i++) {
+    const code = rawURL.charCodeAt(i)
+    if (code <= 0x20 || code === 0x7f) return false
   }
   try {
     const parsed = new URL(rawURL)
@@ -51,6 +58,44 @@ export function isValidEvaluationImageURL(rawURL: string, space?: string): boole
   } catch {
     return false
   }
+}
+
+export function isImportableEvaluationImageURL(rawURL: string, space?: string): boolean {
+  return isValidEvaluationImageURL(rawURL, space) || isExternalHttpImageURL(rawURL)
+}
+
+export function collectExternalImageURLs(cases: DatasetCase[]): string[] {
+  const seen = new Set<string>()
+  const urls: string[] = []
+  for (const c of cases) {
+    for (const turn of c.turns) {
+      for (const part of turn.content) {
+        if (part.type === 'image_url' && part.image_url?.url) {
+          const url = part.image_url.url
+          if (isExternalHttpImageURL(url) && !seen.has(url)) {
+            seen.add(url)
+            urls.push(url)
+          }
+        }
+      }
+    }
+  }
+  return urls
+}
+
+export function replaceDatasetImageURLs(cases: DatasetCase[], replacements: ReadonlyMap<string, string>): DatasetCase[] {
+  if (replacements.size === 0) return cases
+  return cases.map(c => ({
+    turns: c.turns.map(turn => ({
+      content: turn.content.map(part => {
+        if (part.type === 'image_url' && part.image_url?.url) {
+          const next = replacements.get(part.image_url.url)
+          if (next) return { type: 'image_url' as const, image_url: { url: next } }
+        }
+        return part
+      }),
+    })),
+  }))
 }
 
 export function turnText(c: DatasetCase, turnIndex: number): string {
@@ -156,8 +201,13 @@ export type DatasetValidation = {
   valid: boolean
 }
 
-export function validateDatasetDraft(draft: DatasetInput, space?: string): DatasetValidation {
+export function validateDatasetDraft(
+  draft: DatasetInput,
+  space?: string,
+  options?: { allowExternalImages?: boolean },
+): DatasetValidation {
   const bytes = estimateDatasetBytes(normalizeDraftForSave(draft))
+  const allowExternalImages = options?.allowExternalImages ?? false
   let nameError = ''
   const trimmedName = draft.name.trim()
   if (!trimmedName) {
@@ -190,7 +240,12 @@ export function validateDatasetDraft(draft: DatasetInput, space?: string): Datas
         issues.push({ caseIndex, turnIndex, kind: 'too_many_images' })
         return
       }
-      if (images.some(url => !isValidEvaluationImageURL(url, space))) {
+      const isAllowedImage = (url: string) => (
+        allowExternalImages
+          ? isImportableEvaluationImageURL(url, space)
+          : isValidEvaluationImageURL(url, space)
+      )
+      if (images.some(url => !isAllowedImage(url))) {
         issues.push({ caseIndex, turnIndex, kind: 'invalid_image' })
         return
       }
@@ -258,8 +313,8 @@ function normalizeTurn(raw: unknown, caseNum: number, turnNum: number, space?: s
           }
         } else if (part.type === 'image_url') {
           const img = part.image_url as Record<string, unknown> | undefined
-          if (!img || typeof img !== 'object' || typeof img.url !== 'string' || !isValidEvaluationImageURL(img.url, space)) {
-            return { error: `第 ${caseNum} 条用例第 ${turnNum} 轮图片 URL 无效（需为当前空间已上传图片或 http/https 链接）` }
+          if (!img || typeof img !== 'object' || typeof img.url !== 'string' || !isImportableEvaluationImageURL(img.url, space)) {
+            return { error: `第 ${caseNum} 条用例第 ${turnNum} 轮图片 URL 无效（需为当前空间已上传图片或可转存的公网 http/https 链接）` }
           }
           imageCount++
           if (imageCount > MAX_IMAGES_PER_TURN) {
@@ -289,7 +344,7 @@ function normalizeTurn(raw: unknown, caseNum: number, turnNum: number, space?: s
           return { error: `第 ${caseNum} 条用例第 ${turnNum} 轮图片不能超过 ${MAX_IMAGES_PER_TURN} 张` }
         }
         for (const item of rawImages) {
-          if (typeof item !== 'string' || !isValidEvaluationImageURL(item, space)) {
+          if (typeof item !== 'string' || !isImportableEvaluationImageURL(item, space)) {
             return { error: `第 ${caseNum} 条用例第 ${turnNum} 轮图片 URL 无效` }
           }
           images.push(item)
@@ -431,7 +486,7 @@ export function parseImportedDatasetFile(fileName: string, raw: string, space?: 
     name: parsed.name || deriveDatasetNameFromFile(fileName),
     cases: parsed.cases,
   }
-  const check = validateDatasetDraft(input, space)
+  const check = validateDatasetDraft(input, space, { allowExternalImages: true })
   if (!check.valid) {
     return {
       turnCount: 0,

@@ -1234,6 +1234,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/spaces/{space_id}/evaluation/images/import-url": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["importEvaluationImageFromURL"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/spaces/{space_id}/evaluation/images/{filename}": {
         parameters: {
             query?: never;
@@ -2211,6 +2227,9 @@ export interface components {
             width: number;
             height: number;
             sha256: string;
+        };
+        EvaluationImageImportURLInput: {
+            url: string;
         };
         EvaluationPart: {
             /** @constant */
@@ -7082,6 +7101,41 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["AttachmentUploadInput"];
+            };
+        };
+        responses: {
+            /** @description Successful operation. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvaluationImage"];
+                };
+            };
+            /** @description Request rejected or dependency unavailable. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    importEvaluationImageFromURL: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: components["schemas"]["ShortResourceID"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EvaluationImageImportURLInput"];
             };
         };
         responses: {

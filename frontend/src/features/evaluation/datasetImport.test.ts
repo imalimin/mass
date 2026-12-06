@@ -2,12 +2,16 @@ import { describe, expect, it } from 'vitest'
 import {
   addTurnImages,
   buildExportJSON,
+  collectExternalImageURLs,
+  isExternalHttpImageURL,
+  isValidEvaluationImageURL,
   makeCase,
   makeTurn,
   normalizeDraftForSave,
   parseImportedCases,
   parseImportedDatasetFile,
   removeTurnImage,
+  replaceDatasetImageURLs,
   setTurnText,
   turnImages,
   turnText,
@@ -89,15 +93,23 @@ describe('datasetImport', () => {
     expect(parseImportedDatasetFile('empty.json', '   ').error).toContain('为空')
   })
 
-  it('supports multimodal image_url turns on import, export, edit, and validation', () => {
+  it('supports multimodal image_url turns on import, export, edit, and strict TOS validation', () => {
     const space = 'aaaaaaaaaaaaaaaa'
     const otherSpace = 'bbbbbbbbbbbbbbbb'
     const uploadedUrl = `/api/v1/spaces/${space}/evaluation/images/11111111-2222-3333-4444-555555555555.png`
+    const uploadedUrl2 = `/api/v1/spaces/${space}/evaluation/images/22222222-3333-4444-5555-666666666666.webp`
     const otherSpaceUrl = `/api/v1/spaces/${otherSpace}/evaluation/images/11111111-2222-3333-4444-555555555555.png`
+
+    expect(isValidEvaluationImageURL(uploadedUrl, space)).toBe(true)
+    expect(isValidEvaluationImageURL(otherSpaceUrl, space)).toBe(false)
+    expect(isValidEvaluationImageURL('https://example.com/diagram.webp', space)).toBe(false)
+    expect(isValidEvaluationImageURL('http://169.254.169.254/latest/meta-data/', space)).toBe(false)
+    expect(isExternalHttpImageURL('https://example.com/diagram.webp')).toBe(true)
+    expect(isExternalHttpImageURL(uploadedUrl)).toBe(false)
 
     const multimodalCase = makeCase([
       makeTurn('分析这张架构图', [uploadedUrl]),
-      makeTurn('', ['https://example.com/diagram.webp']),
+      makeTurn('', [uploadedUrl2]),
     ])
     const exported = buildExportJSON('视觉评测集', [multimodalCase])
     const imported = parseImportedCases(exported, 'json', space)
@@ -106,29 +118,51 @@ describe('datasetImport', () => {
     expect(turnText(imported.cases[0], 0)).toBe('分析这张架构图')
     expect(turnImages(imported.cases[0], 0)).toEqual([uploadedUrl])
     expect(turnText(imported.cases[0], 1)).toBe('')
-    expect(turnImages(imported.cases[0], 1)).toEqual(['https://example.com/diagram.webp'])
+    expect(turnImages(imported.cases[0], 1)).toEqual([uploadedUrl2])
 
+    // Import parsing still accepts external http(s) URLs so frontend can transload them to TOS.
     const shorthand = parseImportedCases(
-      '{"turns": [{"text": "找异常", "images": ["https://example.com/err.png"]}, {"images": ["https://example.com/log.jpg"]}]}\n{"prompt": "单图", "images": ["https://example.com/a.png"]}',
+      '{"turns": [{"text": "找异常", "images": ["https://example.com/err.png"]}, {"images": ["https://example.com/log.jpg", "https://example.com/err.png"]}]}\n{"prompt": "单图", "images": ["https://example.com/a.png"]}',
       'json',
       space,
     )
     expect(shorthand.error).toBe('')
     expect(shorthand.cases).toHaveLength(2)
-    expect(turnImages(shorthand.cases[0], 1)).toEqual(['https://example.com/log.jpg'])
-    expect(turnImages(shorthand.cases[1], 0)).toEqual(['https://example.com/a.png'])
+    expect(collectExternalImageURLs(shorthand.cases)).toEqual([
+      'https://example.com/err.png',
+      'https://example.com/log.jpg',
+      'https://example.com/a.png',
+    ])
+    const replaced = replaceDatasetImageURLs(
+      shorthand.cases,
+      new Map([
+        ['https://example.com/err.png', uploadedUrl],
+        ['https://example.com/log.jpg', uploadedUrl2],
+        ['https://example.com/a.png', uploadedUrl],
+      ]),
+    )
+    expect(collectExternalImageURLs(replaced)).toEqual([])
+    expect(validateDatasetDraft({ name: '转存后', cases: replaced }, space).valid).toBe(true)
+
+    // Saving a draft with un-transloaded external URLs must fail strict validation.
+    const externalDraft = validateDatasetDraft({
+      name: '外链未转存',
+      cases: [makeCase([makeTurn('未转存', ['https://example.com/diagram.webp'])])],
+    }, space)
+    expect(externalDraft.valid).toBe(false)
+    expect(externalDraft.issues).toEqual([{ caseIndex: 0, turnIndex: 0, kind: 'invalid_image' }])
 
     // Editing text must preserve attached images; removing/adding works cleanly.
-    const edited = setTurnText(addTurnImages(makeTurn('初始', [uploadedUrl]), ['https://example.com/2.png']), '更新文案')
+    const edited = setTurnText(addTurnImages(makeTurn('初始', [uploadedUrl]), [uploadedUrl2]), '更新文案')
     expect(edited.content).toEqual([
       { type: 'text', text: '更新文案' },
       { type: 'image_url', image_url: { url: uploadedUrl } },
-      { type: 'image_url', image_url: { url: 'https://example.com/2.png' } },
+      { type: 'image_url', image_url: { url: uploadedUrl2 } },
     ])
     const removed = removeTurnImage(edited, 0)
     expect(removed.content).toEqual([
       { type: 'text', text: '更新文案' },
-      { type: 'image_url', image_url: { url: 'https://example.com/2.png' } },
+      { type: 'image_url', image_url: { url: uploadedUrl2 } },
     ])
     const normalized = normalizeDraftForSave({
       name: '  视觉集 ',

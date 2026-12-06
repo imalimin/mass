@@ -38,6 +38,20 @@ func registerEvaluation(register func(string, bool, endpoint), options IdentityO
 		writeJSON(w, 201, img)
 		return nil
 	})
+	register("POST "+base+"/images/import-url", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		var b struct {
+			URL string `json:"url"`
+		}
+		if err := decodeCatalog(w, r, &b, 16<<10); err != nil {
+			return err
+		}
+		img, err := svc.ImportImageFromURL(r.Context(), u.ID, r.PathValue("space_id"), b.URL)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 201, img)
+		return nil
+	})
 	register("GET "+base+"/images/{filename}", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		space := r.PathValue("space_id")
 		reader, mediaType, err := svc.OpenImage(r.Context(), u.ID, space, r.PathValue("filename"))
