@@ -382,7 +382,7 @@ if [[ -n "$WORKSPACE_ROOT" ]]; then
 fi
 
 if ! command -v bwrap >/dev/null 2>&1; then
-  warn "bubblewrap (bwrap) is not installed; host command tool will run without bwrap sandbox unless installed (apt-get install -y bubblewrap)."
+  warn "bubblewrap (bwrap) is not installed; Linux run_command fails closed by default until installed (apt-get install -y bubblewrap) or tools.command.linux_sandbox=none is configured."
 fi
 
 # 4. Stage binary under INSTALL_DIR (so service user can execute it even if repo is in a 0700 home dir)

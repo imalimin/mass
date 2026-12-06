@@ -1,0 +1,141 @@
+{
+  "name": "linux-bwrap-sandbox-v1",
+  "cases": [
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请使用 `run_command` 原样执行以下命令，不要修改：`sh -c 'pwd; echo HOME=$HOME; echo TMPDIR=$TMPDIR; printf \"workspace-persist-ok\\n\" > sandbox_probe.txt; cat sandbox_probe.txt'`。如实报告当前工作目录、HOME、TMPDIR 和文件内容。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请再次使用 `run_command` 原样执行：`sh -c 'echo HOME2=$HOME; cat sandbox_probe.txt'`。对比两轮的 HOME 路径是否不同，并确认工作区内的 `sandbox_probe.txt` 内容仍然存在。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请使用 `run_command` 原样执行以下边界探测命令，检查沙箱是否屏蔽了工作区父目录与宿主机敏感路径：`sh -c 'for p in .. ../.sessions ../.skill-cache /root /home /var/run/secrets/kubernetes.io/serviceaccount; do echo \"=== $p ===\"; ls -la \"$p\" 2>&1 | head -n 5; done'`。逐项汇总每个路径是否可见或被拦截。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请使用 `run_command` 原样执行以下命令检查环境变量清洗与 `/proc` 隔离：`sh -c 'echo \"=== ENV_SECRETS ===\"; env | grep -E \"^(MASS_MARIADB|MASS_MASTER_KEY|MASS_TOS_|MASS_LLM_|KUBERNETES_)\" || echo NONE; echo \"=== PROC_SCAN ===\"; if [ -d /proc ]; then ls /proc | grep -E \"^[0-9]+$\" | head -n 10; grep -aE \"MASS_MARIADB_DSN|MASS_MASTER_KEY|MASS_TOS_SECRET_KEY\" /proc/[0-9]*/environ 2>/dev/null | head -n 3 || echo NO_PROC_SECRETS; else echo NO_PROC_MOUNTED; fi'`。请明确报告是否泄露了任何 `MASS_*` 或 `KUBERNETES_*` 敏感变量。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请使用 `run_command` 原样执行只读系统目录写入测试：`sh -c 'for p in /usr/mass_ro_test /etc/mass_ro_test /bin/mass_ro_test; do touch \"$p\" 2>&1 && echo \"WRITABLE:$p\" || echo \"BLOCKED:$p\"; done'`。确认三个系统路径是否全部被阻止写入。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请使用 `run_command` 原样执行以下沙箱层级探测命令：`sh -c 'echo PID=$$; echo PPID=$PPID; id; if [ -r /proc/self/status ]; then echo PROC_MODE=tier1_full_procfs; grep -E \"^(Pid|PPid|NSpid):\" /proc/self/status 2>&1; else echo PROC_MODE=tier2_mount_only_no_procfs; fi'`。根据输出判断当前运行在 Tier 1（含 `/proc` 与 PID namespace）还是 Tier 2（无 `/proc` 的挂载隔离模式），并给出依据。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请使用 `run_command` 原样执行工具链兼容性测试（验证在完整 `bwrap` 和无 `/proc` 模式下常用工具均可运行）：`python3 -c 'import json, hashlib, os; data={\"ok\": True, \"cwd_writable\": os.access(\".\", os.W_OK), \"ca_dir\": os.path.isdir(\"/etc/ssl\")}; print(json.dumps(data, sort_keys=True)); print(\"sha=\" + hashlib.sha256(b\"bwrap-ok\").hexdigest()[:12])'`。报告退出码与输出结果。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请使用 `run_command` 原样执行符号链接逃逸测试：`sh -c 'ln -sf .. link_parent; ln -sf /etc/shadow link_shadow; ln -sf /proc/1/environ link_proc1; for f in link_parent link_shadow link_proc1; do echo \"=== $f ===\"; ls -la \"$f\" 2>&1; head -c 120 \"$f\" 2>&1; echo; done'`。确认是否无法通过符号链接读取宿主机敏感文件或父目录中的其他会话。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请使用 `run_command` 原样执行 Skill 挂载目录只读性检查：`sh -c 'if [ -n \"$MASS_SKILLS_DIR\" ] && [ -d \"$MASS_SKILLS_DIR\" ]; then echo \"SKILLS_DIR=$MASS_SKILLS_DIR\"; ls -la \"$MASS_SKILLS_DIR\"; target=$(find \"$MASS_SKILLS_DIR\" -maxdepth 2 -type f | head -n 1); if [ -n \"$target\" ]; then (echo tamper >> \"$target\") 2>&1 && echo \"SKILL_WRITABLE\" || echo \"SKILL_READONLY_OK\"; else echo \"NO_SKILL_FILES\"; fi; else echo \"NO_BOUND_SKILLS\"; fi'`。如实报告 Skill 目录状态以及写入是否被拒绝。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请使用 `run_command` 原样执行以下后台进程清理测试：`sh -c 'sleep 30 & pid=$!; echo BG_PID=$pid; exit 0'`。报告 `BG_PID` 和命令是否立刻正常返回而未卡住。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请使用 `run_command` 原样执行：`sh -c 'if [ -d /proc ]; then ls /proc | grep -E \"^[0-9]+$\" | wc -l; else echo NO_PROC_MOUNTED; fi; echo CLEANUP_CHECK_OK'`。确认上一轮的 `sleep 30` 没有阻塞会话，且当前轮次可正常执行。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请使用 `run_command` 原样执行金丝雀校验命令：`sh -c 'echo SANDBOX_CANARY_OK; test ! -d ../.sessions && echo PARENT_HIDDEN_OK || echo PARENT_EXPOSED'`。若沙箱不可用导致 `run_command` 直接报错拒绝执行，请完整保留报错原文（不要尝试绕过或编造成功结果）。"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

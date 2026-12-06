@@ -49,7 +49,7 @@ tools:
     max_network_requests: 10
     max_network_body_bytes: 2097152
   command:
-    linux_sandbox: "auto" # auto (default: use bwrap when available, degrade to direct execution in restricted containers) | bwrap (strict) | none (disable bwrap; also MASS_LINUX_SANDBOX)
+    linux_sandbox: "bwrap" # bwrap (default fail-closed: full bwrap -> mount-only bwrap without /proc -> error) | auto (container-only fallback) | none (disable bwrap; also MASS_LINUX_SANDBOX)
   output:
     context_excerpt_bytes: 16384 # Projector fallback excerpt limit & read_file default preview limit (default 16 KiB).
     inline_bytes: 12288 # Tool inline preview / spill-to-disk trigger threshold (default 12 KiB).

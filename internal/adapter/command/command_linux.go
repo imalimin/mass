@@ -5,7 +5,6 @@ package command
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,15 +15,28 @@ import (
 	"github.com/imalimin/mass/internal/resource"
 )
 
-type platformState struct {
-	probeOnce sync.Once
-	bwrapBin  string
+type bwrapProfile struct {
+	bin       string
 	useUserNS bool
-	probeErr  error
-	probeFn   func() (string, bool, error)
+	mountProc bool
+}
+
+type platformState struct {
+	probeOnce   sync.Once
+	profile     bwrapProfile
+	probeErr    error
+	probeFn     func() (bwrapProfile, error)
+	detectEnvFn func() LinuxRuntimeEnv
 }
 
 func (r *Runner) closePlatform() error { return nil }
+
+func (r *Runner) detectLinuxEnv() LinuxRuntimeEnv {
+	if r != nil && r.platform.detectEnvFn != nil {
+		return r.platform.detectEnvFn()
+	}
+	return DetectLinuxRuntimeEnv()
+}
 
 func (r *Runner) executePlatform(ctx context.Context, workspace, name string, args []string, opts resource.CommandOptions, maxOutput int) (resource.CommandOutput, error) {
 	var out resource.CommandOutput
@@ -58,17 +70,22 @@ func (r *Runner) executePlatform(ctx context.Context, workspace, name string, ar
 	if mode == LinuxSandboxNone {
 		r.warnOnce.Do(func() {
 			r.logger().Warn("Linux run_command sandbox explicitly disabled; running child processes without bubblewrap isolation",
-				"linux_sandbox", LinuxSandboxNone)
+				"linux_sandbox", LinuxSandboxNone,
+				"runtime_env", string(r.detectLinuxEnv()))
 		})
 		return runDirect(ctx, workspace, path, args, prep.env, maxOutput, opts)
 	}
 
-	bwrapBin, useUserNS, err := r.probeBwrap()
+	profile, err := r.probeBwrap()
 	if err != nil {
-		if mode == LinuxSandboxAuto {
+		env := r.detectLinuxEnv()
+		// Explicit auto mode only degrades inside a container/Kubernetes Pod;
+		// bare Linux hosts stay fail-closed unless linux_sandbox=none is set explicitly.
+		if mode == LinuxSandboxAuto && env.IsContainer() {
 			r.warnOnce.Do(func() {
-				r.logger().Warn("Linux run_command sandbox unavailable; degrading to unsandboxed execution",
+				r.logger().Warn("Linux run_command sandbox unavailable in container; degrading to unsandboxed execution (explicit auto mode)",
 					"linux_sandbox", LinuxSandboxAuto,
+					"runtime_env", string(env),
 					"reason", err.Error())
 			})
 			return runDirect(ctx, workspace, path, args, prep.env, maxOutput, opts)
@@ -76,13 +93,22 @@ func (r *Runner) executePlatform(ctx context.Context, workspace, name string, ar
 		return out, err
 	}
 
+	if !profile.mountProc {
+		r.warnOnce.Do(func() {
+			r.logger().Warn("Linux run_command sandbox running in mount-only mode without /proc or PID namespace (procfs mount restricted)",
+				"linux_sandbox", mode,
+				"runtime_env", string(r.detectLinuxEnv()),
+				"user_ns", profile.useUserNS)
+		})
+	}
+
 	pathEnv := os.Getenv("PATH")
 	roDirs := append(append([]string(nil), prep.readOnlyDirs...), prep.dataReadOnlyDirs...)
-	argv := buildBwrapArgs(workspace, prep.tmp, program, pathEnv, useUserNS, roDirs...)
+	argv := buildBwrapArgs(workspace, prep.tmp, program, pathEnv, profile, roDirs...)
 	argv = append(argv, "--", path)
 	argv = append(argv, args...)
 
-	cmd := exec.CommandContext(ctx, bwrapBin, argv...)
+	cmd := exec.CommandContext(ctx, profile.bin, argv...)
 	cmd.Dir = workspace
 	cmd.Env = prep.env
 	return runCommandProcessWithOptions(ctx, cmd, maxOutput, opts)
@@ -95,21 +121,20 @@ func runDirect(ctx context.Context, workspace, path string, args, env []string, 
 	return runCommandProcessWithOptions(ctx, cmd, maxOutput, opts)
 }
 
-func (r *Runner) probeBwrap() (string, bool, error) {
+func (r *Runner) probeBwrap() (bwrapProfile, error) {
 	r.platform.probeOnce.Do(func() {
 		if r.platform.probeFn != nil {
-			r.platform.bwrapBin, r.platform.useUserNS, r.platform.probeErr = r.platform.probeFn()
+			r.platform.profile, r.platform.probeErr = r.platform.probeFn()
 			return
 		}
-		r.platform.bwrapBin, r.platform.useUserNS, r.platform.probeErr = probeBwrapHost()
+		r.platform.profile, r.platform.probeErr = probeBwrapHost(r.detectLinuxEnv())
 	})
-	return r.platform.bwrapBin, r.platform.useUserNS, r.platform.probeErr
+	return r.platform.profile, r.platform.probeErr
 }
 
-func buildBwrapProbeArgs(trueBin string, userNS bool) []string {
+func buildBwrapProbeArgs(trueBin string, userNS, mountProc bool) []string {
 	probeArgs := []string{
 		"--ro-bind", "/", "/",
-		"--unshare-pid",
 		"--unshare-ipc",
 		"--unshare-uts",
 		"--die-with-parent",
@@ -117,8 +142,10 @@ func buildBwrapProbeArgs(trueBin string, userNS bool) []string {
 	if userNS {
 		probeArgs = append(probeArgs, "--unshare-user")
 	}
+	if mountProc {
+		probeArgs = append(probeArgs, "--unshare-pid", "--proc", "/proc")
+	}
 	probeArgs = append(probeArgs,
-		"--proc", "/proc",
 		"--dev", "/dev",
 		"--tmpfs", "/tmp",
 		"--", trueBin,
@@ -126,60 +153,76 @@ func buildBwrapProbeArgs(trueBin string, userNS bool) []string {
 	return probeArgs
 }
 
-func probeBwrapHost() (string, bool, error) {
+func probeBwrapHost(env LinuxRuntimeEnv) (bwrapProfile, error) {
 	bin, err := exec.LookPath("bwrap")
 	if err != nil {
-		return "", false, fmt.Errorf("Linux run_command sandbox requires bubblewrap (bwrap not found in PATH): install bubblewrap or set tools.command.linux_sandbox=%s/%s (%s=%s)", LinuxSandboxAuto, LinuxSandboxNone, LinuxSandboxEnv, LinuxSandboxAuto)
+		return bwrapProfile{}, formatBwrapMissingError(env)
 	}
 	trueBin := "/bin/true"
 	if resolved, err := exec.LookPath("true"); err == nil {
 		trueBin = resolved
 	}
-	tryProbe := func(userNS bool) (string, error) {
+	tryProbe := func(userNS, mountProc bool) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		probeArgs := buildBwrapProbeArgs(trueBin, userNS)
+		probeArgs := buildBwrapProbeArgs(trueBin, userNS, mountProc)
 		out, err := exec.CommandContext(ctx, bin, probeArgs...).CombinedOutput()
 		return strings.TrimSpace(string(out)), err
 	}
 
-	// Prefer --unshare-user for unprivileged execution; fall back to root-only
-	// namespace creation when running as UID 0 inside a container where nested
-	// user namespaces are restricted.
-	outUserNS, errUserNS := tryProbe(true)
-	if errUserNS == nil {
-		return bin, true, nil
+	type attempt struct {
+		userNS    bool
+		mountProc bool
+		rootOnly  bool
 	}
-	var outRoot string
-	if os.Geteuid() == 0 {
-		var errRoot error
-		outRoot, errRoot = tryProbe(false)
-		if errRoot == nil {
-			return bin, false, nil
+	// Tier 1: Full isolation (--unshare-pid + --proc /proc), preferring unprivileged userns.
+	// Tier 2: Mount-only isolation without /proc or PID namespace (works in restricted containers
+	// where procMount=Default blocks mounting a fresh procfs while mount namespaces still work).
+	attempts := []attempt{
+		{userNS: true, mountProc: true},
+		{userNS: false, mountProc: true, rootOnly: true},
+		{userNS: true, mountProc: false},
+		{userNS: false, mountProc: false, rootOnly: true},
+	}
+
+	isRoot := os.Geteuid() == 0
+	var firstDetail string
+	var firstErr error
+	for _, a := range attempts {
+		if a.rootOnly && !isRoot {
+			continue
+		}
+		out, probeErr := tryProbe(a.userNS, a.mountProc)
+		if probeErr == nil {
+			return bwrapProfile{bin: bin, useUserNS: a.userNS, mountProc: a.mountProc}, nil
+		}
+		if firstDetail == "" && out != "" {
+			firstDetail = out
+		}
+		if firstErr == nil {
+			firstErr = probeErr
 		}
 	}
-	detail := outUserNS
-	if detail == "" {
-		detail = outRoot
+	detail := firstDetail
+	if detail == "" && firstErr != nil {
+		detail = firstErr.Error()
 	}
-	if detail == "" {
-		detail = errUserNS.Error()
-	}
-	return "", false, fmt.Errorf("bubblewrap (bwrap) cannot start user/mount/proc namespaces (%s): enable unprivileged user namespaces and proc mounting (e.g. procMount: Unmasked) or use tools.command.linux_sandbox=%s/%s (%s=%s)", detail, LinuxSandboxAuto, LinuxSandboxNone, LinuxSandboxEnv, LinuxSandboxAuto)
+	return bwrapProfile{}, formatBwrapUnavailableError(env, detail)
 }
 
-func buildBwrapArgs(workspace, tmp, program, pathEnv string, useUserNS bool, readOnlyDirs ...string) []string {
+func buildBwrapArgs(workspace, tmp, program, pathEnv string, profile bwrapProfile, readOnlyDirs ...string) []string {
 	args := []string{
-		"--unshare-pid",
 		"--unshare-ipc",
 		"--unshare-uts",
 		"--die-with-parent",
 	}
-	if useUserNS {
+	if profile.useUserNS {
 		args = append(args, "--unshare-user")
 	}
+	if profile.mountProc {
+		args = append(args, "--unshare-pid", "--proc", "/proc")
+	}
 	args = append(args,
-		"--proc", "/proc",
 		"--dev", "/dev",
 		"--tmpfs", "/tmp",
 	)

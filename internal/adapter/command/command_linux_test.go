@@ -21,7 +21,7 @@ import (
 )
 
 func TestBuildBwrapProbeArgsIncludesProcAndNamespaces(t *testing.T) {
-	withUserNS := strings.Join(buildBwrapProbeArgs("/bin/true", true), " ")
+	withUserNS := strings.Join(buildBwrapProbeArgs("/bin/true", true, true), " ")
 	for _, want := range []string{
 		"--ro-bind / /",
 		"--unshare-pid",
@@ -39,16 +39,47 @@ func TestBuildBwrapProbeArgsIncludesProcAndNamespaces(t *testing.T) {
 		}
 	}
 
-	withoutUserNS := strings.Join(buildBwrapProbeArgs("/bin/true", false), " ")
+	withoutUserNS := strings.Join(buildBwrapProbeArgs("/bin/true", false, true), " ")
 	if strings.Contains(withoutUserNS, "--unshare-user") {
 		t.Fatalf("root probe args must not include --unshare-user: %s", withoutUserNS)
 	}
 	if !strings.Contains(withoutUserNS, "--proc /proc") {
 		t.Fatalf("root probe args missing --proc /proc: %s", withoutUserNS)
 	}
+
+	mountOnly := strings.Join(buildBwrapProbeArgs("/bin/true", true, false), " ")
+	if strings.Contains(mountOnly, "--proc /proc") || strings.Contains(mountOnly, "--unshare-pid") {
+		t.Fatalf("mount-only probe args must omit --proc and --unshare-pid: %s", mountOnly)
+	}
+	if !strings.Contains(mountOnly, "--unshare-user") || !strings.Contains(mountOnly, "--die-with-parent") {
+		t.Fatalf("mount-only probe args missing isolation flags: %s", mountOnly)
+	}
 }
 
-func TestCommandLinuxAutoDegradesWhenBwrapUnavailable(t *testing.T) {
+func TestCommandLinuxDefaultFailsClosedWhenBwrapUnavailable(t *testing.T) {
+	root := t.TempDir()
+	workspace := filepath.Join(root, "work")
+	if err := os.Mkdir(workspace, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(LinuxSandboxEnv, "")
+	runner := NewRunner(Config{})
+	defer runner.Close()
+	runner.platform.detectEnvFn = func() LinuxRuntimeEnv { return LinuxEnvKubernetes }
+	runner.platform.probeFn = func() (bwrapProfile, error) {
+		return bwrapProfile{}, errors.New("bwrap: Can't mount proc on /newroot/proc: Operation not permitted")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := runner.ExecuteWithOptions(ctx, workspace, "sh", []string{"-c", "echo ok"}, resource.CommandOptions{}, 1024)
+	if err == nil || !strings.Contains(err.Error(), "Operation not permitted") {
+		t.Fatalf("expected default mode to fail closed even in k8s, got %v", err)
+	}
+}
+
+func TestCommandLinuxAutoDegradesOnlyInContainerAndFailsClosedOnHost(t *testing.T) {
 	root := t.TempDir()
 	workspace := filepath.Join(root, "work")
 	if err := os.Mkdir(workspace, 0700); err != nil {
@@ -62,6 +93,20 @@ func TestCommandLinuxAutoDegradesWhenBwrapUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Bare Linux host must NOT degrade even in explicit auto mode.
+	hostRunner := NewRunner(Config{LinuxSandbox: LinuxSandboxAuto})
+	defer hostRunner.Close()
+	hostRunner.platform.detectEnvFn = func() LinuxRuntimeEnv { return LinuxEnvHost }
+	hostRunner.platform.probeFn = func() (bwrapProfile, error) {
+		return bwrapProfile{}, errors.New("bwrap unavailable on host")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := hostRunner.ExecuteWithOptions(ctx, workspace, "sh", []string{"-c", "echo ok"}, resource.CommandOptions{}, 1024); err == nil || !strings.Contains(err.Error(), "bwrap unavailable on host") {
+		t.Fatalf("expected auto mode on bare Linux host to fail closed, got %v", err)
+	}
+
+	// Inside a Kubernetes Pod / container, explicit auto mode degrades with a single warning.
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	runner := NewRunner(Config{
@@ -69,16 +114,15 @@ func TestCommandLinuxAutoDegradesWhenBwrapUnavailable(t *testing.T) {
 		Logger:       logger,
 	})
 	defer runner.Close()
+	runner.platform.detectEnvFn = func() LinuxRuntimeEnv { return LinuxEnvKubernetes }
 
 	var probeCalls atomic.Int32
-	runner.platform.probeFn = func() (string, bool, error) {
+	runner.platform.probeFn = func() (bwrapProfile, error) {
 		probeCalls.Add(1)
-		return "", false, errors.New("bwrap: Can't mount proc on /newroot/proc: Operation not permitted")
+		return bwrapProfile{}, errors.New("bwrap: Can't mount proc on /newroot/proc: Operation not permitted")
 	}
 
 	t.Setenv("MASS_COMMAND_TEST_SECRET", "private")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 
 	opts := resource.CommandOptions{SkillDirs: map[string]string{"demo": skillDir}}
 	out, err := runner.ExecuteWithOptions(ctx, workspace, "sh", []string{
@@ -86,7 +130,7 @@ func TestCommandLinuxAutoDegradesWhenBwrapUnavailable(t *testing.T) {
 		`printf ok > result.txt && cat result.txt && cat "$MASS_SKILLS_DIR/demo/SKILL.md" && printf 'secret=%s' "$MASS_COMMAND_TEST_SECRET"`,
 	}, opts, 4096)
 	if err != nil {
-		t.Fatalf("linux auto fallback failed: %v, stderr=%s", err, out.Stderr)
+		t.Fatalf("linux container auto fallback failed: %v, stderr=%s", err, out.Stderr)
 	}
 	if out.Stdout != "ok# Linux Skill\nsecret=" {
 		t.Fatalf("unexpected stdout: %q", out.Stdout)
@@ -97,7 +141,7 @@ func TestCommandLinuxAutoDegradesWhenBwrapUnavailable(t *testing.T) {
 
 	// Second call must reuse cached probe result and warn only once.
 	if _, err := runner.ExecuteWithOptions(ctx, workspace, "sh", []string{"-c", "true"}, resource.CommandOptions{}, 1024); err != nil {
-		t.Fatalf("second linux auto fallback failed: %v", err)
+		t.Fatalf("second linux container auto fallback failed: %v", err)
 	}
 	if got := probeCalls.Load(); got != 1 {
 		t.Fatalf("probeFn called %d times, want 1", got)
@@ -117,8 +161,8 @@ func TestCommandLinuxStrictBwrapFailsWhenProbeFails(t *testing.T) {
 
 	runner := NewRunner(Config{LinuxSandbox: LinuxSandboxBwrap})
 	defer runner.Close()
-	runner.platform.probeFn = func() (string, bool, error) {
-		return "", false, errors.New("bwrap unavailable")
+	runner.platform.probeFn = func() (bwrapProfile, error) {
+		return bwrapProfile{}, errors.New("bwrap unavailable")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -134,10 +178,10 @@ func TestBuildBwrapArgsExcludesWorkspaceParent(t *testing.T) {
 	workspace := filepath.Join(root, "space_sess")
 	tmp := t.TempDir()
 	skillDir := filepath.Join(root, ".skill-cache", "bound-sha")
-	args := buildBwrapArgs(workspace, tmp, "/bin/sh", root+":/usr/bin", true, skillDir)
+	args := buildBwrapArgs(workspace, tmp, "/bin/sh", root+":/usr/bin", bwrapProfile{useUserNS: true, mountProc: true}, skillDir)
 	joined := strings.Join(args, " ")
 
-	if !strings.Contains(joined, "--unshare-user") || !strings.Contains(joined, "--unshare-pid") || !strings.Contains(joined, "--die-with-parent") {
+	if !strings.Contains(joined, "--unshare-user") || !strings.Contains(joined, "--unshare-pid") || !strings.Contains(joined, "--proc /proc") || !strings.Contains(joined, "--die-with-parent") {
 		t.Fatalf("missing expected namespace flags: %s", joined)
 	}
 	if strings.Contains(joined, "--ro-bind-try "+root+" ") {
@@ -148,6 +192,15 @@ func TestBuildBwrapArgsExcludesWorkspaceParent(t *testing.T) {
 	}
 	if !strings.Contains(joined, "--ro-bind "+skillDir+" "+skillDir) {
 		t.Fatalf("bound skill ro-bind missing: %s", joined)
+	}
+
+	// Tier 2 mount-only profile must omit --proc /proc and --unshare-pid while keeping mount isolation.
+	mountOnly := strings.Join(buildBwrapArgs(workspace, tmp, "/bin/sh", root+":/usr/bin", bwrapProfile{useUserNS: true, mountProc: false}, skillDir), " ")
+	if strings.Contains(mountOnly, "--proc /proc") || strings.Contains(mountOnly, "--unshare-pid") {
+		t.Fatalf("mount-only args must not include proc/pid flags: %s", mountOnly)
+	}
+	if !strings.Contains(mountOnly, "--unshare-user") || !strings.Contains(mountOnly, "--bind "+workspace+" "+workspace) {
+		t.Fatalf("mount-only args missing mount isolation: %s", mountOnly)
 	}
 }
 
@@ -184,7 +237,7 @@ func TestCommandLinuxNoneMode(t *testing.T) {
 func TestCommandLinuxBwrap(t *testing.T) {
 	runner := NewRunner(Config{LinuxSandbox: LinuxSandboxBwrap})
 	defer runner.Close()
-	if _, _, err := runner.probeBwrap(); err != nil {
+	if _, err := runner.probeBwrap(); err != nil {
 		t.Skipf("bubblewrap unavailable in test environment: %v", err)
 	}
 
