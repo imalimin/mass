@@ -364,3 +364,8 @@ Agent 草稿和版本 JSON、Skill 草稿和版本 ZIP 及目录索引存放在�
 实验完成后保存各用例结果、会话和 Run 引用，以及输入、缓存输入、输出、推理 Token、耗时和模型步骤数。未上报 Token 按 0，指标读取失败显示不可用。过程进度只保留在内存；服务退出或运行等待超时可导致实验中断，需发起新实验，已保存的结果仍可查看。
 
 升级前停服，执行 `bin/mass migrate --config mass.yaml`。schema 17 为增量迁移，新增评测集和实验表及 `sessions.hide`（旧会话默认不隐藏），保留现有定义、会话和 Run。详细契约见[测评模块方案](docs/evaluation-design.md)。旧配置中的 `runtime.max_concurrent_runs` 已移除，升级时请从部署配置中删掉该键。
+
+# TODO
+[*] 支持图片内容
+[*] 支持Sub-Agent
+[] 支持大工具结果引用
