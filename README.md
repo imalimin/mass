@@ -365,7 +365,9 @@ Agent 草稿和版本 JSON、Skill 草稿和版本 ZIP 及目录索引存放在�
 
 升级前停服，执行 `bin/mass migrate --config mass.yaml`。schema 17 为增量迁移，新增评测集和实验表及 `sessions.hide`（旧会话默认不隐藏），保留现有定义、会话和 Run。详细契约见[测评模块方案](docs/evaluation-design.md)。旧配置中的 `runtime.max_concurrent_runs` 已移除，升级时请从部署配置中删掉该键。
 
-# TODO
+# Features
 [*] 支持图片内容
 [*] 支持Sub-Agent
 [*] 支持大工具结果引用
+[ ] 系统化评测模块
+[ ] Agent verifer模块
