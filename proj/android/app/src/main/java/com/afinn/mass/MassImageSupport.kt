@@ -1,7 +1,12 @@
 package com.afinn.mass
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color as AndroidColor
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.util.LruCache
 import androidx.compose.foundation.BorderStroke
@@ -52,10 +57,207 @@ import androidx.compose.ui.window.DialogProperties
 import com.afinn.mass.ui.theme.MassColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.util.UUID
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 const val MAX_IMAGE_UPLOAD_BYTES: Long = 20L * 1024L * 1024L
+const val MAX_IMAGE_SERVER_BYTES: Long = 3L * 1024L * 1024L
+const val MAX_IMAGE_DECODE_PIXELS: Long = 16_000_000L
 const val MAX_IMAGES_PER_TURN: Int = 8
+
+private val IMAGE_DOWNGRADE_TIERS = listOf(
+    3840 to 2160, // 4K
+    2560 to 1440, // 2K
+    1920 to 1080, // 1080p
+    1280 to 720   // 720p
+)
+
+data class PreparedUploadImage(
+    val bytes: ByteArray,
+    val mediaType: String,
+    val name: String
+)
+
+fun shouldClientDownscaleImage(byteSize: Long, width: Int, height: Int): Boolean {
+    if (byteSize <= MAX_IMAGE_SERVER_BYTES || width <= 0 || height <= 0) return false
+    return width.toLong() * height.toLong() > MAX_IMAGE_DECODE_PIXELS
+}
+
+fun fitImageWithinTier(srcW: Int, srcH: Int, tierLong: Int, tierShort: Int): Pair<Int, Int> {
+    if (srcW <= 0 || srcH <= 0) return 1 to 1
+    val maxW = if (srcH > srcW) tierShort else tierLong
+    val maxH = if (srcH > srcW) tierLong else tierShort
+    if (srcW <= maxW && srcH <= maxH) return srcW to srcH
+    val scale = min(maxW.toDouble() / srcW.toDouble(), maxH.toDouble() / srcH.toDouble())
+    val dstW = max(1, (srcW * scale).roundToInt()).coerceAtMost(maxW)
+    val dstH = max(1, (srcH * scale).roundToInt()).coerceAtMost(maxH)
+    return dstW to dstH
+}
+
+fun computeUploadSampleSize(srcW: Int, srcH: Int, targetW: Int, targetH: Int): Int {
+    if (srcW <= 0 || srcH <= 0) return 1
+    var sample = 1
+    while (true) {
+        val nextW = srcW / (sample * 2)
+        val nextH = srcH / (sample * 2)
+        if (nextW <= 0 || nextH <= 0) break
+        val curPixels = (srcW / sample).toLong() * (srcH / sample).toLong()
+        if ((nextW >= targetW && nextH >= targetH) || curPixels > MAX_IMAGE_DECODE_PIXELS) {
+            sample *= 2
+        } else {
+            break
+        }
+    }
+    return sample
+}
+
+fun replaceExtensionWithJpg(fileName: String): String {
+    val trimmed = fileName.trim()
+    if (trimmed.isEmpty()) return "image.jpg"
+    val dot = trimmed.lastIndexOf('.')
+    val base = if (dot > 0) trimmed.substring(0, dot) else trimmed
+    return "$base.jpg"
+}
+
+/**
+ * Mirrors server-side 16MP decode cap (commit 1f029ff): if a phone camera photo
+ * or tall image exceeds both 3 MiB and 16M pixels, pre-downscale it on device
+ * using BitmapFactory inSampleSize + 4K->720p JPEG ladder so it fits within
+ * 3 MiB without triggering a 400 pixel-limit rejection or OOM.
+ */
+fun prepareImageForUpload(
+    rawBytes: ByteArray,
+    mediaType: String,
+    fileName: String
+): PreparedUploadImage {
+    if (rawBytes.size.toLong() <= MAX_IMAGE_SERVER_BYTES) {
+        return PreparedUploadImage(rawBytes, mediaType, fileName)
+    }
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+    val srcW = bounds.outWidth
+    val srcH = bounds.outHeight
+    if (!shouldClientDownscaleImage(rawBytes.size.toLong(), srcW, srcH)) {
+        return PreparedUploadImage(rawBytes, mediaType, fileName)
+    }
+
+    val orientation = if (mediaType == "image/jpeg") {
+        runCatching {
+            ExifInterface(ByteArrayInputStream(rawBytes))
+                .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    } else {
+        ExifInterface.ORIENTATION_NORMAL
+    }
+
+    val (firstTierW, firstTierH) = fitImageWithinTier(srcW, srcH, IMAGE_DOWNGRADE_TIERS[0].first, IMAGE_DOWNGRADE_TIERS[0].second)
+    val sampleSize = computeUploadSampleSize(srcW, srcH, firstTierW, firstTierH)
+    val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+    val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+        ?: throw IllegalStateException("无法解码超大图片：$fileName")
+
+    var baseBitmap = decoded
+    try {
+        val oriented = applyExifOrientation(decoded, orientation)
+        if (oriented !== decoded) {
+            decoded.recycle()
+            baseBitmap = oriented
+        }
+
+        val orientedW = baseBitmap.width
+        val orientedH = baseBitmap.height
+        var lastW = 0
+        var lastH = 0
+        for ((tierLong, tierShort) in IMAGE_DOWNGRADE_TIERS) {
+            val (tw, th) = fitImageWithinTier(orientedW, orientedH, tierLong, tierShort)
+            if (tw == lastW && th == lastH) continue
+            lastW = tw
+            lastH = th
+            val jpegBytes = encodeOpaqueJpeg(baseBitmap, tw, th, quality = 85)
+            if (jpegBytes.size.toLong() <= MAX_IMAGE_SERVER_BYTES) {
+                return PreparedUploadImage(
+                    bytes = jpegBytes,
+                    mediaType = "image/jpeg",
+                    name = replaceExtensionWithJpg(fileName)
+                )
+            }
+        }
+        // Final fallback pass at 720p quality 75 for extremely dense textures.
+        val (fw, fh) = fitImageWithinTier(orientedW, orientedH, 1280, 720)
+        val fallbackBytes = encodeOpaqueJpeg(baseBitmap, fw, fh, quality = 75)
+        if (fallbackBytes.size.toLong() <= MAX_IMAGE_SERVER_BYTES) {
+            return PreparedUploadImage(
+                bytes = fallbackBytes,
+                mediaType = "image/jpeg",
+                name = replaceExtensionWithJpg(fileName)
+            )
+        }
+        throw IllegalStateException("图片压缩后仍超过 3 MB 上限：$fileName")
+    } finally {
+        if (!baseBitmap.isRecycled) {
+            baseBitmap.recycle()
+        }
+    }
+}
+
+private fun applyExifOrientation(src: Bitmap, orientation: Int): Bitmap {
+    val matrix = Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+            matrix.setRotate(180f)
+            matrix.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_TRANSPOSE -> {
+            matrix.setRotate(90f)
+            matrix.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+        ExifInterface.ORIENTATION_TRANSVERSE -> {
+            matrix.setRotate(-90f)
+            matrix.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(270f)
+        else -> return src
+    }
+    return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+}
+
+private fun encodeOpaqueJpeg(src: Bitmap, dstW: Int, dstH: Int, quality: Int): ByteArray {
+    var scaled: Bitmap? = null
+    var flattened: Bitmap? = null
+    try {
+        val candidate = if (src.width != dstW || src.height != dstH) {
+            Bitmap.createScaledBitmap(src, dstW, dstH, true).also { scaled = it }
+        } else {
+            src
+        }
+        val toEncode = if (candidate.hasAlpha()) {
+            Bitmap.createBitmap(candidate.width, candidate.height, Bitmap.Config.RGB_565).also { bg ->
+                flattened = bg
+                val canvas = Canvas(bg)
+                canvas.drawColor(AndroidColor.WHITE)
+                canvas.drawBitmap(candidate, 0f, 0f, null)
+            }
+        } else {
+            candidate
+        }
+        val out = ByteArrayOutputStream()
+        toEncode.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        return out.toByteArray()
+    } finally {
+        flattened?.let { if (!it.isRecycled) it.recycle() }
+        scaled?.let { if (it !== src && !it.isRecycled) it.recycle() }
+    }
+}
 
 private val SUPPORTED_IMAGE_MEDIA_TYPES = setOf(
     "image/jpeg",

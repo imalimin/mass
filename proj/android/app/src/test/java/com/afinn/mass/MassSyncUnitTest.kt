@@ -24,6 +24,32 @@ class MassSyncUnitTest {
     }
 
     @Test
+    fun clientImagePreDownscaleHelpersMatch16MPCap() {
+        // <= 3 MiB never triggers client downscale even above 16MP.
+        assertFalse(shouldClientDownscaleImage(3L * 1024L * 1024L, 8160, 6120))
+        // > 3 MiB and <= 16MP is left to server's streaming box-downscaler.
+        assertFalse(shouldClientDownscaleImage(5L * 1024L * 1024L, 4000, 3000))
+        // > 3 MiB and > 16MP (e.g. 50MP camera photo) triggers client pre-downscale.
+        assertTrue(shouldClientDownscaleImage(8L * 1024L * 1024L, 8160, 6120))
+
+        // 50MP landscape photo fits within 4K tier (3840x2160) -> 2880x2160, sampleSize=2 (4080x3060 <= 16MP).
+        assertEquals(2880 to 2160, fitImageWithinTier(8160, 6120, 3840, 2160))
+        assertEquals(2, computeUploadSampleSize(8160, 6120, 2880, 2160))
+
+        // Portrait 50MP photo swaps tier bounds (2160x3840) -> 2160x2880.
+        assertEquals(2160 to 2880, fitImageWithinTier(6120, 8160, 3840, 2160))
+
+        // Ultra-tall 24MP screenshot (1200x20000) fits to 230x3840, sampleSize=4 keeps decoded pixels well below 16MP.
+        val (tw, th) = fitImageWithinTier(1200, 20000, 3840, 2160)
+        assertEquals(230 to 3840, tw to th)
+        assertEquals(4, computeUploadSampleSize(1200, 20000, tw, th))
+
+        assertEquals("photo.jpg", replaceExtensionWithJpg("photo.PNG"))
+        assertEquals("camera.jpg", replaceExtensionWithJpg("camera"))
+        assertEquals("image.jpg", replaceExtensionWithJpg("  "))
+    }
+
+    @Test
     fun askUserQuestionValidationAndAnswerBuilding() {
         val q1 = InteractionQuestion(
             id = "q1",

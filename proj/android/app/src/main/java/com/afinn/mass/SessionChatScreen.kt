@@ -1256,19 +1256,24 @@ fun SessionChatScreen(
                                             val att = if (existingAtt != null) {
                                                 existingAtt
                                             } else {
-                                                val bytes = cr.openInputStream(item.uri)?.use { it.readBytes() }
+                                                val rawBytes = cr.openInputStream(item.uri)?.use { it.readBytes() }
                                                     ?: throw IllegalStateException("无法读取所选图片：${item.name}")
-                                                if (bytes.isEmpty() || bytes.size.toLong() > MAX_IMAGE_UPLOAD_BYTES) {
+                                                if (rawBytes.isEmpty() || rawBytes.size.toLong() > MAX_IMAGE_UPLOAD_BYTES) {
                                                     throw IllegalStateException("单张图片不能超过 20 MB")
                                                 }
+                                                val prepared = prepareImageForUpload(
+                                                    rawBytes = rawBytes,
+                                                    mediaType = item.mediaType,
+                                                    fileName = item.name
+                                                )
                                                 MassOpenApiClient.uploadAttachment(
                                                     baseUrl = baseUrl,
                                                     token = token,
                                                     spaceId = spaceId,
                                                     sessionId = ensuredSession.id,
-                                                    name = item.name,
-                                                    mediaType = item.mediaType,
-                                                    bytes = bytes
+                                                    name = prepared.name,
+                                                    mediaType = prepared.mediaType,
+                                                    bytes = prepared.bytes
                                                 ).also { uploaded ->
                                                     updatedImages[i] = item.copy(uploadedAttachment = uploaded)
                                                 }
