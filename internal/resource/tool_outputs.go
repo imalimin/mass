@@ -184,18 +184,47 @@ func SniffToolOutputFileExtension(filePath string) (ext, mediaType string) {
 	}
 	if firstNonSpace == '{' || firstNonSpace == '[' {
 		if _, err := f.Seek(0, io.SeekStart); err == nil {
-			dec := json.NewDecoder(bufio.NewReaderSize(f, 32<<10))
-			var v any
-			if dec.Decode(&v) == nil {
-				// Ensure no trailing non-whitespace tokens remain.
-				var extra any
-				if errors.Is(dec.Decode(&extra), io.EOF) {
-					return ".json", "application/json"
-				}
+			if validateJSONStream(f) {
+				return ".json", "application/json"
 			}
 		}
 	}
 	return ".txt", "text/plain; charset=utf-8"
+}
+
+// validateJSONStream validates a single top-level JSON object or array using
+// streaming tokenization without materializing an in-memory Go value tree.
+func validateJSONStream(r io.Reader) bool {
+	dec := json.NewDecoder(bufio.NewReaderSize(r, 32<<10))
+	dec.UseNumber()
+	depth := 0
+	topValues := 0
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return topValues == 1 && depth == 0
+		}
+		if err != nil {
+			return false
+		}
+		if depth == 0 {
+			topValues++
+			if topValues > 1 {
+				return false
+			}
+		}
+		if delim, ok := tok.(json.Delim); ok {
+			switch delim {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth < 0 {
+					return false
+				}
+			}
+		}
+	}
 }
 
 func sanitizeOutputToken(raw, fallback string) string {

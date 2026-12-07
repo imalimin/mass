@@ -57,6 +57,7 @@ func (f *FileService) inlineLimit() int {
 	}
 	return run.DefaultToolInlineBytes
 }
+
 type ReadFileInput struct {
 	Path  string     `json:"path"`
 	Range *run.Range `json:"range,omitempty"`
@@ -228,11 +229,7 @@ func (f *FileService) readToolOutputFile(ctx context.Context, s run.Snapshot, in
 		return run.ToolResult{}, err
 	}
 	defer root.Close()
-	raw, err := f.readRoot(ctx, root, filepath.Base(localPath))
-	if err != nil {
-		return run.ToolResult{}, err
-	}
-	view, err := rangeDataWithLimit(raw, in.Range, f.readPreviewLimit())
+	view, err := f.readRootRange(ctx, root, filepath.Base(localPath), in.Range)
 	if err != nil {
 		return run.ToolResult{}, err
 	}
@@ -241,6 +238,41 @@ func (f *FileService) readToolOutputFile(ctx context.Context, s run.Snapshot, in
 	result.Complete = view["complete"].(bool)
 	result.Truncated = !result.Complete
 	return result, nil
+}
+
+func (f *FileService) readRootRange(ctx context.Context, root *os.Root, p string, r *run.Range) (map[string]any, error) {
+	if !filePath(p) {
+		return nil, storage.ErrInvalid
+	}
+	if err := checkParents(root, p); err != nil {
+		return nil, err
+	}
+	file, err := root.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, storage.ErrWorkspace
+	}
+	if info.Size() > storage.MaxContentObjectBytes {
+		return nil, run.ErrOverflow
+	}
+	if f.ReadBudget != nil {
+		if err = f.ReadBudget(info.Size()); err != nil {
+			return nil, err
+		}
+	}
+	view, err := rangeDataFromReader(ctx, file, info.Size(), r, f.readPreviewLimit())
+	if err != nil {
+		return nil, err
+	}
+	after, err := file.Stat()
+	if err != nil || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
+		return nil, storage.ErrConflict
+	}
+	return view, nil
 }
 
 func (f *FileService) readRoot(ctx context.Context, root *os.Root, p string) ([]byte, error) {
@@ -308,11 +340,7 @@ func (f *FileService) readSkillFile(ctx context.Context, s run.Snapshot, in Read
 		return run.ToolResult{}, err
 	}
 	defer root.Close()
-	raw, err := f.readRoot(ctx, root, rel)
-	if err != nil {
-		return run.ToolResult{}, err
-	}
-	view, err := rangeDataWithLimit(raw, in.Range, f.readPreviewLimit())
+	view, err := f.readRootRange(ctx, root, rel, in.Range)
 	if err != nil {
 		return run.ToolResult{}, err
 	}
@@ -350,11 +378,7 @@ func (f *FileService) Read(ctx context.Context, s run.Snapshot, in ReadFileInput
 		if err := f.Check(ctx, s); err != nil {
 			return err
 		}
-		raw, err := f.read(ctx, dir, in.Path)
-		if err != nil {
-			return err
-		}
-		view, err := rangeDataWithLimit(raw, in.Range, f.readPreviewLimit())
+		view, err := f.readRootRange(ctx, dir.Root(), in.Path, in.Range)
 		if err != nil {
 			return err
 		}
