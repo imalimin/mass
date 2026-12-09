@@ -68,6 +68,14 @@ type Projector struct {
 	MissingLocalFiles    []string
 	ExcerptBytes         int
 	SubagentExcerptBytes int
+	MaxToolImages        int
+}
+
+func (p *Projector) maxToolImages() int {
+	if p != nil && p.MaxToolImages > 0 {
+		return p.MaxToolImages
+	}
+	return run.DefaultMaxToolImages
 }
 
 func (p *Projector) excerptLimit(renderer string) int {
@@ -321,6 +329,7 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 	}
 
 	used := map[string]bool{}
+	var synthMsgs []syntheticToolImageMsg
 	for _, e := range events {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -405,6 +414,7 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 			sources := []journal.Event{e}
 			missing := false
 			reason := "complete_interaction"
+			var stepImages []toolImageEntry
 			for _, call := range reply.Message.ToolCalls {
 				terminal, durable := results[call.ID]
 				var raw []byte
@@ -427,6 +437,9 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 				if len(raw) == 0 {
 					missing = true
 					continue
+				}
+				if spec.Purpose == "task" {
+					stepImages = append(stepImages, extractToolImages(raw, call.Name)...)
 				}
 				text := string(raw)
 				limit := p.excerptLimit(spec.Renderer)
@@ -485,7 +498,18 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 				}
 				continue
 			}
+			if len(stepImages) > 0 {
+				messages = append(messages, buildToolImageMessage(stepImages))
+			}
+			blockIdx := len(result.Spec.Blocks)
 			add(messages, sources, reason)
+			if len(stepImages) > 0 {
+				synthMsgs = append(synthMsgs, syntheticToolImageMsg{
+					blockIdx: blockIdx,
+					msgIdx:   len(result.Messages) - 1,
+					entries:  stepImages,
+				})
+			}
 		case "workspace.restored":
 			var d journal.RestoreData
 			journal.Decode(e.Data, &d)
@@ -534,6 +558,7 @@ func (p *Projector) Build(ctx context.Context, s run.Snapshot, events []journal.
 			return result, run.ErrProtocol
 		}
 	}
+	applyToolImageWindow(&result, synthMsgs, p.maxToolImages())
 	selected := map[string]bool{}
 	for _, id := range result.Spec.SourceEventIDs {
 		selected[id] = true
@@ -751,6 +776,129 @@ func renderSpilledToolResultForModel(raw []byte) (string, bool) {
 		return "", false
 	}
 	return string(out), true
+}
+
+type toolImageEntry struct {
+	ToolName string
+	Image    run.ImagePart
+}
+
+type syntheticToolImageMsg struct {
+	blockIdx int
+	msgIdx   int
+	entries  []toolImageEntry
+}
+
+func extractToolImages(raw []byte, toolName string) []toolImageEntry {
+	if !bytes.Contains(raw, []byte(`"images"`)) {
+		return nil
+	}
+	var tr struct {
+		Images []run.ImagePart `json:"images"`
+	}
+	if json.Unmarshal(raw, &tr) != nil || len(tr.Images) == 0 {
+		return nil
+	}
+	out := make([]toolImageEntry, 0, len(tr.Images))
+	for _, img := range tr.Images {
+		if !run.IsImageMediaType(img.MediaType) || !storage.ValidID(img.Ref.ObjectID) {
+			continue
+		}
+		if img.Path != "" && !run.ValidRelativeImagePath(img.Path) {
+			continue
+		}
+		out = append(out, toolImageEntry{ToolName: toolName, Image: img})
+	}
+	return out
+}
+
+func buildToolImageMessage(entries []toolImageEntry) run.Message {
+	var header strings.Builder
+	parts := make([]run.ContentPart, 0, len(entries)+1)
+	for i, entry := range entries {
+		if i > 0 {
+			header.WriteByte('\n')
+		}
+		label := entry.Image.Name
+		if label == "" {
+			label = entry.ToolName
+		}
+		if entry.Image.Width > 0 && entry.Image.Height > 0 {
+			fmt.Fprintf(&header, "[MASS tool image (%s): %s (%s, %dx%d)]", entry.ToolName, label, entry.Image.MediaType, entry.Image.Width, entry.Image.Height)
+		} else {
+			fmt.Fprintf(&header, "[MASS tool image (%s): %s (%s)]", entry.ToolName, label, entry.Image.MediaType)
+		}
+	}
+	text := header.String()
+	parts = append(parts, run.ContentPart{Type: "text", Text: text})
+	for _, entry := range entries {
+		img := entry.Image
+		parts = append(parts, run.ContentPart{
+			Type:  "image",
+			Image: &img,
+		})
+	}
+	return run.Message{
+		Role:    "user",
+		Content: text,
+		Parts:   parts,
+	}
+}
+
+func applyToolImageWindow(result *run.Prepared, synthMsgs []syntheticToolImageMsg, limit int) {
+	if len(synthMsgs) == 0 || limit <= 0 {
+		return
+	}
+	total := 0
+	for _, sm := range synthMsgs {
+		total += len(sm.entries)
+	}
+	if total <= limit {
+		return
+	}
+	drop := total - limit
+	removed := map[int]bool{}
+	dirtyBlock := map[int]bool{}
+	for _, sm := range synthMsgs {
+		if drop <= 0 {
+			break
+		}
+		if drop >= len(sm.entries) {
+			removed[sm.msgIdx] = true
+			dirtyBlock[sm.blockIdx] = true
+			drop -= len(sm.entries)
+		} else {
+			result.Messages[sm.msgIdx] = buildToolImageMessage(sm.entries[drop:])
+			dirtyBlock[sm.blockIdx] = true
+			drop = 0
+		}
+	}
+	if len(removed) == 0 {
+		for bi := range dirtyBlock {
+			b := &result.Spec.Blocks[bi]
+			b.Digest = journal.Digest(result.Messages[b.Start:b.End])
+		}
+		return
+	}
+	newMsgs := make([]run.Message, 0, len(result.Messages)-len(removed))
+	for bi := range result.Spec.Blocks {
+		b := &result.Spec.Blocks[bi]
+		newStart := len(newMsgs)
+		changed := dirtyBlock[bi]
+		for mi := b.Start; mi < b.End; mi++ {
+			if removed[mi] {
+				changed = true
+				continue
+			}
+			newMsgs = append(newMsgs, result.Messages[mi])
+		}
+		b.Start = newStart
+		b.End = len(newMsgs)
+		if changed {
+			b.Digest = journal.Digest(newMsgs[b.Start:b.End])
+		}
+	}
+	result.Messages = newMsgs
 }
 
 func prefix(s string, n int) string {

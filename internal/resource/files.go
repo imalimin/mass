@@ -1,11 +1,13 @@
 package resource
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"mime"
@@ -340,6 +342,11 @@ func (f *FileService) readSkillFile(ctx context.Context, s run.Snapshot, in Read
 		return run.ToolResult{}, err
 	}
 	defer root.Close()
+	if in.Range == nil {
+		if imgResult, handled, imgErr := f.tryReadRootImage(ctx, s, root, in.Path, rel); handled || imgErr != nil {
+			return imgResult, imgErr
+		}
+	}
 	view, err := f.readRootRange(ctx, root, rel, in.Range)
 	if err != nil {
 		return run.ToolResult{}, err
@@ -349,6 +356,127 @@ func (f *FileService) readSkillFile(ctx context.Context, s run.Snapshot, in Read
 	result.Complete = view["complete"].(bool)
 	result.Truncated = !result.Complete
 	return result, nil
+}
+
+func (f *FileService) tryReadRootImage(ctx context.Context, s run.Snapshot, root *os.Root, displayPath, relPath string) (run.ToolResult, bool, error) {
+	if f.Content == nil || f.Content.Repo == nil || f.Content.Blobs == nil {
+		return run.ToolResult{}, false, nil
+	}
+	if !filePath(relPath) {
+		return run.ToolResult{}, false, storage.ErrInvalid
+	}
+	if err := checkParents(root, relPath); err != nil {
+		return run.ToolResult{}, false, err
+	}
+	file, err := root.Open(relPath)
+	if err != nil {
+		return run.ToolResult{}, false, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return run.ToolResult{}, false, storage.ErrWorkspace
+	}
+	if info.Size() == 0 {
+		return run.ToolResult{}, false, nil
+	}
+	var hdr [16]byte
+	n, err := io.ReadFull(file, hdr[:])
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return run.ToolResult{}, false, err
+	}
+	detectedMedia, isImg := run.SniffImageMediaType(hdr[:n])
+	if !isImg {
+		return run.ToolResult{}, false, nil
+	}
+	if info.Size() > run.MaxImageUploadBytes {
+		errData, _ := json.Marshal(map[string]any{
+			"path":         displayPath,
+			"size":         info.Size(),
+			"max_bytes":    run.MaxImageUploadBytes,
+			"error_detail": fmt.Sprintf("Image %q is %d bytes, exceeding the %d-byte limit.", displayPath, info.Size(), run.MaxImageUploadBytes),
+		})
+		return run.ToolResult{
+			Status:     "failed",
+			Error:      "image_too_large",
+			SideEffect: "none",
+			Complete:   true,
+			SourceRefs: []storage.Ref{},
+			Data:       errData,
+		}, true, nil
+	}
+	if f.ReadBudget != nil {
+		if err := f.ReadBudget(info.Size()); err != nil {
+			return run.ToolResult{}, true, err
+		}
+	}
+	rest, err := io.ReadAll(io.LimitReader(storage.ContextReader{Context: ctx, Reader: file}, info.Size()-int64(n)+1))
+	if err != nil {
+		return run.ToolResult{}, true, err
+	}
+	rawBytes := make([]byte, n+len(rest))
+	copy(rawBytes, hdr[:n])
+	copy(rawBytes[n:], rest)
+	if int64(len(rawBytes)) != info.Size() {
+		return run.ToolResult{}, true, storage.ErrConflict
+	}
+	after, err := file.Stat()
+	if err != nil || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
+		return run.ToolResult{}, true, storage.ErrConflict
+	}
+	prepared, media, ext, width, height, prepErr := run.PrepareImage(rawBytes, detectedMedia)
+	if prepErr != nil {
+		errData, _ := json.Marshal(map[string]any{
+			"path":         displayPath,
+			"error_detail": fmt.Sprintf("Failed to decode image %q: %v", displayPath, prepErr),
+		})
+		return run.ToolResult{
+			Status:     "failed",
+			Error:      "invalid_image",
+			SideEffect: "none",
+			Complete:   true,
+			SourceRefs: []storage.Ref{},
+			Data:       errData,
+		}, true, nil
+	}
+	objectID := uuid.NewString()
+	var relImagePath string
+	var obj storage.Object
+	if f.Content.Inline != nil && s.SessionID != "" {
+		relImagePath = path.Join(run.ImageDirName, objectID+ext)
+		key := path.Join(f.Content.Prefix, s.SpaceID, "sessions", s.SessionID, relImagePath)
+		obj, err = f.Content.PutAt(ctx, s.ActorID, s.SpaceID, objectID, "attachment", media, key, bytes.NewReader(prepared))
+	} else {
+		obj, err = f.Content.Put(ctx, s.ActorID, s.SpaceID, objectID, "attachment", media, bytes.NewReader(prepared))
+	}
+	if err != nil {
+		return run.ToolResult{}, true, err
+	}
+	ref := storage.Ref{Role: "attachment", ObjectID: obj.ID, SHA256: obj.SHA256}
+	img := run.ImagePart{
+		Name:      displayPath,
+		MediaType: media,
+		Path:      relImagePath,
+		Size:      obj.Size,
+		Width:     width,
+		Height:    height,
+		Ref:       ref,
+	}
+	view := map[string]any{
+		"path":           displayPath,
+		"media_type":     media,
+		"width":          width,
+		"height":         height,
+		"size":           obj.Size,
+		"sha256":         obj.SHA256,
+		"complete":       true,
+		"image_attached": true,
+	}
+	result := dataResult(view, "none")
+	result.Complete = true
+	result.Images = []run.ImagePart{img}
+	result.SourceRefs = []storage.Ref{ref}
+	return result, true, nil
 }
 
 type readWorkspaces interface {
@@ -377,6 +505,12 @@ func (f *FileService) Read(ctx context.Context, s run.Snapshot, in ReadFileInput
 	err := f.withRead(ctx, s.SpaceID, s.SessionID, func(dir WorkspaceDir) error {
 		if err := f.Check(ctx, s); err != nil {
 			return err
+		}
+		if in.Range == nil {
+			if imgResult, handled, imgErr := f.tryReadRootImage(ctx, s, dir.Root(), in.Path, in.Path); handled || imgErr != nil {
+				result = imgResult
+				return imgErr
+			}
 		}
 		view, err := f.readRootRange(ctx, dir.Root(), in.Path, in.Range)
 		if err != nil {

@@ -228,3 +228,204 @@ func TestImageProjectionAndUsageCalibration(t *testing.T) {
 		t.Fatalf("unexpected cross-epoch trial InputTokens=%d (wire=%d, img=%d)", trial.InputTokens, trial.WireBytes, trial.ImageTokens)
 	}
 }
+
+func TestToolImageProjectionAndSlidingWindow(t *testing.T) {
+	ctx := context.Background()
+	blobs := fakes.NewBlobs()
+	repo := objects{}
+	content := &resource.ContentStore{Repo: repo, Blobs: blobs, Prefix: "test", MaxBytes: 32 << 20}
+	spaceID := storage.NewShortID()
+	sessionID := storage.NewShortID()
+	actorID := uuid.NewString()
+
+	def := run.Definition{
+		Platform: "platform", Instructions: "agent",
+		MaxInputTokens: 200000, OutputTokens: 2048,
+		Model: run.ModelConfig{ModelID: "doubao-vision", ContextWindow: 256000},
+	}
+	put := func(v any) storage.Ref {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o, err := content.Put(ctx, actorID, spaceID, uuid.NewString(), "test", "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return storage.Ref{Role: "content", ObjectID: o.ID, SHA256: o.SHA256}
+	}
+	putText := func(text string) storage.Ref {
+		o, err := content.Put(ctx, actorID, spaceID, uuid.NewString(), "test", "text/plain", strings.NewReader(text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return storage.Ref{Role: "content", ObjectID: o.ID, SHA256: o.SHA256}
+	}
+	defRef := put(def)
+	defRef.Role = "definition"
+
+	var history []journal.Event
+	add := func(rid, kind string, v any, refs ...storage.Ref) journal.Event {
+		e := journal.New(actorID, kind, rid, v, refs...)
+		ev := journal.Event{Proposed: e, SpaceID: spaceID, SessionID: sessionID, Sequence: int64(len(history) + 1)}
+		history = append(history, ev)
+		return ev
+	}
+
+	makeImgPart := func(name string, w, h int) run.ImagePart {
+		objID := uuid.NewString()
+		sum := sha256.Sum256([]byte(name + objID))
+		return run.ImagePart{
+			Name:      name,
+			MediaType: "image/jpeg",
+			Path:      "images/" + objID + ".jpg",
+			Size:      120000,
+			Width:     w,
+			Height:    h,
+			Ref:       storage.Ref{Role: "attachment", ObjectID: objID, SHA256: hex.EncodeToString(sum[:])},
+		}
+	}
+
+	add("", "session.created", journal.SessionData{DefinitionRef: &defRef, DefinitionID: storage.NewShortID(), VersionID: uuid.NewString()}, defRef)
+
+	// Turn 1: user uploads 1 reference image (must NEVER be evicted by the tool-image window).
+	userImg := makeImgPart("user_ref.jpg", 512, 512)
+	uAtt := run.Attachment{
+		ID: uuid.NewString(), SessionID: sessionID, Name: userImg.Name,
+		MediaType: userImg.MediaType, Size: userImg.Size, Path: userImg.Path,
+		Width: userImg.Width, Height: userImg.Height, Ref: userImg.Ref,
+	}
+	uRef := putText("Inspect these screenshots.")
+	uEv := add("", "user.message.accepted", journal.UserMessageData{
+		ID: uuid.NewString(), ContentID: uRef.ObjectID, Attachments: []run.Attachment{uAtt},
+	}, uRef, uAtt.Ref)
+	runID := storage.NewShortID()
+	snap := run.Snapshot{ID: runID, ActorID: actorID, SpaceID: spaceID, SessionID: sessionID, UserEventID: uEv.EventID, DefinitionRef: defRef, Definition: def, Profile: "mass-agui-v1", MapperVersion: 1, ParserVersion: 1}
+	add(runID, "run.created", journal.RunData{Snapshot: &snap})
+
+	toolResults := map[string]json.RawMessage{}
+	addToolStep := func(images ...run.ImagePart) {
+		attemptID := uuid.NewString()
+		add(runID, "model.attempt.started", journal.AttemptData{ID: attemptID, ProjectionEventID: uuid.NewString(), MessageID: uuid.NewString(), Purpose: "task", Source: "ark"})
+		calls := make([]run.Call, len(images))
+		for i, img := range images {
+			callID := uuid.NewString()
+			calls[i] = run.Call{ID: callID, NativeID: "call_" + img.Name, Name: "read_file", Arguments: `{"path":"` + img.Name + `"}`}
+			meta, _ := json.Marshal(map[string]any{"path": img.Name, "image_attached": true, "width": img.Width, "height": img.Height})
+			tr := run.ToolResult{
+				CallID:     callID,
+				Status:     "completed",
+				Data:       meta,
+				SideEffect: "none",
+				Complete:   true,
+				SourceRefs: []storage.Ref{img.Ref},
+				Images:     []run.ImagePart{img},
+			}
+			raw, _ := json.Marshal(tr)
+			toolResults[runID+"/"+callID] = raw
+		}
+		reply := run.Reply{Message: run.Message{Role: "assistant", ToolCalls: calls}, FinishReason: "tool_calls"}
+		replyRef := put(reply)
+		add(runID, "model.response.completed", journal.ResponseData{
+			AttemptID: attemptID, MessageID: uuid.NewString(), ContentID: replyRef.ObjectID, FinishReason: "tool_calls", Calls: calls,
+		}, replyRef)
+	}
+
+	p := &projector.Projector{
+		Content: content,
+		ToolResult: func(rid, callID string) json.RawMessage {
+			return toolResults[rid+"/"+callID]
+		},
+	}
+
+	verifyBlocks := func(t *testing.T, prep run.Prepared) {
+		t.Helper()
+		pos := 0
+		for i, b := range prep.Spec.Blocks {
+			if b.Start != pos || b.End < b.Start || b.End > len(prep.Messages) {
+				t.Fatalf("block[%d] invalid bounds [%d,%d) at pos=%d len=%d", i, b.Start, b.End, pos, len(prep.Messages))
+			}
+			if got := journal.Digest(prep.Messages[b.Start:b.End]); got != b.Digest {
+				t.Fatalf("block[%d] digest mismatch: got %q want %q", i, got, b.Digest)
+			}
+			pos = b.End
+		}
+		if pos != len(prep.Messages) {
+			t.Fatalf("blocks end at %d, len(Messages)=%d", pos, len(prep.Messages))
+		}
+	}
+
+	collectImages := func(prep run.Prepared) []string {
+		var names []string
+		for _, m := range prep.Messages {
+			for _, part := range m.Parts {
+				if part.Type == "image" && part.Image != nil {
+					names = append(names, part.Image.Name)
+				}
+			}
+		}
+		return names
+	}
+
+	img1 := makeImgPart("screen-1.jpg", 640, 480)
+	img2a := makeImgPart("screen-2a.jpg", 800, 600)
+	img2b := makeImgPart("screen-2b.jpg", 1024, 768)
+	img3 := makeImgPart("screen-3.jpg", 1280, 720)
+	img4 := makeImgPart("screen-4.jpg", 1080, 1920)
+
+	// Step 1: single image; Step 2: two parallel read_file calls -> total 3 tool images (at window cap).
+	addToolStep(img1)
+	addToolStep(img2a, img2b)
+
+	prep2, err := p.Project(ctx, snap, history, int64(len(history)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyBlocks(t, prep2)
+	// Verify parallel step ordering: assistant -> tool(2a) -> tool(2b) -> synthetic user(2a, 2b).
+	n2 := len(prep2.Messages)
+	if prep2.Messages[n2-4].Role != "assistant" ||
+		prep2.Messages[n2-3].Role != "tool" ||
+		prep2.Messages[n2-2].Role != "tool" ||
+		prep2.Messages[n2-1].Role != "user" {
+		t.Fatalf("parallel tool calls must stay contiguous before synthetic user message, got tail roles: %q, %q, %q, %q",
+			prep2.Messages[n2-4].Role, prep2.Messages[n2-3].Role, prep2.Messages[n2-2].Role, prep2.Messages[n2-1].Role)
+	}
+	if got := strings.Join(collectImages(prep2), ","); got != "user_ref.jpg,screen-1.jpg,screen-2a.jpg,screen-2b.jpg" {
+		t.Fatalf("step2 images = %q", got)
+	}
+
+	// Step 3: 4th tool image -> screen-1.jpg evicted (Step 1's synthetic user message dropped, tool text preserved).
+	addToolStep(img3)
+	prep3, err := p.Project(ctx, snap, history, int64(len(history)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyBlocks(t, prep3)
+	if got := strings.Join(collectImages(prep3), ","); got != "user_ref.jpg,screen-2a.jpg,screen-2b.jpg,screen-3.jpg" {
+		t.Fatalf("step3 images = %q, want screen-1 evicted while keeping user_ref + latest 3 tool images", got)
+	}
+	// Step 1's assistant + tool message must still be present in prep3.
+	if prep3.Messages[2].Role != "assistant" || prep3.Messages[3].Role != "tool" || prep3.Messages[4].Role != "assistant" {
+		t.Fatalf("expected Step 1 synthetic user message removed between Step 1 tool and Step 2 assistant, got roles: %q, %q, %q",
+			prep3.Messages[2].Role, prep3.Messages[3].Role, prep3.Messages[4].Role)
+	}
+
+	// Step 4: 5th tool image -> Step 2's synthetic user message partially trimmed (screen-2a evicted, screen-2b kept).
+	addToolStep(img4)
+	prep4, err := p.Project(ctx, snap, history, int64(len(history)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyBlocks(t, prep4)
+	if got := strings.Join(collectImages(prep4), ","); got != "user_ref.jpg,screen-2b.jpg,screen-3.jpg,screen-4.jpg" {
+		t.Fatalf("step4 images = %q, want user_ref + [screen-2b, screen-3, screen-4]", got)
+	}
+	wantImgTokens := projector.EstimateImagePartTokens(&userImg) +
+		projector.EstimateImagePartTokens(&img2b) +
+		projector.EstimateImagePartTokens(&img3) +
+		projector.EstimateImagePartTokens(&img4)
+	if prep4.ImageTokens != wantImgTokens {
+		t.Fatalf("prep4.ImageTokens = %d, want %d", prep4.ImageTokens, wantImgTokens)
+	}
+}

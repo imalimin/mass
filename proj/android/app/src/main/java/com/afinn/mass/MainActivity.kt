@@ -1,10 +1,12 @@
 package com.afinn.mass
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -51,6 +53,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -63,6 +66,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -72,6 +76,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.afinn.mass.control.DeviceControlAuthorizer
+import com.afinn.mass.control.DeviceControlServer
+import com.afinn.mass.control.MassAccessibilityService
 import com.afinn.mass.ui.theme.MassColors
 import com.afinn.mass.ui.theme.MassTheme
 import kotlinx.coroutines.Dispatchers
@@ -727,6 +736,99 @@ private fun ConfigScreen(
                             ) {
                                 Text("删除镜像")
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        val a11yConnected by MassAccessibilityService.isConnected.collectAsState()
+        val controlServerRunning by DeviceControlServer.isRunning.collectAsState()
+        val authGrantCount by DeviceControlAuthorizer.authorizedCount.collectAsState()
+        var a11yEnabledInSystem by remember(settingsContext) {
+            mutableStateOf(MassAccessibilityService.isEnabledInSettings(settingsContext))
+        }
+        val lifecycleOwner = LocalLifecycleOwner.current
+        DisposableEffect(lifecycleOwner, settingsContext) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    a11yEnabledInSystem = MassAccessibilityService.isEnabledInSettings(settingsContext)
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+
+        HorizontalDivider(color = MassColors.Border)
+        Text(
+            text = "本机自控（无障碍服务）",
+            style = MaterialTheme.typography.titleMedium,
+            color = MassColors.Text
+        )
+        Text(
+            text = "允许绑定了 android-control Skill 的 Agent 在你弹窗授权后读取屏幕结构、截图并代为操作其他应用。按会话与目标应用隔离授权，仅保存在内存中。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MassColors.Muted
+        )
+        Surface(
+            color = MassColors.Surface,
+            shape = fieldShape,
+            border = BorderStroke(1.dp, MassColors.Border),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val a11yText = when {
+                    a11yConnected -> "已连接（无障碍服务就绪）"
+                    a11yEnabledInSystem -> "已开启（等待系统绑定）"
+                    else -> "未开启"
+                }
+                Text(
+                    text = "无障碍服务：$a11yText",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (a11yConnected) MassColors.Success else MassColors.Text
+                )
+                Text(
+                    text = "控机端口：${if (controlServerRunning) "监听中 (127.0.0.1:${DeviceControlServer.DEFAULT_PORT})" else "未启动（启动本地服务后自动监听）"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MassColors.Muted
+                )
+                Text(
+                    text = "当前内存会话授权：$authGrantCount 项（切应用或重启自动失效）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MassColors.Muted
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            runCatching {
+                                val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                settingsContext.startActivity(intent)
+                            }
+                        },
+                        shape = fieldShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MassColors.Accent,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text(if (a11yConnected) "查看无障碍设置" else "前往开启无障碍")
+                    }
+                    if (authGrantCount > 0) {
+                        OutlinedButton(
+                            onClick = { DeviceControlAuthorizer.clearAll() },
+                            shape = fieldShape,
+                            border = BorderStroke(1.dp, MassColors.Border),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Danger)
+                        ) {
+                            Text("清空授权")
                         }
                     }
                 }

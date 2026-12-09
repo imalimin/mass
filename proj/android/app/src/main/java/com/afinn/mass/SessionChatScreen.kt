@@ -61,6 +61,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -68,6 +69,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.afinn.mass.control.ControlOverlayController
+import com.afinn.mass.control.DeviceControlAuthorizer
+import com.afinn.mass.control.MassAccessibilityService
 import com.afinn.mass.ui.theme.MassColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -157,6 +163,84 @@ private fun toolStatusLabel(status: String): String = when (status) {
 
 private fun isRunStatusActive(status: String?): Boolean = status == "queued" || status == "running"
 private fun isRunStatusWaiting(status: String?): Boolean = status == "waiting_input"
+
+private fun latestCleanMessageLine(raw: String): String {
+    val lines = raw
+        .lineSequence()
+        .map { line ->
+            line.trim()
+                .removePrefix("- ")
+                .removePrefix("* ")
+                .replace(Regex("^#+\\s*"), "")
+                .replace("**", "")
+                .replace("`", "")
+                .trim()
+        }
+        .filter { it.isNotBlank() }
+        .toList()
+    return lines.lastOrNull().orEmpty().take(90)
+}
+
+private fun buildOverlayRunStatus(
+    liveState: LiveRunState?,
+    effectiveRunStatus: String,
+    stopRequested: Boolean
+): String {
+    if (stopRequested) return "正在中止当前任务…"
+    if (liveState != null) {
+        val activeTool = liveState.tools.lastOrNull {
+            it.status == "running" ||
+                it.status == "parameters" ||
+                it.status == "parameters_complete" ||
+                it.status == "not_started"
+        }
+        if (activeTool != null) {
+            return when (activeTool.name) {
+                "run_command" -> "正在执行控机命令…"
+                "read_file" -> {
+                    if (activeTool.arguments.contains("screen-") || activeTool.arguments.contains(".jpg")) {
+                        "正在查看屏幕截图…"
+                    } else {
+                        "正在读取文件…"
+                    }
+                }
+                "ask_user" -> "等待用户回复…"
+                else -> "正在调用工具：${activeTool.name}"
+            }
+        }
+        val streamingLine = liveState.messages
+            .lastOrNull { !it.closed && it.text.isNotBlank() }
+            ?.let { latestCleanMessageLine(it.text) }
+            .orEmpty()
+        if (streamingLine.isNotBlank()) {
+            return streamingLine
+        }
+        val activePlanTitle = liveState.plan?.steps
+            ?.firstOrNull { it.status == "in_progress" }
+            ?.title
+            ?.trim()
+            .orEmpty()
+        if (activePlanTitle.isNotBlank()) {
+            return "步骤：${activePlanTitle.take(70)}"
+        }
+        val lastTool = liveState.tools.lastOrNull()
+        val lastMsgLine = liveState.messages
+            .lastOrNull { it.text.isNotBlank() }
+            ?.let { latestCleanMessageLine(it.text) }
+            .orEmpty()
+        if (lastTool != null && lastMsgLine.isBlank()) {
+            return "正在分析结果并规划下一步…"
+        }
+        if (lastMsgLine.isNotBlank()) {
+            return lastMsgLine
+        }
+    }
+    return when (effectiveRunStatus) {
+        "queued" -> "任务排队中…"
+        "running" -> "正在思考下一步…"
+        else -> runStatusLabel(effectiveRunStatus).ifBlank { "正在运行当前任务…" }
+    }
+}
 
 @Composable
 fun SessionChatScreen(
@@ -574,6 +658,91 @@ fun SessionChatScreen(
     }
     LaunchedEffect(reportedRunId) {
         onLatestRunChanged(reportedRunId)
+    }
+
+    // Track foreground state so background ask_user pauses trigger a high-priority local notification.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isActivityResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isActivityResumed = true
+                    MassInteractionNotifier.cancel(context)
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    isActivityResumed = false
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(waiting, pendingInteraction?.callId, isActivityResumed, session?.id) {
+        if (waiting && pendingInteraction != null && !isActivityResumed) {
+            MassInteractionNotifier.notifyWaitingInput(
+                context = context,
+                spaceId = spaceId,
+                agentId = agentId,
+                session = session,
+                interaction = pendingInteraction
+            )
+        } else if (!waiting) {
+            MassInteractionNotifier.cancel(context, clearDedup = true)
+        }
+    }
+
+    // Connect the floating Emergency Stop button to cancel the active Run immediately,
+    // and hide the status capsule once the Run finishes.
+    DisposableEffect(activeRunId, session?.id, baseUrl, token, spaceId) {
+        val sid = session?.id.orEmpty()
+        if (activeRunId.isNotBlank()) {
+            DeviceControlAuthorizer.setActiveRunCancelHook(sid, activeRunId) {
+                scope.launch(Dispatchers.IO) {
+                    runCatching {
+                        MassOpenApiClient.cancelRun(baseUrl, token, spaceId, activeRunId)
+                    }
+                }
+            }
+        }
+        onDispose {
+            if (activeRunId.isNotBlank()) {
+                DeviceControlAuthorizer.clearActiveRunCancelHook(activeRunId)
+            }
+        }
+    }
+
+    val overlayRunStatus = remember(liveState, effectiveRunStatus, stopRequested) {
+        buildOverlayRunStatus(liveState, effectiveRunStatus, stopRequested)
+    }
+    LaunchedEffect(busy, session?.id, overlayRunStatus) {
+        if (busy) {
+            ControlOverlayController.updateRunStatus(session?.id.orEmpty(), overlayRunStatus)
+        }
+    }
+
+    var hadBusyRun by remember { mutableStateOf(false) }
+    LaunchedEffect(busy, waiting, isActivityResumed, session?.id) {
+        if (busy) {
+            hadBusyRun = true
+        } else {
+            // Always unlock & hide the full-screen control shield when the Run is no longer actively running
+            // (including waiting_input / ask_user, so the user can interact freely).
+            ControlOverlayController.hide()
+            if (!waiting && hadBusyRun) {
+                hadBusyRun = false
+                val sid = session?.id.orEmpty()
+                if (!isActivityResumed && DeviceControlAuthorizer.consumeDeviceControlled(sid)) {
+                    MassAccessibilityService.instance()?.bringMassToForeground()
+                }
+            }
+        }
     }
 
     // Group persisted history + active run into ConversationTurns exactly like frontend Conversation.tsx

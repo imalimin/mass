@@ -51,7 +51,7 @@ func Specs() []run.ToolSpec {
 		"command": map[string]any{"type": "string", "minLength": 1, "maxLength": 65536},
 		"args":    map[string]any{"type": "array", "items": str()},
 	}, "command")
-	add("read_file", "Read a workspace file, read-only bound skill file ($MASS_SKILLS_DIR/<skill>/<path>), or spilled tool output ($MASS_SESSION_DIR/tool-outputs/<file>), returning content and SHA-256. Optional byte or line range.", map[string]any{
+	add("read_file", "Read a workspace file, read-only bound skill file ($MASS_SKILLS_DIR/<skill>/<path>), or spilled tool output ($MASS_SESSION_DIR/tool-outputs/<file>), returning content and SHA-256. Supported image files (JPEG, PNG, WebP, GIF) are returned for visual inspection when range is omitted. Optional byte or line range.", map[string]any{
 		"path":  path,
 		"range": ranges,
 	}, "path")

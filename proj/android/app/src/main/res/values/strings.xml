@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Mass</string>
+    <string name="mass_accessibility_service_label">MASS 本机自控助手</string>
+    <string name="mass_accessibility_service_description">仅在你明确授权后，帮助 MASS 读取界面结构、截取屏幕并代为执行点击、滑动与输入操作。所有跨应用操作均会弹窗征询你的同意。</string>
 </resources>

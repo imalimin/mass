@@ -409,3 +409,396 @@ func TestColdRestartNewRunRestoresImageContextAndSendsBase64(t *testing.T) {
 		t.Fatalf("Run 2 wire request missing follow-up text")
 	}
 }
+
+func TestColdRestartRestoresToolReadImageAndCopySession(t *testing.T) {
+	ctx := context.Background()
+	blobs := fakes.NewBlobs()
+	spaceID := storage.NewShortID()
+	sessionID := storage.NewShortID()
+	actorID := uuid.NewString()
+	run1ID := storage.NewShortID()
+	run2ID := storage.NewShortID()
+	modelID := uuid.NewString()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	imgObjID := uuid.NewString()
+	imgBytes := []byte("\xff\xd8\xff\xe0fake-tool-read-jpeg-bytes")
+	sum := sha256.Sum256(imgBytes)
+	imgSHA := hex.EncodeToString(sum[:])
+	relPath := "images/" + imgObjID + ".jpg"
+	fullKey := Key("prod", spaceID, "sessions", sessionID, relPath)
+	if _, err := blobs.PutNew(ctx, fullKey, bytes.NewReader(imgBytes), int64(len(imgBytes)), "image/jpeg"); err != nil {
+		t.Fatal(err)
+	}
+
+	modelCfg := run.ModelConfig{ID: modelID, Provider: "ark", ModelID: "doubao-vision", Endpoint: "https://ark.example/api/v3", ContextWindow: 128000, MaxOutputTokens: 4096}
+	def := sessionlog.Definition{
+		ModelConfigID: modelID,
+		Platform:      "platform", Instructions: "agent", PlatformVersion: run.PlatformVersion,
+		MaxInputTokens: 64000, OutputTokens: 2048,
+	}
+	created := sessionlog.Created{
+		Header:        sessionlog.Header{Seq: 1, Type: sessionlog.SessionCreated, Role: "system"},
+		SchemaVersion: 1,
+		SessionID:     sessionID,
+		SpaceID:       spaceID,
+		AgentID:       storage.NewShortID(),
+		VersionID:     uuid.NewString(),
+		ActorID:       actorID,
+		EventID:       uuid.NewString(),
+		CreatedAt:     now,
+		Definition:    def,
+	}
+	r1Accepted := sessionlog.Accepted{
+		Header:      sessionlog.Header{Seq: 2, Type: sessionlog.RunAccepted, Role: "user", RunID: run1ID},
+		EventID:     uuid.NewString(),
+		UserEventID: uuid.NewString(),
+		MessageID:   uuid.NewString(),
+		ActorID:     actorID,
+		AcceptedAt:  now.Add(time.Second),
+		Message:     sessionlog.Message{Text: "Check the screenshot."},
+		Execution:   sessionlog.Execution{Model: modelCfg, ModelAttempts: 1, Build: "test"},
+	}
+
+	callID := uuid.NewString()
+	toolMeta, _ := json.Marshal(map[string]any{"path": ".android-ctl/screen-0.jpg", "image_attached": true, "width": 720, "height": 1280})
+	toolRes, _ := json.Marshal(run.ToolResult{
+		CallID:     callID,
+		Status:     "completed",
+		Data:       toolMeta,
+		SideEffect: "none",
+		Complete:   true,
+		SourceRefs: []storage.Ref{{Role: "attachment", ObjectID: imgObjID, SHA256: imgSHA}},
+		Images: []run.ImagePart{{
+			Name:      ".android-ctl/screen-0.jpg",
+			MediaType: "image/jpeg",
+			Path:      relPath,
+			Size:      int64(len(imgBytes)),
+			Width:     720,
+			Height:    1280,
+			Ref:       storage.Ref{Role: "attachment", ObjectID: imgObjID, SHA256: imgSHA},
+		}},
+	})
+	badObjID := uuid.NewString()
+	badToolRes, _ := json.Marshal(run.ToolResult{
+		CallID:     uuid.NewString(),
+		Status:     "completed",
+		Data:       json.RawMessage(`{}`),
+		SideEffect: "none",
+		Complete:   true,
+		Images: []run.ImagePart{{
+			Name:      "escape.jpg",
+			MediaType: "image/jpeg",
+			Path:      "../escape.jpg",
+			Size:      10,
+			Ref:       storage.Ref{Role: "attachment", ObjectID: badObjID, SHA256: imgSHA},
+		}},
+	})
+
+	r1Step := sessionlog.Step{
+		Header:            sessionlog.Header{Seq: 3, Type: sessionlog.ModelStep, Role: "assistant", RunID: run1ID},
+		Step:              1,
+		AttemptID:         uuid.NewString(),
+		Purpose:           "task",
+		StartedAt:         now.Add(2 * time.Second),
+		StartID:           uuid.NewString(),
+		EventID:           uuid.NewString(),
+		MessageID:         uuid.NewString(),
+		ProjectionEventID: uuid.NewString(),
+		Model: trace.Model{
+			Status: "succeeded", FinishReason: "tool_calls", DurationMS: 200,
+			ToolCalls: []run.NativeToolCall{
+				{ID: "call_1", Type: "function", Function: run.NativeFunctionCall{Name: "read_file", Arguments: `{"path":".android-ctl/screen-0.jpg"}`}},
+				{ID: "call_2", Type: "function", Function: run.NativeFunctionCall{Name: "read_file", Arguments: `{"path":"escape.jpg"}`}},
+			},
+		},
+		Tools: []sessionlog.Tool{
+			{Role: "tool", ToolCallID: "call_1", CallID: callID, Name: "read_file", Status: "completed", Result: toolRes},
+			{Role: "tool", ToolCallID: "call_2", CallID: uuid.NewString(), Name: "read_file", Status: "completed", Result: badToolRes},
+		},
+	}
+	r1ReplyStep := sessionlog.Step{
+		Header:            sessionlog.Header{Seq: 4, Type: sessionlog.ModelStep, Role: "assistant", RunID: run1ID},
+		Step:              2,
+		AttemptID:         uuid.NewString(),
+		Purpose:           "task",
+		StartedAt:         now.Add(3 * time.Second),
+		StartID:           uuid.NewString(),
+		EventID:           uuid.NewString(),
+		MessageID:         uuid.NewString(),
+		ProjectionEventID: uuid.NewString(),
+		Model:             trace.Model{Status: "succeeded", Text: "I see the login screen.", FinishReason: "stop", DurationMS: 150},
+	}
+	finalSeq := int64(4)
+	r1Finished := sessionlog.Finished{
+		Header:        sessionlog.Header{Seq: 5, Type: sessionlog.RunFinished, Role: "system", RunID: run1ID},
+		EventID:       uuid.NewString(),
+		FinishedAt:    now.Add(4 * time.Second),
+		Status:        "succeeded",
+		FinalModelSeq: &finalSeq,
+	}
+	r2Accepted := sessionlog.Accepted{
+		Header:      sessionlog.Header{Seq: 6, Type: sessionlog.RunAccepted, Role: "user", RunID: run2ID},
+		EventID:     uuid.NewString(),
+		UserEventID: uuid.NewString(),
+		MessageID:   uuid.NewString(),
+		ActorID:     actorID,
+		AcceptedAt:  now.Add(5 * time.Second),
+		Message:     sessionlog.Message{Text: "What button is at the bottom?"},
+		Execution:   sessionlog.Execution{Model: modelCfg, ModelAttempts: 1, Build: "test"},
+	}
+
+	writerLog := &sessionlog.Store{Root: t.TempDir(), Prefix: "prod", Blobs: blobs}
+	if err := writerLog.Save(ctx, spaceID, sessionID, nil, created, r1Accepted, r1Step, r1ReplyStep, r1Finished, r2Accepted); err != nil {
+		t.Fatal(err)
+	}
+	if err := writerLog.Upload(ctx, spaceID, sessionID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cold restart: rehydrate solely from TOS session.jsonl.
+	coldObjects := &Objects{Authorize: func(context.Context, string, string, bool) error { return nil }}
+	coldRT := &Runtime{
+		Objects:  coldObjects,
+		Recorder: &trace.Recorder{},
+		Log:      &sessionlog.Store{Root: t.TempDir(), Prefix: "prod", Blobs: blobs},
+	}
+	coldObjects.Lookups = []ObjectLookup{coldRT.Lookup}
+
+	conv, err := coldRT.lock(ctx, spaceID, sessionID)
+	if err != nil {
+		t.Fatalf("cold lock/rehydrate failed: %v", err)
+	}
+	if got := conv.blobs[imgObjID].Key; got != fullKey {
+		conv.Unlock()
+		t.Fatalf("rehydrated tool image key = %q, want %q", got, fullKey)
+	}
+	if _, leaked := conv.blobs[badObjID]; leaked {
+		conv.Unlock()
+		t.Fatalf("tampered traversal tool image path must not be registered in s.blobs")
+	}
+	run2Snap := conv.runs[run2ID].view.Snapshot
+	conv.Unlock()
+
+	// Project Run 2 and verify Gateway sends the rehydrated tool image bytes as Base64.
+	baseContent := &resource.ContentStore{Repo: coldObjects, Blobs: blobs, Prefix: "prod", MaxBytes: storage.MaxContentObjectBytes, Inline: coldRT}
+	runJournal, runContent := coldRT.RunServices(run2Snap, baseContent)
+	events, ranges, through, err := projector.ReadHistory(ctx, runJournal, run2Snap)
+	if err != nil {
+		t.Fatalf("ReadHistory failed: %v", err)
+	}
+	proj := &projector.Projector{Content: runContent, ToolResult: coldRT.ToolResult}
+	prepared, err := proj.Project(ctx, run2Snap, events, through, nil, ranges)
+	if err != nil {
+		t.Fatalf("Project for Run 2 failed: %v", err)
+	}
+	prepared.EventID = uuid.NewString()
+
+	var wireBody []byte
+	transport := &einoadapter.ModelTransport{
+		Base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			wireBody, _ = io.ReadAll(r.Body)
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Sign In.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1600,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n")),
+			}, nil
+		}),
+	}
+	gw := &modelgateway.Gateway{
+		Journal:     runJournal,
+		Content:     runContent,
+		Transport:   transport,
+		Credentials: staticCreds{},
+		Control:     noopControl{},
+		Trace:       coldRT.Recorder,
+	}
+	if _, err := gw.Call(ctx, run2Snap, prepared); err != nil {
+		t.Fatalf("Run 2 Gateway.Call failed: %v", err)
+	}
+	wantDataURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(imgBytes)
+	if !bytes.Contains(wireBody, []byte(wantDataURL)) {
+		t.Fatalf("Run 2 wire request missing Base64 data URL for rehydrated tool image")
+	}
+
+	// CopySession (on a finished session log without active run) migrates tool image blob too.
+	copyLog := &sessionlog.Store{Root: t.TempDir(), Prefix: "prod", Blobs: blobs}
+	if err := copyLog.Save(ctx, spaceID, sessionID, nil, created, r1Accepted, r1Step, r1ReplyStep, r1Finished); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyLog.Upload(ctx, spaceID, sessionID); err != nil {
+		t.Fatal(err)
+	}
+	copyRT := &Runtime{Log: copyLog}
+	dstBlobs := fakes.NewBlobs()
+	if _, err := copyRT.CopySession(ctx, dstBlobs, "dst", spaceID, sessionID, func(ctx context.Context, o storage.Object) (storage.Object, error) {
+		r, err := blobs.Open(ctx, o.Key, "")
+		if err != nil {
+			return o, err
+		}
+		defer r.Close()
+		raw, err := io.ReadAll(r)
+		if err != nil {
+			return o, err
+		}
+		next := o
+		next.Key = "dst/" + strings.TrimPrefix(o.Key, "prod/")
+		next.URI = dstBlobs.URI(next.Key)
+		if _, err := dstBlobs.PutNew(ctx, next.Key, bytes.NewReader(raw), int64(len(raw)), o.MediaType); err != nil {
+			return o, err
+		}
+		return next, nil
+	}); err != nil {
+		t.Fatalf("CopySession failed: %v", err)
+	}
+	dstKey := Key("dst", spaceID, "sessions", sessionID, relPath)
+	r, err := dstBlobs.Open(ctx, dstKey, "")
+	if err != nil {
+		t.Fatalf("copied tool image missing at %q: %v", dstKey, err)
+	}
+	copiedBytes, _ := io.ReadAll(r)
+	r.Close()
+	if !bytes.Equal(copiedBytes, imgBytes) {
+		t.Fatalf("copied tool image bytes mismatch")
+	}
+}
+
+// TestSameRunToolReadImageLoadsInNextModelStep verifies that an image persisted
+// by FileService.Read (via activeRun.ReadyObject) is immediately readable via
+// ContentStore.Read (committed=true) by Gateway.loadImage on the very next step
+// of the SAME Run, before collectStepRecords runs at Run completion.
+func TestSameRunToolReadImageLoadsInNextModelStep(t *testing.T) {
+	ctx := context.Background()
+	blobs := fakes.NewBlobs()
+	spaceID := storage.NewShortID()
+	sessionID := storage.NewShortID()
+	actorID := uuid.NewString()
+	runID := storage.NewShortID()
+	modelID := uuid.NewString()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	modelCfg := run.ModelConfig{
+		ID: modelID, Provider: "ark", ModelID: "doubao-vision",
+		Endpoint: "https://ark.example/api/v3", ContextWindow: 128000, MaxOutputTokens: 4096,
+	}
+	created := sessionlog.Created{
+		Header:        sessionlog.Header{Seq: 1, Type: sessionlog.SessionCreated, Role: "system"},
+		SchemaVersion: 1,
+		SessionID:     sessionID,
+		SpaceID:       spaceID,
+		AgentID:       storage.NewShortID(),
+		VersionID:     uuid.NewString(),
+		ActorID:       actorID,
+		EventID:       uuid.NewString(),
+		CreatedAt:     now,
+		Definition: sessionlog.Definition{
+			ModelConfigID: modelID, Platform: "platform", Instructions: "agent",
+			PlatformVersion: run.PlatformVersion, MaxInputTokens: 64000, OutputTokens: 2048,
+		},
+	}
+	accepted := sessionlog.Accepted{
+		Header:      sessionlog.Header{Seq: 2, Type: sessionlog.RunAccepted, Role: "user", RunID: runID},
+		EventID:     uuid.NewString(),
+		UserEventID: uuid.NewString(),
+		MessageID:   uuid.NewString(),
+		ActorID:     actorID,
+		AcceptedAt:  now.Add(time.Second),
+		Message:     sessionlog.Message{Text: "Take a screenshot and read it."},
+		Execution:   sessionlog.Execution{Model: modelCfg, ModelAttempts: 1, Build: "test"},
+	}
+
+	logStore := &sessionlog.Store{Root: t.TempDir(), Prefix: "mass", Blobs: blobs}
+	if err := logStore.Save(ctx, spaceID, sessionID, nil, created, accepted); err != nil {
+		t.Fatal(err)
+	}
+	if err := logStore.Upload(ctx, spaceID, sessionID); err != nil {
+		t.Fatal(err)
+	}
+
+	objs := &Objects{Authorize: func(context.Context, string, string, bool) error { return nil }}
+	rt := &Runtime{Objects: objs, Recorder: &trace.Recorder{}, Log: logStore}
+	objs.Lookups = []ObjectLookup{rt.Lookup}
+
+	conv, err := rt.lock(ctx, spaceID, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := conv.runs[runID].view.Snapshot
+	conv.Unlock()
+
+	baseContent := &resource.ContentStore{
+		Repo: objs, Blobs: blobs, Prefix: "mass",
+		MaxBytes: storage.MaxContentObjectBytes, Inline: rt,
+	}
+	runJournal, runContent := rt.RunServices(snap, baseContent)
+
+	// Simulate read_file persisting an image during the active Run via runContent.PutAt.
+	imgObjID := uuid.NewString()
+	imgBytes := []byte("\xff\xd8\xff\xe0same-run-screenshot-jpeg-bytes")
+	relPath := "images/" + imgObjID + ".jpg"
+	key := Key("mass", spaceID, "sessions", sessionID, relPath)
+	obj, err := runContent.PutAt(ctx, actorID, spaceID, imgObjID, "attachment", "image/jpeg", key, bytes.NewReader(imgBytes))
+	if err != nil {
+		t.Fatalf("PutAt during active run failed: %v", err)
+	}
+
+	// Immediately in the SAME Run (before run finishes), Gateway.Call must be able to load
+	// the image through runContent.Read (committed=true) without returning not_found / permission_revoked.
+	prepared := run.Prepared{
+		ID:      uuid.NewString(),
+		EventID: uuid.NewString(),
+		Spec: run.ProjectionSpec{
+			Purpose: "task", Through: 2, Counter: projector.Counter,
+			Renderer: projector.Renderer, Parser: 1, Policy: projector.Policy, Epoch: 1,
+		},
+		Messages: []run.Message{
+			{Role: "system", Content: "agent"},
+			{
+				Role:    "user",
+				Content: "[MASS tool image (read_file): .android-ctl/screen-0.jpg (image/jpeg, 720x1600)]",
+				Parts: []run.ContentPart{
+					{Type: "text", Text: "[MASS tool image (read_file): .android-ctl/screen-0.jpg (image/jpeg, 720x1600)]"},
+					{
+						Type: "image",
+						Image: &run.ImagePart{
+							Name:      ".android-ctl/screen-0.jpg",
+							MediaType: "image/jpeg",
+							Path:      relPath,
+							Size:      obj.Size,
+							Width:     720,
+							Height:    1600,
+							Ref:       storage.Ref{Role: "attachment", ObjectID: obj.ID, SHA256: obj.SHA256},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	var wireBody []byte
+	transport := &einoadapter.ModelTransport{
+		Base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			wireBody, _ = io.ReadAll(r.Body)
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"I see the screenshot.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n")),
+			}, nil
+		}),
+	}
+	gw := &modelgateway.Gateway{
+		Journal:     runJournal,
+		Content:     runContent,
+		Transport:   transport,
+		Credentials: staticCreds{},
+		Control:     noopControl{},
+		Trace:       rt.Recorder,
+	}
+	if _, err := gw.Call(ctx, snap, prepared); err != nil {
+		t.Fatalf("same-run Gateway.Call failed to load tool-read image: %v", err)
+	}
+	wantDataURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(imgBytes)
+	if !bytes.Contains(wireBody, []byte(wantDataURL)) {
+		t.Fatalf("same-run wire request missing Base64 data URL for tool-read image")
+	}
+}

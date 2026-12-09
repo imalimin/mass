@@ -56,6 +56,29 @@ func (r *runtimeLifecycle) NodeID() string {
 	return r.lease.NodeID()
 }
 
+func buildCommandEnv(c Config, auth *identity.Service, s run.Snapshot) ([]string, func(), error) {
+	apiURL := localAPIBaseURL(c)
+	if apiURL == "" || auth == nil {
+		if s.SessionID != "" {
+			return []string{"MASS_SESSION_ID=" + s.SessionID}, nil, nil
+		}
+		return nil, nil, nil
+	}
+	tok, revoke, err := auth.IssueRunReadToken(s.SpaceID, s.ActorID)
+	if err != nil {
+		return nil, nil, err
+	}
+	env := []string{
+		"MASS_API_URL=" + apiURL,
+		"MASS_SPACE_ID=" + s.SpaceID,
+		"MASS_RUN_TOKEN=" + tok,
+	}
+	if s.SessionID != "" {
+		env = append(env, "MASS_SESSION_ID="+s.SessionID)
+	}
+	return env, revoke, nil
+}
+
 func loadOrCreateInstanceID(root string) (string, error) {
 	if strings.TrimSpace(root) == "" {
 		return uuid.NewString(), nil
@@ -304,19 +327,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			},
 			ExecuteWithOptions: commandRunner.ExecuteWithOptions,
 			Env: func(s run.Snapshot) ([]string, func(), error) {
-				apiURL := localAPIBaseURL(c)
-				if apiURL == "" || auth == nil {
-					return nil, nil, nil
-				}
-				tok, revoke, err := auth.IssueRunReadToken(s.SpaceID, s.ActorID)
-				if err != nil {
-					return nil, nil, err
-				}
-				return []string{
-					"MASS_API_URL=" + apiURL,
-					"MASS_SPACE_ID=" + s.SpaceID,
-					"MASS_RUN_TOKEN=" + tok,
-				}, revoke, nil
+				return buildCommandEnv(c, auth, s)
 			},
 		}
 		var buildChildFactory func(*control.Control) func(subagent.ChildSpec) (subagent.ChildRunner, error)

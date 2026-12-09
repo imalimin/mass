@@ -22,6 +22,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,6 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.afinn.mass.control.DeviceControlAuthorizer
 import com.afinn.mass.ui.theme.MassColors
 import com.afinn.mass.ui.theme.MassTheme
 import org.json.JSONObject
@@ -65,6 +68,17 @@ class SessionChatActivity : ComponentActivity() {
                 var title by remember { mutableStateOf(initialSession?.displayTitle ?: "新会话") }
                 var currentSessionId by remember { mutableStateOf(initialSession?.id.orEmpty()) }
                 var latestRunId by remember { mutableStateOf("") }
+
+                LaunchedEffect(currentSessionId) {
+                    if (currentSessionId.isNotBlank()) {
+                        DeviceControlAuthorizer.setActiveUiSessionId(currentSessionId)
+                    }
+                }
+                DisposableEffect(Unit) {
+                    onDispose {
+                        DeviceControlAuthorizer.setActiveUiSessionId("")
+                    }
+                }
 
                 Scaffold(
                     modifier = Modifier.fillMaxSize(),
@@ -157,14 +171,14 @@ class SessionChatActivity : ComponentActivity() {
         private const val EXTRA_AGENT_NAME = "extra_agent_name"
         private const val EXTRA_SESSION_JSON = "extra_session_json"
 
-        fun start(
+        fun buildIntent(
             context: Context,
             spaceId: String,
             agentId: String,
             agentName: String,
             session: SessionSummary?
-        ) {
-            val intent = Intent(context, SessionChatActivity::class.java).apply {
+        ): Intent {
+            return Intent(context, SessionChatActivity::class.java).apply {
                 putExtra(EXTRA_SPACE_ID, spaceId)
                 putExtra(EXTRA_AGENT_ID, agentId)
                 putExtra(EXTRA_AGENT_NAME, agentName)
@@ -172,7 +186,16 @@ class SessionChatActivity : ComponentActivity() {
                     putExtra(EXTRA_SESSION_JSON, encodeSession(session))
                 }
             }
-            context.startActivity(intent)
+        }
+
+        fun start(
+            context: Context,
+            spaceId: String,
+            agentId: String,
+            agentName: String,
+            session: SessionSummary?
+        ) {
+            context.startActivity(buildIntent(context, spaceId, agentId, agentName, session))
         }
 
         private fun encodeSession(s: SessionSummary): String {

@@ -82,7 +82,23 @@ func (a *activeRun) ReadyObject(ctx context.Context, actor string, o storage.Obj
 	if err := a.within(ctx, o.SpaceID); err != nil {
 		return err
 	}
-	return a.Objects.ReadyObject(ctx, actor, o)
+	if err := a.Objects.ReadyObject(ctx, actor, o); err != nil {
+		return err
+	}
+	// Session-scoped attachments persisted during an active Run (such as images
+	// read by read_file) must be immediately readable via ContentStore.Read on
+	// subsequent steps of the same Run before collectStepRecords commits them.
+	if o.Kind == "attachment" {
+		s, err := a.lock(ctx, o.SpaceID, a.snapshot.SessionID)
+		if err != nil {
+			return err
+		}
+		o.State = "ready"
+		s.blobs[o.ID] = Reference(o)
+		s.Unlock()
+		a.Objects.Forget(o.SpaceID, o.ID)
+	}
+	return nil
 }
 
 func (a *activeRun) Object(ctx context.Context, _, space, id string, committed bool) (storage.Object, error) {

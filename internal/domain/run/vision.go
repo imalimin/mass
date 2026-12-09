@@ -19,6 +19,7 @@ const (
 	MaxImageUploadBytes  = 20 << 20
 	MaxImageDecodePixels = 16_000_000
 	MaxImagesPerTurn     = 8
+	DefaultMaxToolImages = 3
 	MaxImageDimension    = 16384
 	ImageDirName         = "images"
 )
@@ -99,6 +100,23 @@ func ValidRelativeImagePath(p string) bool {
 		}
 	}
 	return true
+}
+
+// SniffImageMediaType detects a supported image format (PNG, JPEG, GIF, WebP)
+// from a leading magic-header prefix (at most 16 bytes required).
+func SniffImageMediaType(header []byte) (mediaType string, ok bool) {
+	switch {
+	case len(header) >= 8 && bytes.Equal(header[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}):
+		return "image/png", true
+	case len(header) >= 3 && header[0] == 0xff && header[1] == 0xd8 && header[2] == 0xff:
+		return "image/jpeg", true
+	case len(header) >= 6 && (string(header[:6]) == "GIF87a" || string(header[:6]) == "GIF89a"):
+		return "image/gif", true
+	case len(header) >= 12 && string(header[:4]) == "RIFF" && string(header[8:12]) == "WEBP":
+		return "image/webp", true
+	default:
+		return "", false
+	}
 }
 
 // InspectImage sniffs the image format by magic header, validates supported

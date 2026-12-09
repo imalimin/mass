@@ -543,6 +543,10 @@ func stepUsage(u *trace.Usage) run.Usage {
 
 func (r *Runtime) restoreStep(s *conversation, d sessionlog.Step) {
 	if d.SubagentID != "" {
+		for _, tool := range d.Tools {
+			r.recordSpilledOutputs(s, tool.CallID, tool.Result)
+			r.recordToolImages(s, tool.Result)
+		}
 		return
 	}
 	state := s.runs[d.RunID]
@@ -618,6 +622,7 @@ func (r *Runtime) restoreStep(s *conversation, d sessionlog.Step) {
 		r.tools.Store(d.RunID+"/"+tool.CallID, trace.Tool{CallID: tool.CallID, NativeCallID: tool.ToolCallID, Name: tool.Name,
 			Status: tool.Status, DurationMS: tool.DurationMS, Result: tool.Result})
 		r.recordSpilledOutputs(s, tool.CallID, tool.Result)
+		r.recordToolImages(s, tool.Result)
 		if tool.Artifact != nil {
 			v := *tool.Artifact
 			ref := r.fileRef(s, v.ObjectID, "artifact", v.MediaType, v.SHA256, tool.ArtifactSize)
@@ -848,6 +853,44 @@ func (r *Runtime) attachmentRef(s *conversation, a run.Attachment) (Ref, error) 
 		}
 		ref.Key = Key(r.Log.Prefix, s.session.SpaceID, "sessions", s.session.ID, a.Path)
 		ref.URI = r.Log.Blobs.URI(ref.Key)
+	}
+	return ref, nil
+}
+
+func (r *Runtime) recordToolImages(s *conversation, raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	result := fromJSON[run.ToolResult](raw)
+	for _, img := range result.Images {
+		if !storage.ValidID(img.Ref.ObjectID) {
+			continue
+		}
+		if _, exists := s.blobs[img.Ref.ObjectID]; exists {
+			continue
+		}
+		ref, err := r.toolImageRef(s, img)
+		if err != nil {
+			continue
+		}
+		s.blobs[ref.ID] = ref
+	}
+}
+
+func (r *Runtime) toolImageRef(s *conversation, img run.ImagePart) (Ref, error) {
+	media := img.MediaType
+	if media == "" {
+		media = "application/octet-stream"
+	}
+	ref := r.fileRef(s, img.Ref.ObjectID, "attachment", media, img.Ref.SHA256, img.Size)
+	if img.Path != "" {
+		if !run.ValidRelativeImagePath(img.Path) {
+			return Ref{}, storage.ErrIntegrity
+		}
+		ref.Key = Key(r.Log.Prefix, s.session.SpaceID, "sessions", s.session.ID, img.Path)
+		if r.Log != nil && r.Log.Blobs != nil {
+			ref.URI = r.Log.Blobs.URI(ref.Key)
+		}
 	}
 	return ref, nil
 }

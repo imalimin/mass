@@ -332,7 +332,7 @@ type Call struct {
 	ResponseEventID string `json:"response_event_id"`
 }
 type ImagePart struct {
-	AttachmentID string      `json:"attachment_id"`
+	AttachmentID string      `json:"attachment_id,omitempty"`
 	Name         string      `json:"name,omitempty"`
 	MediaType    string      `json:"media_type"`
 	Path         string      `json:"path,omitempty"`
@@ -437,6 +437,7 @@ type ToolResult struct {
 	DataRef        string              `json:"data_ref,omitempty"`
 	Truncated      bool                `json:"truncated,omitempty"`
 	SpilledOutputs []SpilledOutput     `json:"spilled_outputs,omitempty"`
+	Images         []ImagePart         `json:"images,omitempty"`
 	CallID         string              `json:"call_id"`
 	Status         string              `json:"status"`
 	Data           json.RawMessage     `json:"data"`

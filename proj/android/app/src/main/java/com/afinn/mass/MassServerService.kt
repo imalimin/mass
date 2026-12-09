@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.afinn.mass.control.DeviceControlServer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,12 +36,14 @@ class MassServerService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
+        DeviceControlServer.start(applicationContext)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopForegroundCompat()
+                DeviceControlServer.stop()
                 serviceScope.launch {
                     pollJob?.cancel()
                     val stopped = MassBridge.stop()
@@ -52,6 +55,7 @@ class MassServerService : Service() {
 
             ACTION_START, null -> {
                 promoteToForeground("Starting local MASS server…")
+                DeviceControlServer.start(applicationContext)
                 val config = MassConfigStore.load(applicationContext)
                 startManagedServer(config)
             }
@@ -61,6 +65,7 @@ class MassServerService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         stopForegroundCompat()
+        DeviceControlServer.stop()
         pollJob?.cancel()
         val stopped = runCatching { MassBridge.stop() }.getOrNull()
         if (stopped != null) {
@@ -71,6 +76,7 @@ class MassServerService : Service() {
     }
 
     override fun onDestroy() {
+        DeviceControlServer.stop()
         pollJob?.cancel()
         if (_status.value.isRunning || _status.value.isStarting) {
             runCatching { _status.value = MassBridge.stop() }
