@@ -535,6 +535,12 @@ class MassAccessibilityService : AccessibilityService() {
         throw ControlException(400, "bad_request", "Missing target selector (ref, text, id, xy, or norm).")
     }
 
+    private enum class GestureDispatchOutcome {
+        COMPLETED,
+        CANCELLED,
+        FAILED
+    }
+
     suspend fun dispatchTap(x: Float, y: Float, durationMs: Long = 60L): Boolean {
         val (w, h, _) = getScreenMetrics()
         val cx = x.coerceIn(1f, max(1f, (w - 1).toFloat()))
@@ -542,7 +548,8 @@ class MassAccessibilityService : AccessibilityService() {
         val normX = if (w > 0) ((cx / w.toFloat()) * 1000f).roundToInt().coerceIn(0, 1000) else 0
         val normY = if (h > 0) ((cy / h.toFloat()) * 1000f).roundToInt().coerceIn(0, 1000) else 0
         val path = Path().apply { moveTo(cx, cy) }
-        val ok = dispatchPathGesture(path, durationMs.coerceIn(25L, 4000L))
+        val bounds = RectF(cx - 2f, cy - 2f, cx + 2f, cy + 2f)
+        val ok = dispatchPathGesture(path, durationMs.coerceIn(25L, 4000L), bounds)
         if (ok) {
             lastTapRef.set(TapMarker(normX = normX, normY = normY, timestampMs = System.currentTimeMillis()))
         }
@@ -553,36 +560,62 @@ class MassAccessibilityService : AccessibilityService() {
         val (w, h, _) = getScreenMetrics()
         val maxX = max(1f, (w - 1).toFloat())
         val maxY = max(1f, (h - 1).toFloat())
+        val sx1 = x1.coerceIn(1f, maxX)
+        val sy1 = y1.coerceIn(1f, maxY)
+        val sx2 = x2.coerceIn(1f, maxX)
+        val sy2 = y2.coerceIn(1f, maxY)
         val path = Path().apply {
-            moveTo(x1.coerceIn(1f, maxX), y1.coerceIn(1f, maxY))
-            lineTo(x2.coerceIn(1f, maxX), y2.coerceIn(1f, maxY))
+            moveTo(sx1, sy1)
+            lineTo(sx2, sy2)
         }
-        return dispatchPathGesture(path, durationMs.coerceIn(50L, 4000L))
+        val bounds = RectF(min(sx1, sx2), min(sy1, sy2), max(sx1, sx2), max(sy1, sy2))
+        return dispatchPathGesture(path, durationMs.coerceIn(50L, 4000L), bounds)
     }
 
-    private suspend fun dispatchPathGesture(path: Path, durationMs: Long): Boolean {
-        return ControlOverlayController.withPassThroughForGesture {
-            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-            val gesture = GestureDescription.Builder().addStroke(stroke).build()
-            val done = CompletableDeferred<Boolean>()
-            val scheduled = withContext(Dispatchers.Main) {
-                dispatchGesture(
-                    gesture,
-                    object : GestureResultCallback() {
-                        override fun onCompleted(gestureDescription: GestureDescription?) {
-                            done.complete(true)
-                        }
+    private suspend fun dispatchPathGesture(
+        path: Path,
+        durationMs: Long,
+        gestureBounds: RectF
+    ): Boolean {
+        suspend fun runOnce(): GestureDispatchOutcome {
+            return ControlOverlayController.withPassThroughForGesture(gestureBounds) {
+                val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+                val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                val done = CompletableDeferred<GestureDispatchOutcome>()
+                val scheduled = withContext(Dispatchers.Main) {
+                    dispatchGesture(
+                        gesture,
+                        object : GestureResultCallback() {
+                            override fun onCompleted(gestureDescription: GestureDescription?) {
+                                done.complete(GestureDispatchOutcome.COMPLETED)
+                            }
 
-                        override fun onCancelled(gestureDescription: GestureDescription?) {
-                            done.complete(false)
-                        }
-                    },
-                    null
-                )
+                            override fun onCancelled(gestureDescription: GestureDescription?) {
+                                done.complete(GestureDispatchOutcome.CANCELLED)
+                            }
+                        },
+                        null
+                    )
+                }
+                if (!scheduled) return@withPassThroughForGesture GestureDispatchOutcome.FAILED
+                withTimeoutOrNull(durationMs + 5000L) { done.await() } ?: GestureDispatchOutcome.FAILED
             }
-            if (!scheduled) return@withPassThroughForGesture false
-            withTimeoutOrNull(durationMs + 5000L) { done.await() } ?: false
         }
+
+        val first = runOnce()
+        if (first == GestureDispatchOutcome.COMPLETED) return true
+        // Retry once if the gesture was transiently cancelled (e.g. accidental finger touch
+        // during the brief pass-through window), unless the user triggered Emergency Stop.
+        if (first == GestureDispatchOutcome.CANCELLED) {
+            val sid = ControlOverlayController.currentSessionId()
+            if (!DeviceControlAuthorizer.isEmergencyStopped(sid)) {
+                delay(150L)
+                if (!DeviceControlAuthorizer.isEmergencyStopped(sid)) {
+                    return runOnce() == GestureDispatchOutcome.COMPLETED
+                }
+            }
+        }
+        return false
     }
 
     suspend fun inputText(

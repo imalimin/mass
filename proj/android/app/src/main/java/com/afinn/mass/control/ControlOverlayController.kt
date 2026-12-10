@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -27,28 +28,38 @@ import kotlinx.coroutines.withContext
 
 /**
  * Displays a full-screen transparent TYPE_ACCESSIBILITY_OVERLAY shield while MASS is
- * actively controlling another app:
- * - Locks out accidental user touch input across the entire screen (temporarily
- *   toggling FLAG_NOT_TOUCHABLE around injected accessibility gestures).
- * - Shows the latest Run session status near the bottom edge.
- * - Anchors a centered Emergency Stop pill at the bottom edge that immediately
- *   unlocks the screen, revokes all in-memory grants, and cancels the active Run.
- * - Carries FLAG_KEEP_SCREEN_ON with an inactivity watchdog so the phone never
- *   stays permanently locked if a Run terminates unexpectedly.
+ * actively controlling another app, split into three coordinated windows for maximum
+ * fault tolerance, zero visual flicker, and uninterrupted Emergency Stop responsiveness:
+ *
+ * 1. [visualRootView]: Always FLAG_NOT_TOUCHABLE. Renders the subtle full-screen veil,
+ *    accent border, bottom live Run status card, and centered bottom Emergency Stop pill.
+ *    Carries FLAG_KEEP_SCREEN_ON. Hidden only during screenshots and auth prompts.
+ * 2. [touchBlockerView]: 100% transparent full-screen touch interceptor. Swallows all user
+ *    touches outside the Emergency Stop pill (and forwards taps on the pill to Emergency Stop).
+ *    Removed synchronously via [WindowManager.removeViewImmediate] around injected gestures.
+ * 3. [stopPillTouchView]: 100% transparent compact hit-target window covering only the
+ *    bottom-centered Emergency Stop pill. Stays attached and clickable even mid-swipe /
+ *    mid-tap whenever the injected gesture does not intersect the pill area, and is only
+ *    detached when a gesture actually targets the pill's screen region.
  */
 object ControlOverlayController {
     private const val IDLE_HIDE_MS = 90_000L
     private const val SCREENSHOT_HIDE_SETTLE_MS = 150L
-    private const val GESTURE_PASSTHROUGH_SETTLE_MS = 28L
+    private const val GESTURE_PRE_SETTLE_MS = 80L
+    private const val GESTURE_POST_SETTLE_MS = 25L
     private const val ACTION_PRIORITY_MS = 2_500L
     private const val LOCK_HINT_FLASH_MS = 2_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
-    private var rootView: View? = null
+    private var visualRootView: View? = null
     @Volatile
-    private var rootParams: WindowManager.LayoutParams? = null
+    private var touchBlockerView: View? = null
+    @Volatile
+    private var stopPillTouchView: View? = null
+    @Volatile
+    private var stopPillView: View? = null
     @Volatile
     private var headerTextView: TextView? = null
     @Volatile
@@ -69,15 +80,18 @@ object ControlOverlayController {
     @Volatile
     private var latestRunStatusText: String = ""
 
-    // Accessed on main thread to coordinate visibility & touchability across screenshots,
-    // injected accessibility gestures, and authorization prompts.
+    // Accessed only on main thread.
     private var passThroughDepth: Int = 0
+    private var stopPillPassThroughDepth: Int = 0
     private var hiddenForScreenshotDepth: Int = 0
     private var suspendedForDialogDepth: Int = 0
     private var lastTouchHintAtMs: Long = 0L
+    private var downInStopPill: Boolean = false
+    private var stopTriggeredForActiveOverlay: Boolean = false
+    private var cachedNavBottomInset: Int = 0
 
     private val idleHideRunnable = Runnable {
-        removeOverlayOnMain()
+        removeAllOverlaysOnMain()
     }
 
     private val restoreLockHintRunnable = Runnable {
@@ -86,6 +100,8 @@ object ControlOverlayController {
             setTextColor(Color.parseColor("#A5A5B2"))
         }
     }
+
+    fun currentSessionId(): String = activeSessionId
 
     fun showActive(
         service: MassAccessibilityService,
@@ -103,13 +119,14 @@ object ControlOverlayController {
         }
         mainHandler.post {
             mainHandler.removeCallbacks(idleHideRunnable)
-            if (rootView == null || boundService !== service) {
-                removeOverlayOnMain()
-                attachOverlayOnMain(service)
+            stopTriggeredForActiveOverlay = false
+            if (visualRootView == null || boundService !== service) {
+                removeAllOverlaysOnMain()
+                attachVisualOverlayOnMain(service)
             } else {
                 refreshLabelsOnMain()
-                applyOverlayWindowStateOnMain()
             }
+            applyOverlayStateOnMain()
             mainHandler.postDelayed(idleHideRunnable, IDLE_HIDE_MS)
         }
     }
@@ -126,7 +143,7 @@ object ControlOverlayController {
         }
         latestRunStatusText = clean
         mainHandler.post {
-            if (rootView != null) {
+            if (visualRootView != null) {
                 refreshLabelsOnMain()
                 // Keep the watchdog alive while the Run is actively streaming updates.
                 mainHandler.removeCallbacks(idleHideRunnable)
@@ -139,7 +156,7 @@ object ControlOverlayController {
         mainHandler.post {
             mainHandler.removeCallbacks(idleHideRunnable)
             mainHandler.removeCallbacks(restoreLockHintRunnable)
-            removeOverlayOnMain()
+            removeAllOverlaysOnMain()
             lastActionText = ""
             lastActionTimestampMs = 0L
             latestRunStatusText = ""
@@ -148,48 +165,60 @@ object ControlOverlayController {
     }
 
     /**
-     * Temporarily makes the full-screen shield touch-pass-through (without hiding it)
-     * so AccessibilityService.dispatchGesture() touches reach the underlying app cleanly
-     * without visual flicker or hitting the shield / stop pill.
+     * Synchronously removes the invisible touch-blocker window while an injected
+     * AccessibilityService gesture executes, keeping the visual overlay rock-steady
+     * (zero flicker) and keeping the Emergency Stop pill clickable unless [gestureBounds]
+     * overlaps the pill area. Waits [GESTURE_PRE_SETTLE_MS] before injecting and
+     * [GESTURE_POST_SETTLE_MS] after completion before re-locking.
      */
-    suspend fun <T> withPassThroughForGesture(block: suspend () -> T): T {
-        val hadOverlay = withContext(Dispatchers.Main) {
+    suspend fun <T> withPassThroughForGesture(
+        gestureBounds: RectF? = null,
+        block: suspend () -> T
+    ): T {
+        val (detachedAny, detachedStopPill) = withContext(Dispatchers.Main) {
+            val svc = boundService
+            val overlapsPill = svc == null || gestureOverlapsStopPillOnMain(svc, gestureBounds)
             passThroughDepth += 1
-            val active = rootView != null
-            if (active) {
-                applyOverlayWindowStateOnMain()
+            if (overlapsPill) {
+                stopPillPassThroughDepth += 1
             }
-            active
+            val hadTouchWindow = touchBlockerView != null || (overlapsPill && stopPillTouchView != null)
+            applyOverlayStateOnMain()
+            hadTouchWindow to overlapsPill
         }
-        if (hadOverlay) {
-            delay(GESTURE_PASSTHROUGH_SETTLE_MS)
+        if (detachedAny) {
+            delay(GESTURE_PRE_SETTLE_MS)
         }
         return try {
             block()
         } finally {
+            if (detachedAny) {
+                withContext(NonCancellable) {
+                    delay(GESTURE_POST_SETTLE_MS)
+                }
+            }
             withContext(Dispatchers.Main + NonCancellable) {
                 passThroughDepth = (passThroughDepth - 1).coerceAtLeast(0)
-                if (rootView != null) {
-                    applyOverlayWindowStateOnMain()
+                if (detachedStopPill) {
+                    stopPillPassThroughDepth = (stopPillPassThroughDepth - 1).coerceAtLeast(0)
                 }
+                applyOverlayStateOnMain()
             }
         }
     }
 
     /**
-     * Temporarily hides the overlay before taking a screenshot so neither the border,
-     * status bar, nor Emergency Stop pill contaminates the vision model image.
+     * Temporarily hides the visual overlay and detaches touch windows before taking
+     * a screenshot so neither contaminates the vision model image.
      */
     suspend fun <T> withHiddenForScreenshot(block: suspend () -> T): T {
-        val hadOverlay = withContext(Dispatchers.Main) {
+        val hadVisual = withContext(Dispatchers.Main) {
             hiddenForScreenshotDepth += 1
-            val active = rootView != null
-            if (active) {
-                applyOverlayWindowStateOnMain()
-            }
+            val active = visualRootView != null
+            applyOverlayStateOnMain()
             active
         }
-        if (hadOverlay) {
+        if (hadVisual) {
             delay(SCREENSHOT_HIDE_SETTLE_MS)
         }
         return try {
@@ -197,64 +226,58 @@ object ControlOverlayController {
         } finally {
             withContext(Dispatchers.Main + NonCancellable) {
                 hiddenForScreenshotDepth = (hiddenForScreenshotDepth - 1).coerceAtLeast(0)
-                if (rootView != null) {
-                    applyOverlayWindowStateOnMain()
-                }
+                applyOverlayStateOnMain()
             }
         }
     }
 
     /**
-     * Temporarily hides & unlocks the shield while an interactive authorization prompt
-     * is shown (e.g., switching from one target app to another).
+     * Temporarily hides the visual overlay and detaches touch windows while an
+     * interactive authorization prompt is shown (e.g., switching to another app).
      */
     suspend fun <T> withSuspendedForDialog(block: suspend () -> T): T {
         withContext(Dispatchers.Main) {
             suspendedForDialogDepth += 1
-            if (rootView != null) {
-                applyOverlayWindowStateOnMain()
-            }
+            applyOverlayStateOnMain()
         }
         return try {
             block()
         } finally {
             withContext(Dispatchers.Main + NonCancellable) {
                 suspendedForDialogDepth = (suspendedForDialogDepth - 1).coerceAtLeast(0)
-                if (rootView != null) {
-                    applyOverlayWindowStateOnMain()
-                }
+                applyOverlayStateOnMain()
             }
         }
     }
 
-    private fun computeBaseFlags(): Int {
-        return WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-    }
-
-    private fun applyOverlayWindowStateOnMain() {
-        val view = rootView ?: return
-        val params = rootParams ?: return
-        val svc = boundService ?: return
-
-        val shouldHide = hiddenForScreenshotDepth > 0 || suspendedForDialogDepth > 0
-        val shouldPassThrough = shouldHide || passThroughDepth > 0
-
-        val desiredVisibility = if (shouldHide) View.INVISIBLE else View.VISIBLE
-        if (view.visibility != desiredVisibility) {
-            view.visibility = desiredVisibility
+    private fun applyOverlayStateOnMain() {
+        val visual = visualRootView
+        val svc = boundService
+        if (visual == null || svc == null) {
+            removeTouchBlockerOnMain()
+            removeStopPillTouchOnMain()
+            return
         }
 
-        val desiredFlags = if (shouldPassThrough) {
-            computeBaseFlags() or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        val shouldHideVisual = hiddenForScreenshotDepth > 0 || suspendedForDialogDepth > 0
+        val desiredVisibility = if (shouldHideVisual) View.INVISIBLE else View.VISIBLE
+        if (visual.visibility != desiredVisibility) {
+            visual.visibility = desiredVisibility
+        }
+
+        val shouldBlockFullScreen = !shouldHideVisual && passThroughDepth == 0
+        val shouldKeepStopPillTouchable = !shouldHideVisual && stopPillPassThroughDepth == 0
+
+        if (shouldBlockFullScreen) {
+            ensureTouchBlockerAttachedOnMain(svc)
         } else {
-            computeBaseFlags()
+            removeTouchBlockerOnMain()
         }
-        if (params.flags != desiredFlags) {
-            params.flags = desiredFlags
-            val wm = svc.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            runCatching { wm.updateViewLayout(view, params) }
+
+        if (shouldKeepStopPillTouchable) {
+            ensureStopPillTouchAttachedOnMain(svc)
+        } else {
+            removeStopPillTouchOnMain()
         }
     }
 
@@ -287,38 +310,20 @@ object ControlOverlayController {
         return if (resId > 0) runCatching { service.resources.getDimensionPixelSize(resId) }.getOrDefault(0) else 0
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    private fun attachOverlayOnMain(service: MassAccessibilityService) {
+    private fun attachVisualOverlayOnMain(service: MassAccessibilityService) {
         val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val dm = service.resources.displayMetrics
         fun dp(v: Int): Int = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), dm).toInt()
 
         val navBottomInset = resolveNavigationBarBottomInset(service, wm)
+        cachedNavBottomInset = navBottomInset
 
-        // Full-screen transparent shield that locks out all user touches except the stop pill.
+        // Visual-only full-screen shield (ALWAYS FLAG_NOT_TOUCHABLE).
         val shield = FrameLayout(service).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                // Very light transparent veil + crisp accent border signaling active control lock.
                 setColor(Color.parseColor("#120A0E17"))
                 setStroke(dp(2), Color.parseColor("#8C68217A"))
-            }
-            isClickable = true
-            isFocusable = false
-            setOnTouchListener { _, event ->
-                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                    val now = System.currentTimeMillis()
-                    if (now - lastTouchHintAtMs >= LOCK_HINT_FLASH_MS) {
-                        lastTouchHintAtMs = now
-                        lockHintView?.apply {
-                            text = "已锁定 · 点「紧急停机」接管"
-                            setTextColor(Color.parseColor("#FDE68A"))
-                        }
-                        mainHandler.removeCallbacks(restoreLockHintRunnable)
-                        mainHandler.postDelayed(restoreLockHintRunnable, LOCK_HINT_FLASH_MS)
-                    }
-                }
-                true
             }
         }
 
@@ -422,7 +427,7 @@ object ControlOverlayController {
         statusCard.addView(statusTv)
         bottomDock.addView(statusCard)
 
-        // Centered bottom-edge Emergency Stop pill.
+        // Centered bottom-edge Emergency Stop pill (hit-tested via touchBlockerView & stopPillTouchView).
         val stopPill = LinearLayout(service).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -435,16 +440,11 @@ object ControlOverlayController {
                 setStroke(dp(1), Color.parseColor("#59FFFFFF"))
             }
             elevation = dp(8).toFloat()
-            isClickable = true
-            isFocusable = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-            }
-            setOnClickListener {
-                onEmergencyStopTapped(service)
             }
         }
 
@@ -473,18 +473,14 @@ object ControlOverlayController {
         shield.addView(bottomDock)
 
         val shouldHide = hiddenForScreenshotDepth > 0 || suspendedForDialogDepth > 0
-        val shouldPassThrough = shouldHide || passThroughDepth > 0
-        val initialFlags = if (shouldPassThrough) {
-            computeBaseFlags() or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        } else {
-            computeBaseFlags()
-        }
-
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            initialFlags,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -500,8 +496,8 @@ object ControlOverlayController {
             true
         }.getOrDefault(false)
         if (added) {
-            rootView = shield
-            rootParams = params
+            visualRootView = shield
+            stopPillView = stopPill
             headerTextView = headerTv
             lockHintView = lockTv
             statusTextView = statusTv
@@ -510,22 +506,228 @@ object ControlOverlayController {
         }
     }
 
+    private fun computeStopPillHitRect(service: MassAccessibilityService, extraDp: Float): RectF {
+        val dm = service.resources.displayMetrics
+        val pad = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, extraDp, dm)
+        val pill = stopPillView
+        if (pill != null && pill.width > 0 && pill.height > 0) {
+            val loc = IntArray(2)
+            pill.getLocationOnScreen(loc)
+            return RectF(
+                loc[0] - pad,
+                loc[1] - pad,
+                loc[0] + pill.width + pad,
+                loc[1] + pill.height + pad
+            )
+        }
+        // Fallback region before first layout pass: bottom-center strip.
+        val (sw, sh, _) = service.getScreenMetrics()
+        val halfW = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 85f, dm) + pad
+        val pillH = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 64f, dm) + pad
+        val cx = sw * 0.5f
+        val bottom = (sh - cachedNavBottomInset).toFloat().coerceAtLeast(0f)
+        return RectF(cx - halfW, (bottom - pillH).coerceAtLeast(0f), cx + halfW, sh.toFloat())
+    }
+
+    private fun isPointInStopPill(service: MassAccessibilityService, rawX: Float, rawY: Float): Boolean {
+        val rect = computeStopPillHitRect(service, extraDp = 10f)
+        return rect.contains(rawX, rawY)
+    }
+
+    private fun gestureOverlapsStopPillOnMain(
+        service: MassAccessibilityService,
+        gestureBounds: RectF?
+    ): Boolean {
+        if (gestureBounds == null) return true
+        val pillZone = computeStopPillHitRect(service, extraDp = 24f)
+        return RectF.intersects(pillZone, gestureBounds)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun ensureTouchBlockerAttachedOnMain(service: MassAccessibilityService) {
+        if (touchBlockerView != null) return
+        val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+
+        val blocker = View(service).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            isClickable = true
+            isFocusable = false
+            setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        if (isPointInStopPill(service, event.rawX, event.rawY)) {
+                            downInStopPill = true
+                            stopPillView?.alpha = 0.72f
+                        } else {
+                            downInStopPill = false
+                            val now = System.currentTimeMillis()
+                            if (now - lastTouchHintAtMs >= LOCK_HINT_FLASH_MS) {
+                                lastTouchHintAtMs = now
+                                lockHintView?.apply {
+                                    text = "已锁定 · 点「紧急停机」接管"
+                                    setTextColor(Color.parseColor("#FDE68A"))
+                                }
+                                mainHandler.removeCallbacks(restoreLockHintRunnable)
+                                mainHandler.postDelayed(restoreLockHintRunnable, LOCK_HINT_FLASH_MS)
+                            }
+                        }
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (downInStopPill) {
+                            stopPillView?.alpha =
+                                if (isPointInStopPill(service, event.rawX, event.rawY)) 0.72f else 1.0f
+                        }
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        stopPillView?.alpha = 1.0f
+                        val hit = downInStopPill && isPointInStopPill(service, event.rawX, event.rawY)
+                        downInStopPill = false
+                        if (hit) {
+                            onEmergencyStopTapped(service)
+                        }
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        stopPillView?.alpha = 1.0f
+                        downInStopPill = false
+                    }
+                }
+                true
+            }
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+
+        val added = runCatching {
+            wm.addView(blocker, params)
+            true
+        }.getOrDefault(false)
+        if (added) {
+            touchBlockerView = blocker
+        }
+    }
+
+    /**
+     * Attaches a compact transparent hit-target window strictly over the bottom-centered
+     * Emergency Stop pill so Emergency Stop remains immediately clickable even while
+     * [touchBlockerView] is detached during a tap/swipe elsewhere on the screen.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun ensureStopPillTouchAttachedOnMain(service: MassAccessibilityService) {
+        if (stopPillTouchView != null) return
+        val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val dm = service.resources.displayMetrics
+        fun dp(v: Int): Int = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), dm).toInt()
+
+        val pill = stopPillView
+        val hitW = if (pill != null && pill.width > 0) pill.width + dp(20) else dp(156)
+        val hitH = if (pill != null && pill.height > 0) pill.height + dp(16) else dp(56)
+
+        var pillTouchActive = false
+        val hitTarget = View(service).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            isClickable = true
+            isFocusable = false
+            setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        pillTouchActive = true
+                        stopPillView?.alpha = 0.72f
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        stopPillView?.alpha = 1.0f
+                        val shouldStop = pillTouchActive
+                        pillTouchActive = false
+                        if (shouldStop) {
+                            onEmergencyStopTapped(service)
+                        }
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        stopPillView?.alpha = 1.0f
+                        pillTouchActive = false
+                    }
+                }
+                true
+            }
+        }
+
+        val params = WindowManager.LayoutParams(
+            hitW,
+            hitH,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = cachedNavBottomInset
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+
+        val added = runCatching {
+            wm.addView(hitTarget, params)
+            true
+        }.getOrDefault(false)
+        if (added) {
+            stopPillTouchView = hitTarget
+        }
+    }
+
+    private fun removeTouchBlockerOnMain() {
+        val blocker = touchBlockerView ?: return
+        touchBlockerView = null
+        downInStopPill = false
+        stopPillView?.alpha = 1.0f
+        val svc = boundService ?: return
+        val wm = svc.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        runCatching { wm.removeViewImmediate(blocker) }
+    }
+
+    private fun removeStopPillTouchOnMain() {
+        val hitTarget = stopPillTouchView ?: return
+        stopPillTouchView = null
+        stopPillView?.alpha = 1.0f
+        val svc = boundService ?: return
+        val wm = svc.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        runCatching { wm.removeViewImmediate(hitTarget) }
+    }
+
     private fun onEmergencyStopTapped(service: MassAccessibilityService) {
+        if (stopTriggeredForActiveOverlay) return
+        stopTriggeredForActiveOverlay = true
         val sid = activeSessionId
         mainHandler.removeCallbacks(idleHideRunnable)
         mainHandler.removeCallbacks(restoreLockHintRunnable)
-        removeOverlayOnMain()
+        removeAllOverlaysOnMain()
         DeviceControlAuthorizer.triggerEmergencyStop(sid)
         runCatching {
             Toast.makeText(service, "MASS 已急停：已中止任务并清空授权", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun removeOverlayOnMain() {
-        val v = rootView
+    private fun removeAllOverlaysOnMain() {
+        removeTouchBlockerOnMain()
+        removeStopPillTouchOnMain()
+        val v = visualRootView
         val svc = boundService
-        rootView = null
-        rootParams = null
+        visualRootView = null
+        stopPillView = null
         headerTextView = null
         lockHintView = null
         statusTextView = null
