@@ -153,6 +153,7 @@ object DeviceControlServer {
                         put("screenshot_supported", Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
                         put("screen_on", pm.isInteractive)
                         put("device_locked", km.isKeyguardLocked)
+                        put("notifications_enabled", DeviceNotifier.areNotificationsEnabled(ctx))
                         put("active_session_authorizations", DeviceControlAuthorizer.authorizedEntryCount())
                         put("hint", "Please enable 'MASS 本机自控助手' in Android Accessibility Settings.")
                     }
@@ -521,6 +522,42 @@ object DeviceControlServer {
                     delay(350L)
                 }
                 throw ControlException(408, "wait_timeout", "Timed out after ${timeoutSec}s waiting for condition.")
+            }
+
+            req.method == "POST" && req.path == "/notify" -> {
+                val body = parseJsonBody(req.body)
+                val title = body.optString("title", "")
+                val message = body.optString("body", "")
+                val priority = body.optString("priority", "default")
+                val tag = body.optString("tag", "")
+                val explicitId = if (body.has("id") && !body.isNull("id")) body.optInt("id") else null
+                val ongoing = body.optBoolean("ongoing", false)
+                val autoCancel = body.optBoolean("auto_cancel", true)
+                val res = DeviceNotifier.send(
+                    context = ctx,
+                    title = title,
+                    body = message,
+                    priority = priority,
+                    tag = tag,
+                    explicitId = explicitId,
+                    ongoing = ongoing,
+                    autoCancel = autoCancel
+                )
+                writeJson(output, 200, res)
+            }
+
+            req.method == "POST" && req.path == "/notify/cancel" -> {
+                val body = parseJsonBody(req.body)
+                val explicitId = if (body.has("id") && !body.isNull("id")) body.optInt("id") else null
+                val tag = body.optString("tag", "")
+                val cancelAll = body.optBoolean("all", false)
+                val res = DeviceNotifier.cancel(
+                    context = ctx,
+                    explicitId = explicitId,
+                    tag = tag,
+                    cancelAll = cancelAll
+                )
+                writeJson(output, 200, res)
             }
 
             else -> {

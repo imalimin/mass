@@ -186,6 +186,8 @@ commands:
   key <back|home|recents|notifications|quick-settings|enter>
   app list [--query Q] | app open <target> | app current | app return
   wait [--text T] [--pkg P] [--idle] [--timeout 10]
+  notify [send] [TITLE] [BODY] [--title T] [--body B] [--priority low|default|high] [--tag TAG] [--id N] [--ongoing] [--no-auto-cancel]
+  notify cancel [--id N] [--tag TAG] [--all]
 EOF
 }
 
@@ -501,6 +503,78 @@ case "$CMD" in
         [ "$idle" = "true" ] && fields="$fields,\"idle\":true"
         req_timeout=$((TIMEOUT > wait_timeout + 70 ? TIMEOUT : wait_timeout + 70))
         http_json "POST" "/wait" "{$fields}" "$req_timeout"
+        ;;
+
+    notify)
+        action="send"
+        if [ $# -gt 0 ]; then
+            case "$1" in
+                send) action="send"; shift ;;
+                cancel) action="cancel"; shift ;;
+            esac
+        fi
+        title=""
+        body=""
+        priority="default"
+        tag=""
+        notif_id=""
+        ongoing="false"
+        auto_cancel="true"
+        cancel_all="false"
+        pos_count=0
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --cancel) action="cancel"; shift ;;
+                -t|--title) title="$2"; shift 2 ;;
+                -b|--body|--message|--text) body="$2"; shift 2 ;;
+                -p|--priority) priority="$2"; shift 2 ;;
+                --tag) tag="$2"; shift 2 ;;
+                --id) notif_id="$2"; shift 2 ;;
+                --ongoing) ongoing="true"; shift ;;
+                --no-auto-cancel) auto_cancel="false"; shift ;;
+                --all) cancel_all="true"; shift ;;
+                -h|--help) show_help; exit 0 ;;
+                --*) die_json "bad_request" "Unknown notify option: $1" ;;
+                *)
+                    if [ "$action" = "cancel" ]; then
+                        die_json "bad_request" "Unexpected positional argument for notify cancel: $1"
+                    fi
+                    if [ "$pos_count" -eq 0 ] && [ -z "$title" ]; then
+                        title="$1"
+                        pos_count=1
+                    elif [ "$pos_count" -le 1 ] && [ -z "$body" ]; then
+                        body="$1"
+                        pos_count=2
+                    else
+                        die_json "bad_request" "Too many positional arguments for notify: $1"
+                    fi
+                    shift
+                    ;;
+            esac
+        done
+        if [ "$action" = "cancel" ]; then
+            fields=""
+            if [ -n "$notif_id" ]; then
+                fields="\"id\":$notif_id"
+            fi
+            if [ -n "$tag" ]; then
+                [ -n "$fields" ] && fields="$fields,"
+                fields="${fields}\"tag\":$(json_str "$tag")"
+            fi
+            if [ "$cancel_all" = "true" ]; then
+                [ -n "$fields" ] && fields="$fields,"
+                fields="${fields}\"all\":true"
+            fi
+            http_json "POST" "/notify/cancel" "{$fields}"
+        else
+            if [ -z "$title" ] && [ -z "$body" ]; then
+                die_json "bad_request" "Usage: android-ctl notify <title> [body] [--priority low|default|high] [--tag TAG] [--id N]"
+            fi
+            fields="\"title\":$(json_str "$title"),\"body\":$(json_str "$body"),\"priority\":$(json_str "$priority"),\"ongoing\":$ongoing,\"auto_cancel\":$auto_cancel"
+            [ -n "$tag" ] && fields="$fields,\"tag\":$(json_str "$tag")"
+            [ -n "$notif_id" ] && fields="$fields,\"id\":$notif_id"
+            http_json "POST" "/notify" "{$fields}"
+        fi
         ;;
 
     *)

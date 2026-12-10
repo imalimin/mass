@@ -212,6 +212,7 @@ class MassAccessibilityService : AccessibilityService() {
             put("screen_on", isScreenOn())
             put("device_locked", isDeviceLocked())
             put("ime_visible", isImeVisible())
+            put("notifications_enabled", DeviceNotifier.areNotificationsEnabled(context))
             put("foreground_package", fgPkg)
             if (fgAppName.isNotBlank()) put("foreground_app_name", fgAppName)
             if (lastActivityName.isNotBlank() && lastPackageName == fgPkg) {

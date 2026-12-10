@@ -1,6 +1,6 @@
 ---
 name: android-control
-description: Control the local Android device (inspect UI trees, capture Set-of-Mark and coordinate-grid screenshots, launch apps, tap, swipe, scroll, enter Chinese/Unicode text, press system keys, and return to MASS) via the MASS Android Accessibility DeviceControlServer.
+description: Control the local Android device (inspect UI trees, capture Set-of-Mark and coordinate-grid screenshots, launch apps, tap, swipe, scroll, enter Chinese/Unicode text, press system keys, send local notifications, and return to MASS) via the MASS Android Accessibility DeviceControlServer.
 ---
 
 # Android 本机自控 Skill (`android-control`)
@@ -66,6 +66,8 @@ CTL="$MASS_SKILLS_DIR/android-control/scripts/android-ctl"
 | 输入文本 | `"$CTL" input "你好" [--ref 4 \| --norm 400,950] [--clear] [--enter]` | 自动校验写入并回退剪贴板粘贴 |
 | 系统按键 | `"$CTL" key back` | 支持 `back/home/recents/notifications/quick-settings/enter` |
 | 等待条件 | `"$CTL" wait --text "搜索结果" --timeout 8` | 也支持 `--pkg` 或 `--idle` |
+| 发送通知 | `"$CTL" notify "提醒标题" "详细内容" [--priority high\|default\|low] [--tag T]` | 发送本机系统通知（免弹窗、无需无障碍权限，锁屏可用，点击打开 MASS） |
+| 取消通知 | `"$CTL" notify cancel [--id N \| --tag T \| --all]` | 清除之前通过 `android-ctl notify` 发出的通知 |
 
 ---
 

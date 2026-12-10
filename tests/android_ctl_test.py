@@ -174,6 +174,51 @@ class AndroidCtlShellTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out["error"], "emergency_stopped")
 
+    def test_notify_send_and_cancel(self):
+        code, out, reqs = self._run_ctl(
+            ["notify", "持仓提醒", "总收益 +3.2%", "--priority", "high", "--tag", "stock"]
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(out["ok"])
+        self.assertEqual(reqs[-1]["method"], "POST")
+        self.assertEqual(reqs[-1]["url"], "http://10.0.2.2:15338/notify")
+        self.assertEqual(
+            json.loads(reqs[-1]["data"]),
+            {
+                "title": "持仓提醒",
+                "body": "总收益 +3.2%",
+                "priority": "high",
+                "ongoing": False,
+                "auto_cancel": True,
+                "tag": "stock",
+            },
+        )
+
+        code, out, reqs = self._run_ctl(
+            ["notify", "send", "--title", "进度", "--body", "已完成 50%", "--id", "2010", "--ongoing", "--no-auto-cancel"]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(reqs[-1]["data"]),
+            {
+                "title": "进度",
+                "body": "已完成 50%",
+                "priority": "default",
+                "ongoing": True,
+                "auto_cancel": False,
+                "id": 2010,
+            },
+        )
+
+        code, out, reqs = self._run_ctl(["notify", "cancel", "--tag", "stock"])
+        self.assertEqual(code, 0)
+        self.assertEqual(reqs[-1]["url"], "http://10.0.2.2:15338/notify/cancel")
+        self.assertEqual(json.loads(reqs[-1]["data"]), {"tag": "stock"})
+
+        code, out, reqs = self._run_ctl(["notify", "cancel", "--all"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(reqs[-1]["data"]), {"all": True})
+
 
 if __name__ == "__main__":
     unittest.main()
