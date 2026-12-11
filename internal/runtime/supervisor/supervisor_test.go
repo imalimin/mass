@@ -3,6 +3,7 @@ package supervisor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -95,5 +96,36 @@ func TestPanicStillFinishesOnce(t *testing.T) {
 	out := <-finished
 	if out.Status != "failed" || out.Error != "executor_panic" || len(finished) != 0 {
 		t.Fatal(out, len(finished))
+	}
+}
+
+func TestParentRuntimeFaultRecordedAsUnavailable(t *testing.T) {
+	runner := delayedRunner{entered: make(chan struct{}), exit: make(chan struct{})}
+	finished := make(chan run.Outcome, 1)
+	s := &Supervisor{
+		Guard:          guard{},
+		Coordinator:    &coordinator{},
+		Workspaces:     workspaces{},
+		Finisher:       finisher{finished: finished},
+		CleanupTimeout: time.Second,
+		NewRunner:      func(context.Context, run.Snapshot, time.Time, []string) (Runner, error) { return runner, nil },
+	}
+	parent, cancel := context.WithCancelCause(context.Background())
+	if !s.Start(parent, run.View{Snapshot: run.Snapshot{ID: "run-fault", Definition: run.Definition{TimeoutSeconds: 60}}}) {
+		t.Fatal("handoff refused")
+	}
+	<-runner.entered
+	cancel(fmt.Errorf("runtime_fault: %w", run.ErrUnavailable))
+	s.Stop()
+	close(runner.exit)
+
+	waitCtx, stop := context.WithTimeout(context.Background(), time.Second)
+	defer stop()
+	if err := s.Wait(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	out := <-finished
+	if out.Status != "failed" || out.Error != "runtime_unavailable" {
+		t.Fatalf("expected failed/runtime_unavailable, got %+v", out)
 	}
 }

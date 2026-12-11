@@ -9,11 +9,17 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/imalimin/mass/internal/domain/run"
 )
 
 type leaseStubDB struct {
-	mu    sync.Mutex
-	execs []string
+	mu              sync.Mutex
+	execs           []string
+	nodeCheckQueries int
+	nodeCheckErr    error
+	nodeCheckEmpty  bool
 }
 
 func (s *leaseStubDB) Connect(context.Context) (driver.Conn, error) { return s, nil }
@@ -25,6 +31,20 @@ func (s *leaseStubDB) Begin() (driver.Tx, error)                    { return nil
 func (s *leaseStubDB) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	if strings.Contains(query, "SELECT DATABASE()") {
 		return &leaseSingleRow{cols: []string{"db"}, vals: []driver.Value{"mass_test"}}, nil
+	}
+	if strings.Contains(query, "SELECT 1 FROM runtime_nodes") {
+		s.mu.Lock()
+		s.nodeCheckQueries++
+		err := s.nodeCheckErr
+		empty := s.nodeCheckEmpty
+		s.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		if empty {
+			return &leaseSingleRow{cols: []string{"1"}}, nil
+		}
+		return &leaseSingleRow{cols: []string{"1"}, vals: []driver.Value{int64(1)}}, nil
 	}
 	return &leaseSingleRow{}, nil
 }
@@ -89,5 +109,58 @@ func TestRuntimeLeaseCloseReleasesQueuedRunsImmediately(t *testing.T) {
 	}
 	if !deletedNode {
 		t.Fatal("expected Close() to delete runtime_nodes entry")
+	}
+}
+
+func TestRuntimeLeaseCheckDistinguishesTransientErrorsFromLeaseLoss(t *testing.T) {
+	stub := &leaseStubDB{}
+	db := sql.OpenDB(stub)
+	defer db.Close()
+
+	store := &Store{DB: db}
+	lease, err := store.OpenRuntimeNode(context.Background(), "node-mobile")
+	if err != nil {
+		t.Fatalf("OpenRuntimeNode failed: %v", err)
+	}
+	defer lease.Close()
+
+	// Freshly verified node should not hammer MariaDB on immediate Check().
+	if err := lease.Check(context.Background()); err != nil {
+		t.Fatalf("unexpected error on fresh Check: %v", err)
+	}
+	stub.mu.Lock()
+	qCount := stub.nodeCheckQueries
+	stub.mu.Unlock()
+	if qCount != 0 {
+		t.Fatalf("expected 0 redundant runtime_nodes queries within keepalive window, got %d", qCount)
+	}
+
+	// Expire cached verification and inject a transient DB timeout error.
+	lease.lastVerifiedAt.Store(time.Now().Add(-2 * leaseKeepaliveInterval).UnixNano())
+	transientErr := errors.New("i/o timeout")
+	stub.mu.Lock()
+	stub.nodeCheckErr = transientErr
+	stub.mu.Unlock()
+
+	err = lease.Check(context.Background())
+	if err == nil || errors.Is(err, run.ErrUnavailable) {
+		t.Fatalf("expected transient error (not run.ErrUnavailable), got %v", err)
+	}
+	if !lease.alive.Load() {
+		t.Fatal("transient DB error must not mark RuntimeLease permanently dead")
+	}
+
+	// Now simulate genuine lease row deletion (sql.ErrNoRows).
+	stub.mu.Lock()
+	stub.nodeCheckErr = nil
+	stub.nodeCheckEmpty = true
+	stub.mu.Unlock()
+
+	err = lease.Check(context.Background())
+	if !errors.Is(err, run.ErrUnavailable) {
+		t.Fatalf("expected run.ErrUnavailable when node row is missing, got %v", err)
+	}
+	if lease.alive.Load() {
+		t.Fatal("expected RuntimeLease alive=false after sql.ErrNoRows")
 	}
 }

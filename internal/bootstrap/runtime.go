@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -170,7 +171,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			lease.Close()
 		}
 	}()
-	ctx, cancel := context.WithCancel(parent)
+	ctx, cancel := context.WithCancelCause(parent)
 	var repo runtimeStore = store
 	var coordinator runCoordinator = lease
 	var sessions *storearchive.Runtime
@@ -220,12 +221,12 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 	finisher := &resource.Finisher{Scope: scope, Content: content, Workspaces: workspaces, Timeout: c.Runtime.SnapshotTimeout, DiagnosticLog: diagnosticLog}
 	snapshots.DiagnosticLog = diagnosticLog
 	supervisorService := &supervisor.Supervisor{Guard: auth, Coordinator: coordinator, Workspaces: workspaceService, Finisher: finisher, CleanupTimeout: c.Runtime.SnapshotTimeout + 5*time.Second, DiagnosticLog: diagnosticLog}
-	schedulerService := &scheduler.Scheduler{Repo: coordinator, Launcher: supervisorService}
+	schedulerService := &scheduler.Scheduler{Repo: coordinator, Launcher: supervisorService, Logger: logger}
 	fault := func(err error) {
 		schedulerService.Fault(err)
-		cancel()
+		cancel(fmt.Errorf("runtime_fault: %w", err))
 		supervisorService.Stop()
-		logger.Error("runtime stopped; restart required", "code", "runtime_unavailable")
+		logger.Error("runtime stopped; restart required", "code", "runtime_unavailable", "error", err)
 	}
 	supervisorService.Fault = fault
 	if transport == nil {
@@ -476,12 +477,12 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		return recovered, nil
 	}
 	if err := recoverExpired(ctx); err != nil {
-		cancel()
+		cancel(nil)
 		return nil, nil, err
 	}
 	if sessions == nil {
 		if _, err = store.DB.ExecContext(ctx, "UPDATE sessions SET workspace_maintenance=FALSE,workspace_maintenance_actor=NULL"); err != nil {
-			cancel()
+			cancel(nil)
 			return nil, nil, err
 		}
 	}
@@ -522,7 +523,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		}
 		return ready
 	}
-	lifecycle = &runtimeLifecycle{lease: lease, supervisor: supervisorService, commandRunner: commandRunner, cancel: cancel, saveTraces: saveTraces}
+	lifecycle = &runtimeLifecycle{lease: lease, supervisor: supervisorService, commandRunner: commandRunner, cancel: func() { cancel(nil) }, saveTraces: saveTraces}
 	if diagnosticLog != nil {
 		lifecycle.wg.Add(1)
 		go func() {

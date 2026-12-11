@@ -19,16 +19,17 @@ import (
 )
 
 type RuntimeLease struct {
-	store         *Store
-	conn          *sql.Conn
-	ID, name      string
-	database      string
-	multiNode     bool
-	connection    int64
-	mu            sync.Mutex
-	alive         atomic.Bool
-	closed        bool
-	stopKeepalive context.CancelFunc
+	store          *Store
+	conn           *sql.Conn
+	ID, name       string
+	database       string
+	multiNode      bool
+	connection     int64
+	mu             sync.Mutex
+	alive          atomic.Bool
+	lastVerifiedAt atomic.Int64
+	closed         bool
+	stopKeepalive  context.CancelFunc
 }
 
 const (
@@ -37,6 +38,7 @@ const (
 	staleOwnerGraceSeconds  = 60
 	nodeOnlineWindowSeconds = 45
 	leaseKeepaliveInterval  = 10 * time.Second
+	leaseProbeTimeout       = 5 * time.Second
 	sessionLockTimeoutSecs  = 5
 )
 
@@ -78,6 +80,7 @@ func (s *Store) OpenRuntime(ctx context.Context) (*RuntimeLease, error) {
 		return nil, run.ErrUnavailable
 	}
 	l.alive.Store(true)
+	l.lastVerifiedAt.Store(time.Now().UnixNano())
 	keepCtx, cancel := context.WithCancel(context.Background())
 	l.stopKeepalive = cancel
 	go l.keepalive(keepCtx)
@@ -108,6 +111,7 @@ func (s *Store) OpenRuntimeNode(ctx context.Context, nodeID string) (*RuntimeLea
 		return nil, err
 	}
 	l.alive.Store(true)
+	l.lastVerifiedAt.Store(time.Now().UnixNano())
 	keepCtx, cancel := context.WithCancel(context.Background())
 	l.stopKeepalive = cancel
 	go l.keepalive(keepCtx)
@@ -149,7 +153,7 @@ func (l *RuntimeLease) renewNode(ctx context.Context) error {
 	if !l.alive.Load() || l.closed {
 		return run.ErrUnavailable
 	}
-	probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseProbeTimeout)
 	defer cancel()
 	res, err := l.store.DB.ExecContext(probe, "UPDATE runtime_nodes SET heartbeat_at=UTC_TIMESTAMP(6) WHERE node_id=?", l.ID)
 	if err != nil {
@@ -159,6 +163,7 @@ func (l *RuntimeLease) renewNode(ctx context.Context) error {
 		l.alive.Store(false)
 		return run.ErrUnavailable
 	}
+	l.lastVerifiedAt.Store(time.Now().UnixNano())
 	_, _ = l.store.DB.ExecContext(probe,
 		"UPDATE runs SET lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE owner_node_id=? AND status IN ('queued','running')",
 		leaseDurationSeconds, l.ID,
@@ -181,9 +186,12 @@ func (l *RuntimeLease) Check(ctx context.Context) error {
 	if !l.alive.Load() {
 		return run.ErrUnavailable
 	}
-	probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer cancel()
 	if l.multiNode {
+		if last := l.lastVerifiedAt.Load(); last > 0 && time.Since(time.Unix(0, last)) < leaseKeepaliveInterval {
+			return nil
+		}
+		probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseProbeTimeout)
+		defer cancel()
 		var one int
 		err := l.store.DB.QueryRowContext(probe, "SELECT 1 FROM runtime_nodes WHERE node_id=?", l.ID).Scan(&one)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -191,10 +199,15 @@ func (l *RuntimeLease) Check(ctx context.Context) error {
 			return run.ErrUnavailable
 		}
 		if err != nil {
-			return run.ErrUnavailable
+			// Return transient DB/network errors unwrapped so callers (such as Scheduler)
+			// can distinguish temporary connectivity blips from permanent lease loss.
+			return err
 		}
+		l.lastVerifiedAt.Store(time.Now().UnixNano())
 		return nil
 	}
+	probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseProbeTimeout)
+	defer cancel()
 	var owner sql.NullInt64
 	// Cancelling a request must not close the lock connection while workers still exit.
 	if err := l.conn.QueryRowContext(probe, "SELECT IS_USED_LOCK(?)", l.name).Scan(&owner); err != nil || !owner.Valid || owner.Int64 != l.connection {

@@ -197,7 +197,10 @@ func (s *Supervisor) run(parent context.Context, v run.View) {
 		}
 	}
 	if cause := context.Cause(authorized); cause != nil {
+		parentCause := context.Cause(parent)
 		switch {
+		case parent.Err() != nil && parentCause != nil && !errors.Is(parentCause, context.Canceled):
+			diagnostic.Record(ctx, "warn", "run.interrupted", "reason=runtime_fault detail=%s", parentCause.Error())
 		case errors.Is(cause, context.Canceled) && parent.Err() != nil:
 			diagnostic.Record(ctx, "warn", "run.interrupted", "reason=service_stopping")
 		case errors.Is(cause, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded):

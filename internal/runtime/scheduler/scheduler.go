@@ -4,6 +4,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -20,12 +21,16 @@ type Launcher interface {
 	Start(context.Context, run.View) bool
 }
 type Scheduler struct {
-	Repo     Repository
-	Launcher Launcher
-	mu       sync.Mutex
-	wake     chan struct{}
-	stopped  bool
-	fault    error
+	Repo            Repository
+	Launcher        Launcher
+	Logger          *slog.Logger
+	PollInterval    time.Duration
+	InitialBackoff  time.Duration
+	MaxBackoff      time.Duration
+	mu              sync.Mutex
+	wake            chan struct{}
+	stopped         bool
+	fault           error
 }
 
 func (s *Scheduler) Notify() {
@@ -51,11 +56,66 @@ func (s *Scheduler) Ready(ctx context.Context) error {
 	return s.Repo.Check(ctx)
 }
 func (s *Scheduler) Fault(err error) { s.mu.Lock(); s.fault = err; s.mu.Unlock() }
+
+func (s *Scheduler) pollInterval() time.Duration {
+	if s.PollInterval > 0 {
+		return s.PollInterval
+	}
+	return 300 * time.Millisecond
+}
+
+func (s *Scheduler) nextBackoff(cur time.Duration) time.Duration {
+	init := s.InitialBackoff
+	if init <= 0 {
+		init = 500 * time.Millisecond
+	}
+	maxDelay := s.MaxBackoff
+	if maxDelay <= 0 {
+		maxDelay = 5 * time.Second
+	}
+	if cur <= 0 {
+		return init
+	}
+	next := cur * 2
+	if next > maxDelay {
+		return maxDelay
+	}
+	return next
+}
+
+func (s *Scheduler) sleepBackoff(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (s *Scheduler) Run(ctx context.Context) error {
 	s.Notify()
-	ticker := time.NewTicker(300 * time.Millisecond)
+	ticker := time.NewTicker(s.pollInterval())
 	defer ticker.Stop()
 	defer func() { s.mu.Lock(); s.stopped = true; s.mu.Unlock() }()
+	var backoff time.Duration
+	handleErr := func(stage string, err error) (fatal error, retry bool) {
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		if errors.Is(err, run.ErrUnavailable) {
+			return err, false
+		}
+		backoff = s.nextBackoff(backoff)
+		if s.Logger != nil {
+			s.Logger.Warn("scheduler transient error; retrying", "stage", stage, "backoff_ms", backoff.Milliseconds(), "error", err)
+		}
+		if !s.sleepBackoff(ctx, backoff) {
+			return nil, false
+		}
+		return nil, true
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -64,11 +124,25 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		case <-s.wake:
 		}
 		if err := s.Ready(ctx); err != nil {
-			return err
+			if fatal, retry := handleErr("ready", err); retry {
+				continue
+			} else {
+				return fatal
+			}
 		}
 		candidates, err := s.Repo.Candidates(ctx, 100)
 		if err != nil {
-			return err
+			if fatal, retry := handleErr("candidates", err); retry {
+				continue
+			} else {
+				return fatal
+			}
+		}
+		if backoff > 0 {
+			if s.Logger != nil {
+				s.Logger.Info("scheduler recovered after transient error")
+			}
+			backoff = 0
 		}
 		for _, candidate := range candidates {
 			view, err := s.Repo.Claim(ctx, candidate)
@@ -77,12 +151,20 @@ func (s *Scheduler) Run(ctx context.Context) error {
 					continue
 				}
 				if err.Error() == "forbidden" || err.Error() == "not_found" {
-					if err = s.Repo.RejectQueued(ctx, candidate, "permission_revoked"); err != nil {
-						return err
+					if rejErr := s.Repo.RejectQueued(ctx, candidate, "permission_revoked"); rejErr != nil {
+						if fatal, retry := handleErr("reject_queued", rejErr); retry {
+							break
+						} else {
+							return fatal
+						}
 					}
 					continue
 				}
-				return err
+				if fatal, retry := handleErr("claim", err); retry {
+					break
+				} else {
+					return fatal
+				}
 			}
 			if !s.Launcher.Start(ctx, view) {
 				return run.ErrUnavailable
