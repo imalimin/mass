@@ -550,6 +550,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/spaces/{space_id}/skills/{id}/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Overwrite an existing Skill draft with a ZIP archive. */
+        post: operations["overwriteSkill"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/spaces/{space_id}/skills/{id}/copy": {
         parameters: {
             query?: never;
@@ -4807,7 +4824,7 @@ export interface operations {
     importSkill: {
         parameters: {
             query?: {
-                /** @description Original ZIP filename used to derive the Skill name. */
+                /** @description Original ZIP filename used as fallback when SKILL.md frontmatter name cannot be parsed. */
                 filename?: string;
             };
             header?: never;
@@ -4869,6 +4886,100 @@ export interface operations {
                 };
             };
             /** @description A Skill with the derived name already exists. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The request must use the application/zip content type. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Content storage unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    overwriteSkill: {
+        parameters: {
+            query: {
+                /** @description Expected current draft revision for optimistic concurrency control. */
+                expected_revision: number;
+            };
+            header?: never;
+            path: {
+                space_id: components["schemas"]["ShortResourceID"];
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** @description ZIP archive containing SKILL.md at its root. */
+        requestBody: {
+            content: {
+                "application/zip": string;
+            };
+        };
+        responses: {
+            /** @description Updated Skill draft. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DefinitionDraft"];
+                };
+            };
+            /** @description Invalid archive, archived Skill, invalid expected_revision, or SKILL.md missing at the archive root. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Authentication required. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Access denied. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Space or Skill not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Draft revision conflict. */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -819,6 +819,32 @@ button.skill-version-trigger .icon.is-expanded {
   background: #333339;
 }
 
+.skill-overwrite-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 13px;
+  min-width: 0;
+}
+
+.skill-overwrite-file strong {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.skill-overwrite-file .muted {
+  flex: none;
+  font-size: 12px;
+}
+
 /* Responsive layout for tablets and mobile */
 @media (max-width: 1080px) {
   .skill-studio-body {

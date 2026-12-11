@@ -150,7 +150,9 @@ function SkillEditorStudio({
   const [conflict, setConflict] = useState<Draft | null>(null)
   const [copyDialogOpen, setCopyDialogOpen] = useState(false)
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
+  const [overwriteZipFile, setOverwriteZipFile] = useState<File | null>(null)
   const uploadInputRef = useRef<HTMLInputElement>(null)
+  const overwriteZipInputRef = useRef<HTMLInputElement>(null)
 
   const versions = useQuery({
     queryKey: ['private', space.id, 'skill', id, 'versions'],
@@ -316,6 +318,36 @@ function SkillEditorStudio({
     onError: handleMutationError,
   })
 
+  const overwriteWithZip = useMutation({
+    mutationFn: (file: File) =>
+      request<Draft>(
+        `${base}/import?${new URLSearchParams({ expected_revision: String(draft.revision) })}`,
+        'POST',
+        new Blob([file], { type: 'application/zip' }),
+      ),
+    onSuccess: next => {
+      setOverwriteZipFile(null)
+      setResourceEdits(new Map())
+      setClosedFolders([])
+      setActivePath(SKILL_DOCUMENT)
+      setMarkdownMode('edit')
+      saveDraft.reset()
+      uploadResource.reset()
+      acceptDraft(next)
+      showSnackbar({
+        title: '已上传 ZIP 覆盖当前草稿',
+        detail: `草稿 r${next.revision} 已更新，确认无误后可发布新版本`,
+        icon: 'check',
+      })
+    },
+    onError: async error => {
+      if (error instanceof APIError && error.code === 'draft_conflict') {
+        setOverwriteZipFile(null)
+      }
+      await handleMutationError(error)
+    },
+  })
+
   const publish = useMutation({
     mutationFn: () => request<Version>(`${base}/versions`, 'POST', { expected_revision: draft.revision }),
     onSuccess: version => {
@@ -389,7 +421,7 @@ function SkillEditorStudio({
     },
   })
 
-  const pending = saveDraft.isPending || uploadResource.isPending || publish.isPending || toggleSkillArchive.isPending
+  const pending = saveDraft.isPending || uploadResource.isPending || overwriteWithZip.isPending || publish.isPending || toggleSkillArchive.isPending
 
   const activeResourceEdit = activeAsset ? resourceEdits.get(activeAsset.path) : undefined
   const activeValue = activeAsset
@@ -618,6 +650,36 @@ function SkillEditorStudio({
           <button
             type="button"
             className="secondary"
+            disabled={pending || draft.archived}
+            title="上传 ZIP 包覆盖当前 Skill 草稿"
+            onClick={() => overwriteZipInputRef.current?.click()}
+          >
+            <Icon
+              name={overwriteWithZip.isPending ? 'loader' : 'upload'}
+              size={15}
+              className={overwriteWithZip.isPending ? 'icon-spin' : undefined}
+            />
+            {overwriteWithZip.isPending ? '正在覆盖…' : '上传 ZIP 覆盖'}
+          </button>
+          <input
+            ref={overwriteZipInputRef}
+            type="file"
+            accept=".zip"
+            hidden
+            aria-label="上传 Skill ZIP 包覆盖当前版本"
+            onChange={event => {
+              const file = event.currentTarget.files?.[0]
+              event.currentTarget.value = ''
+              if (file) {
+                overwriteWithZip.reset()
+                setOverwriteZipFile(file)
+              }
+            }}
+          />
+
+          <button
+            type="button"
+            className="secondary"
             disabled={!canSaveActive}
             title="保存当前文件（⌘S / Ctrl+S）"
             onClick={handleSave}
@@ -681,6 +743,7 @@ function SkillEditorStudio({
                 setResourceEdits(new Map())
                 saveDraft.reset()
                 uploadResource.reset()
+                overwriteWithZip.reset()
               }}
             >
               载入服务器草稿
@@ -966,6 +1029,66 @@ function SkillEditorStudio({
           </footer>
         </section>
       </div>
+
+      {/* Overwrite Skill ZIP Confirmation Dialog */}
+      {overwriteZipFile && (
+        <FormDialog
+          title={`覆盖当前 Skill「${draft.name}」`}
+          pending={overwriteWithZip.isPending}
+          close={() => {
+            setOverwriteZipFile(null)
+            overwriteWithZip.reset()
+          }}
+        >
+          {dismiss => (
+            <div className="skill-delete-dialog">
+              <div className="skill-overwrite-file">
+                <Icon name="file" size={15} />
+                <strong title={overwriteZipFile.name}>{overwriteZipFile.name}</strong>
+                <span className="muted">{formatBytes(overwriteZipFile.size)}</span>
+              </div>
+              <div className="skill-delete-warning">
+                <Icon name="alert" size={16} />
+                <span>
+                  确认后将使用该 ZIP 包中的 SKILL.md 与全部文件覆盖当前草稿，未包含在 ZIP 包中的现有文件会被移除（已发布的历史版本不受影响）。
+                  {anyChanged ? ' 当前编辑器中的未保存修改也会一并被覆盖。' : ''}
+                </span>
+              </div>
+              {overwriteWithZip.error && <p role="alert">{errorText(overwriteWithZip.error)}</p>}
+              <div className="dialog-actions">
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={overwriteWithZip.isPending}
+                  onClick={() => overwriteZipInputRef.current?.click()}
+                >
+                  重新选择
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={overwriteWithZip.isPending}
+                  onClick={dismiss}
+                >
+                  <Icon name="close" />取消
+                </button>
+                <button
+                  type="button"
+                  disabled={overwriteWithZip.isPending}
+                  onClick={() => overwriteWithZip.mutate(overwriteZipFile)}
+                >
+                  <Icon
+                    name={overwriteWithZip.isPending ? 'loader' : 'upload'}
+                    size={15}
+                    className={overwriteWithZip.isPending ? 'icon-spin' : undefined}
+                  />
+                  {overwriteWithZip.isPending ? '正在覆盖…' : '确认覆盖'}
+                </button>
+              </div>
+            </div>
+          )}
+        </FormDialog>
+      )}
 
       {/* Copy Skill Dialog */}
       {copyDialogOpen && (

@@ -2076,7 +2076,7 @@ paths:
             $ref: '#/components/schemas/ShortResourceID'
         - name: filename
           in: query
-          description: Original ZIP filename used to derive the Skill name.
+          description: Original ZIP filename used as fallback when SKILL.md frontmatter name cannot be parsed.
           schema:
             type: string
       requestBody:
@@ -2120,6 +2120,89 @@ paths:
                 $ref: '#/components/schemas/Error'
         '409':
           description: A Skill with the derived name already exists.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '415':
+          description: The request must use the application/zip content type.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Content storage unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/spaces/{space_id}/skills/{id}/import:
+    post:
+      operationId: overwriteSkill
+      summary: Overwrite an existing Skill draft with a ZIP archive.
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: space_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: expected_revision
+          in: query
+          required: true
+          description: Expected current draft revision for optimistic concurrency control.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        description: ZIP archive containing SKILL.md at its root.
+        content:
+          application/zip:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: Updated Skill draft.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DefinitionDraft'
+        '400':
+          description: Invalid archive, archived Skill, invalid expected_revision, or SKILL.md missing at the archive root.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Access denied.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Space or Skill not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Draft revision conflict.
           content:
             application/json:
               schema:

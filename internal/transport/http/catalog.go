@@ -43,6 +43,22 @@ func registerCatalog(register func(string, bool, endpoint), registerMedia func(s
 		writeJSON(w, 201, draft)
 		return nil
 	})
+	registerMedia("POST /api/v1/spaces/{space_id}/skills/{id}/import", true, "application/zip", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		space := r.PathValue("space_id")
+		if err := options.Service.CheckAccess(r.Context(), u.ID, space); err != nil {
+			return err
+		}
+		expectedRevision, err := strconv.ParseInt(r.URL.Query().Get("expected_revision"), 10, 64)
+		if err != nil || expectedRevision < 1 {
+			return catalog.ErrConfig
+		}
+		draft, err := svc.OverwriteSkill(r.Context(), u.ID, space, r.PathValue("id"), expectedRevision, r.Body)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, draft)
+		return nil
+	})
 	for _, kind := range []string{"agent", "skill"} {
 		base := "/api/v1/spaces/{space_id}/" + kind + "s"
 		registerResourceBearer("GET "+base, func(w http.ResponseWriter, r *http.Request, u identity.User) error {

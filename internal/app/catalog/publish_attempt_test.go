@@ -69,6 +69,22 @@ func (r *publishAttemptRepo) CatalogCreate(_ context.Context, _, _ string, input
 	return nil
 }
 
+func (r *publishAttemptRepo) CatalogSave(_ context.Context, _, _ string, input Draft) error {
+	old, ok := r.drafts[input.ID]
+	if !ok {
+		return identity.ErrNotFound
+	}
+	if old.Revision != input.Revision {
+		return ErrDraft
+	}
+	if old.Archived {
+		return ErrConfig
+	}
+	input.Revision++
+	r.drafts[input.ID] = input
+	return nil
+}
+
 func (r *publishAttemptRepo) CatalogSaveBasedOn(_ context.Context, _, _ string, input Draft, _ string) error {
 	input.Revision++
 	r.drafts[input.ID] = input

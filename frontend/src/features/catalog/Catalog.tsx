@@ -4,12 +4,13 @@ import { FormDialog } from '../../components/FormDialog'
 import { Icon } from '../../components/Icon'
 import { useSnackbar } from '../../components/Snackbar'
 import { WorkspaceListTable, WorkspaceListToolbar } from '../../components/WorkspaceList'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { APIError, list, newRequestKey, request, type Schema } from '../../lib/api'
 import { AgentEditor } from './AgentEditor'
 import { DeleteSkillDialog, SkillEditor } from './SkillEditor'
+import { sortSkillsByUpdatedAt } from './skills'
 
 type Kind = 'agent' | 'skill'
 type Draft = Schema['DefinitionDraft']
@@ -107,6 +108,10 @@ export function Catalog({ space, kind }: { space: Schema['Space']; kind: Kind })
   const refresh = () => { void client.invalidateQueries({ queryKey: ['private', space.id] }) }
   const select = (id: string) => navigate(`${base}/${id}`)
   const isAgent = kind === 'agent', kindLabel = isAgent ? 'Agent' : 'Skill'
+  const items = useMemo(
+    () => (!query.data ? [] : isAgent ? query.data : sortSkillsByUpdatedAt(query.data)),
+    [query.data, isAgent],
+  )
   const create = useMutation({
     mutationFn: () => request<Draft>(base, 'POST', { name }),
     onSuccess: d => {
@@ -145,10 +150,10 @@ export function Catalog({ space, kind }: { space: Schema['Space']; kind: Kind })
     {[query.error, importSkill.error].filter(Boolean).map((error, i) => <p role="alert" key={i}>{errorText(error)}</p>)}
     {query.isPending && <p role="status">正在读取定义…</p>}
     {query.data?.length === 0 && <p className="muted">还没有 {kindLabel}，创建第一个定义开始使用。</p>}
-    {!!query.data?.length && <WorkspaceListTable label={`${kindLabel} 列表`} columns={columns} className={isAgent ? 'agent-table' : 'skill-table'}
+    {!!items.length && <WorkspaceListTable label={`${kindLabel} 列表`} columns={columns} className={isAgent ? 'agent-table' : 'skill-table'}
       columnGroup={<colgroup><col />{isAgent && <col className="agent-id-column" />}<col className="definition-version-column" /><col className={isAgent ? 'definition-date-column' : 'skill-time-column'} />
         {isAgent ? <col className="agent-action-column" span={3} /> : <col className="agent-action-column" />}</colgroup>}>
-      {query.data.map(d => <tr key={d.id}>
+      {items.map(d => <tr key={d.id}>
           <td><Link className="workspace-list-name" to={`${base}/${d.id}`}>{d.name}{d.archived ? '（已归档）' : ''}</Link></td>
           {isAgent && <td>
             <div className="agent-id-cell">

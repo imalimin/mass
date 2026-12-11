@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -188,6 +189,26 @@ func exerciseCatalog(t *testing.T, blobs storage.BlobStore, prefix string) {
 			t.Fatal("imported resource bytes changed")
 		}
 		importZIP(input, 409)
+		overwriteZIP := func(id string, revision int64, data []byte, status int) *httptest.ResponseRecorder {
+			t.Helper()
+			route := root + "/skills/" + id + "/import?expected_revision=" + strconv.FormatInt(revision, 10)
+			r := httptest.NewRequest("POST", "http://mass.test/api/v1"+route, bytes.NewReader(data))
+			r.Header.Set("Origin", "http://mass.test")
+			r.Header.Set("Content-Type", "application/zip")
+			r.Header.Set("Cookie", "mass_session="+token)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != status {
+				t.Fatalf("overwrite: want %d got %d %s", status, w.Code, w.Body.String())
+			}
+			validate("POST", route, w)
+			return w
+		}
+		replaced := jsonValue[catalog.Draft](t, overwriteZIP(imported.ID, imported.Revision, zipBody([2]string{"SKILL.md", "# Overwritten Skill"}, [2]string{"tools/check.sh", "echo ok\n"}), 200))
+		if replaced.ID != imported.ID || replaced.Name != imported.Name || replaced.Revision != 2 || replaced.Document.Markdown != "# Overwritten Skill" || len(replaced.Document.Assets) != 1 || replaced.Document.Assets[0].Path != "tools/check.sh" {
+			t.Fatalf("unexpected overwritten draft: %+v", replaced)
+		}
+		overwriteZIP(imported.ID, imported.Revision, input, 409)
 	})
 	s1 := create("skill", "extract")
 	s2 := create("skill", "report")

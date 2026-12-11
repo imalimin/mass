@@ -8,14 +8,12 @@ import (
 	"go.yaml.in/yaml/v4"
 )
 
-// ExtractSkillDescription parses the description field from leading YAML
-// frontmatter in SKILL.md. Missing or invalid frontmatter returns "".
-func ExtractSkillDescription(markdown string) string {
+func extractSkillFrontmatter(markdown string) (string, bool) {
 	text := strings.TrimPrefix(markdown, "\xef\xbb\xbf")
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	firstLine, rest, ok := strings.Cut(text, "\n")
 	if !ok || strings.TrimRight(firstLine, " \t") != "---" {
-		return ""
+		return "", false
 	}
 	var block strings.Builder
 	closed := false
@@ -34,15 +32,41 @@ func ExtractSkillDescription(markdown string) string {
 		rest = next
 	}
 	if !closed {
+		return "", false
+	}
+	return block.String(), true
+}
+
+// ExtractSkillDescription parses the description field from leading YAML
+// frontmatter in SKILL.md. Missing or invalid frontmatter returns "".
+func ExtractSkillDescription(markdown string) string {
+	block, ok := extractSkillFrontmatter(markdown)
+	if !ok {
 		return ""
 	}
 	var frontmatter struct {
 		Description string `yaml:"description"`
 	}
-	if err := yaml.Unmarshal([]byte(block.String()), &frontmatter); err != nil {
+	if err := yaml.Unmarshal([]byte(block), &frontmatter); err != nil {
 		return ""
 	}
 	return strings.TrimSpace(frontmatter.Description)
+}
+
+// ExtractSkillName parses the name field from leading YAML frontmatter in
+// SKILL.md. Missing or invalid frontmatter returns "".
+func ExtractSkillName(markdown string) string {
+	block, ok := extractSkillFrontmatter(markdown)
+	if !ok {
+		return ""
+	}
+	var frontmatter struct {
+		Name string `yaml:"name"`
+	}
+	if err := yaml.Unmarshal([]byte(block), &frontmatter); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(frontmatter.Name)
 }
 
 // SkillDescription extracts a Skill's description from its latest non-archived
