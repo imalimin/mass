@@ -22,7 +22,8 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 object DeviceNotifier {
     private const val TAG_PREFIX = "mass_ctl:"
-    private const val CHANNEL_DEFAULT = "mass_agent_alerts_default"
+    private const val LEGACY_CHANNEL_DEFAULT = "mass_agent_alerts_default"
+    private const val CHANNEL_DEFAULT = "mass_agent_alerts_default_v2"
     private const val CHANNEL_HIGH = "mass_agent_alerts_high"
     private const val CHANNEL_LOW = "mass_agent_alerts_low"
     private const val TAGGED_DEFAULT_ID = 2000
@@ -125,7 +126,7 @@ object DeviceNotifier {
             builder.setContentText(cleanBody)
             builder.setStyle(NotificationCompat.BigTextStyle().bigText(cleanBody))
         }
-        if (normalizedPriority == "high") {
+        if (normalizedPriority == "high" || normalizedPriority == "default") {
             builder.setDefaults(NotificationCompat.DEFAULT_ALL)
         }
         if (pendingIntent != null) {
@@ -229,11 +230,15 @@ object DeviceNotifier {
                 "MASS 助手通知",
                 "来自 MASS 助手的常规任务与消息通知",
                 NotificationManager.IMPORTANCE_DEFAULT,
-                false
+                true
             )
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = context.getSystemService(NotificationManager::class.java)
+            if (channelId == CHANNEL_DEFAULT) {
+                // Remove pre-vibration channel so updated vibration settings take effect immediately.
+                runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_DEFAULT) }
+            }
             if (nm.getNotificationChannel(channelId) == null) {
                 val channel = NotificationChannel(channelId, name, importance).apply {
                     description = desc
