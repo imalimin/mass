@@ -4,7 +4,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tansta
 import { agentSessionsPath } from '../../app/routes'
 import { Icon } from '../../components/Icon'
 import { useSnackbar } from '../../components/Snackbar'
-import { list, newRequestKey, request, type Schema } from '../../lib/api'
+import { list, newRequestKey, payloadText, request, type Schema } from '../../lib/api'
 import { compareVersionsDesc } from '../../lib/versions'
 import { AskUserCard } from './AskUserCard'
 import { buildAssistantTurn, processSummaryLabel, type AssistantStep } from './assistantTurn'
@@ -44,6 +44,37 @@ function isImageAttachment(attachment: Attachment): boolean {
   return base === 'image/jpg' || IMAGE_MEDIA_TYPES.has(base)
 }
 const statuses: Record<string, string> = { queued: '排队中', running: '运行中', waiting_input: '等待回复', succeeded: '已完成', failed: '失败', cancelled: '已取消' }
+const messageDateTime = new Intl.DateTimeFormat('sv-SE', {
+  year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+})
+function formatMessageTime(value?: string): string {
+  if (!value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  return messageDateTime.format(date)
+}
+async function copyText(value: string): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value)
+      return true
+    } catch {
+      // fall through to textarea fallback
+    }
+  }
+  const textarea = document.createElement('textarea')
+  textarea.value = value
+  textarea.style.position = 'fixed'
+  textarea.style.opacity = '0'
+  document.body.appendChild(textarea)
+  textarea.select()
+  try {
+    return document.execCommand('copy')
+  } finally {
+    document.body.removeChild(textarea)
+  }
+}
 const toolStatuses: Record<string, string> = {
   parameters: '准备中', parameters_complete: '准备中', not_started: '待执行', running: '运行中',
   waiting_input: '等待回复', completed: '已完成', failed: '失败', cancelled: '已取消',
@@ -484,8 +515,8 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
           const draft = showAccepted && accepted.run.id === runID ? accepted : undefined
           return <div key={key}>
             {user && (user.content || !!user.attachments?.length) && <ChatMessage role="user" text={user.content} attachments={user.attachments} space={space}
-              contentID={user.truncated ? user.content_id : undefined} />}
-            {draft && <ChatMessage role="user" text={draft.text} attachments={draft.attachments} space={space} />}
+              contentID={user.truncated ? user.content_id : undefined} timestamp={run?.created_at} />}
+            {draft && <ChatMessage role="user" text={draft.text} attachments={draft.attachments} space={space} timestamp={draft.run.created_at} />}
             <AssistantTurn space={space} messages={assistant} state={isLatest ? liveState : null} run={run} isLatest={isLatest} />
             {previous && <PastRunPlan space={space} runID={previous.id} />}
             {previous && <div className="past-run">
@@ -644,34 +675,77 @@ async function uploadAttachment(sessionURL: string, file: File) {
   return request<Attachment>(`${sessionURL}/attachments`, 'POST', { name: file.name || `image.${mediaType.split('/')[1]}`, media_type: mediaType, content_base64: btoa(binary) })
 }
 
-function ChatMessage({ role, text, live, attachments, localImages, space, contentID, pending }: {
+function ChatMessage({ role, text, live, attachments, localImages, space, contentID, pending, timestamp }: {
   role: 'user' | 'assistant'; text: string; live?: Schema['UIMessage']; attachments?: Attachment[]
-  localImages?: string[]; space: string; contentID?: string; pending?: boolean
+  localImages?: string[]; space: string; contentID?: string; pending?: boolean; timestamp?: string
 }) {
+  const { showSnackbar } = useSnackbar()
   const [lightbox, setLightbox] = useState<{ src: string; name: string; download?: string } | null>(null)
+  const [copied, setCopied] = useState(false)
+  const copyTimer = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+  }, [])
   const imageAttachments = attachments?.filter(isImageAttachment) ?? []
   const fileAttachments = attachments?.filter(a => !isImageAttachment(a)) ?? []
+  const formattedTime = role === 'user' ? formatMessageTime(timestamp) : ''
+  const handleCopy = async () => {
+    let value = text
+    if (contentID) {
+      try {
+        value = await payloadText(`/spaces/${space}/payloads/${contentID}`, undefined, { maxBytes: 4 * 1024 * 1024 })
+      } catch {
+        value = text
+      }
+    }
+    const ok = await copyText(value)
+    if (ok) {
+      setCopied(true)
+      showSnackbar({ title: '已复制消息内容', icon: 'copy' })
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+      copyTimer.current = window.setTimeout(() => setCopied(false), 2000)
+    } else {
+      showSnackbar({ title: '复制失败', detail: '请手动复制消息内容', icon: 'alert', role: 'alert' })
+    }
+  }
+  const bubble = <div className="chat-turn-content">
+    {imageAttachments.length > 0 && <div className="attached-images">
+      {imageAttachments.map(a => {
+        const inlineURL = `/api/v1/spaces/${space}/payloads/${a.ref.object_id}?inline=1`
+        const downloadURL = `/api/v1/spaces/${space}/payloads/${a.ref.object_id}`
+        return <button key={a.id} type="button" className="attached-image-button" title={a.name}
+          onClick={() => setLightbox({ src: inlineURL, name: a.name, download: downloadURL })}>
+          <img className="attached-image-thumb" src={inlineURL} alt={a.name} loading="lazy" />
+        </button>
+      })}
+    </div>}
+    {localImages && localImages.length > 0 && <div className="attached-images">
+      {localImages.map((src, i) => <img key={i} className="attached-image-thumb" src={src} alt={`待发送图片 ${i + 1}`} />)}
+    </div>}
+    <MessageText text={text} plain={role === 'user'} live={live} />
+    {fileAttachments.map(a => <a className="attached-file icon-link" key={a.id} href={`/api/v1/spaces/${space}/payloads/${a.ref.object_id}`} download><Icon name="file" size={16} />{a.name}</a>)}
+    {contentID && <a className="attached-file icon-link" href={`/api/v1/spaces/${space}/payloads/${contentID}`} download><Icon name="download" size={16} />下载完整内容</a>}
+    {pending && <small>正在发送…</small>}
+  </div>
   return <article className={`chat-turn ${role}`}>
-    {role === 'assistant' && <div className="assistant-label"><Icon name="bot" size={25} className="assistant-icon" /><strong>助手</strong>{live?.incomplete && <small>输出未完成</small>}</div>}
-    <div className="chat-turn-content">
-      {imageAttachments.length > 0 && <div className="attached-images">
-        {imageAttachments.map(a => {
-          const inlineURL = `/api/v1/spaces/${space}/payloads/${a.ref.object_id}?inline=1`
-          const downloadURL = `/api/v1/spaces/${space}/payloads/${a.ref.object_id}`
-          return <button key={a.id} type="button" className="attached-image-button" title={a.name}
-            onClick={() => setLightbox({ src: inlineURL, name: a.name, download: downloadURL })}>
-            <img className="attached-image-thumb" src={inlineURL} alt={a.name} loading="lazy" />
-          </button>
-        })}
+    {role === 'assistant' ? <>
+      <div className="assistant-label"><Icon name="bot" size={25} className="assistant-icon" /><strong>助手</strong>{live?.incomplete && <small>输出未完成</small>}</div>
+      {bubble}
+    </> : <div className={`user-message-stack${copied ? ' is-copied' : ''}`}>
+      {text && <div className="user-message-actions">
+        <button
+          type="button"
+          className={`icon-button user-message-copy${copied ? ' is-copied' : ''}`}
+          aria-label={copied ? '已复制消息' : '复制消息'}
+          title={copied ? '已复制' : '复制消息'}
+          onClick={() => { void handleCopy() }}
+        >
+          <Icon name={copied ? 'check' : 'copy'} size={15} />
+        </button>
       </div>}
-      {localImages && localImages.length > 0 && <div className="attached-images">
-        {localImages.map((src, i) => <img key={i} className="attached-image-thumb" src={src} alt={`待发送图片 ${i + 1}`} />)}
-      </div>}
-      <MessageText text={text} plain={role === 'user'} live={live} />
-      {fileAttachments.map(a => <a className="attached-file icon-link" key={a.id} href={`/api/v1/spaces/${space}/payloads/${a.ref.object_id}`} download><Icon name="file" size={16} />{a.name}</a>)}
-      {contentID && <a className="attached-file icon-link" href={`/api/v1/spaces/${space}/payloads/${contentID}`} download><Icon name="download" size={16} />下载完整内容</a>}
-      {pending && <small>正在发送…</small>}
-    </div>
+      {bubble}
+      {formattedTime && <time className="user-message-time" dateTime={timestamp}>{formattedTime}</time>}
+    </div>}
     {lightbox && <div className="image-lightbox" role="dialog" aria-modal="true" aria-label={lightbox.name} onClick={() => setLightbox(null)}>
       <div className="image-lightbox-body" onClick={event => event.stopPropagation()}>
         <div className="image-lightbox-bar">

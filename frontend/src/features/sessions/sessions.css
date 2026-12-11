@@ -370,7 +370,72 @@ button.conversation-copy-id { width: 30px; height: 32px; flex: none; }
 .empty-conversation p { margin: 0; font-size: 13px; }
 .chat-turn { min-width: 0; margin: 0 0 22px; font-size: 14px; }
 .chat-turn.user { display: flex; justify-content: flex-end; }
-.chat-turn.user .chat-turn-content { max-width: min(88%, 640px); padding: 11px 15px; border-radius: 16px; background: var(--surface-raised); }
+.user-message-stack {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  min-width: 0;
+  max-width: min(88%, 640px);
+}
+.chat-turn.user .chat-turn-content { max-width: 100%; min-width: 0; padding: 11px 15px; border-radius: 16px; background: var(--surface-raised); }
+.user-message-actions {
+  position: absolute;
+  right: 100%;
+  bottom: 7px;
+  display: flex;
+  align-items: center;
+  padding-inline-end: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .15s ease;
+}
+button.icon-button.user-message-copy {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+}
+button.icon-button.user-message-copy:enabled:is(:hover, :focus-visible) {
+  background: var(--hover);
+  color: var(--text);
+}
+button.icon-button.user-message-copy.is-copied {
+  color: var(--success);
+  border-color: #a5d2af40;
+}
+.user-message-time {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 4px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  opacity: 0;
+  transform: translateY(-2px);
+  pointer-events: none;
+  transition: opacity .15s ease, transform .15s ease;
+}
+.user-message-stack:hover .user-message-actions,
+.user-message-stack:focus-within .user-message-actions,
+.user-message-stack.is-copied .user-message-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+.user-message-stack:hover .user-message-time,
+.user-message-stack:focus-within .user-message-time {
+  opacity: 1;
+  transform: translateY(0);
+}
+@media (prefers-reduced-motion: reduce) {
+  .user-message-actions,
+  .user-message-time { transition: none; }
+}
 .chat-plain { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; }
 .assistant-label { display: flex; align-items: center; gap: 9px; margin-bottom: 8px; font-size: 14px; }
 .assistant-label small { color: var(--warning); margin: 0; }
