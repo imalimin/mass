@@ -8,9 +8,9 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { APIError, list, newRequestKey, request, type Schema } from '../../lib/api'
+import { sortByTimestampDesc } from '../../lib/sort'
 import { AgentEditor } from './AgentEditor'
 import { DeleteSkillDialog, SkillEditor } from './SkillEditor'
-import { sortSkillsByUpdatedAt } from './skills'
 
 type Kind = 'agent' | 'skill'
 type Draft = Schema['DefinitionDraft']
@@ -109,8 +109,8 @@ export function Catalog({ space, kind }: { space: Schema['Space']; kind: Kind })
   const select = (id: string) => navigate(`${base}/${id}`)
   const isAgent = kind === 'agent', kindLabel = isAgent ? 'Agent' : 'Skill'
   const items = useMemo(
-    () => (!query.data ? [] : isAgent ? query.data : sortSkillsByUpdatedAt(query.data)),
-    [query.data, isAgent],
+    () => sortByTimestampDesc(query.data ?? [], item => item.updated_at),
+    [query.data],
   )
   const create = useMutation({
     mutationFn: () => request<Draft>(base, 'POST', { name }),

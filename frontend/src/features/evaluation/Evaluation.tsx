@@ -7,6 +7,7 @@ import { Icon } from '../../components/Icon'
 import { useSnackbar } from '../../components/Snackbar'
 import { WorkspaceListTable, WorkspaceListToolbar } from '../../components/WorkspaceList'
 import { list, request, type Schema } from '../../lib/api'
+import { sortByTimestampDesc } from '../../lib/sort'
 import { sortVersionsDesc } from '../../lib/versions'
 import { DatasetEditor } from './DatasetEditor'
 import { ExperimentDetail } from './ExperimentDetail'
@@ -43,6 +44,10 @@ function Datasets({ workspace }: { workspace: Schema['Space'] }) {
   const client = useQueryClient(), navigate = useNavigate(), { showSnackbar } = useSnackbar()
   const importInput = useRef<HTMLInputElement>(null)
   const datasets = useQuery({ queryKey: ['private', space, 'evaluation', 'datasets'], queryFn: ({ signal }) => list<Dataset>(`${base}/datasets`, signal) })
+  const sortedDatasets = useMemo(
+    () => sortByTimestampDesc(datasets.data ?? [], item => item.saved_at),
+    [datasets.data],
+  )
   const importDataset = useMutation({
     mutationFn: async (file: File) => {
       if (file.size > 2 * 1024 * 1024) throw new Error('JSON 文件不能超过 2 MB。')
@@ -100,9 +105,9 @@ function Datasets({ workspace }: { workspace: Schema['Space'] }) {
     {datasets.isPending && <p role="status">正在读取评测集…</p>}
     {[datasets.error, importDataset.error].filter(Boolean).map((error, i) => <p role="alert" key={i}>{errorText(error)}</p>)}
     {datasets.data?.length === 0 && <p className="muted">创建第一份评测集，或直接点击右上角「导入 JSON」从文件导入。</p>}
-    {!!datasets.data?.length && <WorkspaceListTable label="评测集列表" className="dataset-list-table"
+    {!!sortedDatasets.length && <WorkspaceListTable label="评测集列表" className="dataset-list-table"
       columns={['名称', '当前版本', '用例数', '保存时间']}>
-      {datasets.data.map(d => <tr key={d.id}>
+      {sortedDatasets.map(d => <tr key={d.id}>
         <td><Link className="workspace-list-name" to={`${path}/${d.id}`}>{d.name}</Link></td>
         <td>v{d.version}</td>
         <td>{d.case_count}</td>
@@ -138,6 +143,14 @@ function Experiments({ workspace }: { workspace: Schema['Space'] }) {
   const agents = useQuery({ queryKey: ['private', space, 'evaluation', 'agents'], queryFn: ({ signal }) => list<Schema['Definition']>(`/spaces/${space}/agents`, signal), enabled: creating })
   const experiments = useQuery({ queryKey: ['private', space, 'evaluation', 'experiments'], queryFn: ({ signal }) => list<Experiment>(`${base}/experiments`, signal), refetchInterval: q => q.state.error ? false : 3000 })
   const versions = useQuery({ queryKey: ['private', space, 'evaluation', 'versions', agentID], queryFn: ({ signal }) => list<Schema['DefinitionVersion']>(`/spaces/${space}/agents/${agentID}/versions`, signal), enabled: creating && !!agentID })
+  const sortedDatasets = useMemo(
+    () => sortByTimestampDesc(datasets.data ?? [], item => item.saved_at),
+    [datasets.data],
+  )
+  const sortedAgents = useMemo(
+    () => sortByTimestampDesc((agents.data ?? []).filter(a => !a.archived), item => item.updated_at),
+    [agents.data],
+  )
   const activeVersions = useMemo(
     () => sortVersionsDesc(versions.data ?? []).filter(v => !v.archived && !v.debug),
     [versions.data],
@@ -196,13 +209,13 @@ function Experiments({ workspace }: { workspace: Schema['Space'] }) {
             <label>评测集
               <select aria-label="评测集" required autoFocus value={datasetID} onChange={e => { change(); setDatasetID(e.target.value) }}>
                 <option value="">选择评测集</option>
-                {datasets.data?.map(d => <option key={d.id} value={d.id} disabled={d.case_count === 0}>{d.name} · v{d.version} · {d.case_count} 条用例</option>)}
+                {sortedDatasets.map(d => <option key={d.id} value={d.id} disabled={d.case_count === 0}>{d.name} · v{d.version} · {d.case_count} 条用例</option>)}
               </select>
             </label>
             <label>Agent
               <select aria-label="Agent" required value={agentID} onChange={e => { change(); setAgentID(e.target.value); setVersionID('') }}>
                 <option value="">选择 Agent</option>
-                {agents.data?.filter(a => !a.archived).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                {sortedAgents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
               </select>
             </label>
             <label>发布版本
