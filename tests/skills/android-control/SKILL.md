@@ -32,6 +32,7 @@ CTL="$MASS_SKILLS_DIR/android-control/scripts/android-ctl"
      - `device_locked: true` → 用 `ask_user` 提醒用户解锁屏幕。
 2. **优先使用无障碍 `ui` 控件编号 `--ref`**（有树时最快最准）：
    - 当 `ui` 返回 `node_count > 0` 时，直接用 `"$CTL" tap --ref <n> --snapshot <id>` 与 `"$CTL" input "文本" --ref <n> --enter`。
+   - **精准滚动定位**：滚动前先确认当前页面锚点（例如目标 Tab/标题，切勿只凭包名就在错误页面循环盲滑）。`scroll` 默认采用安全区无惯性精准拖拽（终点停顿消惯性，不会过冲或误拉状态栏）；查找目标项优先用 `"$CTL" scroll down --until-text "目标" [--ref <容器>]`，命中后直接返回 `matched_node` 与最新 `snapshot_id`，遇到 `changed: false` 或 `stop_reason: "boundary_reached"` 立即停止。仅在确需快速甩屏翻页时再加 `--fling`。
 3. **无障碍树为空（`node_count: 0`）或纯视觉控件时，直接切视觉网格模式**：
    - **重要提速规则**：一旦某个 App 首次 `ui` 返回 `node_count: 0`，**后续在该 App 内不要反复再调 `ui`**，直接用 `screenshot`！
    - `screenshot` 默认（未传 `--no-grid` 时，或在 `--som` 控件 `< 5` 时）**自动叠加 `0..1000` 归一化坐标网格**（青色主线每 `100` 格、琥珀色水平辅线每 `50` 格，且绿色十字 `last(nx,ny)` 标出最近一次点击落点），默认以 **10 图循环覆写**写入 `.android-ctl/screen-0.jpg` ~ `screen-9.jpg`。
@@ -61,8 +62,8 @@ CTL="$MASS_SKILLS_DIR/android-control/scripts/android-ctl"
 | 截屏 | `"$CTL" screenshot [--som] [--grid\|--no-grid] [--max-width 900]` | API 30+ 截屏（默认画 `0..1000` 网格 + 落点绿十字） |
 | 点击 | `"$CTL" tap --ref 3` / `"$CTL" tap --norm 400,200` | 支持 `--ref`、`--text`、`--id`、`--xy`、`--norm` |
 | 长按 | `"$CTL" long-press --norm 400,600 --ms 800` | 同 `tap` 选择器 |
-| 滚动 | `"$CTL" scroll down --distance 0.6` | `down` 向下浏览更多内容，支持 `up/down/left/right` |
-| 自定义滑动 | `"$CTL" swipe 540,1600 540,600 --ms 300` | 按像素坐标滑动 |
+| 滚动 | `"$CTL" scroll down [--distance 0.5] [--ref 7] [--until-text "目标"] [--fling]` | 默认安全区无惯性精准滚动，支持容器 `--ref`、闭环查找 `--until-text` 与边界检测 `changed` |
+| 自定义滑动 | `"$CTL" swipe 540,1600 540,600 [--ms 450] [--fling]` | 按像素坐标滑动（默认终点停顿消惯性，加 `--fling` 快速甩屏） |
 | 输入文本 | `"$CTL" input "你好" [--ref 4 \| --norm 400,950] [--clear] [--enter]` | 自动校验写入并回退剪贴板粘贴 |
 | 系统按键 | `"$CTL" key back` | 支持 `back/home/recents/notifications/quick-settings/enter` |
 | 等待条件 | `"$CTL" wait --text "搜索结果" --timeout 8` | 也支持 `--pkg` 或 `--idle` |

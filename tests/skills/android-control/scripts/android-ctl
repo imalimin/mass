@@ -180,8 +180,8 @@ commands:
   screenshot [--out PATH] [--max-width 900] [--som] [--grid|--no-grid]
   tap [--ref N] [--snapshot ID] [--text T] [--id ID] [--xy x,y] [--norm nx,ny]
   long-press [--ref N] [--snapshot ID] [--text T] [--id ID] [--xy x,y] [--norm nx,ny] [--ms 800]
-  swipe <x1,y1> <x2,y2> [--ms 320]
-  scroll <up|down|left|right> [--distance 0.6] [--ms 320]
+  swipe <x1,y1> <x2,y2> [--ms 450] [--fling] [--hold-ms 110]
+  scroll <up|down|left|right> [--distance 0.5] [--ms 450] [--fling] [--ref N] [--snapshot ID] [--until-text T] [--max-steps 6]
   input <text> [--ref N] [--snapshot ID] [--xy x,y] [--norm nx,ny] [--clear] [--enter]
   key <back|home|recents|notifications|quick-settings|enter>
   app list [--query Q] | app open <target> | app current | app return
@@ -367,12 +367,17 @@ case "$CMD" in
         ;;
 
     swipe)
-        [ $# -lt 2 ] && die_json "bad_request" "Usage: android-ctl swipe <x1,y1> <x2,y2> [--ms 320]"
+        [ $# -lt 2 ] && die_json "bad_request" "Usage: android-ctl swipe <x1,y1> <x2,y2> [--ms 450] [--fling] [--hold-ms 110]"
         start_xy="$1"; end_xy="$2"; shift 2
-        ms="320"
+        ms=""
+        fling="false"
+        hold_ms=""
         while [ $# -gt 0 ]; do
             case "$1" in
                 --ms) ms="$2"; shift 2 ;;
+                --fling) fling="true"; shift ;;
+                --hold-ms) hold_ms="$2"; shift 2 ;;
+                -h|--help) show_help; exit 0 ;;
                 *) die_json "bad_request" "Unknown swipe option: $1" ;;
             esac
         done
@@ -380,22 +385,45 @@ case "$CMD" in
         x1="$PAIR_X"; y1="$PAIR_Y"
         parse_pair "$end_xy" "end"
         x2="$PAIR_X"; y2="$PAIR_Y"
-        http_json "POST" "/swipe" "{\"x1\":$x1,\"y1\":$y1,\"x2\":$x2,\"y2\":$y2,\"duration_ms\":$ms}"
+        fields="\"x1\":$x1,\"y1\":$y1,\"x2\":$x2,\"y2\":$y2,\"fling\":$fling"
+        [ -n "$ms" ] && fields="$fields,\"duration_ms\":$ms"
+        [ -n "$hold_ms" ] && fields="$fields,\"hold_end_ms\":$hold_ms"
+        http_json "POST" "/swipe" "{$fields}"
         ;;
 
     scroll)
-        [ $# -lt 1 ] && die_json "bad_request" "Usage: android-ctl scroll <up|down|left|right> [--distance 0.6] [--ms 320]"
+        [ $# -lt 1 ] && die_json "bad_request" "Usage: android-ctl scroll <up|down|left|right> [--distance 0.5] [--ms 450] [--fling] [--ref N] [--snapshot ID] [--until-text T] [--max-steps 6]"
         dir="$1"; shift
-        dist="0.6"
-        ms="320"
+        dist="0.5"
+        ms=""
+        fling="false"
+        hold_ms=""
+        ref=""
+        snapshot=""
+        until_text=""
+        max_steps=""
         while [ $# -gt 0 ]; do
             case "$1" in
                 --distance) dist="$2"; shift 2 ;;
                 --ms) ms="$2"; shift 2 ;;
+                --fling) fling="true"; shift ;;
+                --hold-ms) hold_ms="$2"; shift 2 ;;
+                --ref) ref="$2"; shift 2 ;;
+                --snapshot) snapshot="$2"; shift 2 ;;
+                --until-text) until_text="$2"; shift 2 ;;
+                --max-steps) max_steps="$2"; shift 2 ;;
+                -h|--help) show_help; exit 0 ;;
                 *) die_json "bad_request" "Unknown scroll option: $1" ;;
             esac
         done
-        http_json "POST" "/swipe" "{\"direction\":$(json_str "$dir"),\"distance\":$dist,\"duration_ms\":$ms}"
+        fields="\"direction\":$(json_str "$dir"),\"distance\":$dist,\"fling\":$fling"
+        [ -n "$ms" ] && fields="$fields,\"duration_ms\":$ms"
+        [ -n "$hold_ms" ] && fields="$fields,\"hold_end_ms\":$hold_ms"
+        [ -n "$ref" ] && fields="$fields,\"ref\":$ref"
+        [ -n "$snapshot" ] && fields="$fields,\"snapshot_id\":$(json_str "$snapshot")"
+        [ -n "$until_text" ] && fields="$fields,\"until_text\":$(json_str "$until_text")"
+        [ -n "$max_steps" ] && fields="$fields,\"max_steps\":$max_steps"
+        http_json "POST" "/swipe" "{$fields}"
         ;;
 
     input)

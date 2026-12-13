@@ -285,53 +285,199 @@ object DeviceControlServer {
             req.method == "POST" && req.path == "/swipe" -> {
                 val svc = requireReadyService()
                 val body = parseJsonBody(req.body)
-                val direction = body.optString("direction", "").trim().lowercase()
-                val durationMs = body.optLong("duration_ms", 320L).coerceIn(50L, 4000L)
+                var direction = body.optString("direction", "").trim().lowercase()
+                val untilText = body.optString("until_text", "").trim()
+                val maxSteps = body.optInt("max_steps", 6).coerceIn(1, 15)
+                val fling = body.optBoolean("fling", false)
+                val defaultDuration = if (fling) {
+                    SwipePlanner.DEFAULT_FLING_DURATION_MS
+                } else {
+                    SwipePlanner.DEFAULT_PRECISE_DURATION_MS
+                }
+                val durationMs = if (body.has("duration_ms") && !body.isNull("duration_ms")) {
+                    body.optLong("duration_ms", defaultDuration).coerceIn(50L, 4000L)
+                } else {
+                    defaultDuration
+                }
+                val holdEndMs = if (fling) {
+                    0L
+                } else if (body.has("hold_end_ms") && !body.isNull("hold_end_ms")) {
+                    body.optLong("hold_end_ms", SwipePlanner.DEFAULT_PRECISE_HOLD_END_MS).coerceIn(0L, 400L)
+                } else {
+                    SwipePlanner.DEFAULT_PRECISE_HOLD_END_MS
+                }
+                val ref = if (body.has("ref") && !body.isNull("ref")) body.optInt("ref") else null
+                val snapshotId = body.optString("snapshot_id", "").ifBlank { null }
                 val (sw, sh, _) = svc.getScreenMetrics()
 
-                val (x1, y1, x2, y2, summary) = if (direction.isNotEmpty()) {
-                    val dist = body.optDouble("distance", 0.6).coerceIn(0.1, 0.9)
-                    val cx = sw * 0.5f
-                    val cy = sh * 0.5f
-                    val dx = (sw * dist * 0.5).toFloat()
-                    val dy = (sh * dist * 0.5).toFloat()
-                    when (direction) {
-                        // scroll down = reveal lower content = finger swipes bottom -> top
-                        "down" -> SwipeCoords(cx, cy + dy, cx, cy - dy, "向下滚动页面")
-                        "up" -> SwipeCoords(cx, cy - dy, cx, cy + dy, "向上滚动页面")
-                        "right" -> SwipeCoords(cx + dx, cy, cx - dx, cy, "向右滑动页面")
-                        "left" -> SwipeCoords(cx - dx, cy, cx + dx, cy, "向左滑动页面")
-                        else -> throw ControlException(400, "bad_request", "Unsupported direction '$direction'. Expected up|down|left|right.")
+                val container = if (ref != null) {
+                    val node = svc.resolveNodeFromSnapshot(
+                        ref = ref,
+                        snapshotId = snapshotId,
+                        textQuery = null,
+                        resIdQuery = null
+                    )
+                    SwipeContainerBounds(
+                        left = node.left,
+                        top = node.top,
+                        right = node.right,
+                        bottom = node.bottom,
+                        label = node.displayLabel()
+                    )
+                } else {
+                    null
+                }
+
+                if (direction.isEmpty() && untilText.isNotEmpty()) {
+                    direction = "down"
+                }
+
+                val planned = if (direction.isNotEmpty()) {
+                    val dist = if (body.has("distance") && !body.isNull("distance")) {
+                        body.optDouble("distance", SwipePlanner.DEFAULT_PRECISE_DISTANCE)
+                    } else {
+                        SwipePlanner.DEFAULT_PRECISE_DISTANCE
                     }
+                    SwipePlanner.planDirectionalSwipe(
+                        screenWidth = sw,
+                        screenHeight = sh,
+                        direction = direction,
+                        distance = dist,
+                        container = container
+                    )
                 } else if (body.has("x1") && body.has("y1") && body.has("x2") && body.has("y2")) {
                     val sx1 = body.optDouble("x1").toFloat()
                     val sy1 = body.optDouble("y1").toFloat()
                     val sx2 = body.optDouble("x2").toFloat()
                     val sy2 = body.optDouble("y2").toFloat()
-                    SwipeCoords(sx1, sy1, sx2, sy2, "滑动屏幕 (${sx1.roundToInt()},${sy1.roundToInt()} → ${sx2.roundToInt()},${sy2.roundToInt()})")
+                    PlannedSwipe(
+                        sx1,
+                        sy1,
+                        sx2,
+                        sy2,
+                        "滑动屏幕 (${sx1.roundToInt()},${sy1.roundToInt()} → ${sx2.roundToInt()},${sy2.roundToInt()})"
+                    )
                 } else {
                     throw ControlException(400, "bad_request", "Provide either direction or (x1,y1,x2,y2).")
                 }
 
                 val fgPkg = svc.getForegroundPackage()
-                requireAuthorization(svc, headerSessionId, fgPkg, "", summary)
-
-                val ok = svc.dispatchSwipe(x1, y1, x2, y2, durationMs)
-                if (!ok) {
-                    throw ControlException(500, "gesture_failed", "System rejected or cancelled swipe gesture.")
+                val authSummary = if (untilText.isNotEmpty()) {
+                    "${planned.summary}查找「${untilText.take(24)}」"
+                } else {
+                    planned.summary
                 }
-                writeJson(
-                    output,
-                    200,
-                    JSONObject().apply {
-                        put("ok", true)
-                        put("x1", x1.roundToInt())
-                        put("y1", y1.roundToInt())
-                        put("x2", x2.roundToInt())
-                        put("y2", y2.roundToInt())
-                        put("duration_ms", durationMs)
+                requireAuthorization(svc, headerSessionId, fgPkg, "", authSummary)
+
+                if (untilText.isNotEmpty()) {
+                    var snap = svc.dumpUiTree(interactiveOnly = false, maxNodes = 250)
+                    var matchedNode = SwipePlanner.findMatchingNode(snap, untilText)
+                    var stepsDone = 0
+                    var stopReason = if (matchedNode != null) "matched" else "max_steps_reached"
+                    if (matchedNode == null) {
+                        var prevFp = SwipePlanner.uiFingerprint(snap)
+                        for (step in 1..maxSteps) {
+                            if (DeviceControlAuthorizer.isEmergencyStopped(headerSessionId.orEmpty())) {
+                                throw ControlException(
+                                    403,
+                                    "emergency_stopped",
+                                    "User pressed Emergency Stop for this session."
+                                )
+                            }
+                            val ok = svc.dispatchSwipe(
+                                planned.x1,
+                                planned.y1,
+                                planned.x2,
+                                planned.y2,
+                                durationMs,
+                                holdEndMs
+                            )
+                            if (!ok) {
+                                throw ControlException(500, "gesture_failed", "System rejected or cancelled swipe gesture.")
+                            }
+                            stepsDone = step
+                            delay(150L)
+                            snap = svc.dumpUiTree(interactiveOnly = false, maxNodes = 250)
+                            matchedNode = SwipePlanner.findMatchingNode(snap, untilText)
+                            if (matchedNode != null) {
+                                stopReason = "matched"
+                                break
+                            }
+                            val curFp = SwipePlanner.uiFingerprint(snap)
+                            if (snap.nodes.isNotEmpty() && curFp == prevFp) {
+                                stopReason = "boundary_reached"
+                                break
+                            }
+                            prevFp = curFp
+                        }
                     }
-                )
+                    writeJson(
+                        output,
+                        200,
+                        JSONObject().apply {
+                            put("ok", true)
+                            put("found", matchedNode != null)
+                            put("steps", stepsDone)
+                            put("stop_reason", stopReason)
+                            put("snapshot_id", snap.snapshotId)
+                            if (matchedNode != null) {
+                                put("matched_node", matchedNode.toJson())
+                            }
+                            put("x1", planned.x1.roundToInt())
+                            put("y1", planned.y1.roundToInt())
+                            put("x2", planned.x2.roundToInt())
+                            put("y2", planned.y2.roundToInt())
+                            put("duration_ms", durationMs)
+                            put("hold_end_ms", holdEndMs)
+                            put("fling", fling)
+                        }
+                    )
+                } else {
+                    val beforeSnap = if (direction.isNotEmpty()) {
+                        svc.dumpUiTree(interactiveOnly = false, maxNodes = 200)
+                    } else {
+                        null
+                    }
+                    val ok = svc.dispatchSwipe(
+                        planned.x1,
+                        planned.y1,
+                        planned.x2,
+                        planned.y2,
+                        durationMs,
+                        holdEndMs
+                    )
+                    if (!ok) {
+                        throw ControlException(500, "gesture_failed", "System rejected or cancelled swipe gesture.")
+                    }
+                    var changed: Boolean? = null
+                    var afterSnapshotId: String? = null
+                    if (beforeSnap != null && beforeSnap.nodes.isNotEmpty()) {
+                        delay(80L)
+                        val afterSnap = svc.dumpUiTree(interactiveOnly = false, maxNodes = 200)
+                        changed = SwipePlanner.uiFingerprint(afterSnap) != SwipePlanner.uiFingerprint(beforeSnap)
+                        afterSnapshotId = afterSnap.snapshotId
+                    }
+                    writeJson(
+                        output,
+                        200,
+                        JSONObject().apply {
+                            put("ok", true)
+                            put("x1", planned.x1.roundToInt())
+                            put("y1", planned.y1.roundToInt())
+                            put("x2", planned.x2.roundToInt())
+                            put("y2", planned.y2.roundToInt())
+                            put("duration_ms", durationMs)
+                            put("hold_end_ms", holdEndMs)
+                            put("fling", fling)
+                            if (changed != null) {
+                                put("changed", changed)
+                            }
+                            if (!afterSnapshotId.isNullOrBlank()) {
+                                put("snapshot_id", afterSnapshotId)
+                            }
+                        }
+                    )
+                }
             }
 
             req.method == "POST" && req.path == "/input" -> {
@@ -636,14 +782,6 @@ object DeviceControlServer {
             }
         }
     }
-
-    private data class SwipeCoords(
-        val x1: Float,
-        val y1: Float,
-        val x2: Float,
-        val y2: Float,
-        val summary: String
-    )
 
     private data class HttpRequest(
         val method: String,

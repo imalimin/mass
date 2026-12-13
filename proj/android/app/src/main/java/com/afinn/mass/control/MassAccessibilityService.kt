@@ -3,6 +3,7 @@ package com.afinn.mass.control
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.app.KeyguardManager
+import androidx.annotation.RequiresApi
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -557,7 +558,14 @@ class MassAccessibilityService : AccessibilityService() {
         return ok
     }
 
-    suspend fun dispatchSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 320L): Boolean {
+    suspend fun dispatchSwipe(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        durationMs: Long = SwipePlanner.DEFAULT_PRECISE_DURATION_MS,
+        holdEndMs: Long = SwipePlanner.DEFAULT_PRECISE_HOLD_END_MS
+    ): Boolean {
         val (w, h, _) = getScreenMetrics()
         val maxX = max(1f, (w - 1).toFloat())
         val maxY = max(1f, (h - 1).toFloat())
@@ -565,12 +573,96 @@ class MassAccessibilityService : AccessibilityService() {
         val sy1 = y1.coerceIn(1f, maxY)
         val sx2 = x2.coerceIn(1f, maxX)
         val sy2 = y2.coerceIn(1f, maxY)
+        val moveMs = durationMs.coerceIn(50L, 4000L)
+        val holdMs = if (holdEndMs > 0L) holdEndMs.coerceIn(40L, 400L) else 0L
+        val bounds = RectF(min(sx1, sx2), min(sy1, sy2), max(sx1, sx2), max(sy1, sy2))
+        if (holdMs > 0L && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return dispatchControlledSwipeGesture(sx1, sy1, sx2, sy2, moveMs, holdMs, bounds)
+        }
         val path = Path().apply {
             moveTo(sx1, sy1)
             lineTo(sx2, sy2)
         }
-        val bounds = RectF(min(sx1, sx2), min(sy1, sy2), max(sx1, sx2), max(sy1, sy2))
-        return dispatchPathGesture(path, durationMs.coerceIn(50L, 4000L), bounds)
+        return dispatchPathGesture(path, moveMs, bounds)
+    }
+
+    /**
+     * Dispatches a two-stage continued swipe (drag -> stationary dwell at endpoint -> lift)
+     * so Android's VelocityTracker velocity decays to ~0 before ACTION_UP, preventing
+     * high-speed fling overshoot on RecyclerView/ScrollView lists.
+     */
+    @RequiresApi(Build.VERSION_CODES.O)
+    private suspend fun dispatchControlledSwipeGesture(
+        sx1: Float,
+        sy1: Float,
+        sx2: Float,
+        sy2: Float,
+        moveDurationMs: Long,
+        holdEndMs: Long,
+        gestureBounds: RectF
+    ): Boolean {
+        suspend fun runOnce(): GestureDispatchOutcome {
+            return ControlOverlayController.withPassThroughForGesture(gestureBounds) {
+                val movePath = Path().apply {
+                    moveTo(sx1, sy1)
+                    lineTo(sx2, sy2)
+                }
+                val holdPath = Path().apply {
+                    moveTo(sx2, sy2)
+                }
+                val moveStroke = GestureDescription.StrokeDescription(movePath, 0L, moveDurationMs, true)
+                val holdStroke = moveStroke.continueStroke(holdPath, 0L, holdEndMs, false)
+                val moveGesture = GestureDescription.Builder().addStroke(moveStroke).build()
+                val holdGesture = GestureDescription.Builder().addStroke(holdStroke).build()
+                val done = CompletableDeferred<GestureDispatchOutcome>()
+                val scheduled = withContext(Dispatchers.Main) {
+                    dispatchGesture(
+                        moveGesture,
+                        object : GestureResultCallback() {
+                            override fun onCompleted(gestureDescription: GestureDescription?) {
+                                val holdScheduled = dispatchGesture(
+                                    holdGesture,
+                                    object : GestureResultCallback() {
+                                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                                            done.complete(GestureDispatchOutcome.COMPLETED)
+                                        }
+
+                                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                                            done.complete(GestureDispatchOutcome.CANCELLED)
+                                        }
+                                    },
+                                    null
+                                )
+                                if (!holdScheduled) {
+                                    done.complete(GestureDispatchOutcome.FAILED)
+                                }
+                            }
+
+                            override fun onCancelled(gestureDescription: GestureDescription?) {
+                                done.complete(GestureDispatchOutcome.CANCELLED)
+                            }
+                        },
+                        null
+                    )
+                }
+                if (!scheduled) return@withPassThroughForGesture GestureDispatchOutcome.FAILED
+                withTimeoutOrNull(moveDurationMs + holdEndMs + 5000L) { done.await() }
+                    ?: GestureDispatchOutcome.FAILED
+            }
+        }
+
+        val first = runOnce()
+        if (first == GestureDispatchOutcome.COMPLETED) return true
+        if (first == GestureDispatchOutcome.CANCELLED) {
+            val sid = ControlOverlayController.currentSessionId()
+            if (!DeviceControlAuthorizer.isEmergencyStopped(sid)) {
+                delay(150L)
+                if (!DeviceControlAuthorizer.isEmergencyStopped(sid)) {
+                    return runOnce() == GestureDispatchOutcome.COMPLETED
+                }
+            }
+        }
+        return false
     }
 
     private suspend fun dispatchPathGesture(
