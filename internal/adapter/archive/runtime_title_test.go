@@ -35,11 +35,9 @@ func TestFirstRunTitleExtraction(t *testing.T) {
 			},
 			Tools: []sessionlog.Tool{{CallID: "c1", Name: "read_file"}},
 		}),
-		// Summary step must be skipped.
-		encode(sessionlog.Step{
-			Header:  sessionlog.Header{Seq: 4, Type: sessionlog.ModelStep, Role: "assistant", RunID: firstRun},
-			Purpose: "summary",
-			Model:   trace.Model{Status: "succeeded", Text: "上下文摘要不应作为标题"},
+		encode(sessionlog.Summary{
+			Header:  sessionlog.Header{Seq: 4, Type: sessionlog.ContextSummary, Role: "assistant", RunID: firstRun},
+			Summary: run.ContextSummary{Text: "上下文摘要不应作为标题"},
 		}),
 		// Failed step must be skipped.
 		encode(sessionlog.Step{
@@ -131,7 +129,7 @@ func TestRehydrateTracksFirstRunAndStoredTitle(t *testing.T) {
 	}
 }
 
-func TestIsSummaryAttemptAndImmediateTitleOnResponseCompleted(t *testing.T) {
+func TestImmediateTitleOnResponseCompleted(t *testing.T) {
 	runID := storage.NewShortID()
 	spaceID := storage.NewShortID()
 	sessionID := storage.NewShortID()
@@ -149,16 +147,7 @@ func TestIsSummaryAttemptAndImmediateTitleOnResponseCompleted(t *testing.T) {
 		}
 	}
 
-	// 1. Summary attempt should NOT populate title.
-	sumAttempt := "attempt-summary"
-	sumStart := journal.New("actor", "model.attempt.started", runID, journal.AttemptData{ID: sumAttempt, Purpose: "summary"})
-	sumResp := journal.New("actor", "model.response.completed", runID, journal.ResponseData{AttemptID: sumAttempt, Preview: "这是上下文摘要"})
-	appendBatch(sumStart, sumResp)
-	if conv.session.Title != "" {
-		t.Fatalf("summary response must not set title, got %q", conv.session.Title)
-	}
-
-	// 2. Tool-call task attempt should NOT populate title.
+	// Tool-call task attempt should NOT populate title.
 	toolAttempt := "attempt-tool"
 	toolStart := journal.New("actor", "model.attempt.started", runID, journal.AttemptData{ID: toolAttempt, Purpose: "task"})
 	toolResp := journal.New("actor", "model.response.completed", runID, journal.ResponseData{
@@ -171,7 +160,7 @@ func TestIsSummaryAttemptAndImmediateTitleOnResponseCompleted(t *testing.T) {
 		t.Fatalf("tool-call response must not set title, got %q", conv.session.Title)
 	}
 
-	// 3. Non-tool-call task attempt immediately sets title (first 16 runes).
+	// Non-tool-call task attempt immediately sets title (first 16 runes).
 	finalAttempt := "attempt-final"
 	finalStart := journal.New("actor", "model.attempt.started", runID, journal.AttemptData{ID: finalAttempt, Purpose: "task"})
 	finalResp := journal.New("actor", "model.response.completed", runID, journal.ResponseData{

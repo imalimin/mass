@@ -309,6 +309,8 @@ describe('buildTraceTree', () => {
 
   it('aggregates multiple runs chronologically with runID tagging and focused run highlight', () => {
     const makeRun = (id: string, createdAt: string, startedAt: string, finishedAt: string): RuntimeRun => ({
+      owned_locally: true,
+      owner_stale: false,
       id,
       space_id: 'sp_1',
       session_id: 'se_1',
@@ -487,6 +489,54 @@ describe('buildTraceTree', () => {
     const projectedAfterCompression = compressedTree[0].children[1]
     expect(projectedAfterCompression.kind).toBe('context')
     expect(projectedAfterCompression.badges).toContainEqual({ label: '压缩切换', tone: 'summary' })
+  })
+
+  it('joins summary records to journal events and replaces the covered message prefix', () => {
+    const tree = buildTraceTree({
+      runID: 'compressed',
+      priorMessages: [{ role: 'user', content: 'old text' }, { role: 'assistant', content: 'old reply' }],
+      events: [
+        makeEvent({ event_id: 'sum', run_id: 'compressed', sequence: '12', event_type: 'context.summary.created' }),
+      ],
+      diagnostics: [
+        { seq: 4, type: 'run_accepted', role: 'user', message: { text: 'continue' } },
+        { seq: 5, type: 'context_summary', role: 'assistant', event_id: 'sum', call_id: 'c1',
+          summary: { scope: 'older_turns', text: 'saved', ordered_source_blocks: [{ start: 1, end: 3 }] } },
+        { seq: 6, type: 'model_step', role: 'assistant', model: { status: 'succeeded', text: 'done' } },
+      ],
+    })
+    const [summary, model] = tree[0].children
+    expect(summary.subtitle).toBe('older_turns')
+    expect(summary.sections[0].value).toBe('saved')
+    expect(model.kind).toBe('model')
+    expect(model.sections.find(s => s.kind === 'model_input')?.value).toMatchObject({
+      messages: [{ role: 'summary', content: 'saved' }, { role: 'user', content: 'continue' }],
+    })
+    expect(tree[0].children).toHaveLength(2)
+  })
+
+  it('replaces the overflow notice while retaining the compaction step', () => {
+    const tree = buildTraceTree({
+      runID: 'overflow',
+      events: [],
+      diagnostics: [
+        { seq: 1, type: 'run_accepted', role: 'user', message: { text: 'old' } },
+        { seq: 2, type: 'context_summary', role: 'assistant',
+          summary: { scope: 'emergency_overflow', archive_path: 'tool-outputs/overflow-id.txt', text: 'partial', ordered_source_blocks: [{ start: 1, end: 2 }] } },
+        { seq: 3, type: 'model_step', role: 'assistant', model: { status: 'succeeded', text: 'compacting' } },
+        { seq: 4, type: 'context_summary', role: 'assistant',
+          summary: { scope: 'all_prior', text: 'goal', ordered_source_blocks: [{ start: 2, end: 3 }] } },
+        { seq: 5, type: 'model_step', role: 'assistant', model: { status: 'succeeded', text: 'done' } },
+      ],
+    })
+    const [emergency, retry, , next] = tree[0].children
+    expect(emergency.title).toBe('上下文超限紧急压缩')
+    expect(retry.sections.find(s => s.kind === 'model_input')?.value).toMatchObject({
+      messages: [{ role: 'summary', content: 'partial' }, { role: 'user', content: expect.stringContaining('overflow-id.txt') }],
+    })
+    expect(next.sections.find(s => s.kind === 'model_input')?.value).toMatchObject({
+      messages: [{ role: 'summary', content: 'goal' }, { role: 'assistant', content: 'compacting' }],
+    })
   })
 
   it('nests subagent_run and child model_step records under parent run_subagent tool node', () => {

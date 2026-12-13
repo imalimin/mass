@@ -158,7 +158,7 @@ func Cause(err error) string {
 		{storage.ErrBlobNotFound, "object_not_found"}, {run.ErrOverflow, "context_overflow"},
 		{run.ErrBudget, "budget_exceeded"}, {run.ErrProtocol, "model_protocol_error"},
 		{run.ErrPermission, "permission_revoked"}, {run.ErrCancelled, "run_cancelled"},
-		{run.ErrSummary, "context_summary_failed"}, {run.ErrTool, "unsupported_tool"},
+		{run.ErrTool, "unsupported_tool"},
 		{run.ErrUnavailable, "runtime_unavailable"}, {run.ErrState, "run_state_conflict"},
 		{run.ErrCodeTimeout, "code_timeout"}, {run.ErrNetworkTimeout, "network_timeout"},
 		{run.ErrUnknownEffect, "tool_effect_unknown"}, {storage.ErrInvalid, "invalid_request"},

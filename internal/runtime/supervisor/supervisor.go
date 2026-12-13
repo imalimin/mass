@@ -105,7 +105,7 @@ func Code(err error) string {
 	if err == nil {
 		return ""
 	}
-	for _, candidate := range []error{run.ErrSummary, run.ErrCodeTimeout, run.ErrNetworkTimeout, run.ErrUnknownEffect, run.ErrBudget, run.ErrOverflow, run.ErrCancelled, run.ErrProtocol, run.ErrTool, run.ErrUnavailable, run.ErrPermission, storage.ErrWorkspace} {
+	for _, candidate := range []error{run.ErrCodeTimeout, run.ErrNetworkTimeout, run.ErrUnknownEffect, run.ErrBudget, run.ErrOverflow, run.ErrCancelled, run.ErrProtocol, run.ErrTool, run.ErrUnavailable, run.ErrPermission, storage.ErrWorkspace} {
 		if errors.Is(err, candidate) {
 			return candidate.Error()
 		}

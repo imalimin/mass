@@ -41,6 +41,8 @@ TOS 使用同一个会话目录。宿主在 `<runtime.workspace_temp_root>/.sess
 | `run.claimed` | 调度器成功认领 Run | 从接受到认领的等待时间 |
 | `model.attempt_started` | 模型网关发起一次实际模型调用前 | `attempt_id`、用途（任务或摘要）。发生重试时记录前一次尝试 ID |
 | `tool.execution_started` | 工具参数校验通过，即将执行工具时 | 工具名和 `call_id` |
+| `context.compacted` | 模型调用 `compact_context` 完成压缩（或命中 `nothing_to_compact`）时 | `scope`、`call_id`、压缩/保留块数、`coverage_through` 与摘要字符数 |
+| `context.emergency_compacted` | 超限触发本地 `emergency_overflow` 急救压缩并成功重新投影时（`warn`） | 触发来源（`prepare`/`upstream`）、目标水位、`summarized_blocks`、`retained_blocks`、压缩前后估算输入、新 Epoch 与归档原文路径/字节/截断标记 |
 | `run.finalizing` | 进入 Run 收尾，开始处理快照及会话持久化 | 当时的执行结果、是否进入快照保存 |
 
 进度事件用 `info`。等待或卡住时，用最后一条进度记录确定 Run 已进入的阶段，再结合运行状态或实时 Trace 判断当前进展。
@@ -52,6 +54,7 @@ TOS 使用同一个会话目录。宿主在 `<runtime.workspace_temp_root>/.sess
 | `run.start_failed` | 调度拒绝该 Run，或启动检查、执行器初始化失败时 | 阶段和实际错误码。已取得的超时门限或 MariaDB 错误码一并记录 |
 | `run.interrupted` | 执行中收到取消、撤权、执行期限或服务停止信号，或重启时将遗留 Run 判为中断 | 已确认的触发原因。重启恢复只记录恢复时观测到的 Run 状态，有证据时再注明退出原因 |
 | `context.prepare_failed` | 在发出模型请求前，上下文历史读取、投影或摘要准备失败时 | 阶段和错误码。输入超限时记录估算输入、有效输入上限和预留输出 |
+| `context.emergency_compact_failed` | 触发 `emergency_overflow` 急救压缩但未能成功降级恢复时 | 失败阶段、触发来源、目标水位、压缩前估算输入、有效输入上限和实际错误码 |
 | `run.limit_exceeded` | Run 控制器或执行循环拒绝继续执行时 | 实际命中的限制，如模型调用次数、工具调用次数、累计 Token 预算或执行时间，以及当时的计数和门限 |
 | `model.attempt_failed` | 模型凭证解析、请求、流读取或协议校验失败时，在返回通用错误码前记录 | `attempt_id`、失败阶段和分类后的实际错误。已收到 HTTP 状态或供应商请求 ID 时一并记录 |
 | `tool.execution_failed` | 工具失败将中止 Run、被归并为通用 `tool_failed`，或被判为 `side_effect: unknown` 时 | 工具名、`call_id`、失败阶段、可确认的错误原因和副作用分类。工具结果超限时记录实际字节数和门限 |

@@ -53,8 +53,11 @@ WITH scope AS (SELECT ? AS space,? AS session,? AS run),
   FROM attempts a
  UNION ALL SELECT a.summary_event_id,a.run_id,a.summary_sequence,'context.summary.created',a.summary_at,a.actor_id,'',a.response_event_id,
   JSON_OBJECT('content_id',CONVERT(a.summary_ref USING utf8mb4) COLLATE utf8mb4_bin,'response_event_id',CONVERT(a.response_event_id USING utf8mb4) COLLATE utf8mb4_bin,'projection_id',CONVERT(p.id USING utf8mb4) COLLATE utf8mb4_bin,
+   'call_id',CONVERT(c.call_id USING utf8mb4) COLLATE utf8mb4_bin,'scope',JSON_VALUE(c.arguments,'$.scope'),
    'coverage_through',CAST(a.summary_coverage AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_bin,'policy',CONVERT(a.summary_policy USING utf8mb4) COLLATE utf8mb4_bin)
   FROM attempts a JOIN context_projections p ON p.space_id=a.space_id AND p.event_id=a.projection_event_id
+  JOIN model_calls c ON c.space_id=a.space_id AND c.run_id=a.run_id AND c.response_event_id=a.response_event_id
+   AND c.ordinal=(SELECT MIN(mc.ordinal) FROM model_calls mc WHERE mc.space_id=a.space_id AND mc.run_id=a.run_id AND mc.response_event_id=a.response_event_id AND mc.name='compact_context')
   WHERE a.summary_event_id IS NOT NULL
  UNION ALL SELECT p.source_event_id,p.run_id,p.sequence,'plan.updated',p.occurred_at,r.actor_id,p.call_id,'',p.plan
   FROM run_plans p JOIN session_runs r ON r.space_id=p.space_id AND r.id=p.run_id

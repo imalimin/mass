@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -281,15 +282,29 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		}
 		subagentExcerptBytes := run.SubagentResultExcerptBytes(c.Runtime.Subagent.MaxSummaryTokens)
 		contextExcerptBytes := c.Tools.Output.ContextExcerptBytes
-		contextPlanner := &planner.Planner{Journal: runJournal, Content: runContent, Projector: &projector.Projector{
-			Content: runContent, ToolResult: toolResult, MissingLocalFiles: missingLocalFiles, ExcerptBytes: contextExcerptBytes, SubagentExcerptBytes: subagentExcerptBytes,
-		}, Tools: registryService}
+		var archiveMu sync.Mutex
+		var archives []run.SpilledOutput
+		onArchive := func(sp run.SpilledOutput) {
+			archiveMu.Lock()
+			defer archiveMu.Unlock()
+			archives = append(archives, sp)
+		}
+		newPlanner := func(j *journal.Journal, cstore *resource.ContentStore, lookup func(string, string) json.RawMessage) *planner.Planner {
+			return &planner.Planner{
+				Journal: j, Content: cstore, Tools: registryService,
+				ToolOutputs: toolOutputs, EmergencyTargetPercent: c.Runtime.Context.EmergencyTargetPercent, OnArchive: onArchive,
+				Projector: &projector.Projector{
+					Content: cstore, ToolResult: lookup, MissingLocalFiles: missingLocalFiles,
+					ExcerptBytes: contextExcerptBytes, SubagentExcerptBytes: subagentExcerptBytes,
+				},
+			}
+		}
+		contextPlanner := newPlanner(runJournal, runContent, toolResult)
 		var credentials modelgateway.Credentials = auth
 		if s.AgentSourceSpaceID != "" {
 			credentials = identity.SharedRunCredentials{Identity: auth, Run: s}
 		}
 		gateway := &modelgateway.Gateway{Journal: runJournal, Content: runContent, Transport: transport, Credentials: credentials, Control: budget, Trace: recorder, Delta: store.LiveUI.Delta}
-		contextPlanner.Model = gateway
 		fileService := &resource.FileService{
 			Workspaces:       workspaces,
 			Content:          runContent,
@@ -324,6 +339,9 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 					add(sessions.SpilledOutputs(spaceID, sessionID))
 				}
 				add(recorder.SpilledOutputs(s.ID))
+				archiveMu.Lock()
+				add(archives)
+				archiveMu.Unlock()
 				return refs
 			},
 			ExecuteWithOptions: commandRunner.ExecuteWithOptions,
@@ -340,18 +358,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 				if toolLookup == nil {
 					toolLookup = spec.Recorder.ToolResult
 				}
-				childPlanner := &planner.Planner{
-					Journal: spec.Journal,
-					Content: spec.Content,
-					Projector: &projector.Projector{
-						Content:              spec.Content,
-						ToolResult:           toolLookup,
-						MissingLocalFiles:    missingLocalFiles,
-						ExcerptBytes:         contextExcerptBytes,
-						SubagentExcerptBytes: subagentExcerptBytes,
-					},
-					Tools: registryService,
-				}
+				childPlanner := newPlanner(spec.Journal, spec.Content, toolLookup)
 				childGateway := &modelgateway.Gateway{
 					Journal:     spec.Journal,
 					Content:     spec.Content,
@@ -361,14 +368,13 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 					Trace:       spec.Recorder,
 				}
 				obsModel := &observedChildModel{inner: childGateway, onModel: spec.OnModel}
-				childPlanner.Model = obsModel
 				var nested builtin.Subagent
 				if spec.NewNested != nil {
 					nested = spec.NewNested(childBudget, buildChildFactory(childBudget))
 				}
 				childDispatcher := &dispatcher.Dispatcher{
 					Registry: registryService,
-					Handler:  &builtin.Handler{Files: fileService, Command: commands, Journal: spec.Journal, Subagent: nested},
+					Handler:  &builtin.Handler{Files: fileService, Command: commands, Journal: spec.Journal, Compactor: childPlanner, Subagent: nested},
 					Control:  childBudget,
 					Journal:  spec.Journal,
 					Trace:    spec.Recorder,
@@ -406,7 +412,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 				}
 			},
 		}
-		tools := &dispatcher.Dispatcher{Registry: registryService, Handler: &builtin.Handler{Files: fileService, Command: commands, Journal: runJournal, Subagent: subRunner}, Control: budget, Journal: runJournal, Trace: recorder}
+		tools := &dispatcher.Dispatcher{Registry: registryService, Handler: &builtin.Handler{Files: fileService, Command: commands, Journal: runJournal, Compactor: contextPlanner, Subagent: subRunner}, Control: budget, Journal: runJournal, Trace: recorder}
 		return &executor.Executor{Planner: contextPlanner, Model: gateway, Tools: tools, Control: budget}, nil
 	}
 	finalizeInterrupted := func(rctx context.Context, s run.Snapshot, reason string) error {

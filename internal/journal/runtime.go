@@ -21,14 +21,16 @@ type StartData struct {
 	OwnerID string `json:"owner_id,omitempty"`
 }
 type SummaryData struct {
+	CallID          string `json:"call_id,omitempty"`
+	Scope           string `json:"scope"`
 	ContentID       string `json:"content_id"`
-	ResponseEventID string `json:"response_event_id"`
+	ResponseEventID string `json:"response_event_id,omitempty"`
 	ProjectionID    string `json:"projection_id"`
 	Through         int64  `json:"coverage_through,string"`
 	Policy          string `json:"policy"`
 }
 type ProjectionData struct {
-	Purpose            string `json:"purpose,omitempty"`
+	Purpose            string `json:"purpose"`
 	ParentID           string `json:"parent_projection_id,omitempty"`
 	PrefixChangeReason string `json:"prefix_change_reason,omitempty"`
 
@@ -63,6 +65,24 @@ type ResponseData struct {
 	Calls        []run.Call            `json:"calls"`
 	Preview      string                `json:"preview"`
 }
+
+// ResponseCalls bounds display arguments on both live and replayed events.
+// The immutable model response retains the complete tool arguments.
+func ResponseCalls(original []run.Call) []run.Call {
+	calls := append([]run.Call(nil), original...)
+	inlineBytes := 16 << 10
+	for i := range calls {
+		calls[i].ArgumentsSHA256 = Digest(calls[i].Arguments)
+		encoded, _ := json.Marshal(calls[i])
+		if len(calls[i].Arguments) > 8192 || len(encoded) > inlineBytes {
+			calls[i].Arguments = ""
+		} else {
+			inlineBytes -= len(encoded)
+		}
+	}
+	return calls
+}
+
 type AttemptFailedData struct {
 	Observation *run.ModelObservation `json:"observation,omitempty"`
 	AttemptID   string                `json:"attempt_id"`
@@ -87,6 +107,13 @@ func New(actor, kind, runID string, data any, refs ...storage.Ref) Proposed {
 	raw, _ := json.Marshal(data)
 	return Proposed{EventID: uuid.NewString(), RunID: runID, Type: kind, SchemaVersion: 1, Actor: Actor{Kind: "user", ID: actor}, OccurredAt: time.Now().UTC(), Data: raw, Refs: refs}
 }
+func NewSummary(actor, runID string, summary run.ContextSummary, ref storage.Ref) Proposed {
+	e := New(actor, "context.summary.created", runID, SummaryData{ContentID: ref.ObjectID, ResponseEventID: summary.ResponseEventID, CallID: summary.CallID,
+		Scope: summary.Scope, ProjectionID: summary.ProjectionID, Through: summary.Through, Policy: summary.Policy}, ref)
+	e.CausationID = summary.ResponseEventID
+	return e
+}
+
 func validateRuntime(e Proposed) (bool, error) {
 	if known, err := validateTools(e); known {
 		return true, err
@@ -116,22 +143,34 @@ func validateRuntime(e Proposed) (bool, error) {
 		}
 	case "context.summary.created":
 		var d SummaryData
-		if Decode(e.Data, &d) != nil || !storage.ValidID(d.ContentID) || !storage.ValidID(d.ResponseEventID) || !storage.ValidID(d.ProjectionID) || d.Through < 1 || d.Policy == "" {
+		if Decode(e.Data, &d) != nil || !storage.ValidID(d.ContentID) || d.Through < 1 || d.Policy == "" {
+			return bad()
+		}
+		switch d.Scope {
+		case run.EmergencyOverflow:
+			if d.CallID != "" || d.ResponseEventID != "" || d.ProjectionID != "" && !storage.ValidID(d.ProjectionID) {
+				return bad()
+			}
+		case run.CompactOlderTurns, run.CompactRecentSteps, run.CompactAllPrior:
+			if !keyPattern.MatchString(d.CallID) || !storage.ValidID(d.ResponseEventID) || !storage.ValidID(d.ProjectionID) {
+				return bad()
+			}
+		default:
 			return bad()
 		}
 	case "context.projected":
 		var d ProjectionData
-		if Decode(e.Data, &d) != nil || !storage.ValidID(d.ID) || !storage.ValidID(d.ContentID) || !hashPattern.MatchString(d.Fingerprint) || d.Through < 1 || d.Counter == "" || d.Epoch < 1 || (d.Purpose != "" && d.Purpose != "task" && d.Purpose != "summary") || (d.ParentID != "" && !storage.ValidID(d.ParentID)) {
+		if Decode(e.Data, &d) != nil || !storage.ValidID(d.ID) || !storage.ValidID(d.ContentID) || !hashPattern.MatchString(d.Fingerprint) || d.Through < 1 || d.Counter == "" || d.Epoch < 1 || d.Purpose != "task" || (d.ParentID != "" && !storage.ValidID(d.ParentID)) {
 			return bad()
 		}
 	case "model.attempt.started":
 		var d AttemptData
-		if Decode(e.Data, &d) != nil || (d.RetryOf != "" && !storage.ValidID(d.RetryOf)) || !storage.ValidID(d.ID) || !storage.ValidID(d.ProjectionEventID) || !storage.ValidID(d.MessageID) || (d.Purpose != "task" && d.Purpose != "summary") || (d.Source != "ark" && d.Source != "fake") || d.CredentialRevision < 0 {
+		if Decode(e.Data, &d) != nil || (d.RetryOf != "" && !storage.ValidID(d.RetryOf)) || !storage.ValidID(d.ID) || !storage.ValidID(d.ProjectionEventID) || !storage.ValidID(d.MessageID) || d.Purpose != "task" || (d.Source != "ark" && d.Source != "fake") || d.CredentialRevision < 0 {
 			return bad()
 		}
 	case "model.response.completed":
 		var d ResponseData
-		if Decode(e.Data, &d) != nil || !storage.ValidID(d.AttemptID) || !storage.ValidID(d.MessageID) || !storage.ValidID(d.ContentID) || (d.FinishReason != "stop" && d.FinishReason != "tool_calls") || len(d.Calls) > run.MaxToolCallsPerStep || len(d.Preview) > 8192 {
+		if Decode(e.Data, &d) != nil || !storage.ValidID(d.AttemptID) || !storage.ValidID(d.MessageID) || !storage.ValidID(d.ContentID) || (d.FinishReason != "stop" && d.FinishReason != "tool_calls") || len(d.Calls) > run.MaxProtocolToolCallsPerStep || len(d.Preview) > 8192 {
 			return bad()
 		}
 		if (d.FinishReason == "tool_calls") != (len(d.Calls) > 0) {

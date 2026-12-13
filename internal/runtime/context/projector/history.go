@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"io"
+
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/journal"
@@ -63,8 +65,22 @@ func (c *selection) add(e journal.Event) error {
 	return nil
 }
 func ReadHistory(ctx context.Context, j *journal.Journal, s run.Snapshot) ([]journal.Event, []run.ContextRange, int64, error) {
+	return ReadHistoryThrough(ctx, j, s, 0)
+}
+
+// ReadHistoryThrough stops at the input boundary of a completed model request.
+// A zero boundary selects the current journal head.
+func ReadHistoryThrough(ctx context.Context, j *journal.Journal, s run.Snapshot, maxSeq int64) ([]journal.Event, []run.ContextRange, int64, error) {
 	c := selection{snapshot: s, items: []journal.Event{}, ranges: []run.ContextRange{}}
-	through, err := resource.WalkHistory(ctx, j, s.ActorID, s.SpaceID, s.SessionID, c.add)
+	through, err := resource.WalkHistory(ctx, j, s.ActorID, s.SpaceID, s.SessionID, func(e journal.Event) error {
+		if maxSeq > 0 && e.Sequence > maxSeq {
+			return io.EOF
+		}
+		return c.add(e)
+	})
+	if maxSeq > 0 {
+		through = min(through, maxSeq)
+	}
 	return c.items, c.ranges, through, err
 }
 func compactHistory(ctx context.Context, s run.Snapshot, events []journal.Event, through int64) ([]journal.Event, []run.ContextRange, error) {

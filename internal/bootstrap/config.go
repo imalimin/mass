@@ -64,7 +64,10 @@ type Config struct {
 	Runtime struct {
 		WorkspaceTempRoot string        `yaml:"workspace_temp_root"`
 		SnapshotTimeout   time.Duration `yaml:"snapshot_timeout"`
-		Subagent          struct {
+		Context           struct {
+			EmergencyTargetPercent int `yaml:"emergency_target_percent"`
+		} `yaml:"context"`
+		Subagent struct {
 			MaxDepth         int `yaml:"max_depth"`
 			MaxSummaryTokens int `yaml:"max_summary_tokens"`
 		} `yaml:"subagent"`
@@ -123,6 +126,7 @@ func LoadConfig(path string) (Config, error) {
 func ParseConfig(data []byte) (Config, error) {
 	var c Config
 	c.LLM.Timeout = einoadapter.DefaultModelTimeout
+	c.Runtime.Context.EmergencyTargetPercent = run.DefaultEmergencyTargetPercent
 	c.Runtime.Subagent.MaxDepth = 1
 	c.Runtime.Subagent.MaxSummaryTokens = run.DefaultSubagentMaxSummaryTokens
 	c.Tools.Output.ContextExcerptBytes = run.DefaultToolContextExcerptBytes
@@ -192,6 +196,9 @@ func (c Config) ValidateService(getenv func(string) string) error {
 	}
 	if !filepath.IsAbs(c.Runtime.WorkspaceTempRoot) || filepath.Clean(c.Runtime.WorkspaceTempRoot) == string(filepath.Separator) {
 		return errors.New("workspace_temp_root must be an absolute dedicated directory")
+	}
+	if c.Runtime.Context.EmergencyTargetPercent < 10 || c.Runtime.Context.EmergencyTargetPercent > 95 {
+		return errors.New("runtime.context.emergency_target_percent must be between 10 and 95")
 	}
 	if c.Runtime.Subagent.MaxDepth < 1 || c.Runtime.Subagent.MaxDepth > 5 {
 		return errors.New("runtime.subagent.max_depth must be between 1 and 5")

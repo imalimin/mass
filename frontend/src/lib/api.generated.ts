@@ -1883,7 +1883,7 @@ export interface components {
         SessionDiagnosticRecord: {
             seq: number;
             /** @enum {string} */
-            type: "session_created" | "run_accepted" | "model_step" | "context_summary" | "run_finished" | "attachment_added" | "workspace_restored" | "creativity_publish_planned";
+            type: "session_created" | "run_accepted" | "model_step" | "context_summary" | "subagent_run" | "run_finished" | "attachment_added" | "workspace_restored" | "creativity_publish_planned";
             /** @enum {string} */
             role: "system" | "user" | "assistant" | "tool";
             run_id?: components["schemas"]["ShortResourceID"];

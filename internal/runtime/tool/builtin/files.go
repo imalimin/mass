@@ -24,10 +24,11 @@ type Subagent interface {
 }
 
 type Handler struct {
-	Files    Files
-	Command  *resource.CommandService
-	Journal  *journal.Journal
-	Subagent Subagent
+	Files     Files
+	Command   *resource.CommandService
+	Journal   *journal.Journal
+	Subagent  Subagent
+	Compactor Compactor
 }
 
 func (h *Handler) Execute(ctx context.Context, s run.Snapshot, call run.Call, args map[string]any) (result run.ToolResult, err error) {
@@ -122,6 +123,8 @@ func (h *Handler) Execute(ctx context.Context, s run.Snapshot, call run.Call, ar
 			steps = append(steps, run.PlanStep{ID: id, Title: step["title"].(string), Status: step["status"].(string)})
 		}
 		result, err = resource.PreparePlan(ctx, h.Journal, s, steps)
+	case run.CompactContextTool:
+		return h.compactContext(ctx, s, call, args)
 	case run.AskUserTool:
 		result, err = askUser(ctx, s, call, args)
 	case run.SubagentTool:

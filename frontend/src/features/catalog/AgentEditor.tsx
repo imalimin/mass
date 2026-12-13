@@ -40,6 +40,7 @@ const toolCatalog = [
   { id: 'update_plan', desc: '维护与展示任务执行计划' },
   { id: 'ask_user', desc: '向用户提出 1–4 个结构化问题并等待回复' },
   { id: 'run_subagent', desc: '派发独立上下文的 Sub-Agent 执行子任务（支持只读并行与共享工作区协作）' },
+  { id: 'compact_context', desc: '由摘要压缩策略自动启用，允许模型主动整理历史上下文' },
   { id: 'run_command', desc: '在隔离沙箱中执行 Shell 命令与脚本', wide: true },
 ] as const
 
@@ -346,6 +347,9 @@ function AgentEditorStudio({
       timeout_seconds: String(editedLimits?.timeout_seconds ?? existing?.limits?.timeout_seconds ?? agentLimits.timeout_seconds.initial),
     },
   }
+
+  const enabledTools = state.tools.filter(id => id !== 'compact_context')
+  if (existing?.context?.compression !== 'reject') enabledTools.push('compact_context')
 
   const updateSelection = (change: Partial<Selection>) => setEdits(current => current
     ? { ...current, selection: { ...current.selection, ...change } }
@@ -886,22 +890,23 @@ function AgentEditorStudio({
             <section className="agent-config-card">
               <div className="agent-card-head">
                 <span className="agent-card-title"><Icon name="wrench" size={15} />内置工具</span>
-                <span className="agent-card-sub">已启用 {state.tools.length} / {toolCatalog.length}</span>
+                <span className="agent-card-sub">已启用 {enabledTools.length} / {toolCatalog.length}</span>
               </div>
 
               <div className="agent-tools-grid">
                 {toolCatalog.map(tool => {
-                  const checked = state.tools.includes(tool.id)
+                  const checked = enabledTools.includes(tool.id)
+                  const disabled = builderDisabled || tool.id === 'compact_context'
                   const wide = 'wide' in tool && tool.wide
                   return (
                     <label
                       key={tool.id}
-                      className={`agent-tool-card${checked ? ' is-enabled' : ''}${wide ? ' is-wide' : ''}${builderDisabled ? ' is-disabled' : ''}`}
+                      className={`agent-tool-card${checked ? ' is-enabled' : ''}${wide ? ' is-wide' : ''}${disabled ? ' is-disabled' : ''}`}
                     >
                       <input
                         type="checkbox"
                         className="sr-only"
-                        disabled={builderDisabled}
+                        disabled={disabled}
                         checked={checked}
                         onChange={e => updateSelection({
                           tools: e.target.checked

@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -79,7 +80,7 @@ func (p *compactingPlannerFake) Prepare(context.Context, run.Snapshot) (run.Prep
 	p.prepareCalls++
 	return run.Prepared{ID: "initial", WireBytes: 10000}, nil
 }
-func (p *compactingPlannerFake) ForceCompact(_ context.Context, _ run.Snapshot, failed run.Prepared) (run.Prepared, error) {
+func (p *compactingPlannerFake) EmergencyCompact(_ context.Context, _ run.Snapshot, failed run.Prepared) (run.Prepared, error) {
 	p.compactCalls++
 	if p.compactErr != nil {
 		return run.Prepared{}, p.compactErr
@@ -326,4 +327,73 @@ func TestExecutorParallelReadOnlySubagentsAndSerialWorkspace(t *testing.T) {
 			t.Fatalf("expected concurrent execution for explicit read_only named subagents, max in-flight=%d", tools.maxSeen.Load())
 		}
 	})
+}
+
+type limitRecordingTool struct {
+	mu       sync.Mutex
+	executed []string
+	rejected map[string]run.ToolLimitRejection
+}
+
+func (t *limitRecordingTool) DispatchAndRecord(ctx context.Context, _ run.Snapshot, call run.Call) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if rej, ok := run.RejectToolLimit(ctx); ok {
+		if t.rejected == nil {
+			t.rejected = map[string]run.ToolLimitRejection{}
+		}
+		t.rejected[call.ID] = rej
+		return nil
+	}
+	t.executed = append(t.executed, call.ID)
+	return nil
+}
+
+func TestExecutorMarksToolCallsBeyondPerStepLimit(t *testing.T) {
+	calls := make([]run.Call, 0, run.MaxToolCallsPerStep+2)
+	for i := 1; i <= run.MaxToolCallsPerStep+1; i++ {
+		calls = append(calls, run.Call{
+			ID:              fmt.Sprintf("c%d", i),
+			Name:            "read_file",
+			Arguments:       `{}`,
+			ResponseEventID: "step1",
+		})
+	}
+	calls = append(calls, run.Call{
+		ID:              fmt.Sprintf("c%d", run.MaxToolCallsPerStep+2),
+		Name:            run.AskUserTool,
+		Arguments:       `{}`,
+		ResponseEventID: "step1",
+	})
+	m := &scriptedModelFake{results: []struct {
+		reply run.Reply
+		err   error
+	}{
+		{reply: run.Reply{ResponseEventID: "step1", FinishReason: "tool_calls", Message: run.Message{ToolCalls: calls}}},
+		{reply: run.Reply{ResponseEventID: "step2", FinishReason: "stop"}},
+	}}
+	tools := &limitRecordingTool{}
+	e := Executor{Planner: &plannerFake{}, Model: m, Tools: tools, Control: controlFake{}}
+	out, err := e.Execute(context.Background(), run.Snapshot{Definition: run.Definition{MaxSteps: 3}})
+	if err != nil || out.Status != "succeeded" {
+		t.Fatalf("unexpected outcome: out=%+v err=%v", out, err)
+	}
+	if len(tools.executed) != run.MaxToolCallsPerStep {
+		t.Fatalf("executed count = %d, want %d", len(tools.executed), run.MaxToolCallsPerStep)
+	}
+	if len(tools.rejected) != 2 {
+		t.Fatalf("rejected count = %d, want 2 (%+v)", len(tools.rejected), tools.rejected)
+	}
+	for _, want := range []struct {
+		id      string
+		ordinal int
+	}{
+		{fmt.Sprintf("c%d", run.MaxToolCallsPerStep+1), run.MaxToolCallsPerStep + 1},
+		{fmt.Sprintf("c%d", run.MaxToolCallsPerStep+2), run.MaxToolCallsPerStep + 2},
+	} {
+		got, ok := tools.rejected[want.id]
+		if !ok || got.Ordinal != want.ordinal || got.Total != run.MaxToolCallsPerStep+2 || got.Limit != run.MaxToolCallsPerStep {
+			t.Fatalf("unexpected rejection for %s: %+v (ok=%v)", want.id, got, ok)
+		}
+	}
 }

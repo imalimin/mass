@@ -57,6 +57,58 @@ type ToolPolicy struct {
 const CommandTool = "run_command"
 const AskUserTool = "ask_user"
 const SubagentTool = "run_subagent"
+const CompactContextTool = "compact_context"
+
+// ContextTools aligns the compact_context built-in tool with the compression policy.
+func ContextTools(tools []ToolSpec, compression string) []ToolSpec {
+	for i, t := range tools {
+		if t.Name == CompactContextTool {
+			if compression == "summary" {
+				return tools
+			}
+			return append(tools[:i:i], tools[i+1:]...)
+		}
+	}
+	if compression == "summary" {
+		return append(tools[:len(tools):len(tools)], ToolSpec{Name: CompactContextTool, Version: "1"})
+	}
+	return tools
+}
+
+type rejectCompactKey struct{}
+
+func WithRejectCompact(ctx context.Context) context.Context {
+	return context.WithValue(ctx, rejectCompactKey{}, true)
+}
+
+func RejectCompact(ctx context.Context) bool {
+	v, _ := ctx.Value(rejectCompactKey{}).(bool)
+	return v
+}
+
+type ToolLimitRejection struct {
+	Ordinal int
+	Total   int
+	Limit   int
+}
+
+type rejectToolLimitKey struct{}
+
+// WithRejectToolLimit marks a tool call past MaxToolCallsPerStep so the
+// dispatcher returns a recoverable tool_limit_exceeded result instead of
+// executing it or failing the run with model_protocol_error.
+func WithRejectToolLimit(ctx context.Context, ordinal, total, limit int) context.Context {
+	return context.WithValue(ctx, rejectToolLimitKey{}, ToolLimitRejection{
+		Ordinal: ordinal,
+		Total:   total,
+		Limit:   limit,
+	})
+}
+
+func RejectToolLimit(ctx context.Context) (ToolLimitRejection, bool) {
+	v, ok := ctx.Value(rejectToolLimitKey{}).(ToolLimitRejection)
+	return v, ok
+}
 
 const (
 	SubagentModeReadOnly  = "read_only"

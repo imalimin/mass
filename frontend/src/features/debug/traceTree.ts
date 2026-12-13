@@ -298,7 +298,6 @@ function phaseLabel(reason: string): string {
     append: '正常追加',
     history_compressed: '压缩切换',
     configuration_changed: '配置切换',
-    summary_generation: '摘要生成',
     legacy: '历史记录',
   }
   return map[reason] ?? reason
@@ -356,21 +355,59 @@ function createPlanNode(event: JournalEvent): TraceNode {
   }
 }
 
+function createSummaryNode(record: DiagnosticRecord | undefined, messages: TraceModelInputMessage[], event?: JournalEvent): TraceNode {
+  const summary = asRecord(record?.summary)
+  const data = record ?? asRecord(event?.data)
+  const text = asString(summary.text)
+  const scope = asString(summary.scope) || asString(data.scope)
+  const emergency = scope === 'emergency_overflow'
+  const blocks = summary.ordered_source_blocks
+  const end = Array.isArray(blocks) ? asNumber(asRecord(blocks.at(-1)).end) : null
+  if (text && end !== null) {
+    const start = messages[0]?.role === 'system' ? 1 : 0
+    messages.splice(start, end - 1, { role: 'summary', label: '上下文摘要', content: text })
+    const notice = messages.findIndex(m => m.role === 'user' && m.label === '上下文超限提示')
+    if (notice >= 0) messages.splice(notice, 1)
+    if (emergency) {
+      const path = asString(summary.archive_path)
+      messages.push({ role: 'user', label: '上下文超限提示', content: `请立即调用 compact_context 压缩历史。原文已归档至 $MASS_SESSION_DIR/${path}` })
+    }
+  }
+  const sections: TraceDetailSection[] = []
+  if (text) sections.push({ id: 'summary', label: '摘要正文', value: text, kind: 'text' })
+  sections.push({ id: 'data', label: '摘要元数据', value: data, kind: 'json' })
+  return {
+    id: `summary-${event?.event_id ?? record?.event_id ?? record?.seq}`,
+    kind: 'summary',
+    title: emergency ? '上下文超限紧急压缩' : '上下文摘要生成',
+    subtitle: scope || asString(data.policy),
+    status: 'info',
+    sequence: event?.sequence,
+    timestamp: event?.occurred_at,
+    eventType: 'context.summary.created',
+    eventTypes: ['context.summary.created'],
+    badges: [{ label: '上下文压缩', tone: 'summary' }],
+    meta: event ? eventMeta(event) : [],
+    sections,
+    raw: data,
+    contentRefs: event?.content_refs ?? [],
+    children: [],
+  }
+}
+
 function createContextNode(event: JournalEvent): TraceNode {
   const data = asRecord(event.data)
   const epoch = asNumber(data.epoch)
   const purpose = asString(data.purpose)
   const prefixReason = asString(data.prefix_change_reason)
-  const isSummary = event.event_type === 'context.summary.created'
   const badges: TraceBadge[] = []
-  if (isSummary) badges.push({ label: '上下文压缩', tone: 'summary' })
-  if (purpose) badges.push({ label: purpose === 'summary' ? '摘要' : '任务', tone: 'accent' })
+  if (purpose) badges.push({ label: '任务', tone: 'accent' })
   if (epoch !== null) badges.push({ label: `Epoch ${epoch}`, tone: 'neutral' })
   if (prefixReason) badges.push({ label: phaseLabel(prefixReason), tone: prefixReason === 'history_compressed' ? 'summary' : 'neutral' })
   return {
     id: `event-${event.event_id}`,
-    kind: isSummary ? 'summary' : 'context',
-    title: isSummary ? '上下文摘要生成' : '上下文投影',
+    kind: 'context',
+    title: '上下文投影',
     subtitle: asString(data.policy) || (asString(data.through_sequence) ? `水位 ${asString(data.through_sequence)}` : undefined),
     status: 'info',
     sequence: event.sequence,
@@ -379,7 +416,7 @@ function createContextNode(event: JournalEvent): TraceNode {
     timestamp: event.occurred_at,
     badges,
     meta: eventMeta(event),
-    sections: [{ id: 'data', label: isSummary ? '摘要元数据' : '投影元数据', value: data, kind: 'json' }],
+    sections: [{ id: 'data', label: '投影元数据', value: data, kind: 'json' }],
     raw: event,
     contextProjectionId: event.event_type === 'context.projected' && typeof data.id === 'string' ? data.id : undefined,
     contentRefs: event.content_refs,
@@ -575,6 +612,7 @@ export function buildTraceTree(input: {
   const stepByAttempt = new Map<string, DiagnosticModelStep>()
   const stepByStartEvent = new Map<string, DiagnosticModelStep>()
   const stepByResponseEvent = new Map<string, DiagnosticModelStep>()
+  const summariesByEvent = new Map<string, DiagnosticRecord>()
   const modelSteps: DiagnosticModelStep[] = []
   const subStepsByCall = new Map<string, DiagnosticModelStep[]>()
   const subStepsByLegacyID = new Map<string, DiagnosticModelStep[]>()
@@ -586,7 +624,7 @@ export function buildTraceTree(input: {
   let finishedDiag: DiagnosticRecord | undefined
 
   for (const record of diagnostics) {
-    if (record.type === 'model_step') {
+    if (record.type === 'model_step' || record.type === 'context_summary') {
       const step = record as DiagnosticModelStep
       if (step.subagent_id) {
         if (step.parent_call_id) {
@@ -601,6 +639,10 @@ export function buildTraceTree(input: {
         }
       } else {
         modelSteps.push(step)
+        if (record.type === 'context_summary') {
+          if (step.event_id) summariesByEvent.set(step.event_id, record)
+          continue
+        }
         if (step.attempt_id) stepByAttempt.set(step.attempt_id, step)
         if (step.start_event_id) stepByStartEvent.set(step.start_event_id, step)
         if (step.event_id) stepByResponseEvent.set(step.event_id, step)
@@ -916,7 +958,9 @@ export function buildTraceTree(input: {
       const parts = [sub.task, sub.instructions].filter(Boolean)
       subMessages.push({ role: 'user', label: '委派任务', content: parts.join('\n\n') })
     }
-    const stepChildren = subSteps.map(st => buildModelNode(undefined, undefined, st, subMessages))
+    const stepChildren = subSteps.map(st => st.type === 'context_summary'
+      ? createSummaryNode(st, subMessages)
+      : buildModelNode(undefined, undefined, st, subMessages))
     const mode = sub.mode || 'read_only'
     const roleLabel = sub.subagent_role || (sub.agent_alias ? `@${sub.agent_alias}` : shortID(subID))
     const status = normalizeStatus(sub.status)
@@ -1006,7 +1050,6 @@ export function buildTraceTree(input: {
     const model = diagStep?.model
 
     const stepNum = diagStep?.step ?? modelIndex
-    const purpose = diagStep?.purpose || asString(startData.purpose) || 'task'
     const retryOf = diagStep?.retry_of || asString(startData.retry_of)
     const attemptID = diagStep?.attempt_id || asString(startData.id) || asString(endData.attempt_id)
     const modelID = model?.id || run?.definition.model.model_id || ''
@@ -1030,7 +1073,6 @@ export function buildTraceTree(input: {
       : undefined
 
     const badges: TraceBadge[] = []
-    if (purpose === 'summary') badges.push({ label: '摘要', tone: 'accent' })
     if (retryOf) badges.push({ label: '重试', tone: 'warning' })
     if (finishReason) badges.push({ label: finishReason, tone: finishReason === 'tool_calls' ? 'accent' : 'neutral' })
     if (httpStatus && httpStatus >= 400) badges.push({ label: `HTTP ${httpStatus}`, tone: 'danger' })
@@ -1115,26 +1157,20 @@ export function buildTraceTree(input: {
 
     // Advance conversation timeline for subsequent model steps
     if (status === 'succeeded') {
-      if (purpose === 'summary') {
-        if (outputText) {
-          activeMessageTimeline.push({ role: 'summary', label: '上下文摘要', content: outputText })
-        }
-      } else {
-        if (outputText || toolCalls.length > 0) {
-          activeMessageTimeline.push({
-            role: 'assistant',
-            ...(outputText ? { content: outputText } : {}),
-            ...(toolCalls.length > 0 ? { toolCalls } : {}),
-          })
-        }
-        for (const tool of diagStep?.tools ?? []) {
-          const resultText = stringifyPreviewValue(tool.result)
-          activeMessageTimeline.push({
-            role: 'tool',
-            label: tool.name || tool.call_id || 'tool',
-            ...(resultText ? { content: resultText } : {}),
-          })
-        }
+      if (outputText || toolCalls.length > 0) {
+        activeMessageTimeline.push({
+          role: 'assistant',
+          ...(outputText ? { content: outputText } : {}),
+          ...(toolCalls.length > 0 ? { toolCalls } : {}),
+        })
+      }
+      for (const tool of diagStep?.tools ?? []) {
+        const resultText = stringifyPreviewValue(tool.result)
+        activeMessageTimeline.push({
+          role: 'tool',
+          label: tool.name || tool.call_id || 'tool',
+          ...(resultText ? { content: resultText } : {}),
+        })
       }
     }
 
@@ -1191,7 +1227,9 @@ export function buildTraceTree(input: {
 
     if (event.event_type === 'context.projected' || event.event_type === 'context.summary.created') {
       consumedEvents.add(event.event_id)
-      rootChildren.push(createContextNode(event))
+      rootChildren.push(event.event_type === 'context.summary.created'
+        ? createSummaryNode(summariesByEvent.get(event.event_id), historyMessages, event)
+        : createContextNode(event))
       continue
     }
 
@@ -1225,6 +1263,10 @@ export function buildTraceTree(input: {
 
   // Include any diagnostic model_steps not yet represented in the current journal page
   for (const step of modelSteps) {
+    if (step.type === 'context_summary') {
+      if (!step.event_id || !consumedEvents.has(step.event_id)) rootChildren.push(createSummaryNode(step, historyMessages))
+      continue
+    }
     if (consumedSteps.has(step)) continue
     rootChildren.push(buildModelNode(undefined, undefined, step))
   }
@@ -1250,7 +1292,7 @@ export function buildTraceTree(input: {
   const promptText = asString(acceptedMsg.text).trim().replace(/\s+/g, ' ')
   const promptPreview = promptText ? (promptText.length > 300 ? `${promptText.slice(0, 300)}…` : promptText) : ''
 
-  const summaryCreatedCount = events.filter(e => e.event_type === 'context.summary.created').length
+  const summaryCreatedCount = rootChildren.filter(node => node.kind === 'summary').length
   const hasHistoryCompressed = events.some(
     e => e.event_type === 'context.projected' && asString(asRecord(e.data).prefix_change_reason) === 'history_compressed',
   )

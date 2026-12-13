@@ -143,14 +143,14 @@ func newTestRunner(parent run.Snapshot, maxDepth int, transport modelgateway.Tra
 				Trace:       spec.Recorder,
 			}
 			om := &obsModel{inner: childGateway, onModel: spec.OnModel}
-			childPlanner.Model = om
+
 			var nested builtin.Subagent
 			if spec.NewNested != nil {
 				nested = spec.NewNested(childBudget, buildFactory(childBudget))
 			}
 			childDispatcher := &dispatcher.Dispatcher{
 				Registry: reg,
-				Handler:  &builtin.Handler{Files: files, Journal: spec.Journal, Subagent: nested},
+				Handler:  &builtin.Handler{Files: files, Journal: spec.Journal, Compactor: childPlanner, Subagent: nested},
 				Control:  childBudget,
 				Journal:  spec.Journal,
 				Trace:    spec.Recorder,
@@ -512,8 +512,8 @@ func TestNamedSubagentExecutionAndToolIntersection(t *testing.T) {
 	if out.AgentAlias != "reviewer" || out.AgentID != reviewerID || out.VersionID != reviewerVer || out.Mode != "read_only" {
 		t.Fatalf("unexpected named subagent output: %+v", out)
 	}
-	if len(transport.tools) != 1 || len(transport.tools[0]) != 1 || transport.tools[0][0] != "read_file" {
-		t.Fatalf("expected intersected tool [read_file], got %v", transport.tools)
+	if len(transport.tools) != 1 || len(transport.tools[0]) != 2 || transport.tools[0][0] != "read_file" || transport.tools[0][1] != run.CompactContextTool {
+		t.Fatalf("expected intersected read_file and automatic compact_context, got %v", transport.tools)
 	}
 	if seenSystem == "" || !containsSubstring(seenSystem, "strict Go security reviewer") {
 		t.Fatalf("expected named subagent instructions in system prompt, got:\n%s", seenSystem)
@@ -728,5 +728,50 @@ func TestSubagentMaxSummaryTokensTruncation(t *testing.T) {
 	res, out = runWithReply(10, ascii40+"ABCDE")
 	if !res.Truncated || !out.Truncated || out.Summary != ascii40 {
 		t.Fatalf("expected truncation to 40 ASCII bytes: res=%+v out=%+v", res, out)
+	}
+}
+
+func TestSubagentCompactOnceAndResume(t *testing.T) {
+	parent := baseParentSnapshot(5, []string{run.SubagentTool, "read_file"})
+	recorder := &trace.Recorder{}
+	transport := &scriptedTransport{handler: func(step int, s run.Snapshot, p run.Prepared) (run.Reply, error) {
+		if p.Spec.Purpose != "task" || !containsSubstring(p.Messages[0].Content, "Context budget: ~16000") {
+			t.Fatal("missing compact guidance", p.Spec)
+		}
+		switch step {
+		case 0:
+			return run.Reply{FinishReason: "tool_calls", Message: run.Message{Role: "assistant", ToolCalls: []run.Call{{ID: "read", Name: "read_file", Arguments: `{"path":"foo"}`}}}}, nil
+		case 1:
+			return run.Reply{FinishReason: "tool_calls", Message: run.Message{Role: "assistant", ToolCalls: []run.Call{
+				{ID: "one", Name: run.CompactContextTool, Arguments: `{"scope":"up_to_recent_steps","keep_recent_steps":1,"summary":"  saved fact  "}`},
+				{ID: "two", Name: run.CompactContextTool, Arguments: `{"scope":"all_prior","summary":"wrong"}`},
+			}}}, nil
+		case 2, 3:
+			if p.Spec.SummaryRef == nil || p.Spec.Epoch != 2 || p.Messages[1].Content != projector.SummaryMessage("saved fact").Content ||
+				p.Messages[2].Role != "assistant" || p.Messages[3].Role != "tool" || !containsSubstring(p.Messages[3].Content, "hello world") ||
+				!containsSubstring(p.Messages[5].Content, `"compacted":true`) || !containsSubstring(p.Messages[6].Content, "invalid_tool_input") {
+				t.Fatalf("step %d failed to preserve summary and complete interactions: %+v", step, p.Messages)
+			}
+		default:
+			t.Fatal("unexpected model request")
+		}
+		return run.Reply{FinishReason: "stop", Message: run.Message{Role: "assistant", Content: "done"}}, nil
+	}}
+	runner := newTestRunner(parent, 1, transport, &fakeFiles{}, control.New(parent, time.Now()), recorder, nil)
+	args := map[string]any{"task": "inspect foo"}
+	for range 2 {
+		result, err := runner.Execute(t.Context(), parent, run.Call{ID: uuid.NewString(), Name: run.SubagentTool}, args)
+		if err != nil || result.Status != "completed" {
+			t.Fatalf("subagent failed: %+v %v", result, err)
+		}
+		var out run.SubagentOutput
+		if err := json.Unmarshal(result.Data, &out); err != nil {
+			t.Fatal(err)
+		}
+		args = map[string]any{"task": "continue", "resume_id": out.SubagentID}
+	}
+	turns := recorder.Subagents(parent.ID)
+	if transport.calls != 4 || len(turns) != 2 || len(turns[0].Summaries) != 1 || len(turns[1].Summaries) != 0 {
+		t.Fatal("incorrect number of calls or duplicated resumed summaries")
 	}
 }

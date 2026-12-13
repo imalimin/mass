@@ -184,17 +184,16 @@ type Tool struct {
 
 type Summary struct {
 	Header
-	SubagentID     string             `json:"subagent_id,omitempty"`
-	ParentCallID   string             `json:"parent_call_id,omitempty"`
-	ModelSeq       int64              `json:"model_seq"`
-	CoveredThrough int64              `json:"covered_through_seq"`
-	EventID        string             `json:"event_id"`
-	ContentID      string             `json:"content_id"`
-	Metadata       run.ContextSummary `json:"metadata"`
+	SubagentID   string             `json:"subagent_id,omitempty"`
+	ParentCallID string             `json:"parent_call_id,omitempty"`
+	EventID      string             `json:"event_id"`
+	ContentID    string             `json:"content_id"`
+	Summary      run.ContextSummary `json:"summary"`
 }
 
 type Subagent struct {
 	Header
+	UserEventID      string       `json:"user_event_id"`
 	SubagentID       string       `json:"subagent_id"`
 	ParentCallID     string       `json:"parent_call_id"`
 	ParentSubagentID string       `json:"parent_subagent_id,omitempty"`

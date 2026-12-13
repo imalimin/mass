@@ -25,7 +25,6 @@ import (
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/journal"
 	"github.com/imalimin/mass/internal/resource"
-	"github.com/imalimin/mass/internal/runtime/context/projector"
 	"github.com/imalimin/mass/tests/testdb"
 )
 
@@ -171,24 +170,11 @@ func exerciseD07(t *testing.T, blobs storage.BlobStore, prefix string) {
 	if second.Status != "succeeded" {
 		t.Fatal("real append", second.Error)
 	}
-	events, through, err := resource.History(ctx, j, actor.ID, space.ID, session.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	specs, err := runtime.Service.ResolveTools(second.Definition.Tools)
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, err := (&projector.Projector{Content: content}).Project(ctx, second.Snapshot, events, through, specs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	padding := max(0, 17500-base.InputTokens)
-	third := submit(session, "Reply MASS_D07_COMPRESSED_OK, at most 20 words, no tools. Reference filler follows:\n"+strings.Repeat("x", padding))
+	third := submit(session, "Call compact_context once with scope older_turns and a brief summary of the confirmed probe results. Then reply MASS_D07_COMPRESSED_OK in at most 20 words.")
 	if third.Status != "succeeded" {
 		t.Fatal("real summary", third.Error)
 	}
-	events, _, err = resource.History(ctx, j, actor.ID, space.ID, session.ID)
+	events, _, err := resource.History(ctx, j, actor.ID, space.ID, session.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +214,7 @@ func exerciseD07(t *testing.T, blobs storage.BlobStore, prefix string) {
 			summaries++
 		}
 	}
-	if !tools["write_file"] || !tools["read_file"] || summaries != 1 {
+	if !tools["write_file"] || !tools["read_file"] || !tools[run.CompactContextTool] || summaries != 1 {
 		t.Fatal("real capabilities", tools, summaries)
 	}
 	stats := map[string]run.CacheStats{}

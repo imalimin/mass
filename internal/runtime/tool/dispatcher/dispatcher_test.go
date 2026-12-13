@@ -38,10 +38,13 @@ func (h *handler) Execute(context.Context, run.Snapshot, run.Call, map[string]an
 	return run.ToolResult{Status: "completed", Data: json.RawMessage(`{}`), SideEffect: "none", Complete: true, SourceRefs: []storage.Ref{}}, nil
 }
 
-type control struct{}
+type control struct{ reserves int }
 
-func (control) Check(context.Context) error                          { return nil }
-func (control) Reserve(context.Context, string, string, int64) error { return nil }
+func (control) Check(context.Context) error { return nil }
+func (c *control) Reserve(context.Context, string, string, int64) error {
+	c.reserves++
+	return nil
+}
 
 func TestInvalidArgumentsAreRecoverableToolResults(t *testing.T) {
 	spec := run.ToolSpec{Name: "update_plan", Version: "1", Schema: json.RawMessage(`{
@@ -62,7 +65,7 @@ func TestInvalidArgumentsAreRecoverableToolResults(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder, snapshot, handler := fixture(spec, tc.arguments)
-			d := &Dispatcher{Registry: registry{specs: []run.ToolSpec{spec}}, Handler: handler, Control: control{}, Trace: recorder}
+			d := &Dispatcher{Registry: registry{specs: []run.ToolSpec{spec}}, Handler: handler, Control: &control{}, Trace: recorder}
 			err := d.DispatchAndRecord(context.Background(), snapshot, run.Call{ID: "call-1", NativeID: "native-1", Name: "update_plan", Arguments: tc.arguments, ResponseEventID: "event-1"})
 			if err != nil {
 				t.Fatal("argument error aborted the run", err)
@@ -90,7 +93,7 @@ func TestValidArgumentsExecuteHandler(t *testing.T) {
 	}`)}
 	arguments := `{"steps":[{"title":"Setup","status":"in_progress"}]}`
 	recorder, snapshot, handler := fixture(spec, arguments)
-	d := &Dispatcher{Registry: registry{specs: []run.ToolSpec{spec}}, Handler: handler, Control: control{}, Trace: recorder}
+	d := &Dispatcher{Registry: registry{specs: []run.ToolSpec{spec}}, Handler: handler, Control: &control{}, Trace: recorder}
 	if err := d.DispatchAndRecord(context.Background(), snapshot, run.Call{ID: "call-1", NativeID: "native-1", Name: "update_plan", Arguments: arguments, ResponseEventID: "event-1"}); err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +110,7 @@ func TestGenericToolFailureLogsClassifiedCauseAndEffect(t *testing.T) {
 	root := t.TempDir()
 	store := diagnostic.NewStore(root, "", nil, slog.New(slog.DiscardHandler))
 	ctx := diagnostic.WithRun(context.Background(), store, snapshot)
-	d := &Dispatcher{Registry: registry{specs: []run.ToolSpec{spec}}, Handler: handler, Control: control{}, Trace: recorder}
+	d := &Dispatcher{Registry: registry{specs: []run.ToolSpec{spec}}, Handler: handler, Control: &control{}, Trace: recorder}
 	if err := d.DispatchAndRecord(ctx, snapshot, run.Call{ID: "call-1", Name: spec.Name, Arguments: `{}`, ResponseEventID: "event-1"}); !errors.Is(err, run.ErrUnknownEffect) {
 		t.Fatalf("failure did not retain unknown-effect outcome: %v", err)
 	}
@@ -147,7 +150,7 @@ func TestUnsupportedToolReturnsRecoverableToolResult(t *testing.T) {
 				{ID: "call-1", NativeID: "native-1", Name: "ask_user", Arguments: `{}`},
 			}}}, "succeeded", "", time.Millisecond)
 			h := &handler{}
-			d := &Dispatcher{Registry: registry{specs: tc.specs}, Handler: h, Control: control{}, Trace: recorder}
+			d := &Dispatcher{Registry: registry{specs: tc.specs}, Handler: h, Control: &control{}, Trace: recorder}
 			err := d.DispatchAndRecord(context.Background(), snapshot, run.Call{ID: "call-1", NativeID: "native-1", Name: "ask_user", Arguments: `{}`, ResponseEventID: "event-1"})
 			if err != nil {
 				t.Fatalf("unsupported tool aborted the run: %v", err)
@@ -167,6 +170,32 @@ func TestUnsupportedToolReturnsRecoverableToolResult(t *testing.T) {
 				t.Fatalf("tool result data %s missing %q", res.Data, tc.wantDetail)
 			}
 		})
+	}
+}
+
+func TestToolLimitExceededReturnsRecoverableToolResult(t *testing.T) {
+	spec := run.ToolSpec{Name: "read_file", Version: "1", Schema: json.RawMessage(`{"type":"object"}`)}
+	recorder, snapshot, h := fixture(spec, `{}`)
+	ctrl := &control{}
+	d := &Dispatcher{Registry: registry{specs: []run.ToolSpec{spec}}, Handler: h, Control: ctrl, Trace: recorder}
+	ctx := run.WithRejectToolLimit(context.Background(), 17, 18, run.MaxToolCallsPerStep)
+	if err := d.DispatchAndRecord(ctx, snapshot, run.Call{ID: "call-1", NativeID: "native-1", Name: "read_file", Arguments: `{}`, ResponseEventID: "event-1"}); err != nil {
+		t.Fatalf("tool limit rejection aborted the run: %v", err)
+	}
+	if h.calls != 0 || ctrl.reserves != 0 {
+		t.Fatalf("rejected call should skip handler and budget reserve: handler=%d reserves=%d", h.calls, ctrl.reserves)
+	}
+	raw := recorder.ToolResult(snapshot.ID, "call-1")
+	var res run.ToolResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatalf("decode tool result: %v (%s)", err, raw)
+	}
+	if res.Status != "failed" || res.Error != "tool_limit_exceeded" || res.SideEffect != "none" || !res.Complete {
+		t.Fatalf("unexpected tool result: %+v", res)
+	}
+	wantDetail := "exceeded the maximum of 16 tool calls per step (call 17 of 18)"
+	if !strings.Contains(string(res.Data), wantDetail) {
+		t.Fatalf("tool result data %s missing %q", res.Data, wantDetail)
 	}
 }
 

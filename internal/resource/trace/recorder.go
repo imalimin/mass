@@ -82,14 +82,14 @@ type SubagentStep struct {
 }
 
 type SubagentSummary struct {
-	ModelEventID   string             `json:"model_event_id"`
-	CoveredThrough int64              `json:"covered_through_seq"`
-	EventID        string             `json:"event_id"`
-	ContentID      string             `json:"content_id"`
-	Metadata       run.ContextSummary `json:"metadata"`
+	AfterSteps int                `json:"after_steps"`
+	EventID    string             `json:"event_id"`
+	ContentID  string             `json:"content_id"`
+	Summary    run.ContextSummary `json:"summary"`
 }
 
 type SubagentRecord struct {
+	UserEventID      string            `json:"user_event_id"`
 	SubagentID       string            `json:"subagent_id"`
 	ParentCallID     string            `json:"parent_call_id"`
 	ParentSubagentID string            `json:"parent_subagent_id,omitempty"`
@@ -118,8 +118,10 @@ type SubagentRecord struct {
 }
 
 type SubagentHistoryTurn struct {
-	Task  string
-	Steps []SubagentStep
+	UserEventID string
+	Summaries   []SubagentSummary
+	Task        string
+	Steps       []SubagentStep
 }
 
 type SubagentHistory struct {

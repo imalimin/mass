@@ -23,9 +23,13 @@ export async function startModelFixture() {
     const cachedTokens = task === 'second read' && count > 0 ? 40 : 0
     const usage = { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, prompt_tokens_details: { cached_tokens: cachedTokens } }
     const lastMessage = messages[messages.length - 1]
-    const isSummary = lastMessage?.role === 'user' && lastMessage?.content?.startsWith('[MASS context summary request]')
-    if (isSummary || task.startsWith('D06')) {
-      frame({ role: 'assistant', content: isSummary ? 'D06 saved history: earlier reports completed; no tool effects.' : task.includes('long') ? 'report fact. '.repeat(60) : 'D06 continued.' }, 'stop', usage)
+    if (lastMessage?.content?.startsWith('[MASS URGENT:') || task.startsWith('D06')) {
+      if (task === 'D06 compact' && count === 0) {
+        const args = { scope: 'older_turns', summary: 'D06 saved history: earlier reports completed.' }
+        frame({ role: 'assistant', tool_calls: [{ index: 0, id: randomUUID(), type: 'function', function: { name: 'compact_context', arguments: JSON.stringify(args) } }] }, 'tool_calls', usage)
+      } else {
+        frame({ role: 'assistant', content: task.includes('long') ? 'report fact. '.repeat(60) : 'D06 continued.' }, 'stop', usage)
+      }
       res.end('data: [DONE]\n\n'); return
     }
     if (/wait|等待/.test(task) || task.startsWith('D09 crash') && count > 0) {

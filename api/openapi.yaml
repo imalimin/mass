@@ -5995,7 +5995,7 @@ components:
           minimum: 1
         type:
           type: string
-          enum: [session_created, run_accepted, model_step, context_summary, run_finished, attachment_added, workspace_restored, creativity_publish_planned]
+          enum: [session_created, run_accepted, model_step, context_summary, subagent_run, run_finished, attachment_added, workspace_restored, creativity_publish_planned]
         role:
           type: string
           enum: [system, user, assistant, tool]

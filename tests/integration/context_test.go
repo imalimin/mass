@@ -17,6 +17,7 @@ import (
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/google/uuid"
+	archiveadapter "github.com/imalimin/mass/internal/adapter/archive"
 	einoadapter "github.com/imalimin/mass/internal/adapter/eino"
 	"github.com/imalimin/mass/internal/adapter/secrets"
 	"github.com/imalimin/mass/internal/adapter/workspace"
@@ -28,6 +29,7 @@ import (
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/journal"
 	"github.com/imalimin/mass/internal/resource"
+	"github.com/imalimin/mass/internal/resource/sessionlog"
 	"github.com/imalimin/mass/internal/runtime/context/projector"
 	transport "github.com/imalimin/mass/internal/transport/http"
 	"github.com/imalimin/mass/tests/fakes"
@@ -39,17 +41,11 @@ func TestContextStages(t *testing.T) {
 		t.Skip("requires isolated MariaDB")
 	}
 	ctx := context.Background()
-	db, err := testdb.NewVersion(ctx, 6)
+	db, err := testdb.New(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err = db.MigrateTo(ctx, 15); err != nil {
-		t.Fatal(err)
-	}
-	if err = db.MigrateTo(ctx, 15); err != nil {
-		t.Fatal(err)
-	}
 	cipher, _ := secrets.New(bytes.Repeat([]byte{7}, 32))
 	auth, _ := identity.New(db.Store, cipher, time.Hour, []byte("context-test"))
 	actor, err := auth.CreateUser(ctx, "alice", "correct-password-alice")
@@ -65,8 +61,13 @@ func TestContextStages(t *testing.T) {
 		t.Fatal(err)
 	}
 	blobs := fakes.NewBlobs()
-	content := &resource.ContentStore{Repo: db.Store, Blobs: blobs, Prefix: "test/context/", MaxBytes: 32 << 20}
-	catalogue := &catalog.Service{Repo: db.Store, Content: content}
+	objects := &archiveadapter.Objects{Authorize: db.Store.CheckAccess}
+	sessions := &archiveadapter.Runtime{DB: db.Store, Objects: objects, Log: &sessionlog.Store{Root: t.TempDir(), Prefix: "context", Blobs: blobs}}
+	content := &resource.ContentStore{Repo: objects, Blobs: blobs, Prefix: "context", MaxBytes: storage.MaxContentObjectBytes, Inline: sessions}
+	catalogStore := &archiveadapter.Catalog{Blobs: blobs, Prefix: "context", Objects: objects, Content: content, Model: db.Store.Model, Audit: db.Store.Audit, UpdateTimes: db.Store.DefinitionUpdateTimes}
+	objects.Lookups = []archiveadapter.ObjectLookup{catalogStore.Lookup, sessions.Lookup}
+	sessions.CatalogObject = catalogStore.Lookup
+	catalogue := &catalog.Service{Repo: catalogStore, Content: content}
 	agent, err := catalogue.Create(ctx, actor.ID, space.ID, "agent", "context-agent")
 	if err != nil {
 		t.Fatal(err)
@@ -87,21 +88,14 @@ func TestContextStages(t *testing.T) {
 		t.Fatal(err)
 	}
 	var summaries, tasks atomic.Int64
-	var failSummary atomic.Bool
+
 	fake := &einoadapter.FakeChatModel{Respond: func(ctx context.Context, messages []*schema.Message) ([]*schema.Message, error) {
 		text := "done"
 		last := messages[len(messages)-1]
-		if last.Role == schema.User && strings.HasPrefix(last.Content, "[MASS context summary request]") {
+		tasks.Add(1)
+		if last.Role == schema.User && last.Content == "compact" {
 			summaries.Add(1)
-			if failSummary.Load() {
-				return nil, errors.New("summary fixture failure")
-			}
-			text = "Saved facts: user requested reports; completed earlier reports; no tool effects."
-		} else {
-			tasks.Add(1)
-			if strings.Contains(last.Content, "long") {
-				text = strings.Repeat("report fact. ", 60)
-			}
+			return []*schema.Message{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{Index: pointer(0), ID: uuid.NewString(), Type: "function", Function: schema.FunctionCall{Name: run.CompactContextTool, Arguments: `{"scope":"older_turns","summary":"Saved facts: reports completed."}`}}}, ResponseMeta: &schema.ResponseMeta{FinishReason: "tool_calls"}}}, nil
 		}
 		return []*schema.Message{{Role: schema.Assistant, Content: text, ResponseMeta: &schema.ResponseMeta{FinishReason: "stop", Usage: &schema.TokenUsage{PromptTokens: 100, CompletionTokens: 20}}}}, nil
 	}}
@@ -111,15 +105,15 @@ func TestContextStages(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer manager.Close()
-	j := &journal.Journal{Repo: db.Store}
-	snapshots := &resource.SnapshotStore{Repo: db.Store, Content: content, Journal: j, Workspaces: manager, Timeout: 10 * time.Second}
+	j := &journal.Journal{Repo: sessions}
+	snapshots := &resource.SnapshotStore{Repo: sessions, Content: content, Journal: j, Workspaces: manager, Timeout: 10 * time.Second}
 	cfg := bootstrap.Config{}
 	cfg.Runtime.SnapshotTimeout = 10 * time.Second
 	cfg.Storage.MaxObjectBytes = limits.MaxArchiveFileBytes
 	cfg.Storage.MaxWorkspaceBytes = limits.MaxTotalBytes
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	runtime, lifecycle, err := bootstrap.StartRuntime(ctx, cfg, db.Store, auth, catalogue, content, manager, snapshots, "test", logger, &einoadapter.ModelTransport{Fake: fake})
+	runtime, lifecycle, err := bootstrap.StartRuntime(ctx, cfg, db.Store, auth, catalogue, content, manager, snapshots, "test", logger, &einoadapter.ModelTransport{Fake: fake}, sessions)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +131,7 @@ func TestContextStages(t *testing.T) {
 			t.Fatal(e)
 		}
 		for i := 0; i < 1000; i++ {
-			v, e = db.Store.RuntimeRun(ctx, actor.ID, space.ID, v.ID)
+			v, e = sessions.RuntimeRun(ctx, actor.ID, space.ID, v.ID)
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -151,12 +145,15 @@ func TestContextStages(t *testing.T) {
 	}
 	session := create()
 	var views []run.View
-	for i := 0; i < 6 && summaries.Load() == 0; i++ {
-		v := submit(session, "long "+strings.Repeat("user fact. ", 60))
+	for _, text := range []string{"first report", "compact"} {
+		v := submit(session, text)
 		if v.Status != "succeeded" {
-			t.Fatalf("iteration %d: %s %s", i, v.Status, v.Error)
+			t.Fatal(v.Status, v.Error)
 		}
 		views = append(views, v)
+	}
+	if tasks.Load() != 3 {
+		t.Fatalf("unexpected extra request: %d", tasks.Load())
 	}
 	if summaries.Load() != 1 {
 		t.Fatalf("wanted one summary, got %d", summaries.Load())
@@ -179,7 +176,7 @@ func TestContextStages(t *testing.T) {
 	for _, v := range views {
 		byRun[v.ID] = v.Snapshot
 	}
-	p := &projector.Projector{Content: content}
+	p := &projector.Projector{Content: content, ToolResult: sessions.ToolResult}
 	var last *run.Prepared
 	var inspectID, inspectRun string
 	for _, e := range history {
@@ -192,22 +189,19 @@ func TestContextStages(t *testing.T) {
 		if err = resource.ReadJSON(ctx, content, actor.ID, space.ID, d.ContentID, 32<<20, &saved); err != nil {
 			t.Fatal(err)
 		}
-		if saved.Spec.Purpose == "summary" {
-			if len(saved.Tools) != 0 {
-				t.Fatal("summary tools")
-			}
-			continue
+		if saved.Spec.Purpose != "task" {
+			t.Fatal(saved.Spec.Purpose)
 		}
 		replay, replayErr := p.Build(ctx, byRun[e.RunID], history, saved.Tools, saved.Spec)
 		if replayErr != nil || replay.Fingerprint != saved.Fingerprint {
 			t.Fatal("fixed projection drift", replayErr)
 		}
 		if last != nil && last.Spec.Epoch == saved.Spec.Epoch {
-			if len(saved.Messages) < len(last.Messages) || journal.Digest(saved.Messages[:len(last.Messages)]) != journal.Digest(last.Messages) {
+			if len(replay.Messages) < len(last.Messages) || journal.Digest(replay.Messages[:len(last.Messages)]) != journal.Digest(last.Messages) {
 				t.Fatal("same epoch prefix changed")
 			}
 		}
-		copy := saved
+		copy := replay
 		last = &copy
 		inspectID = saved.ID
 		inspectRun = byRun[e.RunID].ID
@@ -215,11 +209,11 @@ func TestContextStages(t *testing.T) {
 	if last == nil || last.Spec.Epoch != 2 || last.Spec.SummaryRef == nil {
 		t.Fatal("missing stage checkpoint")
 	}
-	messages, err := db.Store.RuntimeMessages(ctx, actor.ID, space.ID, session.ID, 0, 100)
+	messages, err := sessions.RuntimeMessages(ctx, actor.ID, space.ID, session.ID, 0, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(messages) != len(views)*2 {
+	if len(messages) != len(views)*2+int(summaries.Load()) {
 		t.Fatalf("summary polluted messages: %d / %d", len(messages), len(views)*2)
 	}
 	for _, v := range views {
@@ -227,22 +221,14 @@ func TestContextStages(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		restored, e := db.Store.LoadStream(ctx, actor.ID, space.ID, v.ID)
-		if e != nil {
-			t.Fatal(e)
+		if len(cp.State.Messages) == 0 {
+			t.Fatal("missing task reply")
 		}
-		for id := range cp.SummaryAttempts {
-			if !restored.SummaryAttempts[id] {
-				t.Fatal("summary checkpoint lost across database reload")
+		for _, m := range cp.State.Messages {
+			if strings.Contains(m.Text, "Saved facts:") {
+				t.Fatal("summary polluted AGUI")
 			}
 		}
-		if len(cp.State.Messages) != 1 || strings.Contains(cp.State.Messages[0].Text, "Saved facts:") {
-			t.Fatal("summary polluted AGUI")
-		}
-	}
-	var indexCount int
-	if err = db.Store.DB.QueryRow("SELECT COUNT(*) FROM context_projections").Scan(&indexCount); err != nil || indexCount != len(views)+1 {
-		t.Fatal("projection index", indexCount, err)
 	}
 	handler := transport.NewHandler(fstest.MapFS{"index.html": {Data: []byte("MASS")}}, "test", logger, transport.IdentityOptions{Service: auth, Origin: "http://mass.test", Catalog: catalogue, Storage: &transport.StorageOptions{Content: content}, Runtime: runtime})
 	_, token, _, _ := auth.Login(ctx, "alice", "correct-password-alice")
@@ -286,13 +272,11 @@ func TestContextStages(t *testing.T) {
 	}
 	views = append(views, changed)
 	target := summaries.Load() + 1
-	for i := 0; i < 6 && summaries.Load() < target; i++ {
-		v := submit(session, "long "+strings.Repeat("user fact. ", 60))
-		if v.Status != "succeeded" {
-			t.Fatal("recursive summary", v.Error)
-		}
-		views = append(views, v)
+	repeated := submit(session, "compact")
+	if repeated.Status != "succeeded" {
+		t.Fatal(repeated.Error)
 	}
+	views = append(views, repeated)
 	if summaries.Load() != target {
 		t.Fatal("missing recursive summary")
 	}
@@ -319,63 +303,28 @@ func TestContextStages(t *testing.T) {
 		t.Fatal("recursive summary not reused")
 	}
 
-	// A current request alone cannot be compacted away and must not call a model.
 	before := tasks.Load()
 	overflow := submit(create(), strings.Repeat("x", 9000))
-	if overflow.Error != run.ErrOverflow.Error() || tasks.Load() != before {
-		t.Fatal("required input overflow", overflow.Error)
+	if overflow.Status != "succeeded" || tasks.Load() != before+1 {
+		t.Fatal("emergency overflow", overflow.Error)
 	}
-	// Summary failure never publishes a replacement task projection or epoch.
-	failedSession := create()
-	failSummary.Store(true)
-	var failed run.View
-	for i := 0; i < 6; i++ {
-		failed = submit(failedSession, "long "+strings.Repeat("user fact. ", 60))
-		if failed.Status == "failed" {
-			break
-		}
-	}
-	if failed.Error != run.ErrSummary.Error() {
-		t.Fatal("summary failure", failed.Status, failed.Error)
-	}
-	failedHistory, _, _ := resource.History(ctx, j, actor.ID, space.ID, failedSession.ID)
-	for _, e := range failedHistory {
-		if e.Type == "context.summary.created" {
-			t.Fatal("failed summary activated")
-		}
-	}
-	// A failed summary journal commit cannot activate an epoch or dispatch a task.
-	failSummary.Store(false)
-	if _, err = db.Admin.DB.Exec("CREATE TRIGGER reject_summary BEFORE UPDATE ON model_attempts FOR EACH ROW BEGIN IF NEW.summary_ref IS NOT NULL THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected'; END IF; END"); err != nil {
+	overflowEvents, _, err := resource.History(ctx, j, actor.ID, space.ID, overflow.SessionID)
+	if err != nil {
 		t.Fatal(err)
 	}
-	uncommitted := create()
-	for i := 0; i < 6; i++ {
-		v := submit(uncommitted, "long "+strings.Repeat("user fact. ", 60))
-		if v.Status == "failed" {
-			break
-		}
-		if i == 5 {
-			t.Fatal("summary commit fault did not fail")
-		}
-	}
-	if _, err = db.Admin.DB.Exec("DROP TRIGGER reject_summary"); err != nil {
-		t.Fatal(err)
-	}
-	orphanHistory, _, _ := resource.History(ctx, j, actor.ID, space.ID, uncommitted.ID)
-	for _, e := range orphanHistory {
+	found := false
+	for _, e := range overflowEvents {
 		if e.Type == "context.summary.created" {
-			t.Fatal("failed summary committed")
-		}
-		if e.Type == "context.projected" {
-			var d journal.ProjectionData
-			journal.Decode(e.Data, &d)
-			if d.Epoch != 1 {
-				t.Fatal("uncommitted summary activated")
+			var d journal.SummaryData
+			if journal.Decode(e.Data, &d) != nil || d.Scope != run.EmergencyOverflow || d.CallID != "" {
+				t.Fatal("unexpected emergency summary", d)
 			}
+			found = true
 		}
 	}
-
+	if !found {
+		t.Fatal("missing emergency summary")
+	}
 	// Semantic schema corruption and missing source facts cannot look like empty history.
 	broken := append([]journal.Event(nil), history...)
 	broken[0].SchemaVersion = 999
@@ -398,8 +347,8 @@ func TestContextStages(t *testing.T) {
 	if err = lifecycle.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
-	messages, err = db.Store.RuntimeMessages(ctx, actor.ID, space.ID, session.ID, 0, 100)
-	if err != nil || len(messages) != len(views)*2 {
+	messages, err = sessions.RuntimeMessages(ctx, actor.ID, space.ID, session.ID, 0, 100)
+	if err != nil || len(messages) != len(views)*2+int(summaries.Load()) {
 		t.Fatal("summary polluted stored messages", err)
 	}
 }

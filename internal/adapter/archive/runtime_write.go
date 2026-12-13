@@ -356,7 +356,7 @@ func (r *Runtime) appendEventsLocked(ctx context.Context, batch journal.Batch) (
 		case "model.response.completed":
 			if p.RunID == s.firstRunID && s.session.Title == "" {
 				resp := fromJSON[journal.ResponseData](p.Data)
-				if len(resp.Calls) == 0 && !isSummaryAttempt(s.events, p.RunID, resp.AttemptID) {
+				if len(resp.Calls) == 0 {
 					if derived := truncateTitle(resp.Preview, 16); derived != "" {
 						if r.DB != nil && r.DB.DB != nil {
 							if _, err := r.DB.DB.ExecContext(ctx, "UPDATE sessions SET title=? WHERE space_id=? AND id=? AND (title IS NULL OR title='')",
@@ -434,6 +434,12 @@ func (r *Runtime) appendEventsLocked(ctx context.Context, batch journal.Batch) (
 	return items, nil
 }
 
+func (r *Runtime) summaryRow(s *conversation, id string, seq int64, subID, parentCallID string, sm trace.SubagentSummary) sessionlog.Summary {
+	r.recordArchive(s, sm.ContentID, sm.Summary)
+	return sessionlog.Summary{Header: sessionlog.Header{Seq: seq, Type: sessionlog.ContextSummary, Role: "assistant", RunID: id},
+		SubagentID: subID, ParentCallID: parentCallID, EventID: sm.EventID, ContentID: sm.ContentID, Summary: sm.Summary}
+}
+
 func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID string) ([]any, *int64, int64, error) {
 	steps := r.Recorder.Steps(id)
 	subagents := r.Recorder.Subagents(id)
@@ -450,12 +456,19 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 			return
 		}
 		emittedSubs[dedupKey] = true
-		summariesByModel := make(map[string][]trace.SubagentSummary)
-		for _, sm := range rec.Summaries {
-			summariesByModel[sm.ModelEventID] = append(summariesByModel[sm.ModelEventID], sm)
-		}
 		var subFinalSeq *int64
-		for _, st := range rec.Steps {
+		summaries := rec.Summaries
+		for i := 0; i <= len(rec.Steps); i++ {
+			for len(summaries) > 0 && summaries[0].AfterSteps == i {
+				sm := summaries[0]
+				summaries = summaries[1:]
+				*seq++
+				*batch = append(*batch, r.summaryRow(s, id, *seq, rec.SubagentID, rec.ParentCallID, sm))
+			}
+			if i == len(rec.Steps) {
+				break
+			}
+			st := rec.Steps[i]
 			*seq++
 			subRow := sessionlog.Step{
 				Header:            sessionlog.Header{Seq: *seq, Type: sessionlog.ModelStep, Role: "assistant", RunID: id},
@@ -493,20 +506,6 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 			if rec.FinalEventID != "" && st.EventID == rec.FinalEventID {
 				subFinalSeq = ptr(*seq)
 			}
-			modelSeq := *seq
-			for _, sm := range summariesByModel[st.EventID] {
-				*seq++
-				*batch = append(*batch, sessionlog.Summary{
-					Header:         sessionlog.Header{Seq: *seq, Type: sessionlog.ContextSummary, Role: "assistant", RunID: id},
-					SubagentID:     rec.SubagentID,
-					ParentCallID:   rec.ParentCallID,
-					ModelSeq:       modelSeq,
-					CoveredThrough: sm.CoveredThrough,
-					EventID:        sm.EventID,
-					ContentID:      sm.ContentID,
-					Metadata:       sm.Metadata,
-				})
-			}
 			for _, t := range st.Tools {
 				for _, nested := range subByParent[t.CallID] {
 					emitSubagent(nested, seq, batch)
@@ -521,6 +520,7 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 		*batch = append(*batch, sessionlog.Subagent{
 			Header:           sessionlog.Header{Seq: *seq, Type: sessionlog.SubagentRun, Role: "system", RunID: id},
 			SubagentID:       rec.SubagentID,
+			UserEventID:      rec.UserEventID,
 			ParentCallID:     rec.ParentCallID,
 			ParentSubagentID: rec.ParentSubagentID,
 			Depth:            rec.Depth,
@@ -551,7 +551,7 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 	starts := map[string]journal.Event{}
 	replies := map[string]journal.Event{}
 	artifacts := map[string]run.Artifact{}
-	summaries := map[string]journal.Event{}
+	var summaries []journal.Event
 	contexts := map[string]journal.ProjectionData{}
 	for _, e := range s.events {
 		if e.RunID != id {
@@ -570,9 +570,11 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 		case "artifact.published":
 			d := fromJSON[run.Artifact](e.Data)
 			artifacts[d.CallID] = d
+		case "run.waiting":
+			// Earlier steps and summaries were flushed when this run paused.
+			summaries = nil
 		case "context.summary.created":
-			d := fromJSON[journal.SummaryData](e.Data)
-			summaries[d.ResponseEventID] = e
+			summaries = append(summaries, e)
 		case "context.projected":
 			contexts[e.EventID] = fromJSON[journal.ProjectionData](e.Data)
 		}
@@ -580,12 +582,30 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 	seq := int64(len(s.records))
 	var finalSeq *int64
 	var batch []any
+	emitSummaries := func(before int64) error {
+		for len(summaries) > 0 && summaries[0].Sequence < before {
+			e := summaries[0]
+			summaries = summaries[1:]
+			d := fromJSON[journal.SummaryData](e.Data)
+			raw, err := r.inlineBytes(s.session.SpaceID, d.ContentID)
+			if err != nil {
+				return err
+			}
+			sm := trace.SubagentSummary{EventID: e.EventID, ContentID: d.ContentID, Summary: fromJSON[run.ContextSummary](raw)}
+			seq++
+			batch = append(batch, r.summaryRow(s, id, seq, "", "", sm))
+		}
+		return nil
+	}
 	for _, step := range steps {
 		start := starts[step.AttemptID]
 		a := fromJSON[journal.AttemptData](start.Data)
 		reply := replies[step.AttemptID]
 		if start.EventID == "" || reply.EventID == "" {
 			continue
+		}
+		if err := emitSummaries(start.Sequence); err != nil {
+			return nil, nil, seq, err
 		}
 		seq++
 		row := sessionlog.Step{Header: sessionlog.Header{Seq: seq, Type: sessionlog.ModelStep, Role: "assistant", RunID: id},
@@ -631,24 +651,14 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 		if finalResponseEventID != "" && reply.EventID == finalResponseEventID {
 			finalSeq = ptr(seq)
 		}
-		if e, ok := summaries[reply.EventID]; ok {
-			d := fromJSON[journal.SummaryData](e.Data)
-			raw, err := r.inlineBytes(s.session.SpaceID, d.ContentID)
-			if err != nil {
-				return nil, nil, seq, err
-			}
-			meta := fromJSON[run.ContextSummary](raw)
-			meta.Text = ""
-			modelSeq := seq
-			seq++
-			batch = append(batch, sessionlog.Summary{Header: sessionlog.Header{Seq: seq, Type: sessionlog.ContextSummary, Role: "assistant", RunID: id},
-				ModelSeq: modelSeq, CoveredThrough: d.Through, EventID: e.EventID, ContentID: d.ContentID, Metadata: meta})
-		}
 		for _, t := range step.Tools {
 			for _, rec := range subByParent[t.CallID] {
 				emitSubagent(rec, &seq, &batch)
 			}
 		}
+	}
+	if err := emitSummaries(s.session.LastSequence + 1); err != nil {
+		return nil, nil, seq, err
 	}
 	for _, rec := range subagents {
 		emitSubagent(rec, &seq, &batch)

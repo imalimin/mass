@@ -45,25 +45,25 @@ type Runtime struct {
 
 type conversation struct {
 	sync.Mutex
-	loaded        bool
-	persisted     bool
-	syncedSeq     int64
-	records       []json.RawMessage
-	session       run.Session
-	definition    run.Definition
-	runs          map[string]*runState
-	events        []journal.Event
+	loaded         bool
+	persisted      bool
+	syncedSeq      int64
+	records        []json.RawMessage
+	session        run.Session
+	definition     run.Definition
+	runs           map[string]*runState
+	events         []journal.Event
 	attachments    map[string]run.Attachment
 	blobs          map[string]Ref
 	spilledOutputs []run.SpilledOutput
 	snapshots      map[string]storage.Snapshot
-	draftPackages map[string]Ref
-	publishPlans  map[string]run.CreativityPublishPlan
-	publications  []run.CreativityPublication
-	lastDebugPlan run.CreativityPublishPlan
-	maintenance   bool
-	active        string
-	firstRunID    string
+	draftPackages  map[string]Ref
+	publishPlans   map[string]run.CreativityPublishPlan
+	publications   []run.CreativityPublication
+	lastDebugPlan  run.CreativityPublishPlan
+	maintenance    bool
+	active         string
+	firstRunID     string
 }
 
 type runState struct {
@@ -357,6 +357,7 @@ func (s *conversation) append(p journal.Proposed) journal.Event {
 }
 
 func (r *Runtime) rehydrate(s *conversation, records []json.RawMessage) error {
+	var summaries sessionlog.SummaryReplay
 	for _, raw := range records {
 		var h sessionlog.Header
 		if err := json.Unmarshal(raw, &h); err != nil {
@@ -380,13 +381,16 @@ func (r *Runtime) rehydrate(s *conversation, records []json.RawMessage) error {
 			if err := json.Unmarshal(raw, &d); err != nil {
 				return err
 			}
+			if d.SubagentID == "" {
+				summaries.Align(d.Context)
+			}
 			r.restoreStep(s, d)
 		case sessionlog.ContextSummary:
 			var d sessionlog.Summary
 			if err := json.Unmarshal(raw, &d); err != nil {
 				return err
 			}
-			if err := r.restoreSummary(s, records, d); err != nil {
+			if err := r.restoreSummary(s, &summaries, d); err != nil {
 				return err
 			}
 		case sessionlog.SubagentRun:
@@ -599,7 +603,6 @@ func (r *Runtime) restoreStep(s *conversation, d sessionlog.Step) {
 		return
 	}
 	var messageCalls []run.Call
-	calls := []run.Call{}
 	for i, call := range d.Model.ToolCalls {
 		if i >= len(d.Tools) {
 			break
@@ -607,15 +610,13 @@ func (r *Runtime) restoreStep(s *conversation, d sessionlog.Step) {
 		tool := d.Tools[i]
 		messageCalls = append(messageCalls, run.Call{ID: tool.CallID, NativeID: call.ID, Name: call.Function.Name,
 			Arguments: call.Function.Arguments, ResponseEventID: d.EventID})
-		calls = append(calls, run.Call{ID: tool.CallID, NativeID: call.ID, Name: call.Function.Name,
-			Arguments: call.Function.Arguments, ArgumentsSHA256: journal.Digest(call.Function.Arguments), ResponseEventID: d.EventID})
 	}
 	reply := run.Reply{MessageID: d.MessageID, Message: run.Message{Role: "assistant", Content: d.Model.Text, ToolCalls: messageCalls, Native: d.NativeMessage},
 		FinishReason: d.Model.FinishReason, Usage: usage, Observation: observation, ResponseEventID: d.EventID, Source: "ark"}
 	ref := r.remember(s.session.SpaceID, stable(d.EventID, "response"), "model.response", reply)
 	ref.Role = "response"
 	res := journal.New(a, "model.response.completed", d.RunID, journal.ResponseData{AttemptID: d.AttemptID, MessageID: d.MessageID,
-		ContentID: ref.ObjectID, FinishReason: d.Model.FinishReason, Usage: usage, Observation: observation, Calls: calls, Preview: preview(d.Model.Text)}, ref)
+		ContentID: ref.ObjectID, FinishReason: d.Model.FinishReason, Usage: usage, Observation: observation, Calls: journal.ResponseCalls(messageCalls), Preview: preview(d.Model.Text)}, ref)
 	res.EventID, res.OccurredAt, res.CausationID = d.EventID, when, d.StartID
 	s.append(res)
 	for _, tool := range d.Tools {
@@ -653,44 +654,34 @@ func preview(text string) string {
 	return strings.ToValidUTF8(text, "")
 }
 
-func (r *Runtime) restoreSummary(s *conversation, records []json.RawMessage, d sessionlog.Summary) error {
+func (r *Runtime) restoreSummary(s *conversation, replay *sessionlog.SummaryReplay, d sessionlog.Summary) error {
+	r.recordArchive(s, d.ContentID, d.Summary)
 	if d.SubagentID != "" {
 		return nil
 	}
-	if d.ModelSeq < 1 || d.ModelSeq > int64(len(records)) {
-		return storage.ErrIntegrity
-	}
-	step := fromJSON[sessionlog.Step](records[d.ModelSeq-1])
-	metadata := d.Metadata
-	metadata.Text = step.Model.Text
-	sources := make(map[string]int64, len(s.events))
+	sequences := make(map[string]int64, len(s.events))
 	for _, e := range s.events {
-		sources[e.EventID] = e.Sequence
+		sequences[e.EventID] = e.Sequence
 	}
-	var coverage int64
-	for _, id := range metadata.SourceEventIDs {
-		seq, ok := sources[id]
-		if !ok {
-			return storage.ErrIntegrity
-		}
-		coverage = max(coverage, seq)
+	if err := replay.Rebase(&d.Summary, sequences); err != nil {
+		return err
 	}
-	if coverage > 0 {
-		metadata.Through = coverage
-	}
-	if metadata.PreviousRef != nil {
-		if item, ok := r.inline.Load(s.session.SpaceID + "/" + metadata.PreviousRef.ObjectID); ok {
-			metadata.PreviousRef.SHA256 = item.(inline).object.SHA256
-		}
-	}
-	ref := r.remember(s.session.SpaceID, d.ContentID, "context.summary", metadata)
+	ref := r.remember(s.session.SpaceID, d.ContentID, "context.summary", d.Summary)
 	ref.Role = "summary"
-	e := journal.New(s.session.ActorID, "context.summary.created", d.RunID, journal.SummaryData{
-		ContentID: ref.ObjectID, ResponseEventID: step.EventID, ProjectionID: metadata.ProjectionID,
-		Through: metadata.Through, Policy: metadata.Policy}, ref)
+	*replay = sessionlog.SummaryReplay{Ref: &ref, Through: d.Summary.Through}
+	e := journal.NewSummary(s.session.ActorID, d.RunID, d.Summary, ref)
 	e.EventID = d.EventID
+	if len(s.events) > 0 {
+		e.OccurredAt = s.events[len(s.events)-1].OccurredAt
+	}
 	s.append(e)
 	return nil
+}
+
+func (r *Runtime) recordArchive(s *conversation, id string, summary run.ContextSummary) {
+	if summary.ArchivePath != "" {
+		r.recordSpill(s, id, run.SpilledOutput{Path: summary.ArchivePath, Bytes: summary.ArchiveBytes, SHA256: summary.ArchiveSHA256})
+	}
 }
 
 func (r *Runtime) restoreSubagentRun(s *conversation, d sessionlog.Subagent) {
@@ -901,14 +892,18 @@ func (r *Runtime) recordSpilledOutputs(s *conversation, callID string, raw json.
 	}
 	result := fromJSON[run.ToolResult](raw)
 	for _, sp := range result.SpilledOutputs {
-		if !run.ValidRelativeToolOutputPath(sp.Path) {
-			continue
-		}
-		ref := r.spilledOutputRef(s, callID, sp)
-		if _, exists := s.blobs[ref.ID]; !exists {
-			s.blobs[ref.ID] = ref
-			s.spilledOutputs = append(s.spilledOutputs, sp)
-		}
+		r.recordSpill(s, callID, sp)
+	}
+}
+
+func (r *Runtime) recordSpill(s *conversation, id string, sp run.SpilledOutput) {
+	if !run.ValidRelativeToolOutputPath(sp.Path) {
+		return
+	}
+	ref := r.spilledOutputRef(s, id, sp)
+	if _, exists := s.blobs[ref.ID]; !exists {
+		s.blobs[ref.ID] = ref
+		s.spilledOutputs = append(s.spilledOutputs, sp)
 	}
 }
 
@@ -997,7 +992,7 @@ func firstRunTitle(records []json.RawMessage, runID string) string {
 		if json.Unmarshal(raw, &step) != nil {
 			continue
 		}
-		if step.Purpose == "summary" || step.Model.Status != "succeeded" {
+		if step.Model.Status != "succeeded" {
 			continue
 		}
 		if len(step.Model.ToolCalls) > 0 || len(step.Tools) > 0 {
@@ -1008,22 +1003,6 @@ func firstRunTitle(records []json.RawMessage, runID string) string {
 		}
 	}
 	return ""
-}
-
-func isSummaryAttempt(events []journal.Event, runID, attemptID string) bool {
-	if attemptID == "" {
-		return false
-	}
-	for i := len(events) - 1; i >= 0; i-- {
-		e := events[i]
-		if e.RunID != runID || e.Type != "model.attempt.started" {
-			continue
-		}
-		if d := fromJSON[journal.AttemptData](e.Data); d.ID == attemptID {
-			return d.Purpose == "summary"
-		}
-	}
-	return false
 }
 
 func truncateTitle(text string, limit int) string {
@@ -1143,25 +1122,18 @@ func (r *Runtime) ReadRunEvents(ctx context.Context, actor, space, session, id s
 
 func (r *Runtime) sessionViews(s *conversation, id string) []run.MessageView {
 	items := []run.MessageView{}
-	purposes := map[string]string{}
 	runByUser := map[string]string{}
 	for _, v := range s.runs {
 		runByUser[v.view.UserEventID] = v.view.ID
 	}
 	for _, e := range s.events {
 		switch e.Type {
-		case "model.attempt.started":
-			d := fromJSON[journal.AttemptData](e.Data)
-			purposes[d.ID] = d.Purpose
 		case "user.message.accepted":
 			d := fromJSON[journal.UserMessageData](e.Data)
 			items = append(items, run.MessageView{ID: d.ID, Role: "user", RunID: runByUser[e.EventID], ContentID: d.ContentID,
 				SourceEventID: e.EventID, Sequence: e.Sequence, Complete: true, Attachments: d.Attachments})
 		case "model.response.completed":
 			d := fromJSON[journal.ResponseData](e.Data)
-			if purposes[d.AttemptID] == "summary" {
-				continue
-			}
 			items = append(items, run.MessageView{ID: d.MessageID, Role: "assistant", RunID: e.RunID, ContentID: d.ContentID,
 				SourceEventID: e.EventID, Sequence: e.Sequence, Complete: true})
 		}

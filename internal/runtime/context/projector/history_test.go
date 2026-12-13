@@ -43,7 +43,7 @@ func (r *generatedHistory) ReadEvents(_ context.Context, actor, space, session s
 		}
 		e := journal.New(actor, "workspace.restored", "", journal.RestoreData{Reason: "explicit_restore"})
 		if r.large {
-			e = journal.New(actor, "context.projected", r.snapshot.ID, journal.ProjectionData{ID: uuid.NewString(), ContentID: uuid.NewString(), Fingerprint: strings.Repeat("a", 64), Through: 1, Counter: strings.Repeat("c", 32<<10), Epoch: 1})
+			e = journal.New(actor, "context.projected", r.snapshot.ID, journal.ProjectionData{Purpose: "task", ID: uuid.NewString(), ContentID: uuid.NewString(), Fingerprint: strings.Repeat("a", 64), Through: 1, Counter: strings.Repeat("c", 32<<10), Epoch: 1})
 		}
 		if r.unknown && n == 101 {
 			e.SchemaVersion = 99

@@ -49,69 +49,79 @@ func (d *Dispatcher) DispatchAndRecord(ctx context.Context, s run.Snapshot, call
 	if call.ResponseEventID == "" {
 		return run.ErrTool
 	}
-	tools, err := d.Registry.Describe(s.Definition.Tools)
-	if err != nil {
-		return err
-	}
-	var spec *run.ToolSpec
-	for i := range tools {
-		if tools[i].Name == call.Name {
-			spec = &tools[i]
-		}
-	}
-	if err = d.Control.Reserve(ctx, call.ID, "tool", 0); err != nil {
-		return err
-	}
 	var result run.ToolResult
 	var actionErr error
 	var elapsed *int64
-	if spec == nil {
-		// Unlisted tool calls come from the model itself (for example,
-		// hallucinated or unbound built-in tools). Return a recoverable tool
-		// result so the next step can adapt instead of aborting the run.
-		allowed := make([]string, 0, len(tools))
-		for _, t := range tools {
-			allowed = append(allowed, t.Name)
-		}
-		detail := fmt.Sprintf("Tool %q is not available in this session. Available tools: %s.", call.Name, strings.Join(allowed, ", "))
-		if len(allowed) == 0 {
-			detail = fmt.Sprintf("Tool %q is not available in this session. No tools are enabled; respond directly with text.", call.Name)
-		}
+	if limitReject, rejected := run.RejectToolLimit(ctx); rejected {
+		stage = "limit"
+		detail := fmt.Sprintf("Tool call rejected: exceeded the maximum of %d tool calls per step (call %d of %d). This call was not executed; invoke remaining tools in the next step.", limitReject.Limit, limitReject.Ordinal, limitReject.Total)
 		raw, _ := json.Marshal(map[string]string{"error_detail": detail})
 		result = run.ToolResult{
-			Status: "failed", Error: "unsupported_tool", SideEffect: "none",
+			Status: "failed", Error: "tool_limit_exceeded", SideEffect: "none",
 			Complete: true, SourceRefs: []storage.Ref{}, Data: raw,
 		}
 	} else {
-		toolName = spec.Name
-		stage = "validate_arguments"
-		compiled, err := schemacache.Compile(spec.Schema)
+		tools, err := d.Registry.Describe(s.Definition.Tools)
 		if err != nil {
-			return fmt.Errorf("%w: %v", run.ErrProtocol, err)
+			return err
 		}
-		var args any
-		argumentErr := json.Unmarshal([]byte(call.Arguments), &args)
-		if argumentErr == nil {
-			argumentErr = compiled.Validate(args)
+		var spec *run.ToolSpec
+		for i := range tools {
+			if tools[i].Name == call.Name {
+				spec = &tools[i]
+			}
 		}
-		if argumentErr != nil {
-			// Schema violations come from the model's own tool arguments. Return a
-			// recoverable tool result so the next step can correct them; protocol
-			// errors stay reserved for malformed platform or transport data.
-			detail := fmt.Sprintf("Invalid %s arguments: %.1024s", call.Name, argumentErr)
+		if err = d.Control.Reserve(ctx, call.ID, "tool", 0); err != nil {
+			return err
+		}
+		if spec == nil {
+			// Unlisted tool calls come from the model itself (for example,
+			// hallucinated or unbound built-in tools). Return a recoverable tool
+			// result so the next step can adapt instead of aborting the run.
+			allowed := make([]string, 0, len(tools))
+			for _, t := range tools {
+				allowed = append(allowed, t.Name)
+			}
+			detail := fmt.Sprintf("Tool %q is not available in this session. Available tools: %s.", call.Name, strings.Join(allowed, ", "))
+			if len(allowed) == 0 {
+				detail = fmt.Sprintf("Tool %q is not available in this session. No tools are enabled; respond directly with text.", call.Name)
+			}
 			raw, _ := json.Marshal(map[string]string{"error_detail": detail})
 			result = run.ToolResult{
-				Status: "failed", Error: "invalid_tool_input", SideEffect: "none",
+				Status: "failed", Error: "unsupported_tool", SideEffect: "none",
 				Complete: true, SourceRefs: []storage.Ref{}, Data: raw,
 			}
 		} else {
-			stage = "execute"
-			diagnostic.Record(ctx, "info", "tool.execution_started", "tool=%s call_id=%s", call.Name, call.ID)
-			at := time.Now()
-			d.Trace.Tool(s.ID, call.ID, "running", nil, nil)
-			result, actionErr = d.Handler.Execute(ctx, s, call, args.(map[string]any))
-			ms := time.Since(at).Milliseconds()
-			elapsed = &ms
+			toolName = spec.Name
+			stage = "validate_arguments"
+			compiled, err := schemacache.Compile(spec.Schema)
+			if err != nil {
+				return fmt.Errorf("%w: %v", run.ErrProtocol, err)
+			}
+			var args any
+			argumentErr := json.Unmarshal([]byte(call.Arguments), &args)
+			if argumentErr == nil {
+				argumentErr = compiled.Validate(args)
+			}
+			if argumentErr != nil {
+				// Schema violations come from the model's own tool arguments. Return a
+				// recoverable tool result so the next step can correct them; protocol
+				// errors stay reserved for malformed platform or transport data.
+				detail := fmt.Sprintf("Invalid %s arguments: %.1024s", call.Name, argumentErr)
+				raw, _ := json.Marshal(map[string]string{"error_detail": detail})
+				result = run.ToolResult{
+					Status: "failed", Error: "invalid_tool_input", SideEffect: "none",
+					Complete: true, SourceRefs: []storage.Ref{}, Data: raw,
+				}
+			} else {
+				stage = "execute"
+				diagnostic.Record(ctx, "info", "tool.execution_started", "tool=%s call_id=%s", call.Name, call.ID)
+				at := time.Now()
+				d.Trace.Tool(s.ID, call.ID, "running", nil, nil)
+				result, actionErr = d.Handler.Execute(ctx, s, call, args.(map[string]any))
+				ms := time.Since(at).Milliseconds()
+				elapsed = &ms
+			}
 		}
 	}
 	if actionErr == nil && result.Status == "waiting_input" && result.Interaction != nil {

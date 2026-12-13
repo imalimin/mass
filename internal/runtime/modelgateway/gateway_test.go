@@ -191,20 +191,14 @@ func (p *overflowProvider) Stream(_ context.Context, _ run.Snapshot, _ run.Prepa
 }
 
 func TestGatewaySummaryPrefixToolsAndOverflowFailureCode(t *testing.T) {
-	t.Run("summary allows tools for prefix cache but rejects tool calls in reply", func(t *testing.T) {
+	t.Run("retired summary purpose never reaches provider", func(t *testing.T) {
 		repo := &memory{objects: map[string]storage.Object{}}
 		tp := &overflowProvider{reply: run.Reply{Message: run.Message{Role: "assistant", Content: "summary ok"}, FinishReason: "stop"}}
 		g := &Gateway{Journal: &journal.Journal{Repo: repo}, Content: &resource.ContentStore{Repo: repo, Blobs: fakes.NewBlobs(), Prefix: "test", MaxBytes: 1 << 20}, Transport: tp, Credentials: &secrets{}, Control: &budget{}}
 		s := run.Snapshot{ID: uuid.NewString(), ActorID: uuid.NewString(), SpaceID: storage.NewShortID(), SessionID: storage.NewShortID(), Definition: run.Definition{ModelAttempts: 2, OutputTokens: 10}}
 		p := run.Prepared{EventID: uuid.NewString(), InputTokens: 10, Spec: run.ProjectionSpec{Purpose: "summary"}, Tools: []run.ToolSpec{{Name: "read_file"}}}
-		reply, err := g.Call(context.Background(), s, p)
-		if err != nil || reply.Message.Content != "summary ok" {
-			t.Fatalf("summary with prefix tools failed: err=%v reply=%+v", err, reply)
-		}
-		// Now ensure a tool call in the summary response is still rejected.
-		tp.reply = run.Reply{Message: run.Message{Role: "assistant", ToolCalls: []run.Call{{ID: "c1", Name: "read_file", Arguments: `{}`}}}, FinishReason: "tool_calls"}
-		if _, err := g.Call(context.Background(), s, p); !errors.Is(err, run.ErrProtocol) {
-			t.Fatalf("expected ErrProtocol when summary emits tool call, got %v", err)
+		if _, err := g.Call(t.Context(), s, p); !errors.Is(err, run.ErrProtocol) || tp.calls != 0 {
+			t.Fatalf("summary request was not rejected: %v, calls=%d", err, tp.calls)
 		}
 	})
 
@@ -228,6 +222,48 @@ func TestGatewaySummaryPrefixToolsAndOverflowFailureCode(t *testing.T) {
 		}
 		if found != "context_overflow" {
 			t.Fatalf("attempt failed error = %q, want context_overflow", found)
+		}
+	})
+}
+
+func TestGatewayToolCallStepLimits(t *testing.T) {
+	makeCalls := func(n int) []run.Call {
+		calls := make([]run.Call, n)
+		for i := range calls {
+			calls[i] = run.Call{ID: fmt.Sprintf("call_%03d", i), Name: "read_file", Arguments: `{"path":"a.txt"}`}
+		}
+		return calls
+	}
+
+	t.Run("accepts calls above execution limit up to protocol ceiling", func(t *testing.T) {
+		repo := &memory{objects: map[string]storage.Object{}}
+		tp := &overflowProvider{reply: run.Reply{
+			Message:      run.Message{Role: "assistant", ToolCalls: makeCalls(run.MaxToolCallsPerStep + 2)},
+			FinishReason: "tool_calls",
+		}}
+		g := &Gateway{Journal: &journal.Journal{Repo: repo}, Content: &resource.ContentStore{Repo: repo, Blobs: fakes.NewBlobs(), Prefix: "test", MaxBytes: 1 << 20}, Transport: tp, Credentials: &secrets{}, Control: &budget{}}
+		s := run.Snapshot{ID: uuid.NewString(), ActorID: uuid.NewString(), SpaceID: storage.NewShortID(), SessionID: storage.NewShortID(), Definition: run.Definition{ModelAttempts: 1, OutputTokens: 10}}
+		p := run.Prepared{EventID: uuid.NewString(), InputTokens: 10, Spec: run.ProjectionSpec{Purpose: "task"}}
+		reply, err := g.Call(context.Background(), s, p)
+		if err != nil {
+			t.Fatalf("expected %d tool calls to pass protocol validation, got %v", run.MaxToolCallsPerStep+2, err)
+		}
+		if len(reply.Message.ToolCalls) != run.MaxToolCallsPerStep+2 {
+			t.Fatalf("tool calls = %d, want %d", len(reply.Message.ToolCalls), run.MaxToolCallsPerStep+2)
+		}
+	})
+
+	t.Run("rejects calls above protocol ceiling", func(t *testing.T) {
+		repo := &memory{objects: map[string]storage.Object{}}
+		tp := &overflowProvider{reply: run.Reply{
+			Message:      run.Message{Role: "assistant", ToolCalls: makeCalls(run.MaxProtocolToolCallsPerStep + 1)},
+			FinishReason: "tool_calls",
+		}}
+		g := &Gateway{Journal: &journal.Journal{Repo: repo}, Content: &resource.ContentStore{Repo: repo, Blobs: fakes.NewBlobs(), Prefix: "test", MaxBytes: 1 << 20}, Transport: tp, Credentials: &secrets{}, Control: &budget{}}
+		s := run.Snapshot{ID: uuid.NewString(), ActorID: uuid.NewString(), SpaceID: storage.NewShortID(), SessionID: storage.NewShortID(), Definition: run.Definition{ModelAttempts: 1, OutputTokens: 10}}
+		p := run.Prepared{EventID: uuid.NewString(), InputTokens: 10, Spec: run.ProjectionSpec{Purpose: "task"}}
+		if _, err := g.Call(context.Background(), s, p); !errors.Is(err, run.ErrProtocol) {
+			t.Fatalf("expected ErrProtocol above protocol ceiling, got %v", err)
 		}
 	})
 }

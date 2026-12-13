@@ -720,22 +720,22 @@ func TestFaultSummaryRetryAccounting(t *testing.T) {
 	r := newFaultRig(t)
 	ctx := context.Background()
 	s := r.session()
-	warm := r.wait(r.submit(s, "source history "+strings.Repeat("x", 12000)).ID)
+	warm := r.wait(r.submit(s, "source history "+strings.Repeat("x", 9000)).ID)
 	if warm.Status != "succeeded" {
 		t.Fatal(warm.Error)
 	}
 	v := r.wait(r.submit(s, "retry once, retain this current request "+strings.Repeat("x", 7000)).ID)
 	if v.Status != "succeeded" {
-		t.Fatal("summary and retry", v.Error)
+		t.Fatal("task retry", v.Error)
 	}
 	r.terminalOnce(v)
 	var summary, task, failed, requests int
 	r.db.Admin.DB.QueryRow("SELECT COALESCE(SUM(purpose='summary'),0),COALESCE(SUM(purpose='task'),0),COALESCE(SUM(status='failed'),0) FROM model_attempts WHERE run_id=?", v.ID).Scan(&summary, &task, &failed)
 	r.db.Admin.DB.QueryRow("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='session_facts'").Scan(&requests)
-	if summary != 1 || task != 2 || failed != 1 || requests != 0 {
+	if summary != 0 || task != 2 || failed != 1 || requests != 0 {
 		t.Fatal("attempt accounting", summary, task, failed, requests)
 	}
-	if v.Usage.Input == nil || *v.Usage.Input != 300 || v.Usage.Output != nil {
+	if v.Usage.Input == nil || *v.Usage.Input != 200 || v.Usage.Output != nil {
 		t.Fatal("unknown usage treated as zero or settled twice", v.Usage)
 	}
 	page, err := r.db.Store.RuntimeTrace(ctx, r.actor, r.space, v.ID, 0, nil, 100)

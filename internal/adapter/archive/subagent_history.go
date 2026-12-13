@@ -26,6 +26,7 @@ func (r *Runtime) LoadSubagentHistory(ctx context.Context, spaceID, sessionID, r
 	var hist trace.SubagentHistory
 	found := false
 	seenParentCalls := map[string]bool{}
+	summariesByCall := map[string][]trace.SubagentSummary{}
 	stepsByCall := map[string][]trace.SubagentStep{}
 
 	for _, raw := range records {
@@ -66,6 +67,13 @@ func (r *Runtime) LoadSubagentHistory(ctx context.Context, spaceID, sessionID, r
 				Model:             step.Model,
 				Tools:             tools,
 			})
+		case sessionlog.ContextSummary:
+			var sm sessionlog.Summary
+			if json.Unmarshal(raw, &sm) != nil || sm.SubagentID != subagentID {
+				continue
+			}
+			key := sm.ParentCallID
+			summariesByCall[key] = append(summariesByCall[key], trace.SubagentSummary{AfterSteps: len(stepsByCall[key]), EventID: sm.EventID, ContentID: sm.ContentID, Summary: sm.Summary})
 		case sessionlog.SubagentRun:
 			var sub sessionlog.Subagent
 			if json.Unmarshal(raw, &sub) != nil || sub.SubagentID != subagentID {
@@ -86,7 +94,7 @@ func (r *Runtime) LoadSubagentHistory(ctx context.Context, spaceID, sessionID, r
 			}
 			seenParentCalls[sub.ParentCallID] = true
 			hist.Turns = append(hist.Turns, trace.SubagentHistoryTurn{
-				Task:  sub.Task,
+				Task: sub.Task, UserEventID: sub.UserEventID, Summaries: summariesByCall[sub.ParentCallID],
 				Steps: stepsByCall[sub.ParentCallID],
 			})
 		}
@@ -112,7 +120,7 @@ func (r *Runtime) LoadSubagentHistory(ctx context.Context, spaceID, sessionID, r
 			}
 			seenParentCalls[rec.ParentCallID] = true
 			hist.Turns = append(hist.Turns, trace.SubagentHistoryTurn{
-				Task:  rec.Task,
+				Task: rec.Task, UserEventID: rec.UserEventID, Summaries: rec.Summaries,
 				Steps: append([]trace.SubagentStep(nil), rec.Steps...),
 			})
 		}

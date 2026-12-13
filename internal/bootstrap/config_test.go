@@ -44,6 +44,8 @@ func TestConfig(t *testing.T) {
 		data string
 		env  func(string) string
 	}{
+		{"low_target", strings.Replace(string(data), "emergency_target_percent: 80", "emergency_target_percent: 9", 1), fixtureEnv},
+		{"high_target", strings.Replace(string(data), "emergency_target_percent: 80", "emergency_target_percent: 96", 1), fixtureEnv},
 		{"missing_secret", string(data), func(string) string { return "" }},
 		{"unknown", string(data) + "unexpected: true\n", fixtureEnv},
 		{"global_model_url_removed", strings.Replace(string(data), "  framework: \"eino\"", "  base_url_env: MODEL_URL\n  framework: \"eino\"", 1), fixtureEnv},

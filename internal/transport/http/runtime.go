@@ -647,7 +647,6 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 				return err
 			}
 			if remote {
-				cp.SummaryAttempts = nil
 				writeJSON(w, 200, cp)
 				return nil
 			}
@@ -656,7 +655,6 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		if err != nil {
 			return err
 		}
-		cp.SummaryAttempts = nil // Internal replay metadata is not part of the public checkpoint.
 		writeJSON(w, 200, cp)
 		return nil
 	})

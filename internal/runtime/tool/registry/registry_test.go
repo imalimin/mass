@@ -9,10 +9,23 @@ import (
 	"github.com/imalimin/mass/internal/schemacache"
 )
 
+func TestContextToolFollowsCompressionPolicy(t *testing.T) {
+	saved := []run.ToolSpec{{Name: "read_file", Version: "1"}}
+	enabled := run.ContextTools(saved, "summary")
+	enabled = run.ContextTools(enabled, "summary")
+	if len(enabled) != 2 || enabled[1].Name != run.CompactContextTool {
+		t.Fatal(enabled)
+	}
+	disabled := run.ContextTools(enabled, "reject")
+	if len(disabled) != 1 || disabled[0].Name != "read_file" {
+		t.Fatal(disabled)
+	}
+}
+
 func TestAllToolSchemasAndLegacyCompatibility(t *testing.T) {
 	specs := Specs()
-	if len(specs) != 9 {
-		t.Fatalf("expected 9 core tools, got %d", len(specs))
+	if len(specs) != 10 {
+		t.Fatalf("expected 10 core tools, got %d", len(specs))
 	}
 	validSamples := map[string][]map[string]any{
 		run.CommandTool: {
@@ -43,6 +56,11 @@ func TestAllToolSchemasAndLegacyCompatibility(t *testing.T) {
 		"update_plan": {
 			{"steps": []any{map[string]any{"title": "Inspect workspace", "status": "in_progress"}}},
 			{"steps": []any{map[string]any{"id": "step-a", "title": "Inspect workspace", "status": "completed"}}},
+		},
+		run.CompactContextTool: {
+			{"scope": "older_turns", "summary": "plain text"},
+			{"scope": "up_to_recent_steps", "keep_recent_steps": 0, "summary": "任务"},
+			{"scope": "all_prior", "summary": "all history"},
 		},
 		run.AskUserTool: {
 			{"questions": []any{

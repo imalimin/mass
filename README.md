@@ -151,7 +151,7 @@ bin/mass serve --config mass.yaml
 
 空间内各功能使用独立路由，左侧导航和面包屑显示当前位置；手机端可横向滚动功能导航。默认入口为 `/spaces`，空间首页「创意」位于 `/spaces/:space_id`，成员、模型、Agent、Skill、会话分别位于该空间下的 `/members`、`/models`、`/agents`、`/skills`、`/sessions`。旧 `/overview` 链接跳转至同一空间的「创意」首页。定义编辑和会话详情在列表路径后追加资源 ID；会话中可用 `?run=:run_id` 固定查看某次运行。刷新或浏览器前进后退会保持位置，旧的 `/spaces?space=…&session=…&run=…` 链接会自动跳转到新地址。模型新增、编辑和密钥管理仅对空间管理员开放；旧 `/credentials` 链接跳转至模型配置。
 
-会话固定创建时的 Agent/Skill 定义，后续修改默认版本不会改变已有会话。容量不足会明确报错，当前不自动压缩或截断上下文。文件写入/编辑限每文件 1 MiB UTF-8，读取返回至多 64 KiB 范围及摘要；附件每个最多 8 MiB，工具解析支持 UTF-8 文本、JSON、CSV。写入、编辑、移动、删除通过 `expected_sha256` 防止冲突；发布的产物保持原版本，即使源文件被删除也可下载。
+会话固定创建时的 Agent/Skill 定义，后续修改默认版本不会改变已有会话。上下文压缩行为由 Agent 的 `context.compression` 决定。文件写入/编辑限每文件 1 MiB UTF-8，读取返回至多 64 KiB 范围及摘要；附件每个最多 8 MiB，工具解析支持 UTF-8 文本、JSON、CSV。写入、编辑、移动、删除通过 `expected_sha256` 防止冲突；发布的产物保持原版本，即使源文件被删除也可下载。
 
 `run_code` 执行 Python，`run_code_js` 执行 JavaScript，`run_code_go` 执行 Go。三个工具都接收 `language`、函数体 `code` 和可选 JSON `input`（省略或传 null）。Python 与 Go 在隔离的 WASM/WASI 运行时中执行，不提供子进程、直接网络或直接工作区文件访问；通过 `host(operation, arguments)` 操作当前会话文件、HTTP(S) 与 CSV，需要运行已安装命令时使用 `run_command`。JavaScript 使用 `fs`、`net.request` 和 `CSV`。Go 执行要求服务能找到 Go 1.25 或更新的本地工具链，编译计入 `tools.code.timeout`，首次编译需要建立缓存。三个工具共用原有执行限额、并发名额和 Trace，代码异常会返回详情，已确认的文件修改和请求效果会保留。
 
@@ -216,15 +216,13 @@ bin/mass serve --lan --port 8080 --config mass.yaml
 - [x] 技术方案的runtime模块粒度还是有点大，再细分下
 - [x] MVP版本都支持哪些tool？
 
-### 上下文与阶段摘要（D06）
+### 上下文压缩
 
-新建 Session 使用 Agent 的 `context.compression: summary` 时，上下文达到输入预算的 85% 会尝试压缩完整旧轮次，保留当前请求和全部工具配对；`reject` 直接拒绝超限输入。摘要通过同一模型网关调用，禁用工具，消耗当前 Run 的调用次数与 Token 预算。保存并验证成功后才切换 epoch，后续轮次复用已保存摘要。D05 及更早已创建 Session 的固定定义没有压缩字段，继续采用拒绝策略；需要创建新 Session 才会使用新配置。
+`context.compression: summary` 会自动为主 Agent 和子 Agent 启用内置工具 `compact_context`，存量 Agent 无需修改工具清单。`reject` 会禁用该工具，超限时返回 `context_overflow`。
 
-在“Trace 与上下文”中展开 `context.projected`，点击“检查上下文来源”，可查看 epoch、前缀变化原因、选取和省略的事件，以及完整投影。摘要及递归来源会保留，摘要响应不会显示为助手任务回复。大工具结果使用固定的 4 KiB 数据节选，完整结果仍可在 Trace 下载。
+模型直接提交文本摘要，可选择压缩旧轮次、保留最近若干完整交互或替换本步之前的全部历史。每步最多调用一次，下一步起生效。Trace 显示摘要正文、覆盖范围和来源。`session.jsonl` 的 `context_summary` 记录直接保存摘要，不兼容旧摘要记录。
 
-计数仍为保守估计。关键输入、当前轮工具链或摘要请求无法容纳时明确失败；摘要失败显示 `context_summary_failed`，容量失败显示 `context_overflow`。阶段前缀稳定不代表云端缓存命中，真实缓存收益验证属于 D07。
-
-升级 D05 时，构建新二进制后先运行 `mass migrate --config mass.yaml`，再启动服务。开发验收使用 `make verify-d06`，需要显式设置隔离 MariaDB 的 `MASS_TEST_ADMIN_DSN`。
+只有输入超限时才执行紧急压缩。系统按完整交互块裁剪最旧历史，保留提问和工具状态，把被裁剪的消息写到 `$MASS_SESSION_DIR/tool-outputs/overflow-<id>.txt`，并在末尾提示模型主动整理摘要。`runtime.context.emergency_target_percent` 指定压缩后的目标占用率，默认 80，范围 10–95。每步最多恢复一次，仍超限则返回 `context_overflow`。
 
 ### 模型重试与观测（D07 实现中）
 
@@ -240,7 +238,7 @@ D07 的真实文本、工具与摘要验收使用 `make smoke-real`，需明确�
 
 在 Agent 编辑页保存草稿、创建调试快照，或选择已发布版本后，点击“使用此版本开始调试”。页面会创建固定版本的 Session 并进入对话；之后修改草稿不会影响它。
 
-“Trace 与上下文”提供事件分类、固定水位分页、原始载荷按需读取/下载和上下文来源导航；模型统计按任务/摘要及冷启动/追加/压缩阶段分组，区分未知缓存统计和明确的零命中。首个文本片段延迟不等同于供应商内部推理耗时。
+“Trace 与上下文”提供事件分类、固定水位分页、原始载荷按需读取/下载和上下文来源导航；模型统计按冷启动/追加/压缩阶段分组，区分未知缓存统计和明确的零命中。首个文本片段延迟不等同于供应商内部推理耗时。
 
 命令行可以用已登录的会话 Cookie 查询 `GET /api/v1/diagnostics`。只传 `session_id` 返回整个会话，只传 `run_id` 返回指定运行。响应的 `items` 来自会话 JSONL，包含消息、模型与工具步骤和运行终态。
 
@@ -369,6 +367,6 @@ Agent 草稿和版本 JSON、Skill 草稿和版本 ZIP 及目录索引存放在�
 [*] 支持图片内容
 [*] 支持Sub-Agent
 [*] 支持大工具结果引用
-[ ] 大模型上下文自压缩
+[x] 大模型上下文自压缩
 [ ] 系统化评测模块
 [ ] Agent verifer模块

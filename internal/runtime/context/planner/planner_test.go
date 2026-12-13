@@ -5,16 +5,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/imalimin/mass/internal/diagnostic"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/journal"
 	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/runtime/context/planner"
 	"github.com/imalimin/mass/internal/runtime/context/projector"
+	"github.com/imalimin/mass/internal/runtime/tool/builtin"
 	"github.com/imalimin/mass/tests/fakes"
 )
 
@@ -80,54 +85,7 @@ type staticTools struct{ specs []run.ToolSpec }
 
 func (s staticTools) Describe([]run.ToolSpec) ([]run.ToolSpec, error) { return s.specs, nil }
 
-type mockSummaryModel struct {
-	repo    *memRepo
-	content *resource.ContentStore
-	calls   []run.Prepared
-	respond func(idx int, p run.Prepared) (run.Reply, error)
-}
-
-func (m *mockSummaryModel) Call(ctx context.Context, s run.Snapshot, p run.Prepared) (run.Reply, error) {
-	idx := len(m.calls)
-	m.calls = append(m.calls, p)
-	attemptID := uuid.NewString()
-	msgID := uuid.NewString()
-	startEv := journal.New(s.ActorID, "model.attempt.started", s.ID, journal.AttemptData{
-		ID: attemptID, ProjectionEventID: p.EventID, MessageID: msgID, Purpose: p.Spec.Purpose, Source: "fake",
-	})
-	if _, err := resource.AppendRun(ctx, &journal.Journal{Repo: m.repo}, s, startEv); err != nil {
-		return run.Reply{}, err
-	}
-	reply, err := m.respond(idx, p)
-	if err != nil {
-		failCode := "model_failed"
-		if errors.Is(err, run.ErrOverflow) {
-			failCode = "context_overflow"
-		}
-		failEv := journal.New(s.ActorID, "model.attempt.failed", s.ID, journal.AttemptFailedData{
-			AttemptID: attemptID, MessageID: msgID, Error: failCode,
-		})
-		_, _ = resource.AppendRun(ctx, &journal.Journal{Repo: m.repo}, s, failEv)
-		return run.Reply{}, err
-	}
-	reply.MessageID = msgID
-	reply.ResponseEventID = uuid.NewString()
-	raw, _ := json.Marshal(reply)
-	obj, err := m.content.Put(ctx, s.ActorID, s.SpaceID, uuid.NewString(), "model.response", "application/json", bytes.NewReader(raw))
-	if err != nil {
-		return run.Reply{}, err
-	}
-	respEv := journal.New(s.ActorID, "model.response.completed", s.ID, journal.ResponseData{
-		AttemptID: attemptID, MessageID: msgID, ContentID: obj.ID, FinishReason: reply.FinishReason, Usage: reply.Usage, Calls: reply.Message.ToolCalls,
-	}, storage.Ref{Role: "response", ObjectID: obj.ID, SHA256: obj.SHA256})
-	respEv.EventID = reply.ResponseEventID
-	if _, err := resource.AppendRun(ctx, &journal.Journal{Repo: m.repo}, s, respEv); err != nil {
-		return run.Reply{}, err
-	}
-	return reply, nil
-}
-
-func setupPlannerRig(t *testing.T, maxInput int, turns []string) (*planner.Planner, *memRepo, *resource.ContentStore, *mockSummaryModel, run.Snapshot, []run.ToolSpec) {
+func setupPlannerRig(t *testing.T, maxInput int, turns []string) (*planner.Planner, *memRepo, run.Snapshot) {
 	t.Helper()
 	ctx := context.Background()
 	repo := &memRepo{objects: map[string]storage.Object{}}
@@ -183,134 +141,300 @@ func setupPlannerRig(t *testing.T, maxInput int, turns []string) (*planner.Plann
 			appendEv(runID, "run.finished", journal.FinishData{Status: "succeeded"})
 		}
 	}
-	model := &mockSummaryModel{repo: repo, content: content}
+
 	pl := &planner.Planner{
-		Journal:   j,
-		Content:   content,
-		Projector: &projector.Projector{Content: content},
-		Tools:     staticTools{specs: tools},
-		Model:     model,
+		Journal:     j,
+		Content:     content,
+		Projector:   &projector.Projector{Content: content},
+		Tools:       staticTools{specs: tools},
+		ToolOutputs: &resource.ToolOutputStore{Root: t.TempDir(), Blobs: fakes.NewBlobs()},
 	}
-	return pl, repo, content, model, lastSnap, tools
+	return pl, repo, lastSnap
 }
 
-func TestPrefixReusingSummaryPreservesTaskPrefixAndTools(t *testing.T) {
-	turns := []string{
-		"turn-1 " + strings.Repeat("a", 1800),
-		"turn-2 " + strings.Repeat("b", 1800),
-		"turn-3 " + strings.Repeat("c", 1800),
-		"turn-4 current short question",
-	}
-	pl, _, _, model, snap, tools := setupPlannerRig(t, 7000, turns)
-	model.respond = func(_ int, p run.Prepared) (run.Reply, error) {
-		return run.Reply{Message: run.Message{Role: "assistant", Content: "concise summary of turns 1-3"}, FinishReason: "stop"}, nil
-	}
-
-	compacted, err := pl.Prepare(context.Background(), snap)
+func recordCall(t *testing.T, p *planner.Planner, s run.Snapshot, input run.Prepared, name, args string) run.Call {
+	t.Helper()
+	ctx := t.Context()
+	attempt, msg := uuid.NewString(), uuid.NewString()
+	call := run.Call{ID: uuid.NewString(), Name: name, Arguments: args, ResponseEventID: uuid.NewString()}
+	start := journal.New(s.ActorID, "model.attempt.started", s.ID, journal.AttemptData{ID: attempt, MessageID: msg, Purpose: "task", Source: "fake", ProjectionEventID: input.EventID})
+	reply := run.Reply{Message: run.Message{Role: "assistant", ToolCalls: []run.Call{call}}, FinishReason: "tool_calls", ResponseEventID: call.ResponseEventID}
+	raw, _ := json.Marshal(reply)
+	obj, err := p.Content.Put(ctx, s.ActorID, s.SpaceID, uuid.NewString(), "model.response", "application/json", bytes.NewReader(raw))
 	if err != nil {
-		t.Fatalf("Prepare failed: %v", err)
+		t.Fatal(err)
 	}
-	if len(model.calls) != 1 {
-		t.Fatalf("expected 1 summary call, got %d", len(model.calls))
+	response := journal.New(s.ActorID, "model.response.completed", s.ID, journal.ResponseData{AttemptID: attempt, MessageID: msg, ContentID: obj.ID, FinishReason: reply.FinishReason, Calls: reply.Message.ToolCalls}, storage.Ref{Role: "response", ObjectID: obj.ID, SHA256: obj.SHA256})
+	response.EventID = call.ResponseEventID
+	if _, err := resource.AppendRun(ctx, p.Journal, s, start, response); err != nil {
+		t.Fatal(err)
 	}
-	sumReq := model.calls[0]
-	if sumReq.Spec.Purpose != "summary" {
-		t.Fatalf("purpose = %q, want summary", sumReq.Spec.Purpose)
+	return call
+}
+
+func compact(t *testing.T, p *planner.Planner, s run.Snapshot, input run.Prepared, args string) run.ToolResult {
+	t.Helper()
+	call := recordCall(t, p, s, input, run.CompactContextTool, args)
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(args), &parsed); err != nil {
+		t.Fatal(err)
 	}
-	// Prefix-cache contract: exact same System prompt and exact same Tools list!
-	if sumReq.Messages[0].Role != "system" || sumReq.Messages[0].Content != compacted.Messages[0].Content {
-		t.Fatalf("summary system prompt diverged from task system prompt:\nsum:  %q\ntask: %q", sumReq.Messages[0].Content, compacted.Messages[0].Content)
+	result, err := (&builtin.Handler{Compactor: p}).Execute(t.Context(), s, call, parsed)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(sumReq.Tools) != len(tools) || sumReq.Tools[0].Name != tools[0].Name {
-		t.Fatalf("summary tools = %+v, want %+v", sumReq.Tools, tools)
-	}
-	// Historical messages are kept verbatim (not JSON-marshaled into a single string), followed by SummaryPrompt.
-	if sumReq.Messages[1].Role != "user" || !strings.HasPrefix(sumReq.Messages[1].Content, "turn-1 ") {
-		t.Fatalf("expected verbatim turn-1 message at index 1, got %+v", sumReq.Messages[1])
-	}
-	lastMsg := sumReq.Messages[len(sumReq.Messages)-1]
-	if lastMsg.Role != "user" || lastMsg.Content != planner.SummaryPrompt {
-		t.Fatalf("expected SummaryPrompt as tail user message, got %+v", lastMsg)
-	}
-	for _, heading := range []string{
-		"## Primary Request and Intent",
-		"## Key Technical Concepts",
-		"## Files and Code",
-		"## Errors and Fixes",
-		"## Pending Jobs",
-		"## Critical Context",
-		"## Visual Context",
+	return result
+}
+
+func TestToolCompactionScopes(t *testing.T) {
+	for _, tc := range []struct {
+		args     string
+		retained int
+	}{
+		{`{"scope":"older_turns","summary":"  plain  "}`, 1},
+		{`{"scope":"older_turns","keep_recent_turns":2,"summary":"plain"}`, 3},
+		{`{"scope":"up_to_recent_steps","summary":"plain"}`, 4},
+		{`{"scope":"up_to_recent_steps","keep_recent_steps":0,"summary":"plain"}`, 0},
+		{`{"scope":"all_prior","summary":"plain"}`, 0},
 	} {
-		if !strings.Contains(lastMsg.Content, heading) {
-			t.Fatalf("SummaryPrompt missing section heading %q", heading)
-		}
-	}
-	if compacted.Spec.Epoch != 2 || compacted.Spec.PrefixChangeReason != "history_compressed" || compacted.Spec.SummaryRef == nil {
-		t.Fatalf("expected Epoch 2 compacted projection, got %+v", compacted.Spec)
-	}
-}
-
-func TestForceCompactBypasses85PercentAndRecoversSummaryOverflowBySteppingBackCut(t *testing.T) {
-	// Budget is huge (50000), so normal Prepare does NOT trigger 85% compaction.
-	// Simulate upstream returning context_overflow on task, then also returning context_overflow
-	// on the first summary attempt (forcing cut to step back 1 turn and succeed on attempt 2).
-	turns := []string{
-		"turn-1 " + strings.Repeat("a", 1500),
-		"turn-2 " + strings.Repeat("b", 1500),
-		"turn-3 " + strings.Repeat("c", 1500),
-		"turn-4 current request",
-	}
-	pl, _, _, model, snap, _ := setupPlannerRig(t, 50000, turns)
-
-	initial, err := pl.Prepare(context.Background(), snap)
-	if err != nil {
-		t.Fatalf("initial Prepare failed: %v", err)
-	}
-	if len(model.calls) != 0 || initial.Spec.Epoch != 1 {
-		t.Fatalf("expected no proactive compaction under 85%% budget: calls=%d epoch=%d", len(model.calls), initial.Spec.Epoch)
-	}
-
-	model.respond = func(idx int, p run.Prepared) (run.Reply, error) {
-		if idx == 0 {
-			// First summary attempt overflows upstream -> Planner must step cut back 1 turn.
-			return run.Reply{}, run.ErrOverflow
-		}
-		return run.Reply{Message: run.Message{Role: "assistant", Content: "summary of turns 1-2"}, FinishReason: "stop"}, nil
-	}
-
-	compacted, err := pl.ForceCompact(context.Background(), snap, initial)
-	if err != nil {
-		t.Fatalf("ForceCompact failed: %v", err)
-	}
-	if len(model.calls) != 2 {
-		t.Fatalf("expected 2 summary calls (1 overflow + 1 stepped-back retry), got %d", len(model.calls))
-	}
-	if len(model.calls[1].Messages) >= len(model.calls[0].Messages) {
-		t.Fatalf("second summary attempt did not step cut back: first=%d msgs, second=%d msgs", len(model.calls[0].Messages), len(model.calls[1].Messages))
-	}
-	if model.calls[1].Spec.Through <= model.calls[0].Spec.Through {
-		t.Fatalf("second summary attempt did not advance through_sequence: first=%d second=%d", model.calls[0].Spec.Through, model.calls[1].Spec.Through)
-	}
-	if compacted.Spec.Epoch != 2 || compacted.WireBytes >= initial.WireBytes {
-		t.Fatalf("ForceCompact did not shrink payload / advance epoch: epoch=%d wire=%d initialWire=%d", compacted.Spec.Epoch, compacted.WireBytes, initial.WireBytes)
+		t.Run(tc.args, func(t *testing.T) {
+			p, _, s := setupPlannerRig(t, 16384, []string{"one", "two", "three"})
+			p.Projector.ToolResult = func(string, string) json.RawMessage { return json.RawMessage(`{"status":"completed"}`) }
+			before, err := p.Prepare(t.Context(), s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := compact(t, p, s, before, tc.args)
+			if !bytes.Contains(res.Data, []byte(`"compacted":true`)) {
+				t.Fatal(string(res.Data))
+			}
+			after, err := p.Prepare(t.Context(), s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Spec.Epoch != 2 || after.Spec.BaseProjectionID != before.ID || after.Spec.PrefixChangeReason != "history_compressed" ||
+				len(after.Spec.Blocks) != tc.retained+3 || after.Messages[1].Content != projector.SummaryMessage("plain").Content ||
+				after.Messages[len(after.Messages)-2].Role != "assistant" || after.Messages[len(after.Messages)-1].Role != "tool" {
+				t.Fatalf("wrong projection: %+v", after)
+			}
+			again, err := p.Prepare(t.Context(), s)
+			if err != nil || again.Spec.Epoch != 2 || again.Spec.PrefixChangeReason != "append" {
+				t.Fatal(err, again.Spec)
+			}
+		})
 	}
 }
 
-func TestSummaryEmittingToolCallIsRejectedWithoutActivatingEpoch(t *testing.T) {
-	turns := []string{
-		"turn-1 " + strings.Repeat("a", 2000),
-		"turn-2 " + strings.Repeat("b", 2000),
-		"turn-3 " + strings.Repeat("c", 2000),
-		"turn-4 current",
+func TestNoProactiveThresholdAndNothingToCompact(t *testing.T) {
+	p, repo, s := setupPlannerRig(t, 4000, []string{strings.Repeat("x", 2800), "continue"})
+	before, err := p.Prepare(t.Context(), s)
+	if err != nil || before.InputTokens <= 3400 || before.Spec.SummaryRef != nil {
+		t.Fatal(err, before.InputTokens)
 	}
-	pl, _, _, model, snap, _ := setupPlannerRig(t, 6000, turns)
-	model.respond = func(_ int, _ run.Prepared) (run.Reply, error) {
-		return run.Reply{
-			Message:      run.Message{Role: "assistant", ToolCalls: []run.Call{{ID: "c1", Name: "read_file", Arguments: `{"path":"a"}`}}},
-			FinishReason: "tool_calls",
-		}, nil
+	res := compact(t, p, s, before, `{"scope":"older_turns","keep_recent_turns":2,"summary":"plain"}`)
+	if !bytes.Contains(res.Data, []byte("nothing_to_compact")) || repo.events[len(repo.events)-1].Type != "model.response.completed" {
+		t.Fatal(string(res.Data))
 	}
-	if _, err := pl.Prepare(context.Background(), snap); !errors.Is(err, run.ErrSummary) {
-		t.Fatalf("expected ErrSummary when summary emits tool call, got %v", err)
+}
+
+func TestEmergencyOverflowAndSemanticReplacement(t *testing.T) {
+	ctx := t.Context()
+	p, _, s := setupPlannerRig(t, 6000, []string{"goal"})
+	before, err := p.Prepare(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := recordCall(t, p, s, before, "read_file", `{"path":"file.txt"}`)
+	full := strings.Repeat("原文", 1400)
+	p.Projector.ToolResult = func(_, id string) json.RawMessage {
+		if id == call.ID {
+			return json.RawMessage(`{"status":"completed","side_effect":"none","data":"` + full + `"}`)
+		}
+		return json.RawMessage(`{"status":"completed"}`)
+	}
+	failed, err := p.Prepare(ctx, s)
+	if !errors.Is(err, run.ErrOverflow) {
+		t.Fatal(err)
+	}
+	var sp run.SpilledOutput
+	p.OnArchive = func(output run.SpilledOutput) { sp = output }
+	recovered, err := p.EmergencyCompact(ctx, s, failed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered.Spec.Epoch != 2 || len(recovered.Messages) != 3 || recovered.Spec.Blocks[2].Reason != "overflow_notice" ||
+		!strings.Contains(recovered.Messages[2].Content, "$MASS_SESSION_DIR/"+sp.Path) || !strings.HasSuffix(sp.Path, ".txt") ||
+		!strings.Contains(recovered.Messages[1].Content, "file.txt") || strings.Contains(recovered.Messages[1].Content, "原文") {
+		t.Fatal(recovered.Messages, sp)
+	}
+	local, err := p.ToolOutputs.EnsureLocal(ctx, s.SpaceID, s.SessionID, sp.Path, sp.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(local)
+	if err != nil || !bytes.Contains(raw, []byte(full)) {
+		t.Fatal("missing raw history", err)
+	}
+	compact(t, p, s, recovered, `{"scope":"all_prior","summary":"goal and results"}`)
+	next, err := p.Prepare(ctx, s)
+	if err != nil || next.Spec.Epoch != 3 || len(next.Messages) != 4 || next.Messages[1].Content != projector.SummaryMessage("goal and results").Content {
+		t.Fatal(err, next.Messages)
+	}
+}
+
+func TestUpstreamOverflowKeepsLargestTail(t *testing.T) {
+	p, _, s := setupPlannerRig(t, 20000, []string{strings.Repeat("x", 10000), "keep this"})
+	before, err := p.Prepare(t.Context(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := p.EmergencyCompact(t.Context(), s, before)
+	if err != nil || len(after.Spec.Blocks) != 5 || after.Messages[2].Role != "assistant" || after.Messages[3].Content != "keep this" ||
+		after.WireBytes*100 >= before.WireBytes*80 {
+		t.Fatal(err, after.Spec.Blocks)
+	}
+}
+
+func TestEmergencyOverflowSecondPassSkipsOldNotice(t *testing.T) {
+	ctx := t.Context()
+	p, _, s := setupPlannerRig(t, 8000, []string{strings.Repeat("a", 3000), "keep step 1"})
+	first, err := p.Prepare(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered1, err := p.EmergencyCompact(ctx, s, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := recordCall(t, p, s, recovered1, "read_file", `{"path":"big.txt"}`)
+	p.Projector.ToolResult = func(_, id string) json.RawMessage {
+		if id == call.ID {
+			return json.RawMessage(`{"status":"completed","side_effect":"none","data":"` + strings.Repeat("b", 5500) + `"}`)
+		}
+		return json.RawMessage(`{"status":"completed"}`)
+	}
+	failed2, err := p.Prepare(ctx, s)
+	if !errors.Is(err, run.ErrOverflow) {
+		t.Fatalf("expected overflow on second pass, got %v", err)
+	}
+	var sp run.SpilledOutput
+	p.OnArchive = func(output run.SpilledOutput) { sp = output }
+	recovered2, err := p.EmergencyCompact(ctx, s, failed2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered2.Spec.Epoch != 3 || recovered2.Spec.SummaryThrough <= recovered1.Spec.SummaryThrough {
+		t.Fatalf("expected second emergency summary to advance coverage: %+v", recovered2.Spec)
+	}
+	local, err := p.ToolOutputs.EnsureLocal(ctx, s.SpaceID, s.SessionID, sp.Path, sp.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(local)
+	if err != nil || bytes.Contains(raw, []byte("MASS URGENT:")) {
+		t.Fatalf("archive should exclude old overflow_notice: %v %s", err, string(raw))
+	}
+}
+
+func TestEmergencyOverflowTruncatesOversizedArchive(t *testing.T) {
+	ctx := t.Context()
+	p, _, s := setupPlannerRig(t, 6000, []string{"goal"})
+	p.ToolOutputs.MaxSpillBytes = 512
+	before, err := p.Prepare(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := recordCall(t, p, s, before, "read_file", `{"path":"utf8.txt"}`)
+	p.Projector.ToolResult = func(_, id string) json.RawMessage {
+		if id == call.ID {
+			return json.RawMessage(`{"status":"completed","side_effect":"none","data":"` + strings.Repeat("中文日志", 1200) + `"}`)
+		}
+		return json.RawMessage(`{"status":"completed"}`)
+	}
+	failed, err := p.Prepare(ctx, s)
+	if !errors.Is(err, run.ErrOverflow) {
+		t.Fatal(err)
+	}
+	var sp run.SpilledOutput
+	p.OnArchive = func(output run.SpilledOutput) { sp = output }
+	recovered, err := p.EmergencyCompact(ctx, s, failed)
+	if err != nil {
+		t.Fatalf("oversized archive should truncate instead of failing recovery: %v", err)
+	}
+	if !sp.CaptureTruncated || sp.Bytes > 512 || !strings.HasSuffix(sp.Path, ".txt") || recovered.Spec.Epoch != 2 {
+		t.Fatalf("unexpected archive metadata: %+v", sp)
+	}
+}
+
+func TestEmergencyOverflowUsesMinimalFallbackCutWhenTargetUnreachable(t *testing.T) {
+	ctx := t.Context()
+	p, _, s := setupPlannerRig(t, 12000, []string{strings.Repeat("x", 4000), strings.Repeat("y", 4000), "keep tail"})
+	p.EmergencyTargetPercent = 10 // unreachable without collapsing everything
+	before, err := p.Prepare(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := p.EmergencyCompact(ctx, s, before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Should stop at the first feasible cut rather than collapsing all prior blocks.
+	if len(after.Spec.Blocks) <= 3 || !strings.Contains(after.Messages[len(after.Messages)-2].Content, "keep tail") {
+		t.Fatalf("expected minimal fallback cut preserving tail, got blocks=%d msgs=%+v", len(after.Spec.Blocks), after.Messages)
+	}
+}
+
+func TestCompactionDiagnosticLogs(t *testing.T) {
+	p, _, s := setupPlannerRig(t, 6000, []string{"goal"})
+	diagRoot := t.TempDir()
+	diagStore := diagnostic.NewStore(diagRoot, "mass", nil, slog.New(slog.DiscardHandler))
+	ctx := diagnostic.WithRun(t.Context(), diagStore, s)
+
+	before, err := p.Prepare(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := recordCall(t, p, s, before, "read_file", `{"path":"big.txt"}`)
+	p.Projector.ToolResult = func(_, id string) json.RawMessage {
+		if id == call.ID {
+			return json.RawMessage(`{"status":"completed","side_effect":"none","data":"` + strings.Repeat("x", 7000) + `"}`)
+		}
+		return json.RawMessage(`{"status":"completed"}`)
+	}
+	failed, err := p.Prepare(ctx, s)
+	if !errors.Is(err, run.ErrOverflow) {
+		t.Fatal(err)
+	}
+	recovered, err := p.EmergencyCompact(ctx, s, failed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compactCall := recordCall(t, p, s, recovered, run.CompactContextTool, `{"scope":"all_prior","summary":"merged goal"}`)
+	if _, err := p.Compact(ctx, s, compactCall, run.CompactRequest{Scope: run.CompactAllPrior, Summary: "merged goal"}); err != nil {
+		t.Fatal(err)
+	}
+	// Trigger emergency_compact_failed with insufficient blocks.
+	if _, err := p.EmergencyCompact(ctx, s, run.Prepared{}); !errors.Is(err, run.ErrOverflow) {
+		t.Fatalf("expected overflow error, got %v", err)
+	}
+
+	logPath := filepath.Join(diagRoot, "mass", s.SpaceID, "sessions", s.SessionID, s.SessionID+".jsonl")
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(raw)
+	for _, want := range []string{
+		`"event":"context.emergency_compacted"`,
+		`trigger=prepare target_percent=80`,
+		`archive_path=tool-outputs/overflow-`,
+		`"event":"context.compacted"`,
+		`scope=all_prior call_id=` + compactCall.ID,
+		`"event":"context.emergency_compact_failed"`,
+		`stage=validate trigger=prepare`,
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("diagnostic log missing %q:\n%s", want, content)
+		}
 	}
 }

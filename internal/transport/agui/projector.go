@@ -47,18 +47,17 @@ type activeMessage struct {
 }
 
 type Checkpoint struct {
-	active          *activeMessage
-	responseText    map[string]string
-	SummaryAttempts map[string]bool `json:"summary_attempts,omitempty"`
-	StreamID        string          `json:"stream_id"`
-	SessionID       string          `json:"session_id"`
-	Source          int64           `json:"source_sequence,string"`
-	Cursor          int64           `json:"cursor,string"`
-	Profile         string          `json:"protocol_profile"`
-	Mapper          int             `json:"mapper_version"`
-	Parser          int             `json:"parser_version"`
-	Closed          bool            `json:"closed"`
-	State           State           `json:"state"`
+	active       *activeMessage
+	responseText map[string]string
+	StreamID     string `json:"stream_id"`
+	SessionID    string `json:"session_id"`
+	Source       int64  `json:"source_sequence,string"`
+	Cursor       int64  `json:"cursor,string"`
+	Profile      string `json:"protocol_profile"`
+	Mapper       int    `json:"mapper_version"`
+	Parser       int    `json:"parser_version"`
+	Closed       bool   `json:"closed"`
+	State        State  `json:"state"`
 }
 type Frame struct {
 	Sequence int64           `json:"sequence,string"`
@@ -159,7 +158,7 @@ func (p *Projector) CatchUp(ctx context.Context, actor, space, runID string) (Ch
 				var d journal.ResponseData
 				journal.Decode(e.Data, &d)
 				// The preview can end up to three bytes short at a rune boundary.
-				if len(d.Preview) >= 8189 && !old.SummaryAttempts[d.AttemptID] {
+				if len(d.Preview) >= 8189 {
 					text, err := p.ResponseText(ctx, actor, space, d.ContentID)
 					if err != nil {
 						return old, err
@@ -381,18 +380,11 @@ func Map(old Checkpoint, runID string, input []journal.Event) (Checkpoint, []Fra
 			}
 			appendText(id, text)
 		}
-		if cp.SummaryAttempts == nil {
-			cp.SummaryAttempts = map[string]bool{}
-		}
 		switch source.Type {
 		case "model.attempt.started":
 			var d journal.AttemptData
 			journal.Decode(source.Data, &d)
-			if d.Purpose == "summary" {
-				cp.SummaryAttempts[d.ID] = true
-			} else {
-				cp.active = &activeMessage{AttemptID: d.ID, MessageID: d.MessageID}
-			}
+			cp.active = &activeMessage{AttemptID: d.ID, MessageID: d.MessageID}
 			custom("mass.trace.v1", map[string]any{"eventType": source.Type, "purpose": d.Purpose, "attemptId": d.ID})
 		case "run.created":
 			cp.State.Status = "queued"
@@ -413,13 +405,6 @@ func Map(old Checkpoint, runID string, input []journal.Event) (Checkpoint, []Fra
 		case "model.response.completed":
 			var d journal.ResponseData
 			journal.Decode(source.Data, &d)
-			if cp.SummaryAttempts[d.AttemptID] {
-				delete(cp.SummaryAttempts, d.AttemptID)
-				if err := custom("mass.usage.v1", map[string]any{"usage": d.Usage, "attemptId": d.AttemptID, "purpose": "summary"}); err != nil {
-					return cp, nil, err
-				}
-				continue
-			}
 			cp.active = nil
 			text, ok := old.responseText[source.EventID]
 			if !ok {
@@ -453,13 +438,6 @@ func Map(old Checkpoint, runID string, input []journal.Event) (Checkpoint, []Fra
 		case "model.attempt.failed":
 			var d journal.AttemptFailedData
 			journal.Decode(source.Data, &d)
-			if cp.SummaryAttempts[d.AttemptID] {
-				delete(cp.SummaryAttempts, d.AttemptID)
-				if err := custom("mass.usage.v1", map[string]any{"usage": d.Usage, "attemptId": d.AttemptID, "purpose": "summary"}); err != nil {
-					return cp, nil, err
-				}
-				continue
-			}
 			cp.active = nil
 			text, ok := old.responseText[source.EventID]
 			if !ok {

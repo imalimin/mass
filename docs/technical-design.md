@@ -427,7 +427,6 @@ Finisher 的系统身份是一个绑定已认领 Run、主体、空间/Session �
 ```text
 app ────────────────────────────────────→ journal / resource
 scheduler → supervisor → executor → context/planner → context/projector
-                                  │                └→ modelgateway (purpose=summary)
                                   ├→ modelgateway (purpose=task)
                                   └→ tool/dispatcher ─→ tool/registry (解析 Handler)
                                                      └→ builtin Handler → resource / CodeRunner
@@ -444,7 +443,7 @@ bootstrap → 上述具体实现及 adapter/*，完成组装
 | scheduler | CandidateReader、ClaimWriter（MariaDB/Journal）；RunLauncher（Supervisor） | 认领提交后交接；启动结果明确是否接收了名额所有权 |
 | supervisor | Runner（Executor）、WorkspaceSnapshots（resource）、FinishWriter（Journal）、Run 启动校验 | 运行实际退出后才提交终态；重复 Finish 返回相同结果或状态冲突 |
 | executor | ContextPreparer（Planner）、ModelCaller（Gateway）、ToolDispatcher、RunControl | 返回成功即对应动作已持久化；Executor 只保留引用，不缓存另一份历史 |
-| planner | JournalReader、ContentReader、Projector、SummaryCaller（同一 Gateway）、ProjectionWriter（Journal） | 摘要先保存再选用；PreparedContext 仅引用已提交的 context.projected |
+| planner | JournalReader、ContentReader、Projector、ToolOutputStore、ProjectionWriter（Journal） | 摘要先保存再选用；PreparedContext 仅引用已提交的 context.projected |
 | projector | 固定边界 JournalReader、不可变 ContentReader、版本化计数器/渲染器 | 只读；返回投影值/有界内容流，不保存对象与事件 |
 | modelgateway | ModelTransport（Eino adapter）、AttemptRecorder（Journal/ContentStore）、RunControl、授权/凭证接口 | 原文先保存再消费；完整 ModelReply 携带已提交响应 event_id |
 | dispatcher | ToolResolver（Registry）、RunControl、授权接口、ToolOutcomeWriter（Journal） | 终结事件与业务视图同事务；本地/网络动作先发生，实际效果及结果入日志，下一轮从日志读取 |
@@ -452,7 +451,7 @@ bootstrap → 上述具体实现及 adapter/*，完成组装
 
 Eino 的 `schema.Message`/`ToolInfo` 转换由 `adapter/eino` 负责；domain 的有序内容块和供应商扩展字段必须能无损保留后续对话所需信息，不能以“通用 DTO”为由删除协议字段。网关面向领域 ModelTransport；T08 的 Eino 流示例属于该适配边界，模型传输在适配层解析。
 
-Planner 可调用 Gateway，Gateway 永远不依赖 Planner。摘要使用显式 `purpose=summary` 的固定来源输入和独立投影，关闭工具；摘要的输入预算不足则按版本化策略分段或失败，不递归触发另一轮 Planner.Prepare。上下文容量计算属于 M07；Run 的累计额度检查属于 control，摘要和重试均计入同一 Run。
+Planner 通过内置工具接收主模型提交的摘要。Gateway 只处理任务请求，Run 的累计额度由 control 检查。
 
 ### T06.3 ReAct 循环与终态所有权
 
@@ -566,7 +565,6 @@ ContextPlanner 保存上述内容并追加 context.projected
 | tool.execution.completed / failed | 依据 tool_call_id 配对；可恢复业务错误形成工具结果 |
 | context.summary.created | 仅在被本次投影选中时替代指定完整历史单元，原文不删除 |
 | model.response.delta / model.attempt.failed | 记录可见文本增量和失败尝试，失败流在界面标为未完成 |
-| purpose=summary 的模型响应 | 仅通过摘要记录使用，不作为用户任务回复 |
 | tool.execution.input_resolved / tool.io.recorded / workspace.snapshot.created / workspace.snapshot.failed / plan.updated / artifact.published | 审计/业务事实；对应工具结果已经进入对话，不重复加入，也不读取当前计划视图 |
 | workspace.restored | 正常恢复只审计；若从中断/快照失败回退到旧快照，追加一次带事件来源的文件状态说明，标明哪些 Run 的未保存改动不保证存在，不能修改旧工具事实或旧投影 |
 | context.projected / 请求原文 / run.finished | 用于追溯、状态和最终回复选择，不重复加入已有内容 |
@@ -604,7 +602,7 @@ context.projected 自身序号晚于 through_sequence。model.attempt.started �
 
 关键指令、工具定义和当前请求先计入预算，必要输入已超限则拒绝。大工具结果先保存完整原文，确定节选/摘要对象后固定引用；不在每次投影中重新生成不同节选。未支持的附件明确拒绝。计数无法精确时标为 estimated，供应商 usage 用于校准，不捏造精确计数。
 
-context_epoch 表示一段基础内容保持稳定的历史压缩阶段。正常多轮只追加新的完整交互；容量临近阈值时，Planner 对足够多的旧完整单元生成摘要，保留近期完整单元，并为后续多轮预留空间，避免逐轮滑动删除和重复摘要。阈值、目标余量及选取规则属于版本化策略，不承诺固定命中率。
+context_epoch 表示一段基础内容保持稳定的历史压缩阶段。主模型通过 compact_context 主动提交历史摘要，在下一步切换 epoch。每个助手响应及其全部工具结果始终作为一个整体保留或压缩。
 
 ```text
 epoch 1：固定指令/工具 + 原始历史持续追加
@@ -612,9 +610,7 @@ epoch 2：固定指令/工具 + 固定摘要 S1 + 保留历史及后续追加
 epoch 3：固定指令/工具 + 固定摘要 S2 + 保留历史及后续追加
 ```
 
-摘要调用 purpose=summary，禁用工具、禁止递归压缩，并计入当前 Run 用量和预算。流程为：选定来源事件 → 保存摘要请求投影 → 统一网关调用 → 追加完整响应和 context.summary.created → 固定新的日志边界 → 生成任务投影。摘要新增 source_event_ids、有序源内容摘要、coverage 范围、生成调用及策略版本；范围内审计事件不算摘要内容，不能只凭起止序号判断覆盖。若使用上一摘要，保留递归来源引用。
-
-摘要在生成时具有不确定性，但后续投影复用已保存摘要，不重新生成。摘要失败且原上下文无法容纳时终止 Run，旧 epoch 保持有效。只有摘要保存并且新投影验证通过才切换阶段。任务摘要与任务对话使用不同投影父链，避免相互污染缓存比较。
+摘要记录包含 source_event_ids、来源块、覆盖水位和策略版本。主动压缩校验模型响应中的工具名、调用 ID、范围和摘要正文。紧急压缩记录原文归档路径。两者都通过 previous_summary_ref 递归保留来源，重放时按事件 ID 重新计算覆盖水位和引用摘要。
 
 ### T07.5 前缀稳定性与缓存边界
 
@@ -655,13 +651,13 @@ control 每次模型 attempt 和工具调用只预留一次；已知 input/outpu
 
 ### T07.8 D06 实现与边界
 
-D06 使用 `stage-summary-v1` / `mass-context-v2` / parser 1，保留 `utf8-byte-upper-bound-v2` 保守计数。输入为固定水位日志、不可变定义、Run 有效模型配置、准确工具顺序及显式摘要引用。Manifest 保存半开消息区间的 ordered_block_refs、来源事件/对象摘要、选取及省略原因、有效配置事件、父投影、epoch 和内容指纹。显式 Build 不访问模型、草稿、消息视图或时钟；未知事件/语义版本、日志缺口与缺失/损坏对象明确失败。
+D06 使用 `tool-summary-v1` / `mass-context-v4` / parser 1，采用 `usage-calibrated-v3` 计数。输入为固定水位日志、不可变定义、Run 有效模型配置、准确工具顺序及显式摘要引用。Manifest 保存半开消息区间的 ordered_block_refs、来源事件/对象摘要、选取及省略原因、有效配置事件、父投影、epoch 和内容指纹。显式 Build 不访问模型、草稿、消息视图或时钟；未知事件/语义版本、日志缺口与缺失/损坏对象明确失败。
 
 完整助手响应与该响应的所有工具结果为一个不可拆单元，已闭合的失败 Run 交互仍保留。失败/取消后的未闭合组整体转换为中断说明，携带终结结果和 I/O 确认/未知效果的来源，缺失结果不当成功；正常工作目录恢复只审计，回退到未保存运行之前的快照才增加文件状态说明。原生消息协议字段继续保留。工具结果超过 4096 字节时固定节选 data 的 UTF-8 前缀，并保留 status、error、side_effect、complete 与原始内容引用；投影对象固定节选字节，原文保持完整。
 
-`compression=summary` 在估计输入达到预算 85% 时压缩完整旧轮次；尽可能保留最近旧轮及当前请求，摘要输入自身也受容量约束，必要时在旧轮边界缩小范围。摘要使用同一 Gateway/Control，purpose=summary、无工具、不递归压缩，消耗 Run 的模型次数与 Token 配额。摘要及其来源区块、递归 previous_summary_ref、覆盖水位和生成响应持久化后，任务投影仍须验证容量，并满足不超过预算 75% 且小于原输入才激活新 epoch。无法腾出空间、关键输入过大或摘要失败会明确终止。摘要、流片段、重试失败和最终回复视图不会重复成为任务消息。
+`compression=summary` 自动启用 `compact_context`。主模型可按旧轮次、最近步骤或本步前全部历史指定范围。提交 context.summary.created 后，下一次投影激活覆盖水位更高的摘要，递增 epoch 并记录 history_compressed。模型或工具配置改变也会切换 epoch。
 
-只有已提交的 task 投影是阶段检查点；单独保存的摘要或 summary 投影不激活阶段。后续调用使用同一已保存摘要；模型/工具/语义配置改变另开 epoch 并说明原因。任务和摘要有各自父链。新增 schema 7 的 context_projections 索引与日志同事务，可离线重建；迁移回填旧投影而不改写旧对象。旧 Session 未固定 compression 的定义保持 reject，新 Session 才采用新配置。
+只有投影超出输入预算或上游明确返回 context_overflow 时才尝试紧急压缩。按完整块选取达到 runtime.context.emergency_target_percent 的最短前缀，默认目标为 80%。本地生成简短摘要，将原文归档到会话 tool-outputs，在投影末尾提示模型主动压缩。每步最多恢复一次。reject 模式直接返回超限错误。
 
 Projector 的不可变字节读取缓存每实例最多 128 项 / 8 MiB，单项最大 1 MiB；缓存只复用按空间、对象 ID 和 SHA 标识的原始字节，语义投影始终按水位、版本、配置及摘要引用重建，每次缓存读取重新检查当前授权。递归摘要校验最多 64 层，超限明确失败，不自动清理历史。原来的统一 20000 事件限制已由 T07.9 的分页与投影容量规则替换。
 
@@ -754,7 +750,7 @@ FakeChatModel 实现同一个 Eino 模型接口；本地假 HTTP 供应商验证
 
 生产采用 adapter/eino.ModelTransport，测试可注入实现 Eino ToolCallingChatModel 的 FakeChatModel，并明确 source。实际 SDK 配置 RetryTimes=0、120s HTTP 上限、禁止重定向；请求最多 4 MiB、响应最多 8 MiB。调用期间在内存中检查 SSE 结束标记并提取用量，Trace 保存模型尝试、可见文本增量和结构化结果。
 
-Gateway 统一接受显式 purpose=task/summary 的 Prepared 输入，summary 必须禁用工具；D04 仅编排 task。每个 attempt 先记录固定 projection、message、purpose、来源及 credential revision。完整聚合必须包含 SSE 结束标记和合法 finish_reason；工具参数必须为完整 JSON、单次至多 16 个调用，部分输出/截断不升级为 completed。最终完整回复对象保存 Eino Native 字段、原始 usage 和准确 response_event_id；工具只接受该完成事件中的调用 ID、名称及参数摘要。用量缺失与明确 0 分开处理，缓存字段不可用时为未知。本阶段没有自动模型重试、摘要调用或缓存命中推断。
+Gateway 只接受 purpose=task 的 Prepared 输入。每个 attempt 先记录固定 projection、message、purpose、来源及 credential revision。完整聚合必须包含 SSE 结束标记和合法 finish_reason；工具参数必须为完整 JSON、单次至多 16 个调用，部分输出/截断不升级为 completed。最终完整回复对象保存 Eino Native 字段、原始 usage 和准确 response_event_id；工具只接受该完成事件中的调用 ID、名称及参数摘要。用量缺失与明确 0 分开处理，缓存字段不可用时为未知。本阶段没有自动模型重试、摘要调用或缓存命中推断。
 
 ### T08.6 D07 实现进展
 
@@ -762,7 +758,7 @@ Gateway 统一接受显式 purpose=task/summary 的 Prepared 输入，summary �
 
 每个完成/失败响应附 observation，保存耗时、首个模型文本片段延迟（无文本为 null）、HTTP 状态（尚无响应为 0）与组件版本。空响应仍记录 HTTP 状态。失败流从调用期间已读到的帧提取用量，null usage 帧不覆盖此前统计。
 
-MeasureCache 单独统计 attempts、可用 cache_read 覆盖数、命中数及同口径 input/cache 配对数；零分母返回 null。缓存输入占比只使用配对完整的样本，未知不补 0。真实冒烟最多 8 次模型请求，报告按 task/summary 及 initial/append/history_compressed 分组保留实际 usage 与耗时；真实验证尚待授权执行，不能以单元统计测试或前缀比较代替云端命中证据。
+MeasureCache 单独统计 attempts、可用 cache_read 覆盖数、命中数及同口径 input/cache 配对数；零分母返回 null。缓存输入占比只使用配对完整的样本，未知不补 0。真实冒烟最多 8 次模型请求，报告按 task 及 initial/append/history_compressed 分组保留实际 usage 与耗时；真实验证尚待授权执行，不能以单元统计测试或前缀比较代替云端命中证据。
 
 摘要尝试从已提交的 model.attempt.started 获取用途，内存检查点在投影批次间保留该标记。HTTP UI 状态不暴露此内部字段。
 
@@ -946,7 +942,7 @@ SessionJournal 将运行所需的业务事实提交到 MariaDB。会话诊断 Tr
 | run.created / run.started | 运行配置固定并排队 / 已被认领；不重复用户消息 |
 | context.projected | 固定边界的逻辑输入和 Manifest 已保存，提供审计关联 |
 | model.attempt.started | 关联固定投影、用途、来源和凭证修订号 |
-| model.response.completed | 协议完整、可解释的响应及结构化结果已保存；task 用于上下文，summary 用于摘要 |
+| model.response.completed | 协议完整、可解释的响应及结构化结果已保存 |
 | model.attempt.failed | 非成功响应、截断、流/解析/保存失败等，记录观测数据和可获得的用量 |
 | model.usage.reported | 供应商后续补充的用量及缓存统计，关联原 attempt 和统计版本；汇总按最新已确认统计替换，不能重复累加 |
 | tool.execution.started | 历史事件，保存工具调用意图 |
@@ -962,7 +958,7 @@ SessionJournal 将运行所需的业务事实提交到 MariaDB。会话诊断 Tr
 | operation.reconciled | 历史事件，保存中断核实结论 |
 | content.unavailable | 发现对象缺失或损坏，记录受影响引用；不修改历史事件 |
 
-事件类型、actor 和作用域由服务端可信执行路径赋值，外部文本不能直接成为可信事件。事件是否参与上下文由版本化投影器决定，不接受客户端提供 include_in_prompt 开关。purpose=task/summary、attempt_id、projection_id 等由模型事件 data 携带；Run/span 父子关系可用于 Trace 展示。
+事件类型、actor 和作用域由服务端可信执行路径赋值，外部文本不能直接成为可信事件。事件是否参与上下文由版本化投影器决定，不接受客户端提供 include_in_prompt 开关。purpose=task、attempt_id、projection_id 等由模型事件 data 携带；Run/span 父子关系可用于 Trace 展示。
 
 plan.updated/artifact.published 是独立业务记录，使用来源模型响应作为因果事件并关联工具调用 ID。run_plans、artifacts 和 workspace_snapshots 索引由 reducer 维护。
 
@@ -1272,7 +1268,7 @@ AguiRunClient 管理 GET 快照、EventSource 生命周期和单一重连计时�
 
 Trace 与安全 Markdown 延迟加载；原文查看是可取消的空间查询，按实际流字节限制为 1 MiB，不依赖 Content-Length。运行消息/工具各按最近 50 条展示，可逐窗展开；旧消息和 Trace 保留分页。Trace 分类不改变固定日志水位，每页空结果明确显示。上下文检查继续导航到源事件和历史请求载荷，工具参数、结果、代码与 I/O 均可从原始事件载荷下载。
 
-新增 `GET /api/v1/spaces/{space_id}/runs/{run_id}/metrics`，按固定 Run 配置、task/summary 及 prefix_change_reason 聚合缓存覆盖率/命中率/输入占比、结束尝试数和可用耗时；零分母为 null，查询水位明确展示。统计最多读取 20000 个已授权事件；无隐式模型调用或当前草稿读取。公共 ui-snapshot 不暴露内部 SummaryAttempts；该字段仍用于后端跨批次回放。
+新增 `GET /api/v1/spaces/{space_id}/runs/{run_id}/metrics`，按固定 Run 配置、task 及 prefix_change_reason 聚合缓存覆盖率/命中率/输入占比、结束尝试数和可用耗时；零分母为 null，查询水位明确展示。统计最多读取 20000 个已授权事件；无隐式模型调用或当前草稿读取。
 
 D08 页面使用本地真实 Eino/HTTP 与 TOS 协议夹具验收，不依赖真实云凭证；D07 真实供应商验证已于 2026-10-24 单独授权并通过，实际缓存/延迟样本见 E15.8；D08 页面完成本身不代替真实证据。
 

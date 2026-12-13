@@ -100,12 +100,16 @@ func reduceRuntime(ctx context.Context, tx *sql.Tx, space, session string, e jou
 		if d.Through >= seq || !hasRef(e, "summary", d.ContentID) {
 			return storage.ErrInvalid
 		}
+		if d.Scope == run.EmergencyOverflow {
+			// The legacy schema can only attach a summary to a completed response.
+			return run.ErrOverflow
+		}
 		var purpose, status, projectionID string
 		err := tx.QueryRowContext(ctx, "SELECT a.purpose,a.status,p.id FROM model_attempts a JOIN context_projections p ON p.space_id=a.space_id AND p.event_id=a.projection_event_id WHERE a.space_id=? AND a.run_id=? AND a.response_event_id=?", space, e.RunID, d.ResponseEventID).Scan(&purpose, &status, &projectionID)
 		if err != nil {
 			return err
 		}
-		if purpose != "summary" || status != "completed" || projectionID != d.ProjectionID {
+		if purpose != "task" || status != "completed" || projectionID != d.ProjectionID {
 			return storage.ErrInvalid
 		}
 		_, err = tx.ExecContext(ctx, "UPDATE model_attempts SET summary_event_id=?,summary_sequence=?,summary_at=?,summary_ref=?,summary_coverage=?,summary_policy=? WHERE space_id=? AND run_id=? AND response_event_id=?", e.EventID, seq, e.OccurredAt, d.ContentID, d.Through, d.Policy, space, e.RunID, d.ResponseEventID)
@@ -117,9 +121,6 @@ func reduceRuntime(ctx context.Context, tx *sql.Tx, space, session string, e jou
 			return storage.ErrInvalid
 		}
 		purpose := d.Purpose
-		if purpose == "" {
-			purpose = "task"
-		}
 		if d.ParentID != "" {
 			var parentPurpose string
 			if err := tx.QueryRowContext(ctx, "SELECT purpose FROM context_projections WHERE space_id=? AND session_id=? AND id=? AND through_sequence<?", space, session, d.ParentID, d.Through).Scan(&parentPurpose); err != nil {
@@ -172,16 +173,6 @@ func reduceRuntime(ctx context.Context, tx *sql.Tx, space, session string, e jou
 		observation, _ := json.Marshal(d.Observation)
 		if _, err := tx.ExecContext(ctx, "UPDATE model_attempts SET status='completed',response_event_id=?,input_tokens=?,output_tokens=?,cache_read_tokens=?,cache_write_tokens=?,finished_event_id=?,finished_sequence=?,finished_at=?,content_id=?,finish_reason=?,observation=?,preview=? WHERE space_id=? AND id=?", e.EventID, d.Usage.Input, d.Usage.Output, d.Usage.CacheRead, d.Usage.CacheWrite, e.EventID, seq, e.OccurredAt, d.ContentID, d.FinishReason, observation, d.Preview, space, d.AttemptID); err != nil {
 			return err
-		}
-		var purpose string
-		if err := tx.QueryRowContext(ctx, "SELECT purpose FROM model_attempts WHERE space_id=? AND id=?", space, d.AttemptID).Scan(&purpose); err != nil {
-			return err
-		}
-		if purpose == "summary" {
-			if len(d.Calls) > 0 {
-				return storage.ErrInvalid
-			}
-			return nil
 		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO messages(space_id,session_id,id,run_id,role,content_id,source_event_id,sequence,complete,actor_id,occurred_at) VALUES(?,?,?,?,'assistant',?,?,?,TRUE,?,?)", space, session, d.MessageID, e.RunID, d.ContentID, e.EventID, seq, e.Actor.ID, e.OccurredAt); err != nil {
 			return err

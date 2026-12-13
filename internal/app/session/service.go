@@ -39,14 +39,14 @@ type Service struct {
 	ContextExcerptBytes int
 	ToolPolicy          run.ToolPolicy
 	ResolveTools        func([]run.ToolSpec) ([]run.ToolSpec, error)
-	Repo          Repository
-	Catalog       *catalog.Service
-	Identity      *identity.Service
-	Content       *resource.ContentStore
-	Workspaces    *resource.RunWorkspaces
-	Build         string
-	Ready         func(context.Context) error
-	Notify        func()
+	Repo                Repository
+	Catalog             *catalog.Service
+	Identity            *identity.Service
+	Content             *resource.ContentStore
+	Workspaces          *resource.RunWorkspaces
+	Build               string
+	Ready               func(context.Context) error
+	Notify              func()
 }
 type CreateInput struct {
 	AgentSourceSpaceID        string           `json:"agent_source_space_id,omitempty"`
@@ -449,6 +449,7 @@ func (s *Service) submitNewRun(ctx context.Context, actor string, session run.Se
 	if err != nil {
 		return run.View{}, err
 	}
+	definition.Tools = run.ContextTools(definition.Tools, definition.Compression)
 	if s.ResolveTools != nil {
 		definition.Tools, err = s.ResolveTools(definition.Tools)
 		if err != nil {

@@ -20,7 +20,13 @@ try {
   await createAgent.getByLabel('名称', { exact: true }).fill('context-assistant')
   await createAgent.getByRole('button', { name: '创建', exact: true }).click()
   const editor = page.locator('[data-editor="AGENTS.md"]'); await editor.locator('.monaco-editor').waitFor(); await editor.locator('.view-lines').click(); await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A'); await page.keyboard.insertText('# Assistant\nPreserve task history.')
-  await page.getByLabel('绑定模型').selectOption({ label: '测试模型' }); for (const check of await page.locator('.tool-options input').all()) await check.uncheck()
+  await page.getByLabel('绑定模型').selectOption({ label: '测试模型' })
+  const automatic = page.locator('.agent-tool-card').filter({ hasText: 'compact_context' }).locator('input')
+  await expect(automatic).toBeChecked()
+  await expect(automatic).toBeDisabled()
+  for (const card of await page.locator('.agent-tool-card:has(input:enabled)').all()) {
+    if (await card.locator('input').isChecked()) await card.click()
+  }
   await page.getByLabel('输入 Token 上限').fill('8000')
   const response = page.waitForResponse(r => r.url().endsWith('/versions') && r.request().method() === 'POST'); await page.getByRole('button', { name: '发布版本', exact: true }).click(); const version = await (await response).json()
   await page.locator('.app-sidebar').getByRole('link', { name: 'Agents', exact: true }).click(); await page.getByRole('link', { name: '打开 context-assistant 的会话', exact: true }).click()
@@ -31,14 +37,16 @@ try {
     await page.getByRole('button', { name: '发送任务', exact: true }).click(); const r = await response; assert.equal(r.status(), 202); const run = await r.json()
     await expect(page.getByTestId('run-status')).toContainText('已完成', { timeout: 30000 }); return run
   }
-  const isSummaryReq = r => r.messages.at(-1)?.role === 'user' && r.messages.at(-1)?.content?.startsWith('[MASS context summary request]')
-  const summaries = () => server.modelRequests().filter(isSummaryReq)
-  let run
-  for (let i = 0; i < 6 && summaries().length === 0; i++) run = await send('D06 long ' + 'user fact. '.repeat(60))
-  assert.equal(summaries().length, 1)
-  run = await send('D06 continue briefly'); run = await send('D06 continue briefly again'); assert.equal(summaries().length, 1)
-  await expect(page.locator('.chat-history')).not.toContainText('D06 saved history:')
-  const requests = server.modelRequests().filter(r => !isSummaryReq(r))
+  await send('D06 long ' + 'user fact. '.repeat(60))
+  await send('D06 compact')
+  await send('D06 continue briefly')
+  const run = await send('D06 continue briefly again')
+  const requests = server.modelRequests()
+  assert.equal(requests.length, 5)
+  assert.ok(requests[0].tools.some(t => t.function.name === 'compact_context'))
+  assert.ok(requests[2].messages[1].content.includes('D06 saved history:'))
+  assert.equal(requests[2].messages.at(-1).role, 'tool')
+  assert.equal(JSON.parse(requests[2].messages.at(-1).content).data.compacted, true)
   for (let i = 1; i < requests.length; i++) {
     const a = requests[i - 1].messages, b = requests[i].messages
     if (a.some(m => m.content?.startsWith('[MASS saved history summary')) === b.some(m => m.content?.startsWith('[MASS saved history summary'))) assert.deepEqual(b.slice(0, a.length), a, 'wire prefix changed')
@@ -55,14 +63,11 @@ try {
     headers: { Origin: server.url }, data: { text: 'overflow '.repeat(7000), idempotency_key: 'context-diagnostic-overflow' },
   })
   assert.equal(overflowResponse.status(), 202, await overflowResponse.text())
-  const overflow = await overflowResponse.json()
-  await expect.poll(async () => {
-    const logs = await context.request.get(`${server.url}/api/v1/diagnostic-logs?run_id=${overflow.id}`)
-    assert.equal(logs.status(), 200)
-    return (await logs.text()).trim().split('\n').filter(Boolean).map(line => JSON.parse(line)).find(row => row.event === 'context.prepare_failed')?.msg
-  }, { timeout: 15000 }).toMatch(/stage=summary estimated_input=(?:8\d{3}|\d{5,}) max_input=8000 reserved_output=\d+ cause=context_overflow/)
-  assert.equal(server.modelCalls(), calls, 'overflow reached the model provider')
+  await expect.poll(() => server.modelCalls(), { timeout: 15000 }).toBe(calls + 1)
+  const retry = server.modelRequests().at(-1)
+  assert.match(retry.messages.at(-1).content, /MASS URGENT:.*tool-outputs\/overflow-.*\.txt/)
+  assert.ok(retry.messages[1].content.startsWith('[MASS saved history summary'))
   await mkdir('.cache', { recursive: true }); await page.screenshot({ path: '.cache/d06-desktop.png', fullPage: true }); await page.setViewportSize({ width: 390, height: 844 }); assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)); await page.screenshot({ path: '.cache/d06-mobile.png' })
-  assert.deepEqual(errors, []); console.log('D06 browser passed: actual Eino HTTP serialization, one summary reused across turns, stable wire prefixes, source inspection, no summary chat pollution, reload without calls, mobile layout.')
+  assert.deepEqual(errors, []); console.log('D06 browser passed: actual Eino HTTP serialization, one summary reused across turns, stable wire prefixes, source inspection, emergency overflow archive, reload without calls, mobile layout.')
 } catch (e) { await mkdir('.cache', { recursive: true }); await page?.screenshot({ path: '.cache/d06-failure.png', fullPage: true }); throw e }
 finally { await browser?.close(); await server.stop() }

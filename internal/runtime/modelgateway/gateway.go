@@ -152,7 +152,7 @@ func (g *Gateway) callOnce(ctx context.Context, s run.Snapshot, p run.Prepared, 
 		return reply, err
 	}
 	purpose := p.Spec.Purpose
-	if purpose != "task" && purpose != "summary" {
+	if purpose != "task" {
 		return reply, run.ErrProtocol
 	}
 	ctx = diagnostic.WithAttempt(ctx, state.id)
@@ -247,7 +247,7 @@ func (g *Gateway) callOnce(ctx context.Context, s run.Snapshot, p run.Prepared, 
 		if delta != "" {
 			state.partial = true
 			text.WriteString(delta)
-			if purpose == "task" && g.Delta != nil {
+			if g.Delta != nil {
 				g.Delta(s.SpaceID, s.ID, attempt, delta)
 			}
 		}
@@ -257,10 +257,7 @@ func (g *Gateway) callOnce(ctx context.Context, s run.Snapshot, p run.Prepared, 
 		return reply, err
 	}
 	stage = "protocol"
-	if !utf8.ValidString(reply.Message.Content) || (reply.FinishReason != "stop" && reply.FinishReason != "tool_calls") || (len(reply.Message.ToolCalls) > 0) != (reply.FinishReason == "tool_calls") || len(reply.Message.ToolCalls) > run.MaxToolCallsPerStep {
-		return reply, run.ErrProtocol
-	}
-	if purpose == "summary" && len(reply.Message.ToolCalls) > 0 {
+	if !utf8.ValidString(reply.Message.Content) || (reply.FinishReason != "stop" && reply.FinishReason != "tool_calls") || (len(reply.Message.ToolCalls) > 0) != (reply.FinishReason == "tool_calls") || len(reply.Message.ToolCalls) > run.MaxProtocolToolCallsPerStep {
 		return reply, run.ErrProtocol
 	}
 	if reply.FinishReason == "stop" && reply.Message.Content == "" {
@@ -291,20 +288,7 @@ func (g *Gateway) callOnce(ctx context.Context, s run.Snapshot, p run.Prepared, 
 		return reply, err
 	}
 
-	// Raw arguments stay in the immutable response. The Journal carries bounded
-	// display arguments and their digest, so a valid large code body fits its envelope.
-	calls := append([]run.Call(nil), reply.Message.ToolCalls...)
-	inlineBytes := 16 << 10
-	for i := range calls {
-		calls[i].ArgumentsSHA256 = journal.Digest(calls[i].Arguments)
-		encoded, _ := json.Marshal(calls[i])
-		if len(calls[i].Arguments) > 8192 || len(encoded) > inlineBytes {
-			calls[i].Arguments = ""
-		} else {
-			inlineBytes -= len(encoded)
-		}
-	}
-	e := journal.New(s.ActorID, "model.response.completed", s.ID, journal.ResponseData{Observation: reply.Observation, AttemptID: attempt, MessageID: message, ContentID: o.ID, FinishReason: reply.FinishReason, Usage: reply.Usage, Calls: calls, Preview: previewText(reply.Message.Content)}, storage.Ref{Role: "response", ObjectID: o.ID, SHA256: o.SHA256})
+	e := journal.New(s.ActorID, "model.response.completed", s.ID, journal.ResponseData{Observation: reply.Observation, AttemptID: attempt, MessageID: message, ContentID: o.ID, FinishReason: reply.FinishReason, Usage: reply.Usage, Calls: journal.ResponseCalls(reply.Message.ToolCalls), Preview: previewText(reply.Message.Content)}, storage.Ref{Role: "response", ObjectID: o.ID, SHA256: o.SHA256})
 	e.EventID = reply.ResponseEventID
 	e.OperationID = attempt
 	e.CausationID = started.EventID
