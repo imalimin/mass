@@ -103,8 +103,8 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 		if err := r.commit(ctx, s, "", created); err != nil {
 			return "", "", err
 		}
-		_, err = r.DB.DB.ExecContext(ctx, "INSERT INTO sessions(id,space_id,agent_id,actor_id,created_at,request_key,request_digest,hide,title,log_seq) VALUES(?,?,?,?,?,?,?,?,?,?)",
-			batch.SessionID, space, d.DefinitionID, actor, e.OccurredAt, key, digest, d.Hide, nullableTitle(d.Title), int64(len(s.records)))
+		_, err = r.DB.DB.ExecContext(ctx, "INSERT INTO sessions(id,space_id,agent_id,actor_id,created_at,updated_at,request_key,request_digest,hide,title,log_seq) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+			batch.SessionID, space, d.DefinitionID, actor, e.OccurredAt, e.OccurredAt, key, digest, d.Hide, nullableTitle(d.Title), int64(len(s.records)))
 		if err != nil {
 			var me *mysql.MySQLError
 			if errors.As(err, &me) && me.Number == 1062 {
@@ -359,9 +359,13 @@ func (r *Runtime) appendEventsLocked(ctx context.Context, batch journal.Batch) (
 				if len(resp.Calls) == 0 {
 					if derived := truncateTitle(resp.Preview, 16); derived != "" {
 						if r.DB != nil && r.DB.DB != nil {
-							if _, err := r.DB.DB.ExecContext(ctx, "UPDATE sessions SET title=? WHERE space_id=? AND id=? AND (title IS NULL OR title='')",
-								derived, s.session.SpaceID, s.session.ID); err == nil {
+							now := time.Now().UTC().Truncate(time.Microsecond)
+							if _, err := r.DB.DB.ExecContext(ctx, "UPDATE sessions SET title=?,updated_at=GREATEST(updated_at,?) WHERE space_id=? AND id=? AND (title IS NULL OR title='')",
+								derived, now, s.session.SpaceID, s.session.ID); err == nil {
 								s.session.Title = derived
+								if now.After(s.session.UpdatedAt) {
+									s.session.UpdatedAt = now
+								}
 							}
 						} else {
 							s.session.Title = derived
@@ -811,8 +815,9 @@ func (r *Runtime) updateSummary(ctx context.Context, s *conversation, state *run
 	r.deleteRunProgress(ctx, end.RunID)
 	if end.RunID == s.firstRunID && s.session.Title == "" {
 		if derived := firstRunTitle(s.records, end.RunID); derived != "" {
-			if _, err := r.DB.DB.ExecContext(ctx, "UPDATE sessions SET title=? WHERE space_id=? AND id=? AND (title IS NULL OR title='')",
-				derived, s.session.SpaceID, s.session.ID); err != nil {
+			now := time.Now().UTC().Truncate(time.Microsecond)
+			if _, err := r.DB.DB.ExecContext(ctx, "UPDATE sessions SET title=?,updated_at=GREATEST(updated_at,?) WHERE space_id=? AND id=? AND (title IS NULL OR title='')",
+				derived, now, s.session.SpaceID, s.session.ID); err != nil {
 				if !state.summaryFailure {
 					r.persistFailed(s, end.RunID, "terminal_index", end.Seq, err)
 					state.summaryFailure = true
@@ -820,6 +825,9 @@ func (r *Runtime) updateSummary(ctx context.Context, s *conversation, state *run
 				return err
 			}
 			s.session.Title = derived
+			if now.After(s.session.UpdatedAt) {
+				s.session.UpdatedAt = now
+			}
 		}
 	}
 	state.summaryFailure = false

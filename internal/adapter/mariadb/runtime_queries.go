@@ -64,6 +64,7 @@ const sessionColumns = "s.id,s.space_id,s.actor_id,s.title,COALESCE(s.definition
 
 func scanSession(scan func(...any) error) (v run.Session, err error) {
 	err = scan(&v.ID, &v.SpaceID, &v.ActorID, &v.Title, &v.DefinitionID, &v.VersionID, &v.DefinitionRef.ObjectID, &v.DefinitionRef.SHA256, &v.LatestSnapshotID, &v.WorkspaceError, &v.LastSequence, &v.CreatedAt)
+	v.UpdatedAt = v.CreatedAt
 	v.DefinitionRef.Role = "definition"
 	return
 }

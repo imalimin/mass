@@ -181,9 +181,10 @@ func (r *Runtime) lock(ctx context.Context, space, id string) (*conversation, er
 	}
 	var remoteSeq int64
 	var storedTitle sql.NullString
+	var storedUpdatedAt sql.NullTime
 	hasDB := r.DB != nil && r.DB.DB != nil
 	if hasDB {
-		err := r.DB.DB.QueryRowContext(ctx, "SELECT log_seq,title FROM sessions WHERE space_id=? AND id=?", space, id).Scan(&remoteSeq, &storedTitle)
+		err := r.DB.DB.QueryRowContext(ctx, "SELECT log_seq,title,updated_at FROM sessions WHERE space_id=? AND id=?", space, id).Scan(&remoteSeq, &storedTitle, &storedUpdatedAt)
 		if err != nil {
 			return nil, notFound(err)
 		}
@@ -214,6 +215,9 @@ func (r *Runtime) lock(ctx context.Context, space, id string) (*conversation, er
 		s.persisted = true
 		s.syncedSeq = remoteSeq
 		applyStoredTitle(&s.session, storedTitle)
+		if storedUpdatedAt.Valid && storedUpdatedAt.Time.After(s.session.UpdatedAt) {
+			s.session.UpdatedAt = storedUpdatedAt.Time.UTC()
+		}
 		if err := r.maybeReconcileAccepted(ctx, space, id, s); err != nil {
 			s.loaded = false
 			r.sessions.Delete(space + "/" + id)
@@ -222,6 +226,9 @@ func (r *Runtime) lock(ctx context.Context, space, id string) (*conversation, er
 		}
 	} else if hasDB {
 		applyStoredTitle(&s.session, storedTitle)
+		if storedUpdatedAt.Valid && storedUpdatedAt.Time.After(s.session.UpdatedAt) {
+			s.session.UpdatedAt = storedUpdatedAt.Time.UTC()
+		}
 	}
 	return s, nil
 }
@@ -273,11 +280,15 @@ func (r *Runtime) maybeReconcileAccepted(ctx context.Context, space, id string, 
 	if reconcileErr != nil {
 		return reconcileErr
 	}
-	// Refresh title/seq if another node advanced the session while unlocked.
+	// Refresh title/seq/updated_at if another node advanced the session while unlocked.
 	var remoteSeq int64
 	var storedTitle sql.NullString
-	if err := r.DB.DB.QueryRowContext(ctx, "SELECT log_seq,title FROM sessions WHERE space_id=? AND id=?", space, id).Scan(&remoteSeq, &storedTitle); err == nil {
+	var storedUpdatedAt sql.NullTime
+	if err := r.DB.DB.QueryRowContext(ctx, "SELECT log_seq,title,updated_at FROM sessions WHERE space_id=? AND id=?", space, id).Scan(&remoteSeq, &storedTitle, &storedUpdatedAt); err == nil {
 		applyStoredTitle(&s.session, storedTitle)
+		if storedUpdatedAt.Valid && storedUpdatedAt.Time.After(s.session.UpdatedAt) {
+			s.session.UpdatedAt = storedUpdatedAt.Time.UTC()
+		}
 		if remoteSeq > s.syncedSeq {
 			if records, err := r.readLatestRecords(ctx, space, id, remoteSeq); err == nil {
 				resetConversation(s)
@@ -287,6 +298,9 @@ func (r *Runtime) maybeReconcileAccepted(ctx context.Context, space, id string, 
 					s.persisted = true
 					s.syncedSeq = remoteSeq
 					applyStoredTitle(&s.session, storedTitle)
+					if storedUpdatedAt.Valid && storedUpdatedAt.Time.After(s.session.UpdatedAt) {
+						s.session.UpdatedAt = storedUpdatedAt.Time.UTC()
+					}
 				}
 			}
 		}
@@ -299,15 +313,19 @@ func (r *Runtime) advanceLogSeq(ctx context.Context, s *conversation) error {
 		return nil
 	}
 	nextSeq := max(s.syncedSeq+1, int64(len(s.records)))
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	res, err := r.DB.DB.ExecContext(ctx,
-		"UPDATE sessions SET log_seq=? WHERE space_id=? AND id=? AND log_seq<=?",
-		nextSeq, s.session.SpaceID, s.session.ID, s.syncedSeq,
+		"UPDATE sessions SET log_seq=?,updated_at=GREATEST(updated_at,?) WHERE space_id=? AND id=? AND log_seq<=?",
+		nextSeq, now, s.session.SpaceID, s.session.ID, s.syncedSeq,
 	)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return storage.ErrConflict
+	}
+	if now.After(s.session.UpdatedAt) {
+		s.session.UpdatedAt = now
 	}
 	s.syncedSeq = nextSeq
 	return nil
@@ -487,7 +505,7 @@ func (r *Runtime) restoreCreated(s *conversation, d sessionlog.Created) {
 	s.session = run.Session{ID: d.SessionID, SpaceID: d.SpaceID, ActorID: d.ActorID, Title: d.Title, Creativity: d.Creativity, DraftRevision: d.DraftRevision,
 		AgentSourceSpaceID: d.AgentSourceSpaceID, AgentName: d.AgentName,
 		DefinitionID: d.AgentID, VersionID: d.VersionID, VersionLabel: d.VersionLabel, VersionDebug: d.Definition.Debug, DefinitionRef: ref,
-		Interactive: d.Interactive, InteractionTimeoutSeconds: d.InteractionTimeoutSeconds, CreatedAt: d.CreatedAt}
+		Interactive: d.Interactive, InteractionTimeoutSeconds: d.InteractionTimeoutSeconds, CreatedAt: d.CreatedAt, UpdatedAt: d.CreatedAt}
 	e := journal.New(d.ActorID, "session.created", "", journal.SessionData{DefinitionRef: &ref, Creativity: d.Creativity,
 		DraftRevision: d.DraftRevision, Interactive: d.Interactive, InteractionTimeoutSeconds: d.InteractionTimeoutSeconds,
 		AgentSourceSpaceID: d.AgentSourceSpaceID, AgentName: d.AgentName,

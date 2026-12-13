@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync/atomic"
@@ -29,8 +30,10 @@ func (b *failingBlobReader) Open(context.Context, string, string) (io.ReadCloser
 }
 
 type listSessionsStubDB struct {
-	queries atomic.Int32
-	rows    [][]driver.Value
+	queries   atomic.Int32
+	lastQuery string
+	lastArgs  []driver.NamedValue
+	rows      [][]driver.Value
 }
 
 func (s *listSessionsStubDB) Connect(context.Context) (driver.Conn, error) { return s, nil }
@@ -47,7 +50,7 @@ type listStubTx struct{ db *listSessionsStubDB }
 func (t *listStubTx) Commit() error   { return nil }
 func (t *listStubTx) Rollback() error { return nil }
 
-func (s *listSessionsStubDB) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+func (s *listSessionsStubDB) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if strings.Contains(query, "FROM spaces") {
 		return &stubRows{
 			cols: []string{"id"},
@@ -62,8 +65,10 @@ func (s *listSessionsStubDB) QueryContext(_ context.Context, query string, _ []d
 	}
 	if strings.Contains(query, "FROM sessions") {
 		s.queries.Add(1)
+		s.lastQuery = query
+		s.lastArgs = append([]driver.NamedValue(nil), args...)
 		return &stubRows{
-			cols: []string{"id", "space_id", "agent_id", "actor_id", "created_at", "hide", "title"},
+			cols: []string{"id", "space_id", "agent_id", "actor_id", "created_at", "updated_at", "hide", "title"},
 			rows: s.rows,
 		}, nil
 	}
@@ -89,15 +94,17 @@ func (r *stubRows) Next(dest []driver.Value) error {
 
 func TestRuntimeSessionsListsFromDBWithoutDownloadingTOS(t *testing.T) {
 	t1 := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	t1Updated := time.Date(2026, 12, 13, 12, 30, 0, 123456000, time.UTC)
 	t2 := time.Date(2026, 12, 13, 11, 0, 0, 0, time.UTC)
+	t2Updated := time.Date(2026, 12, 13, 11, 15, 0, 0, time.UTC)
 	spaceID := "4lca4gankkuxip2p"
 	agentID := "ag22222222222222"
 	actorID := "11111111-1111-1111-1111-111111111111"
 
 	stubDB := &listSessionsStubDB{
 		rows: [][]driver.Value{
-			{"aa22222222222222", spaceID, agentID, actorID, t1, false, "Cold Session Title"},
-			{"bb33333333333333", spaceID, agentID, actorID, t2, false, "Updated Hot Title"},
+			{"aa22222222222222", spaceID, agentID, actorID, t1, t1Updated, false, "Cold Session Title"},
+			{"bb33333333333333", spaceID, agentID, actorID, t2, t2Updated, false, "Updated Hot Title"},
 		},
 	}
 	db := sql.OpenDB(stubDB)
@@ -110,7 +117,7 @@ func TestRuntimeSessionsListsFromDBWithoutDownloadingTOS(t *testing.T) {
 	}
 
 	// Pre-populate one hot cached session to ensure cached metadata is preserved
-	// while its title is still refreshed from MariaDB.
+	// while its title and updated_at are still refreshed from MariaDB.
 	hot := newConversation()
 	hot.loaded = true
 	hot.session = run.Session{
@@ -121,6 +128,7 @@ func TestRuntimeSessionsListsFromDBWithoutDownloadingTOS(t *testing.T) {
 		Title:         "Stale Cached Title",
 		DraftRevision: 7,
 		CreatedAt:     t2,
+		UpdatedAt:     t2,
 	}
 	rt.sessions.Store(spaceID+"/bb33333333333333", hot)
 
@@ -137,10 +145,37 @@ func TestRuntimeSessionsListsFromDBWithoutDownloadingTOS(t *testing.T) {
 	if stubDB.queries.Load() != 1 {
 		t.Fatalf("expected exactly 1 sessions SQL query (no N+1), got %d", stubDB.queries.Load())
 	}
-	if items[0].ID != "aa22222222222222" || items[0].Title != "Cold Session Title" || !items[0].CreatedAt.Equal(t1) {
+	if !strings.Contains(stubDB.lastQuery, "ORDER BY updated_at DESC, id DESC LIMIT ?") {
+		t.Fatalf("expected ORDER BY updated_at DESC, id DESC, got query: %s", stubDB.lastQuery)
+	}
+	if items[0].ID != "aa22222222222222" || items[0].Title != "Cold Session Title" || !items[0].CreatedAt.Equal(t1) || !items[0].UpdatedAt.Equal(t1Updated) {
 		t.Fatalf("unexpected cold session item: %+v", items[0])
 	}
-	if items[1].ID != "bb33333333333333" || items[1].Title != "Updated Hot Title" || items[1].DraftRevision != 7 {
+	if items[1].ID != "bb33333333333333" || items[1].Title != "Updated Hot Title" || items[1].DraftRevision != 7 || !items[1].UpdatedAt.Equal(t2Updated) {
 		t.Fatalf("unexpected hot session item: %+v", items[1])
+	}
+
+	// Verify keyset pagination cursor applies (updated_at < ? OR (updated_at = ? AND id < ?)).
+	cursor := fmt.Sprintf("%d|%s", t1Updated.UnixMicro(), "aa22222222222222")
+	_, err = rt.RuntimeSessions(context.Background(), actorID, spaceID, "", identity.Query{After: cursor, Limit: 20})
+	if err != nil {
+		t.Fatalf("RuntimeSessions with cursor failed: %v", err)
+	}
+	if !strings.Contains(stubDB.lastQuery, "AND (updated_at<? OR (updated_at=? AND id<?))") {
+		t.Fatalf("expected descending keyset predicate, got query: %s", stubDB.lastQuery)
+	}
+	if len(stubDB.lastArgs) != 5 {
+		t.Fatalf("expected 5 query args, got %d: %+v", len(stubDB.lastArgs), stubDB.lastArgs)
+	}
+	if gotTime, ok := stubDB.lastArgs[1].Value.(time.Time); !ok || !gotTime.Equal(t1Updated) {
+		t.Fatalf("expected cursor time %v, got %#v", t1Updated, stubDB.lastArgs[1].Value)
+	}
+	if gotID, ok := stubDB.lastArgs[3].Value.(string); !ok || gotID != "aa22222222222222" {
+		t.Fatalf("expected cursor id aa22222222222222, got %#v", stubDB.lastArgs[3].Value)
+	}
+
+	// Malformed cursor must fail with identity.ErrInvalid.
+	if _, err := rt.RuntimeSessions(context.Background(), actorID, spaceID, "", identity.Query{After: "not-a-cursor", Limit: 20}); !errors.Is(err, identity.ErrInvalid) {
+		t.Fatalf("expected identity.ErrInvalid for malformed cursor, got %v", err)
 	}
 }

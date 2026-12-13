@@ -51,7 +51,7 @@ object SessionListCache {
         if (updated.hide) return
         _state.update { current ->
             val nextList = (listOf(updated) + current.sessions.filterNot { it.id == updated.id })
-                .sortedWith(compareByDescending<SessionSummary> { it.createdAt }.thenByDescending { it.id })
+                .sortedWith(SessionSummary.BY_UPDATED_DESC)
             current.copy(sessions = nextList)
         }
     }
@@ -71,6 +71,7 @@ object SessionListCache {
                     put("workspace_error", item.workspaceError)
                     put("last_sequence", item.lastSequence)
                     put("created_at", item.createdAt)
+                    put("updated_at", item.updatedAt)
                     put("hide", item.hide)
                 }
             )
@@ -97,6 +98,7 @@ object SessionListCache {
                         workspaceError = obj.optString("workspace_error"),
                         lastSequence = obj.optString("last_sequence", "0"),
                         createdAt = obj.optString("created_at"),
+                        updatedAt = obj.optString("updated_at"),
                         hide = obj.optBoolean("hide", false)
                     )
                 )

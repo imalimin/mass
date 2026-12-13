@@ -210,6 +210,7 @@ class SessionChatActivity : ComponentActivity() {
                 put("workspace_error", s.workspaceError)
                 put("last_sequence", s.lastSequence)
                 put("created_at", s.createdAt)
+                put("updated_at", s.updatedAt)
                 put("hide", s.hide)
             }.toString()
         }
@@ -228,6 +229,7 @@ class SessionChatActivity : ComponentActivity() {
                     workspaceError = obj.optString("workspace_error"),
                     lastSequence = obj.optString("last_sequence", "0"),
                     createdAt = obj.optString("created_at"),
+                    updatedAt = obj.optString("updated_at"),
                     hide = obj.optBoolean("hide", false)
                 )
             }.getOrNull()

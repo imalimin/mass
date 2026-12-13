@@ -182,15 +182,41 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		if agent != "" && !storage.ValidShortID(agent) {
 			return storage.ErrInvalid
 		}
-		q, n, scope, err := query(r, u)
-		if err != nil {
-			return err
+		limit := 20
+		if value := r.URL.Query().Get("limit"); value != "" {
+			n, err := strconv.Atoi(value)
+			if err != nil {
+				return identity.ErrInvalid
+			}
+			limit = n
+		}
+		if limit < 1 || limit > 100 {
+			return identity.ErrInvalid
+		}
+		scope := u.ID + ":" + r.URL.Path + ":sessions_updated"
+		q := identity.Query{Limit: limit + 1}
+		if rawCursor := r.URL.Query().Get("cursor"); rawCursor != "" {
+			after, err := options.Service.OpenPage(scope, rawCursor)
+			if err != nil {
+				return err
+			}
+			q.After = after
 		}
 		items, err := svc.Repo.RuntimeSessions(r.Context(), u.ID, r.PathValue("space_id"), agent, q)
 		if err != nil {
 			return err
 		}
-		page := identity.Paginate(options.Service, scope, items, n, func(v run.Session) string { return v.ID })
+		page := identity.Page[run.Session]{Items: items}
+		if len(items) > limit {
+			page.Items = items[:limit]
+			last := items[limit-1]
+			ts := last.UpdatedAt
+			if ts.IsZero() {
+				ts = last.CreatedAt
+			}
+			cursor := options.Service.SealPage(scope, fmt.Sprintf("%d|%s", ts.UTC().UnixMicro(), last.ID))
+			page.NextCursor = &cursor
+		}
 		if _, ok := runtime.Repo.(sessionDiagnostics); ok {
 			output := make([]sessionResponse, 0, len(page.Items))
 			for _, item := range page.Items {

@@ -474,7 +474,7 @@ private fun SessionListItemCard(
             )
             Spacer(modifier = Modifier.width(12.dp))
             Text(
-                text = formatTimestamp(session.createdAt),
+                text = formatTimestamp(session.effectiveUpdatedAt),
                 color = MassColors.Muted,
                 fontSize = 12.sp,
                 maxLines = 1

@@ -155,10 +155,10 @@ func TestCandidatesAllowsExpiredQueuedTakeover(t *testing.T) {
 				cols: []string{"space_id", "id", "id"},
 				data: [][]driver.Value{{spaceID, sessionID, runID}},
 			}, nil
-		case strings.Contains(query, "SELECT log_seq,title FROM sessions"):
+		case strings.Contains(query, "SELECT log_seq,title,updated_at FROM sessions"):
 			return &coordRows{
-				cols: []string{"log_seq", "title"},
-				data: [][]driver.Value{{int64(2), nil}},
+				cols: []string{"log_seq", "title", "updated_at"},
+				data: [][]driver.Value{{int64(2), nil, nil}},
 			}, nil
 		default:
 			return &coordRows{}, nil
@@ -199,10 +199,10 @@ func TestClaimTakesOverExpiredQueuedRunAndHandlesContention(t *testing.T) {
 	var claimRowsAffected int64 = 1
 	stub := &coordStubDB{
 		queryHandler: func(query string, _ []driver.NamedValue) (driver.Rows, error) {
-			if strings.Contains(query, "SELECT log_seq,title FROM sessions") {
+			if strings.Contains(query, "SELECT log_seq,title,updated_at FROM sessions") {
 				return &coordRows{
-					cols: []string{"log_seq", "title"},
-					data: [][]driver.Value{{int64(2), nil}},
+					cols: []string{"log_seq", "title", "updated_at"},
+					data: [][]driver.Value{{int64(2), nil, nil}},
 				}, nil
 			}
 			return &coordRows{}, nil
@@ -263,10 +263,10 @@ func TestRecoveryCandidatesAndStaleRecoveryCandidates(t *testing.T) {
 				cols: []string{"space_id", "id", "id"},
 				data: [][]driver.Value{{spaceID, sessionID, runID}},
 			}, nil
-		case strings.Contains(query, "SELECT log_seq,title FROM sessions"):
+		case strings.Contains(query, "SELECT log_seq,title,updated_at FROM sessions"):
 			return &coordRows{
-				cols: []string{"log_seq", "title"},
-				data: [][]driver.Value{{int64(2), nil}},
+				cols: []string{"log_seq", "title", "updated_at"},
+				data: [][]driver.Value{{int64(2), nil, nil}},
 			}, nil
 		default:
 			return &coordRows{}, nil
@@ -310,10 +310,10 @@ func TestRecoverStaleClaimsOnlyRemoteExpiredRunningRun(t *testing.T) {
 	stub := &coordStubDB{
 		queryHandler: func(query string, _ []driver.NamedValue) (driver.Rows, error) {
 			switch {
-			case strings.Contains(query, "SELECT log_seq,title FROM sessions"):
+			case strings.Contains(query, "SELECT log_seq,title,updated_at FROM sessions"):
 				return &coordRows{
-					cols: []string{"log_seq", "title"},
-					data: [][]driver.Value{{int64(2), nil}},
+					cols: []string{"log_seq", "title", "updated_at"},
+					data: [][]driver.Value{{int64(2), nil, nil}},
 				}, nil
 			case strings.Contains(query, "SELECT started_at FROM runs"):
 				return &coordRows{

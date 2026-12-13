@@ -266,6 +266,7 @@ type Session struct {
 	Interactive               bool        `json:"interactive"`
 	InteractionTimeoutSeconds int         `json:"interaction_timeout_seconds,omitempty"`
 	CreatedAt                 time.Time   `json:"created_at"`
+	UpdatedAt                 time.Time   `json:"updated_at"`
 }
 type Snapshot struct {
 	AgentSourceSpaceID        string      `json:"agent_source_space_id,omitempty"`

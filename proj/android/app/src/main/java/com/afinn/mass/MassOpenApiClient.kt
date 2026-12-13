@@ -24,6 +24,16 @@ data class AgentSummary(
     val latestVersion: String
 )
 
+internal fun normalizeIsoTimestampForSort(iso: String): String {
+    val trimmed = iso.trim()
+    val zIdx = trimmed.indexOf('Z')
+    if (zIdx < 19) return trimmed
+    val dotIdx = trimmed.indexOf('.')
+    val base = if (dotIdx in 19 until zIdx) trimmed.substring(0, dotIdx) else trimmed.substring(0, zIdx)
+    val frac = if (dotIdx in 19 until zIdx) trimmed.substring(dotIdx + 1, zIdx) else ""
+    return "$base.${frac.padEnd(9, '0').take(9)}Z"
+}
+
 data class SessionSummary(
     val id: String,
     val spaceId: String,
@@ -35,9 +45,17 @@ data class SessionSummary(
     val workspaceError: String,
     val lastSequence: String,
     val createdAt: String,
+    val updatedAt: String = "",
     val hide: Boolean
 ) {
     val displayTitle: String get() = title.ifBlank { id }
+    val effectiveUpdatedAt: String get() = updatedAt.ifBlank { createdAt }
+
+    companion object {
+        val BY_UPDATED_DESC: Comparator<SessionSummary> =
+            compareByDescending<SessionSummary> { normalizeIsoTimestampForSort(it.effectiveUpdatedAt) }
+                .thenByDescending { it.id }
+    }
 }
 
 data class SessionPage(
@@ -755,6 +773,7 @@ object MassOpenApiClient {
             workspaceError = obj.optString("workspace_error"),
             lastSequence = obj.optString("last_sequence", "0"),
             createdAt = obj.optString("created_at"),
+            updatedAt = obj.optString("updated_at"),
             hide = obj.optBoolean("hide", false)
         )
     }

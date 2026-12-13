@@ -195,7 +195,7 @@ private fun MassHomeApp(
                     )
                 }
                 val sorted = page.items.filterNot { it.hide }
-                    .sortedWith(compareByDescending<SessionSummary> { it.createdAt }.thenByDescending { it.id })
+                    .sortedWith(SessionSummary.BY_UPDATED_DESC)
                 SessionListCache.update { cur ->
                     cur.copy(
                         loadedKey = listKey,
@@ -243,7 +243,7 @@ private fun MassHomeApp(
                     val existingIds = cur.sessions.map { it.id }.toSet()
                     val appended = page.items.filterNot { it.hide || it.id in existingIds }
                     val merged = (cur.sessions + appended)
-                        .sortedWith(compareByDescending<SessionSummary> { it.createdAt }.thenByDescending { it.id })
+                        .sortedWith(SessionSummary.BY_UPDATED_DESC)
                     cur.copy(
                         sessions = merged,
                         nextCursor = page.nextCursor,

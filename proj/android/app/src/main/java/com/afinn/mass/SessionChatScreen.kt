@@ -1469,6 +1469,12 @@ fun SessionChatScreen(
                                     pendingDraft = null
                                     acceptedDraft = SubmittedDraft(run, textToSend, uploadedAttachments)
                                     runs = listOf(run) + runs.filterNot { it.id == run.id }
+                                    val touched = (session ?: ensuredSession).let { current ->
+                                        val nextUpdated = run.createdAt.ifBlank { current.effectiveUpdatedAt }
+                                        current.copy(updatedAt = nextUpdated)
+                                    }
+                                    session = touched
+                                    onSessionUpserted(touched)
                                     startWatchingRun(ensuredSession.id, run)
                                 } catch (t: Throwable) {
                                     pendingDraft = null

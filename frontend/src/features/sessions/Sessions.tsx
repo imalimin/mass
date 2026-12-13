@@ -8,6 +8,13 @@ import { Conversation } from './Conversation'
 import { WorkspaceFiles } from './WorkspaceFiles'
 import './sessions.css'
 
+const timestampFraction = (time: string) => (time.match(/\.(\d+)/)?.[1] ?? '').padEnd(9, '0')
+const compareTimestampDesc = (a: string, b: string) => {
+  const ta = Date.parse(a), tb = Date.parse(b)
+  const diff = (Number.isNaN(tb) ? 0 : tb) - (Number.isNaN(ta) ? 0 : ta)
+  return diff || timestampFraction(b).localeCompare(timestampFraction(a))
+}
+
 export function SessionWorkspace({ space }: { space: string }) {
   const { agentId = '', sessionId = '' } = useParams()
   return <AgentConversations key={agentId} space={space} agentID={agentId} sessionID={sessionId} />
@@ -45,7 +52,9 @@ function AgentConversations({ space, agentID, sessionID }: { space: string; agen
     enabled: !creativitySessionID,
     refetchInterval: q => q.state.error ? false : 5000,
   })
-  const recent = [...(sessions.data ?? [])].sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+  const recent = [...(sessions.data ?? [])].sort((a, b) =>
+    compareTimestampDesc(a.updated_at || a.created_at, b.updated_at || b.created_at) || b.id.localeCompare(a.id),
+  )
   if (sessionID && !creativitySessionID && current.data?.creativity) {
     return <Navigate replace to={creativitySessionPath(space, sessionID)} />
   }

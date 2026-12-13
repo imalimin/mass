@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/imalimin/mass/internal/app/identity"
@@ -26,17 +28,40 @@ func (r *Runtime) RuntimeSession(ctx context.Context, actor, space, id string) (
 	return s.session, nil
 }
 
+func parseSessionListCursor(raw string) (time.Time, string, bool, error) {
+	if raw == "" {
+		return time.Time{}, "", false, nil
+	}
+	tsPart, id, ok := strings.Cut(raw, "|")
+	if !ok || !storage.ValidShortID(id) {
+		return time.Time{}, "", false, identity.ErrInvalid
+	}
+	micros, err := strconv.ParseInt(tsPart, 10, 64)
+	if err != nil {
+		return time.Time{}, "", false, identity.ErrInvalid
+	}
+	return time.UnixMicro(micros).UTC(), id, true, nil
+}
+
 func (r *Runtime) RuntimeSessions(ctx context.Context, actor, space, agent string, q identity.Query) ([]run.Session, error) {
 	if err := r.access(ctx, actor, space); err != nil {
 		return nil, err
 	}
-	query := "SELECT id,space_id,agent_id,actor_id,created_at,hide,title FROM sessions WHERE space_id=? AND hide=FALSE AND id>?"
-	args := []any{space, q.After}
+	afterTime, afterID, hasAfter, err := parseSessionListCursor(q.After)
+	if err != nil {
+		return nil, err
+	}
+	query := "SELECT id,space_id,agent_id,actor_id,created_at,updated_at,hide,title FROM sessions WHERE space_id=? AND hide=FALSE"
+	args := []any{space}
 	if agent != "" {
 		query += " AND agent_id=?"
 		args = append(args, agent)
 	}
-	rows, err := r.DB.DB.QueryContext(ctx, query+" ORDER BY id LIMIT ?", append(args, q.Limit)...)
+	if hasAfter {
+		query += " AND (updated_at<? OR (updated_at=? AND id<?))"
+		args = append(args, afterTime, afterTime, afterID)
+	}
+	rows, err := r.DB.DB.QueryContext(ctx, query+" ORDER BY updated_at DESC, id DESC LIMIT ?", append(args, q.Limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -46,13 +71,14 @@ func (r *Runtime) RuntimeSessions(ctx context.Context, actor, space, agent strin
 		agentID   string
 		actorID   string
 		createdAt time.Time
+		updatedAt time.Time
 		hide      bool
 		title     sql.NullString
 	}
 	listed := []sessionRow{}
 	for rows.Next() {
 		var row sessionRow
-		if err = rows.Scan(&row.id, &row.spaceID, &row.agentID, &row.actorID, &row.createdAt, &row.hide, &row.title); err != nil {
+		if err = rows.Scan(&row.id, &row.spaceID, &row.agentID, &row.actorID, &row.createdAt, &row.updatedAt, &row.hide, &row.title); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -65,6 +91,10 @@ func (r *Runtime) RuntimeSessions(ctx context.Context, actor, space, agent strin
 	}
 	items := make([]run.Session, 0, len(listed))
 	for _, row := range listed {
+		updatedAt := row.updatedAt.UTC()
+		if updatedAt.IsZero() {
+			updatedAt = row.createdAt.UTC()
+		}
 		// Reuse already-loaded in-memory session metadata when available without
 		// triggering N+1 SQL queries or full TOS session.jsonl downloads on list.
 		if value, ok := r.sessions.Load(space + "/" + row.id); ok {
@@ -72,6 +102,7 @@ func (r *Runtime) RuntimeSessions(ctx context.Context, actor, space, agent strin
 			s.Lock()
 			if s.loaded {
 				sess := s.session
+				sess.UpdatedAt = updatedAt
 				applyStoredTitle(&sess, row.title)
 				s.Unlock()
 				items = append(items, sess)
@@ -86,6 +117,7 @@ func (r *Runtime) RuntimeSessions(ctx context.Context, actor, space, agent strin
 			DefinitionID: row.agentID,
 			Hide:         row.hide,
 			CreatedAt:    row.createdAt.UTC(),
+			UpdatedAt:    updatedAt,
 		}
 		applyStoredTitle(&sess, row.title)
 		items = append(items, sess)
