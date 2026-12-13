@@ -40,11 +40,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.widget.Toast
 import com.afinn.mass.ui.theme.MassColors
 
 data class SessionListUiState(
@@ -72,6 +74,7 @@ fun SessionListScreen(
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val backendReady = config.useRemoteServer || serverStatus.isRunning
     val effectiveAgentId = config.agentId.trim().ifBlank { MassConfig.DEFAULT_AGENT_ID }
     val effectiveSpaceId = uiState.spaceId.ifBlank {
@@ -106,7 +109,7 @@ fun SessionListScreen(
             .nestedScroll(pullRefreshState.nestedScrollConnection)
     ) {
         when {
-            !backendReady && !config.useRemoteServer -> {
+            !backendReady && !config.useRemoteServer && (uiState.sessions.isEmpty() || serverStatus.state == MassStatus.STATE_ERROR) -> {
                 LocalServerNotReadyPlaceholder(
                     serverStatus = serverStatus,
                     onOpenSettings = onOpenSettings
@@ -245,6 +248,34 @@ fun SessionListScreen(
                     ),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (!backendReady && !config.useRemoteServer) {
+                        item(key = "starting-banner") {
+                            Surface(
+                                color = MassColors.Surface,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, MassColors.Border.copy(alpha = 0.65f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = MassColors.Focus,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "本地服务启动中，正在同步最新会话…",
+                                        color = MassColors.Muted,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     if (uiState.errorMessage.isNotBlank()) {
                         item(key = "error-banner") {
                             Surface(
@@ -269,6 +300,10 @@ fun SessionListScreen(
                         SessionListItemCard(
                             session = item,
                             onClick = {
+                                if (!backendReady) {
+                                    Toast.makeText(context, "本地服务启动中，请稍候…", Toast.LENGTH_SHORT).show()
+                                    return@SessionListItemCard
+                                }
                                 val spaceId = effectiveSpaceId.ifBlank { item.spaceId }
                                 onSelectSession(spaceId, item, agentName)
                             }

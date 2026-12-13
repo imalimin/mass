@@ -46,6 +46,9 @@ function AgentConversations({ space, agentID, sessionID }: { space: string; agen
     refetchInterval: q => q.state.error ? false : 5000,
   })
   const recent = [...(sessions.data ?? [])].sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+  if (sessionID && !creativitySessionID && current.data?.creativity) {
+    return <Navigate replace to={creativitySessionPath(space, sessionID)} />
+  }
   return <div className={creativitySessionID ? 'session-workspace' : 'session-workspace session-workspace--history'}>
     {!creativitySessionID && <div className="session-back"><Link className="text-link icon-link" to={spacePath(space, 'agents')}
       aria-label="← Agents"><Icon name="arrowLeft" />Agents</Link></div>}

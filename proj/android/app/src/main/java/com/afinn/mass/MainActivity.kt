@@ -154,9 +154,27 @@ private fun MassHomeApp(
     val effectiveSpaceId = config.spaceId.trim().ifBlank { MassConfig.DEFAULT_SPACE_ID }
     val effectiveAgentId = config.agentId.trim().ifBlank { MassConfig.DEFAULT_AGENT_ID }
     val listKey = "$baseUrl|${config.openapiToken}|$effectiveSpaceId|$effectiveAgentId"
+    val cacheKey = "${config.useRemoteServer}|$effectiveSpaceId|$effectiveAgentId"
+
+    LaunchedEffect(cacheKey) {
+        SessionListCache.hydrateFromDisk(context, cacheKey, effectiveSpaceId)
+    }
 
     fun fetchSessions(isPullRefresh: Boolean) {
         if (!backendReady) return
+        // Fetch agent names asynchronously so they never block rendering the session list.
+        scope.launch {
+            val agents = withContext(Dispatchers.IO) {
+                runCatching {
+                    MassOpenApiClient.listAgents(baseUrl, config.openapiToken, effectiveSpaceId)
+                }.getOrDefault(emptyList())
+            }
+            if (agents.isNotEmpty()) {
+                SessionListCache.update { cur ->
+                    cur.copy(agentMap = agents.associateBy { it.id })
+                }
+            }
+        }
         scope.launch {
             SessionListCache.update { cur ->
                 cur.copy(
@@ -166,11 +184,8 @@ private fun MassHomeApp(
                 )
             }
             try {
-                val result = withContext(Dispatchers.IO) {
-                    val agents = runCatching {
-                        MassOpenApiClient.listAgents(baseUrl, config.openapiToken, effectiveSpaceId)
-                    }.getOrDefault(emptyList())
-                    val page = MassOpenApiClient.listSessions(
+                val page = withContext(Dispatchers.IO) {
+                    MassOpenApiClient.listSessions(
                         baseUrl = baseUrl,
                         token = config.openapiToken,
                         spaceId = effectiveSpaceId,
@@ -178,9 +193,7 @@ private fun MassHomeApp(
                         cursor = "",
                         limit = 50
                     )
-                    agents to page
                 }
-                val (agents, page) = result
                 val sorted = page.items.filterNot { it.hide }
                     .sortedWith(compareByDescending<SessionSummary> { it.createdAt }.thenByDescending { it.id })
                 SessionListCache.update { cur ->
@@ -188,12 +201,14 @@ private fun MassHomeApp(
                         loadedKey = listKey,
                         spaceId = effectiveSpaceId,
                         sessions = sorted,
-                        agentMap = agents.associateBy { it.id },
                         nextCursor = page.nextCursor,
                         loading = false,
                         refreshing = false,
                         errorMessage = ""
                     )
+                }
+                withContext(Dispatchers.IO) {
+                    SessionListCache.persistToDisk(context, cacheKey, sorted)
                 }
             } catch (t: Throwable) {
                 SessionListCache.update { cur ->

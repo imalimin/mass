@@ -30,7 +30,7 @@ func (r *Runtime) RuntimeSessions(ctx context.Context, actor, space, agent strin
 	if err := r.access(ctx, actor, space); err != nil {
 		return nil, err
 	}
-	query := "SELECT id,title FROM sessions WHERE space_id=? AND hide=FALSE AND id>?"
+	query := "SELECT id,space_id,agent_id,actor_id,created_at,hide,title FROM sessions WHERE space_id=? AND hide=FALSE AND id>?"
 	args := []any{space, q.After}
 	if agent != "" {
 		query += " AND agent_id=?"
@@ -41,13 +41,18 @@ func (r *Runtime) RuntimeSessions(ctx context.Context, actor, space, agent strin
 		return nil, err
 	}
 	type sessionRow struct {
-		id    string
-		title sql.NullString
+		id        string
+		spaceID   string
+		agentID   string
+		actorID   string
+		createdAt time.Time
+		hide      bool
+		title     sql.NullString
 	}
 	listed := []sessionRow{}
 	for rows.Next() {
 		var row sessionRow
-		if err = rows.Scan(&row.id, &row.title); err != nil {
+		if err = rows.Scan(&row.id, &row.spaceID, &row.agentID, &row.actorID, &row.createdAt, &row.hide, &row.title); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -60,13 +65,30 @@ func (r *Runtime) RuntimeSessions(ctx context.Context, actor, space, agent strin
 	}
 	items := make([]run.Session, 0, len(listed))
 	for _, row := range listed {
-		s, err := r.lock(ctx, space, row.id)
-		if err != nil {
-			return nil, err
+		// Reuse already-loaded in-memory session metadata when available without
+		// triggering N+1 SQL queries or full TOS session.jsonl downloads on list.
+		if value, ok := r.sessions.Load(space + "/" + row.id); ok {
+			s := value.(*conversation)
+			s.Lock()
+			if s.loaded {
+				sess := s.session
+				applyStoredTitle(&sess, row.title)
+				s.Unlock()
+				items = append(items, sess)
+				continue
+			}
+			s.Unlock()
 		}
-		applyStoredTitle(&s.session, row.title)
-		items = append(items, s.session)
-		s.Unlock()
+		sess := run.Session{
+			ID:           row.id,
+			SpaceID:      row.spaceID,
+			ActorID:      row.actorID,
+			DefinitionID: row.agentID,
+			Hide:         row.hide,
+			CreatedAt:    row.createdAt.UTC(),
+		}
+		applyStoredTitle(&sess, row.title)
+		items = append(items, sess)
 	}
 	return items, nil
 }
