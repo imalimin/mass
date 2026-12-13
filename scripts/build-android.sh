@@ -125,13 +125,13 @@ for abi in $ABIS; do
     GOOS=android \
     GOARCH="$GOARCH" \
     CC="$CLANG" \
-    CGO_LDFLAGS="-Wl,-soname,libmassbridge.so" \
+    CGO_LDFLAGS="-Wl,-soname,libmassbridge.so -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
     sh scripts/go.sh build \
       -mod=readonly \
       -buildmode=c-shared \
       -buildvcs=false \
       -trimpath \
-      -ldflags="-s -w -X main.version=$VERSION" \
+      -ldflags="-s -w -X main.version=$VERSION -extldflags '-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384'" \
       -o "$OUT_SO" \
       ./cmd/mass-android
   )
