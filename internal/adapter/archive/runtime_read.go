@@ -103,7 +103,9 @@ func (r *Runtime) RuntimeSessions(ctx context.Context, actor, space, agent strin
 			if s.loaded {
 				sess := s.session
 				sess.UpdatedAt = updatedAt
-				applyStoredTitle(&sess, row.title)
+				if row.title.Valid {
+					sess.Title = row.title.String
+				}
 				s.Unlock()
 				items = append(items, sess)
 				continue
@@ -119,7 +121,9 @@ func (r *Runtime) RuntimeSessions(ctx context.Context, actor, space, agent strin
 			CreatedAt:    row.createdAt.UTC(),
 			UpdatedAt:    updatedAt,
 		}
-		applyStoredTitle(&sess, row.title)
+		if row.title.Valid {
+			sess.Title = row.title.String
+		}
 		items = append(items, sess)
 	}
 	return items, nil

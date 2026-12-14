@@ -96,7 +96,7 @@ export BEARER_TOKEN="<token>"
 | `idempotency_key` | string | 是 | 幂等键，匹配 `^[A-Za-z0-9._:-]{1,128}$` |
 | `agent_id` | string | 是 | 目标 Agent ID |
 | `version_id` | string | 否 | 省略时使用 Agent 默认正式版本；传 `"latest"` 使用最新草稿；也可指定具体发布版本 UUID |
-| `title` | string | 否 | 会话标题，最长 200 字符；省略时默认使用生成的会话 ID |
+| `title` | string | 否 | 会话标题，最长 200 字符；省略时自动取首轮 Run 用户输入的前 16 个字符 |
 | `hide` | boolean | 否 | 是否在空间会话列表中隐藏该会话 |
 | `interactive` | boolean | 否 | 是否允许 `ask_user` 暂停等待人工回复；Bearer Token 调用默认 `false`（直接返回 `unavailable` 供 Agent 按合理默认继续） |
 | `interaction_timeout_seconds` | integer | 否 | `ask_user` 等待超时秒数（`1–604800`，默认 `7200` 即 2 小时）；超时后自动回填 `timed_out` 恢复执行 |

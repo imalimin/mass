@@ -1469,11 +1469,25 @@ fun SessionChatScreen(
                                     pendingDraft = null
                                     acceptedDraft = SubmittedDraft(run, textToSend, uploadedAttachments)
                                     runs = listOf(run) + runs.filterNot { it.id == run.id }
-                                    val touched = (session ?: ensuredSession).let { current ->
+                                    val currentSession = session ?: ensuredSession
+                                    val refreshedTitle = if (currentSession.title.isBlank()) {
+                                        runCatching {
+                                            withContext(Dispatchers.IO) {
+                                                MassOpenApiClient.getSession(baseUrl, token, spaceId, ensuredSession.id)
+                                            }
+                                        }.getOrNull()?.title.orEmpty()
+                                    } else {
+                                        ""
+                                    }
+                                    val touched = currentSession.let { current ->
                                         val nextUpdated = run.createdAt.ifBlank { current.effectiveUpdatedAt }
-                                        current.copy(updatedAt = nextUpdated)
+                                        current.copy(
+                                            title = current.title.ifBlank { refreshedTitle },
+                                            updatedAt = nextUpdated
+                                        )
                                     }
                                     session = touched
+                                    onTitleUpdated(touched.displayTitle)
                                     onSessionUpserted(touched)
                                     startWatchingRun(ensuredSession.id, run)
                                 } catch (t: Throwable) {

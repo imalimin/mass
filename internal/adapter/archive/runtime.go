@@ -63,7 +63,6 @@ type conversation struct {
 	lastDebugPlan  run.CreativityPublishPlan
 	maintenance    bool
 	active         string
-	firstRunID     string
 }
 
 type runState struct {
@@ -149,7 +148,6 @@ func resetConversation(s *conversation) {
 	s.lastDebugPlan = run.CreativityPublishPlan{}
 	s.maintenance = false
 	s.active = ""
-	s.firstRunID = ""
 }
 
 func (r *Runtime) withSessionLock(ctx context.Context, sessionID string, fn func(context.Context) error) error {
@@ -214,7 +212,9 @@ func (r *Runtime) lock(ctx context.Context, space, id string) (*conversation, er
 		s.loaded = true
 		s.persisted = true
 		s.syncedSeq = remoteSeq
-		applyStoredTitle(&s.session, storedTitle)
+		if storedTitle.Valid {
+			s.session.Title = storedTitle.String
+		}
 		if storedUpdatedAt.Valid && storedUpdatedAt.Time.After(s.session.UpdatedAt) {
 			s.session.UpdatedAt = storedUpdatedAt.Time.UTC()
 		}
@@ -225,7 +225,9 @@ func (r *Runtime) lock(ctx context.Context, space, id string) (*conversation, er
 			return nil, err
 		}
 	} else if hasDB {
-		applyStoredTitle(&s.session, storedTitle)
+		if storedTitle.Valid {
+			s.session.Title = storedTitle.String
+		}
 		if storedUpdatedAt.Valid && storedUpdatedAt.Time.After(s.session.UpdatedAt) {
 			s.session.UpdatedAt = storedUpdatedAt.Time.UTC()
 		}
@@ -285,7 +287,9 @@ func (r *Runtime) maybeReconcileAccepted(ctx context.Context, space, id string, 
 	var storedTitle sql.NullString
 	var storedUpdatedAt sql.NullTime
 	if err := r.DB.DB.QueryRowContext(ctx, "SELECT log_seq,title,updated_at FROM sessions WHERE space_id=? AND id=?", space, id).Scan(&remoteSeq, &storedTitle, &storedUpdatedAt); err == nil {
-		applyStoredTitle(&s.session, storedTitle)
+		if storedTitle.Valid {
+			s.session.Title = storedTitle.String
+		}
 		if storedUpdatedAt.Valid && storedUpdatedAt.Time.After(s.session.UpdatedAt) {
 			s.session.UpdatedAt = storedUpdatedAt.Time.UTC()
 		}
@@ -297,7 +301,9 @@ func (r *Runtime) maybeReconcileAccepted(ctx context.Context, space, id string, 
 					s.loaded = true
 					s.persisted = true
 					s.syncedSeq = remoteSeq
-					applyStoredTitle(&s.session, storedTitle)
+					if storedTitle.Valid {
+						s.session.Title = storedTitle.String
+					}
 					if storedUpdatedAt.Valid && storedUpdatedAt.Time.After(s.session.UpdatedAt) {
 						s.session.UpdatedAt = storedUpdatedAt.Time.UTC()
 					}
@@ -549,10 +555,10 @@ func (r *Runtime) restoreAccepted(s *conversation, d sessionlog.Accepted) {
 	created := journal.New(d.ActorID, "run.created", d.RunID, journal.RunData{Snapshot: &v})
 	created.EventID, created.CausationID, created.OccurredAt = d.EventID, d.UserEventID, d.AcceptedAt
 	s.append(created)
-	s.runs[d.RunID] = &runState{view: run.View{Snapshot: v, Status: "queued"}, key: d.RequestKey, digest: d.RequestDigest, answered: map[string]string{}}
-	if s.firstRunID == "" {
-		s.firstRunID = d.RunID
+	if len(s.runs) == 0 && s.session.Title == "" {
+		s.session.Title = truncateTitle(d.Message.Text, sessionTitleLimit)
 	}
+	s.runs[d.RunID] = &runState{view: run.View{Snapshot: v, Status: "queued"}, key: d.RequestKey, digest: d.RequestDigest, answered: map[string]string{}}
 	s.active = d.RunID
 }
 
@@ -977,50 +983,20 @@ func (r *Runtime) memberSession(ctx context.Context, actor, space, id string) (*
 	s, err := r.lock(ctx, space, id)
 	if err == nil {
 		s.session.Hide = hide
-		applyStoredTitle(&s.session, title)
+		if title.Valid {
+			s.session.Title = title.String
+		}
 	}
 	return s, err
 }
 
-func applyStoredTitle(session *run.Session, stored sql.NullString) {
-	if stored.Valid {
-		session.Title = stored.String
-	} else if session.Title == session.ID {
-		session.Title = ""
-	}
-}
+const sessionTitleLimit = 16
 
 func nullableTitle(value string) any {
 	if value == "" {
 		return nil
 	}
 	return value
-}
-
-func firstRunTitle(records []json.RawMessage, runID string) string {
-	if runID == "" {
-		return ""
-	}
-	for _, raw := range records {
-		var h sessionlog.Header
-		if json.Unmarshal(raw, &h) != nil || h.Type != sessionlog.ModelStep || h.RunID != runID {
-			continue
-		}
-		var step sessionlog.Step
-		if json.Unmarshal(raw, &step) != nil {
-			continue
-		}
-		if step.Model.Status != "succeeded" {
-			continue
-		}
-		if len(step.Model.ToolCalls) > 0 || len(step.Tools) > 0 {
-			continue
-		}
-		if title := truncateTitle(step.Model.Text, 16); title != "" {
-			return title
-		}
-	}
-	return ""
 }
 
 func truncateTitle(text string, limit int) string {

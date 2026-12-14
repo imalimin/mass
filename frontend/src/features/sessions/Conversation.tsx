@@ -82,16 +82,6 @@ const toolStatuses: Record<string, string> = {
 const isActive = (status?: string) => status === 'queued' || status === 'running'
 const isNonTerminal = (status?: string) => isActive(status) || status === 'waiting_input'
 const atBottom = (viewport: HTMLElement) => viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 56
-const deriveLiveTitle = (state: Schema['UIState'] | null) => {
-  if (!state) return ''
-  const toolParents = new Set(state.tools.map(tool => tool.parent_message_id).filter(Boolean))
-  for (const message of state.messages) {
-    if (!message.closed || message.incomplete || toolParents.has(message.id)) continue
-    const cleaned = message.text.trim().replace(/\s+/g, ' ')
-    if (cleaned) return Array.from(cleaned).slice(0, 16).join('')
-  }
-  return ''
-}
 
 export type ConversationWorkspaceState = { sessionID: string; busy: boolean; committedSnapshotID: string }
 
@@ -129,7 +119,6 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     queryKey: [...sessionKey, 'session'],
     queryFn: ({ signal }) => request<Schema['RuntimeSession']>(sessionURL, 'GET', undefined, signal),
     enabled: !!sessionID,
-    refetchInterval: q => q.state.error || q.state.data?.title ? false : 3000,
   })
   const readOnly = !!session.data?.hide
   const ownsSession = session.data?.definition_id === agent.id
@@ -196,7 +185,6 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
   const runID = latest?.id
   const ended = !!status && !isNonTerminal(status)
   const settledRun = current.data && !isNonTerminal(current.data.status) ? current.data : undefined
-  const liveTitle = !session.data?.title && !createdSession?.title && sorted.length <= 1 ? deriveLiveTitle(liveState) : ''
   useEffect(() => {
     if (!settledRun) return
     client.setQueryData<Run[]>(['private', space, sessionID, 'runs'], previous =>
@@ -204,11 +192,6 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     void client.invalidateQueries({ queryKey: ['private', space, sessionID, 'session'] })
     void client.invalidateQueries({ queryKey: ['private', space, 'sessions', agent.id] })
   }, [client, space, sessionID, agent.id, settledRun])
-  useEffect(() => {
-    if (!sessionID || !liveTitle) return
-    void client.invalidateQueries({ queryKey: ['private', space, sessionID, 'session'] })
-    void client.invalidateQueries({ queryKey: ['private', space, 'sessions', agent.id] })
-  }, [client, space, sessionID, agent.id, liveTitle])
   useEffect(() => {
     if (!runID || !ended || !liveState?.plan) return
     client.setQueryData(['private', space, 'run', runID, 'plan'], liveState.plan)
@@ -296,6 +279,10 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
       if (target) client.setQueryData([...key, 'session'], target)
       client.setQueryData<Run[]>([...key, 'runs'], previous => [run, ...(previous ?? []).filter(r => r.id !== run.id)])
       client.setQueryData([...key, 'run', run.id], run)
+      if (!draft.workspaceCleanup && !target?.title && !session.data?.title) {
+        void client.invalidateQueries({ queryKey: [...key, 'session'] })
+        void client.invalidateQueries({ queryKey: ['private', space, 'sessions', agent.id] })
+      }
       composer.current?.focus()
     },
   })
@@ -474,7 +461,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     ? (fixedVersionDebug ? `调试快照 ${fixedVersion.slice(0, 8)}` : fixedVersionLabel || fixedVersion.slice(0, 8))
     : ''
   const draftRevision = session.data?.draft_revision ?? createdSession?.draft_revision
-  const sessionTitle = session.data?.title || createdSession?.title || liveTitle
+  const sessionTitle = session.data?.title || createdSession?.title || ''
   const displayTitle = sessionTitle || sessionID || agent.name
   return <section className="conversation-page">
     <header className="session-toolbar conversation-topbar">

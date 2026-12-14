@@ -166,6 +166,7 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 			message.Attachments = []run.Attachment{}
 		}
 		v := d.Snapshot
+		needTitle := len(s.runs) == 0 && s.session.Title == ""
 		entry := sessionlog.Accepted{Header: sessionlog.Header{Seq: int64(len(s.records)) + 1, Type: sessionlog.RunAccepted, Role: "user", RunID: v.ID},
 			ActorID: actor, EventID: runEvent.EventID, MessageID: message.ID, UserEventID: msgEvent.EventID,
 			AcceptedAt: v.CreatedAt, RequestKey: key, RequestDigest: digest, BaseSnapshotID: orNil(v.BaseSnapshotID),
@@ -181,6 +182,16 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 		}
 		if err := r.insertRun(ctx, s.session.ID, v.ID); err != nil {
 			return err
+		}
+		if needTitle && s.session.Title != "" {
+			now := time.Now().UTC().Truncate(time.Microsecond)
+			if _, err := r.DB.DB.ExecContext(ctx, "UPDATE sessions SET title=?,updated_at=GREATEST(updated_at,?) WHERE space_id=? AND id=? AND (title IS NULL OR title='')",
+				s.session.Title, now, s.session.SpaceID, s.session.ID); err != nil {
+				return err
+			}
+			if now.After(s.session.UpdatedAt) {
+				s.session.UpdatedAt = now
+			}
 		}
 		acceptedSession, acceptedRun = batch.SessionID, v.ID
 		return nil
@@ -353,26 +364,6 @@ func (r *Runtime) appendEventsLocked(ctx context.Context, batch journal.Batch) (
 			continue
 		}
 		switch p.Type {
-		case "model.response.completed":
-			if p.RunID == s.firstRunID && s.session.Title == "" {
-				resp := fromJSON[journal.ResponseData](p.Data)
-				if len(resp.Calls) == 0 {
-					if derived := truncateTitle(resp.Preview, 16); derived != "" {
-						if r.DB != nil && r.DB.DB != nil {
-							now := time.Now().UTC().Truncate(time.Microsecond)
-							if _, err := r.DB.DB.ExecContext(ctx, "UPDATE sessions SET title=?,updated_at=GREATEST(updated_at,?) WHERE space_id=? AND id=? AND (title IS NULL OR title='')",
-								derived, now, s.session.SpaceID, s.session.ID); err == nil {
-								s.session.Title = derived
-								if now.After(s.session.UpdatedAt) {
-									s.session.UpdatedAt = now
-								}
-							}
-						} else {
-							s.session.Title = derived
-						}
-					}
-				}
-			}
 		case "artifact.published":
 			v := fromJSON[run.Artifact](p.Data)
 			o, ok := r.Objects.get(batch.SpaceID, v.ObjectID)
@@ -813,23 +804,6 @@ func (r *Runtime) updateSummary(ctx context.Context, s *conversation, state *run
 		return err
 	}
 	r.deleteRunProgress(ctx, end.RunID)
-	if end.RunID == s.firstRunID && s.session.Title == "" {
-		if derived := firstRunTitle(s.records, end.RunID); derived != "" {
-			now := time.Now().UTC().Truncate(time.Microsecond)
-			if _, err := r.DB.DB.ExecContext(ctx, "UPDATE sessions SET title=?,updated_at=GREATEST(updated_at,?) WHERE space_id=? AND id=? AND (title IS NULL OR title='')",
-				derived, now, s.session.SpaceID, s.session.ID); err != nil {
-				if !state.summaryFailure {
-					r.persistFailed(s, end.RunID, "terminal_index", end.Seq, err)
-					state.summaryFailure = true
-				}
-				return err
-			}
-			s.session.Title = derived
-			if now.After(s.session.UpdatedAt) {
-				s.session.UpdatedAt = now
-			}
-		}
-	}
 	state.summaryFailure = false
 	state.view.Status, state.view.Error, state.view.FinishedAt, state.view.SnapshotError, state.view.PendingInteraction = end.Status, code, ptr(end.FinishedAt), end.SnapshotError, nil
 	if end.FinalModelSeq != nil {
