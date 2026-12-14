@@ -58,6 +58,7 @@ const CommandTool = "run_command"
 const AskUserTool = "ask_user"
 const SubagentTool = "run_subagent"
 const CompactContextTool = "compact_context"
+const WebTool = "web"
 
 // ContextTools aligns the compact_context built-in tool with the compression policy.
 func ContextTools(tools []ToolSpec, compression string) []ToolSpec {

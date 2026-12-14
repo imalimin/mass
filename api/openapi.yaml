@@ -4768,6 +4768,28 @@ components:
           items:
             type: string
             maxLength: 512
+    ToolCredentialStatus:
+      type: object
+      additionalProperties: false
+      required:
+        - configured
+      properties:
+        configured:
+          type: boolean
+        key_hint:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+    ToolCredentialInput:
+      type: object
+      additionalProperties: false
+      properties:
+        api_key:
+          type: string
+          maxLength: 8192
+        clear:
+          type: boolean
     DefinitionDraft:
       type: object
       additionalProperties: false
@@ -4795,6 +4817,10 @@ components:
           minimum: 1
         document:
           $ref: '#/components/schemas/DefinitionDocument'
+        tool_credentials:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/ToolCredentialStatus'
         visibility:
           $ref: '#/components/schemas/AgentVisibility'
     DefinitionConfig:
@@ -5094,6 +5120,10 @@ components:
           minimum: 1
         document:
           $ref: '#/components/schemas/DefinitionDocument'
+        tool_credentials:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/ToolCredentialInput'
     DefinitionUploadInput:
       type: object
       additionalProperties: false

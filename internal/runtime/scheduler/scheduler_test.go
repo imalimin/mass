@@ -12,13 +12,13 @@ import (
 )
 
 type stubRepo struct {
-	mu               sync.Mutex
-	checkErrs        []error
-	candidateErrs    []error
-	candidates       []run.Snapshot
-	claimed          []string
-	checkCalls       atomic.Int32
-	candidatesCalls  atomic.Int32
+	mu              sync.Mutex
+	checkErrs       []error
+	candidateErrs   []error
+	candidates      []run.Snapshot
+	claimed         []string
+	checkCalls      atomic.Int32
+	candidatesCalls atomic.Int32
 }
 
 func (r *stubRepo) Check(context.Context) error {

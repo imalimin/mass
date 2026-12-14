@@ -150,6 +150,18 @@ func (s *Service) PreparePublishAgent(ctx context.Context, actor, space string, 
 	if _, err := ValidateDocument("agent", project.agent.Name, project.agentDocument(nil), true); err != nil {
 		return project, projectError("AGENTS.md / "+configPath, "正文或 Agent 配置无效")
 	}
+	if configHasTool(&project.config, run.WebTool) {
+		if session.TargetAgentID == "" || s.ToolCredentials == nil {
+			return project, projectError(configPath, "启用 web 工具前需先在 Agent 编辑器中配置 DeepSeek API Key")
+		}
+		ok, credErr := s.ToolCredentials.HasAgentToolCredential(ctx, actor, space, session.TargetAgentID, run.WebTool)
+		if credErr != nil {
+			return project, credErr
+		}
+		if !ok {
+			return project, projectError(configPath, "启用 web 工具前需先在 Agent 编辑器中配置 DeepSeek API Key")
+		}
+	}
 	return project, nil
 }
 

@@ -21,16 +21,16 @@ type Launcher interface {
 	Start(context.Context, run.View) bool
 }
 type Scheduler struct {
-	Repo            Repository
-	Launcher        Launcher
-	Logger          *slog.Logger
-	PollInterval    time.Duration
-	InitialBackoff  time.Duration
-	MaxBackoff      time.Duration
-	mu              sync.Mutex
-	wake            chan struct{}
-	stopped         bool
-	fault           error
+	Repo           Repository
+	Launcher       Launcher
+	Logger         *slog.Logger
+	PollInterval   time.Duration
+	InitialBackoff time.Duration
+	MaxBackoff     time.Duration
+	mu             sync.Mutex
+	wake           chan struct{}
+	stopped        bool
+	fault          error
 }
 
 func (s *Scheduler) Notify() {

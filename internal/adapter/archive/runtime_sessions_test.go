@@ -40,7 +40,7 @@ func (s *listSessionsStubDB) Connect(context.Context) (driver.Conn, error) { ret
 func (s *listSessionsStubDB) Driver() driver.Driver                        { return nil }
 func (s *listSessionsStubDB) Prepare(string) (driver.Stmt, error)          { return nil, errors.New("unused") }
 func (s *listSessionsStubDB) Close() error                                 { return nil }
-func (s *listSessionsStubDB) Begin() (driver.Tx, error) { return &listStubTx{db: s}, nil }
+func (s *listSessionsStubDB) Begin() (driver.Tx, error)                    { return &listStubTx{db: s}, nil }
 func (s *listSessionsStubDB) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 	return &listStubTx{db: s}, nil
 }

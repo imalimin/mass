@@ -58,3 +58,9 @@ tools:
     stderr_reserve_bytes: 4096 # Minimum preview budget reserved for non-empty run_command stderr (default 4 KiB).
     max_spill_bytes: 16777216 # Per-file spill capture and grep limit (default 16 MiB).
     cache_ttl: "24h" # Local cold cache eviction TTL for TOS-uploaded spilled outputs.
+  web:
+    base_url: "https://api.deepseek.com" # DeepSeek Search & Fetch API origin.
+    search_timeout: "30s"
+    fetch_timeout: "60s"
+    max_retries: 2 # Bounded retries on HTTP 408/429/5xx and transient network errors (0..3).
+    max_response_bytes: 8388608 # Max single response body size (default 8 MiB).

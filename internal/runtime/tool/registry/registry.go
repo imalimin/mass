@@ -141,6 +141,14 @@ func Specs() []run.ToolSpec {
 		"subagent":     map[string]any{"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
 		"resume_id":    map[string]any{"type": "string", "pattern": "^[a-z2-7]{16}$"},
 	}, "task")
+	add(run.WebTool, "Search the web or fetch a web page as clean Markdown via DeepSeek Search & Fetch APIs. Set action='search' with query (and optional count 1-50, ori_question, need_content) to retrieve ranked web results; set action='fetch' with url (http/https, no embedded credentials) to retrieve a page's title and Markdown body. Large outputs are spilled to $MASS_SESSION_DIR/tool-outputs/ and can be inspected with read_file or grep.", map[string]any{
+		"action":       map[string]any{"type": "string", "enum": []string{"search", "fetch"}, "description": "Operation mode: 'search' for web search or 'fetch' for fetching a single URL as Markdown."},
+		"query":        map[string]any{"type": "string", "minLength": 1, "maxLength": 128, "description": "Required when action='search'. Non-blank search query (1-128 Unicode characters). Supports operators like site:, -site:, filetype:, and exact quotes."},
+		"count":        integer(1, 50),
+		"ori_question": map[string]any{"type": "string", "minLength": 1, "maxLength": 128, "description": "Optional when action='search'. Original user question (1-128 Unicode characters) to improve search query understanding."},
+		"need_content": map[string]any{"type": "boolean", "description": "Optional when action='search'. Whether to include extracted page body text in each result (default false)."},
+		"url":          map[string]any{"type": "string", "minLength": 1, "maxLength": 8192, "description": "Required when action='fetch'. Target HTTP or HTTPS URL with host and without embedded username/password."},
+	}, "action")
 	return specs
 }
 

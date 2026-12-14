@@ -41,10 +41,17 @@ const toolCatalog = [
   { id: 'ask_user', desc: '向用户提出 1–4 个结构化问题并等待回复' },
   { id: 'run_subagent', desc: '派发独立上下文的 Sub-Agent 执行子任务（支持只读并行与共享工作区协作）' },
   { id: 'compact_context', desc: '由摘要压缩策略自动启用，允许模型主动整理历史上下文' },
+  { id: 'web', desc: '全网搜索与网页 Markdown 抓取（DeepSeek Search & Fetch，开启需指定 API Key）', wide: true },
   { id: 'run_command', desc: '在隔离沙箱中执行 Shell 命令与脚本', wide: true },
 ] as const
 
 const toolIds: string[] = toolCatalog.map(t => t.id)
+type PendingWebCredential = { apiKey: string } | { clear: true } | null
+const maskApiKey = (key: string): string => {
+  const chars = Array.from(key)
+  if (chars.length < 12) return '***'
+  return `${chars.slice(0, 3).join('')}...${chars.slice(-4).join('')}`
+}
 const errorText = (e: unknown) => e instanceof Error ? e.message : '操作未完成'
 const displayVersion = (v: Version) => v.debug ? `调试快照 ${v.id.slice(0, 8)}` : v.label
 
@@ -192,6 +199,8 @@ function AgentEditorStudio({
   const [copyDialogOpen, setCopyDialogOpen] = useState(false)
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
   const [copiedAgentId, setCopiedAgentId] = useState(false)
+  const [pendingWebCredential, setPendingWebCredential] = useState<PendingWebCredential>(null)
+  const [webKeyDialog, setWebKeyDialog] = useState<'enable' | 'replace' | null>(null)
 
   const showNotice = (
     title: string,
@@ -368,10 +377,20 @@ function AgentEditorStudio({
       && (subagentAliasCounts.get(sub.alias.trim()) ?? 0) === 1
       && !!sub.version.trim(),
   )
+  const savedWebCred = draft.tool_credentials?.web
+  const hasPendingWebKey = !!(pendingWebCredential && 'apiKey' in pendingWebCredential)
+  const pendingWebClear = !!(pendingWebCredential && 'clear' in pendingWebCredential)
+  const webCredentialReady = hasPendingWebKey || (!pendingWebClear && !!savedWebCred?.configured)
+  const webKeyHint = hasPendingWebKey
+    ? maskApiKey(pendingWebCredential.apiKey)
+    : (!pendingWebClear ? savedWebCred?.key_hint : undefined)
+  const webCredentialMissing = state.tools.includes('web') && !webCredentialReady
+  const credentialChanged = pendingWebCredential !== null
+
   const builderPending = !!overrides && Object.keys(overrides).length > 0
   const documentChanged = JSON.stringify(doc) !== JSON.stringify(draft.document)
-  const changed = documentChanged || builderPending
-  const canSave = limitsValid && subagentsValid && configValid && (!builderPending || !!selectedModel)
+  const changed = documentChanged || builderPending || credentialChanged
+  const canSave = limitsValid && subagentsValid && configValid && !webCredentialMissing && (!builderPending || !!selectedModel)
   const canPublish = canSave && (builderPending || !!doc.config_yaml.trim())
 
   const materializeConfig = (): string => {
@@ -413,6 +432,7 @@ function AgentEditorStudio({
     setDraft(next)
     setDoc(next.document)
     setEdits(undefined)
+    setPendingWebCredential(null)
     setConflict(null)
     refresh()
   }
@@ -427,7 +447,24 @@ function AgentEditorStudio({
     }
   }
 
-  const saveDocument = (document: Doc) => request<Draft>(`${base}/draft`, 'PUT', { expected_revision: draft.revision, document })
+  const buildToolCredentialsPayload = (): Record<string, Schema['ToolCredentialInput']> | undefined => {
+    if (pendingWebCredential && 'apiKey' in pendingWebCredential) {
+      return { web: { api_key: pendingWebCredential.apiKey } }
+    }
+    if (pendingWebCredential && 'clear' in pendingWebCredential) {
+      return { web: { clear: true } }
+    }
+    return undefined
+  }
+
+  const saveDocument = (document: Doc) => {
+    const tool_credentials = buildToolCredentialsPayload()
+    return request<Draft>(`${base}/draft`, 'PUT', {
+      expected_revision: draft.revision,
+      document,
+      ...(tool_credentials ? { tool_credentials } : {}),
+    })
+  }
 
   const save = useMutation({
     mutationFn: (configJSON: string) => saveDocument({ ...doc, config_yaml: configJSON }),
@@ -441,7 +478,7 @@ function AgentEditorStudio({
   const publish = useMutation({
     mutationFn: async ({ debug, configJSON }: { debug: boolean; configJSON: string }) => {
       let revision = draft.revision
-      if (documentChanged || configJSON !== doc.config_yaml) {
+      if (documentChanged || configJSON !== doc.config_yaml || credentialChanged) {
         const saved = await saveDocument({ ...doc, config_yaml: configJSON })
         accept(saved)
         revision = saved.revision
@@ -898,22 +935,125 @@ function AgentEditorStudio({
                   const checked = enabledTools.includes(tool.id)
                   const disabled = builderDisabled || tool.id === 'compact_context'
                   const wide = 'wide' in tool && tool.wide
+                  const toggleInput = (
+                    <input
+                      type="checkbox"
+                      className="sr-only"
+                      disabled={disabled}
+                      checked={checked}
+                      onChange={e => {
+                        if (tool.id === 'web' && e.target.checked && !webCredentialReady) {
+                          setWebKeyDialog('enable')
+                          return
+                        }
+                        updateSelection({
+                          tools: e.target.checked
+                            ? [...state.tools, tool.id]
+                            : state.tools.filter(t => t !== tool.id),
+                        })
+                      }}
+                    />
+                  )
+                  if (tool.id === 'web') {
+                    const showCredentialFooter = webCredentialMissing || webCredentialReady || (pendingWebClear && !!savedWebCred?.configured)
+                    return (
+                      <div
+                        key={tool.id}
+                        className={`agent-tool-card agent-tool-card-stack${checked ? ' is-enabled' : ''} is-wide${disabled ? ' is-disabled' : ''}`}
+                      >
+                        <label className="agent-tool-toggle-row">
+                          {toggleInput}
+                          <span className="agent-tool-info">
+                            <span className="agent-tool-name">{tool.id}</span>
+                            <span className="agent-tool-desc">{tool.desc}</span>
+                          </span>
+                          <span className="agent-switch" aria-hidden="true" />
+                        </label>
+
+                        {showCredentialFooter && (
+                          <div className="agent-tool-card-footer">
+                            {webCredentialMissing && (
+                              <div className="agent-tool-warning">
+                                <Icon name="alert" size={14} />
+                                <span>
+                                  已启用 <code>web</code> 工具，但尚未指定 DeepSeek API Key，保存或发布前须先配置。
+                                  {!builderDisabled && (
+                                    <button
+                                      type="button"
+                                      className="agent-inline-link"
+                                      onClick={() => setWebKeyDialog('enable')}
+                                    >
+                                      配置 DeepSeek API Key
+                                    </button>
+                                  )}
+                                </span>
+                              </div>
+                            )}
+
+                            {webCredentialReady && (
+                              <div className="agent-tool-credential">
+                                <div className="agent-tool-credential-info">
+                                  <Icon name="key" size={14} />
+                                  <span>DeepSeek API Key</span>
+                                  <code>{webKeyHint || '已配置'}</code>
+                                  <span className={`agent-tool-credential-badge${hasPendingWebKey ? ' is-pending' : ''}`}>
+                                    {hasPendingWebKey ? '待保存/发布' : '已加密存储'}
+                                  </span>
+                                </div>
+                                {!builderDisabled && (
+                                  <div className="agent-tool-credential-actions">
+                                    <button
+                                      type="button"
+                                      className="agent-inline-link"
+                                      onClick={() => setWebKeyDialog('replace')}
+                                    >
+                                      更换 Key
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="agent-inline-link"
+                                      onClick={() => {
+                                        setPendingWebCredential(savedWebCred?.configured ? { clear: true } : null)
+                                        if (state.tools.includes('web')) {
+                                          updateSelection({ tools: state.tools.filter(t => t !== 'web') })
+                                        }
+                                      }}
+                                    >
+                                      清除 Key
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {pendingWebClear && savedWebCred?.configured && (
+                              <div className="agent-tool-warning">
+                                <Icon name="alert" size={14} />
+                                <span>
+                                  保存草稿或发布版本后将清除已存储的 DeepSeek API Key（已发布版本也将立即失去 <code>web</code> 调用权限）。
+                                  {!builderDisabled && (
+                                    <button
+                                      type="button"
+                                      className="agent-inline-link"
+                                      onClick={() => setPendingWebCredential(null)}
+                                    >
+                                      撤销
+                                    </button>
+                                  )}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  }
                   return (
                     <label
                       key={tool.id}
                       className={`agent-tool-card${checked ? ' is-enabled' : ''}${wide ? ' is-wide' : ''}${disabled ? ' is-disabled' : ''}`}
                     >
-                      <input
-                        type="checkbox"
-                        className="sr-only"
-                        disabled={disabled}
-                        checked={checked}
-                        onChange={e => updateSelection({
-                          tools: e.target.checked
-                            ? [...state.tools, tool.id]
-                            : state.tools.filter(t => t !== tool.id),
-                        })}
-                      />
+                      {toggleInput}
                       <span className="agent-tool-info">
                         <span className="agent-tool-name">{tool.id}</span>
                         <span className="agent-tool-desc">{tool.desc}</span>
@@ -1366,6 +1506,21 @@ function AgentEditorStudio({
         />
       )}
 
+      {/* Web Tool DeepSeek API Key Dialog */}
+      {webKeyDialog && (
+        <WebCredentialDialog
+          mode={webKeyDialog}
+          onClose={() => setWebKeyDialog(null)}
+          onConfirm={apiKey => {
+            setPendingWebCredential({ apiKey })
+            if (webKeyDialog === 'enable' && !state.tools.includes('web')) {
+              updateSelection({ tools: [...state.tools, 'web'] })
+            }
+            setWebKeyDialog(null)
+          }}
+        />
+      )}
+
       {/* Copy Agent Dialog */}
       {copyDialogOpen && (
         <CopyAgentDialog
@@ -1756,6 +1911,77 @@ function DeleteAgentConfirmDialog({
             </button>
           </div>
         </div>
+      )}
+    </FormDialog>
+  )
+}
+
+function WebCredentialDialog({
+  mode,
+  onClose,
+  onConfirm,
+}: {
+  mode: 'enable' | 'replace'
+  onClose: () => void
+  onConfirm: (apiKey: string) => void
+}) {
+  const [apiKey, setApiKey] = useState('')
+  const [reveal, setReveal] = useState(false)
+  const trimmed = apiKey.trim()
+  const hasWhitespace = /[\s\0]/.test(trimmed)
+  const valid = trimmed.length > 0 && trimmed.length <= 8192 && !hasWhitespace
+
+  return (
+    <FormDialog
+      title={mode === 'enable' ? '配置 DeepSeek API Key 以启用 web 工具' : '更换 DeepSeek API Key'}
+      pending={false}
+      close={onClose}
+    >
+      {dismiss => (
+        <form
+          className="openapi-form"
+          onSubmit={e => {
+            e.preventDefault()
+            if (valid) onConfirm(trimmed)
+          }}
+        >
+          <p className="muted" style={{ margin: 0 }}>
+            <code>web</code> 工具集成 DeepSeek Search 与 Fetch API。API Key 将在点击「保存草稿」或「发布版本」时加密存储于服务端，绝不写入 <code>agent.json</code>、版本快照或运行日志。
+          </p>
+          <label>
+            DeepSeek API Key
+            <div className="agent-key-input-row">
+              <input
+                type={reveal ? 'text' : 'password'}
+                value={apiKey}
+                onChange={e => setApiKey(e.target.value)}
+                placeholder="sk-..."
+                maxLength={8192}
+                autoComplete="off"
+                spellCheck={false}
+                required
+                autoFocus
+              />
+              <button
+                type="button"
+                className="secondary icon-button"
+                aria-label={reveal ? '隐藏 API Key' : '显示 API Key'}
+                title={reveal ? '隐藏 API Key' : '显示 API Key'}
+                onClick={() => setReveal(v => !v)}
+              >
+                <Icon name="eye" size={16} />
+              </button>
+            </div>
+          </label>
+          {hasWhitespace && <p role="alert">API Key 不能包含空白字符或换行符。</p>}
+          <div className="dialog-actions">
+            <button type="button" className="secondary" onClick={dismiss}>取消</button>
+            <button type="submit" disabled={!valid}>
+              <Icon name="key" size={14} />
+              {mode === 'enable' ? '确认并启用' : '确认更换'}
+            </button>
+          </div>
+        </form>
       )}
     </FormDialog>
   )

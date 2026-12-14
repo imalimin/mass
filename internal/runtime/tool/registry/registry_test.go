@@ -24,8 +24,8 @@ func TestContextToolFollowsCompressionPolicy(t *testing.T) {
 
 func TestAllToolSchemasAndLegacyCompatibility(t *testing.T) {
 	specs := Specs()
-	if len(specs) != 10 {
-		t.Fatalf("expected 10 core tools, got %d", len(specs))
+	if len(specs) != 11 {
+		t.Fatalf("expected 11 core tools, got %d", len(specs))
 	}
 	validSamples := map[string][]map[string]any{
 		run.CommandTool: {
@@ -89,6 +89,11 @@ func TestAllToolSchemasAndLegacyCompatibility(t *testing.T) {
 			{"task": "Refactor helper functions in utils.go", "role": "Code Editor", "instructions": "Preserve public API", "mode": "workspace"},
 			{"task": "Review the diff for concurrency bugs", "subagent": "reviewer", "mode": "read_only"},
 			{"task": "Check the edge case in handler.go too", "resume_id": "abcdef2345672345"},
+		},
+		run.WebTool: {
+			{"action": "search", "query": "DeepSeek search API"},
+			{"action": "search", "query": "site:deepseek.com fetch", "count": 5, "ori_question": "DeepSeek Fetch API 怎么用？", "need_content": true},
+			{"action": "fetch", "url": "https://api-docs.deepseek.com/zh-cn/guides/search"},
 		},
 	}
 	seen := map[string]bool{}

@@ -316,6 +316,21 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			Limits:           storage.Limits{MaxArchiveFileBytes: c.Storage.MaxObjectBytes, MaxTotalBytes: c.Storage.MaxWorkspaceBytes},
 			Check:            func(ctx context.Context, _ run.Snapshot) error { return budget.Check(ctx) },
 		}
+		webService := &resource.WebService{
+			Credentials: identity.RunWebCredentials{
+				Identity:    auth,
+				RootRun:     s,
+				RootAgentID: s.Definition.AgentID,
+			},
+			ToolOutputs:      toolOutputs,
+			BaseURL:          c.Tools.Web.BaseURL,
+			SearchTimeout:    c.Tools.Web.SearchTimeout,
+			FetchTimeout:     c.Tools.Web.FetchTimeout,
+			MaxRetries:       c.Tools.Web.MaxRetries,
+			MaxResponseBytes: c.Tools.Web.MaxResponseBytes,
+			InlineBytes:      c.Tools.Output.InlineBytes,
+			Check:            func(ctx context.Context, _ run.Snapshot) error { return budget.Check(ctx) },
+		}
 		commands := &resource.CommandService{
 			Workspaces:         workspaces,
 			Content:            runContent,
@@ -374,7 +389,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 				}
 				childDispatcher := &dispatcher.Dispatcher{
 					Registry: registryService,
-					Handler:  &builtin.Handler{Files: fileService, Command: commands, Journal: spec.Journal, Compactor: childPlanner, Subagent: nested},
+					Handler:  &builtin.Handler{Files: fileService, Command: commands, Journal: spec.Journal, Compactor: childPlanner, Subagent: nested, Web: webService},
 					Control:  childBudget,
 					Journal:  spec.Journal,
 					Trace:    spec.Recorder,
@@ -412,7 +427,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 				}
 			},
 		}
-		tools := &dispatcher.Dispatcher{Registry: registryService, Handler: &builtin.Handler{Files: fileService, Command: commands, Journal: runJournal, Compactor: contextPlanner, Subagent: subRunner}, Control: budget, Journal: runJournal, Trace: recorder}
+		tools := &dispatcher.Dispatcher{Registry: registryService, Handler: &builtin.Handler{Files: fileService, Command: commands, Journal: runJournal, Compactor: contextPlanner, Subagent: subRunner, Web: webService}, Control: budget, Journal: runJournal, Trace: recorder}
 		return &executor.Executor{Planner: contextPlanner, Model: gateway, Tools: tools, Control: budget}, nil
 	}
 	finalizeInterrupted := func(rctx context.Context, s run.Snapshot, reason string) error {

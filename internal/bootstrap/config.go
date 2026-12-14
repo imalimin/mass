@@ -104,6 +104,13 @@ type Config struct {
 			MaxSpillBytes       int64         `yaml:"max_spill_bytes"`
 			CacheTTL            time.Duration `yaml:"cache_ttl"`
 		} `yaml:"output"`
+		Web struct {
+			BaseURL          string        `yaml:"base_url"`
+			SearchTimeout    time.Duration `yaml:"search_timeout"`
+			FetchTimeout     time.Duration `yaml:"fetch_timeout"`
+			MaxRetries       int           `yaml:"max_retries"`
+			MaxResponseBytes int64         `yaml:"max_response_bytes"`
+		} `yaml:"web"`
 	} `yaml:"tools"`
 }
 
@@ -134,6 +141,11 @@ func ParseConfig(data []byte) (Config, error) {
 	c.Tools.Output.StderrReserveBytes = run.DefaultToolStderrReserveBytes
 	c.Tools.Output.MaxSpillBytes = run.DefaultToolMaxSpillBytes
 	c.Tools.Output.CacheTTL = run.DefaultToolCacheTTL
+	c.Tools.Web.BaseURL = "https://api.deepseek.com"
+	c.Tools.Web.SearchTimeout = 30 * time.Second
+	c.Tools.Web.FetchTimeout = 60 * time.Second
+	c.Tools.Web.MaxRetries = 2
+	c.Tools.Web.MaxResponseBytes = 8 << 20
 	if len(data) > 1<<20 {
 		return c, errors.New("configuration exceeds 1 MiB")
 	}
@@ -243,6 +255,22 @@ func (c Config) ValidateService(getenv func(string) string) error {
 	}
 	if out.CacheTTL <= 0 {
 		return errors.New("tools.output.cache_ttl must be positive")
+	}
+	webCfg := c.Tools.Web
+	if webCfg.BaseURL != "" {
+		wu, werr := url.Parse(webCfg.BaseURL)
+		if werr != nil || wu.Host == "" || (wu.Scheme != "http" && wu.Scheme != "https") || wu.User != nil || wu.RawQuery != "" || wu.Fragment != "" {
+			return errors.New("tools.web.base_url must be a valid HTTP(S) URL without credentials or query")
+		}
+	}
+	if webCfg.SearchTimeout <= 0 || webCfg.FetchTimeout <= 0 {
+		return errors.New("tools.web timeouts must be positive")
+	}
+	if webCfg.MaxRetries < 0 || webCfg.MaxRetries > 3 {
+		return errors.New("tools.web.max_retries must be between 0 and 3")
+	}
+	if webCfg.MaxResponseBytes < 4096 || webCfg.MaxResponseBytes > storage.MaxContentObjectBytes {
+		return errors.New("tools.web.max_response_bytes must be between 4096 and 268435456")
 	}
 	refs := []struct{ field, name string }{
 		{"database.dsn_env", c.Database.DSNEnv}, {"tos.endpoint_env", c.TOS.EndpointEnv}, {"tos.region_env", c.TOS.RegionEnv}, {"tos.bucket_env", c.TOS.BucketEnv}, {"tos.access_key_env", c.TOS.AccessKeyEnv}, {"tos.secret_key_env", c.TOS.SecretKeyEnv}, {"secrets.master_key_env", c.Secrets.MasterKeyEnv},

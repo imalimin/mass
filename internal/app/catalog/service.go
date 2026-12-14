@@ -14,19 +14,53 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/imalimin/mass/internal/app/identity"
+	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/resource"
 )
 
 type Service struct {
-	Repo    Repository
-	Content *resource.ContentStore
+	Repo            Repository
+	Content         *resource.ContentStore
+	ToolCredentials ToolCredentialStore
+}
+
+func configHasTool(cfg *Config, name string) bool {
+	if cfg == nil {
+		return false
+	}
+	return slices.Contains(cfg.Tools, name)
+}
+
+func (s *Service) attachToolCredentials(ctx context.Context, actor, space string, d *Draft) error {
+	if d == nil || d.Kind != "agent" || s.ToolCredentials == nil {
+		return nil
+	}
+	creds, err := s.ToolCredentials.ListAgentToolCredentials(ctx, actor, space, d.ID)
+	if err != nil {
+		return err
+	}
+	if len(creds) > 0 {
+		d.ToolCredentials = creds
+	} else {
+		d.ToolCredentials = nil
+	}
+	return nil
 }
 
 func (s *Service) Draft(ctx context.Context, actor, space, kind, id string) (Draft, error) {
 	d, err := s.Repo.CatalogDraft(ctx, actor, space, kind, id)
-	if err != nil || kind != "skill" {
+	if err != nil {
 		return d, err
+	}
+	if kind == "agent" {
+		if err := s.attachToolCredentials(ctx, actor, space, &d); err != nil {
+			return d, err
+		}
+		return d, nil
+	}
+	if kind != "skill" {
+		return d, nil
 	}
 	b, err := s.readSkillBundle(ctx, actor, space, d.ContentID, "")
 	if err != nil {
@@ -62,6 +96,22 @@ func (s *Service) Create(ctx context.Context, actor, space, kind, name string) (
 }
 
 func (s *Service) Save(ctx context.Context, actor, space, kind, id string, revision int64, doc Document) (Draft, error) {
+	return s.SaveWithCredentials(ctx, actor, space, kind, id, revision, doc, nil)
+}
+
+func (s *Service) SaveWithCredentials(ctx context.Context, actor, space, kind, id string, revision int64, doc Document, creds map[string]ToolCredentialInput) (Draft, error) {
+	if len(creds) > 0 && kind != "agent" {
+		return Draft{}, ErrConfig
+	}
+	for toolName, input := range creds {
+		if toolName != run.WebTool {
+			return Draft{}, ErrConfig
+		}
+		hasKey := input.APIKey != ""
+		if hasKey == input.Clear {
+			return Draft{}, ErrConfig
+		}
+	}
 	d, err := s.Repo.CatalogDraft(ctx, actor, space, kind, id)
 	if err != nil {
 		return d, err
@@ -69,8 +119,62 @@ func (s *Service) Save(ctx context.Context, actor, space, kind, id string, revis
 	if d.Revision != revision {
 		return d, ErrDraft
 	}
+	if d.Archived {
+		return d, ErrConfig
+	}
 	d.Document = doc
-	return s.saveDraft(ctx, actor, space, d, nil, nil)
+	if d.Kind == "skill" && d.Document.Assets == nil {
+		d.Document.Assets = []Asset{}
+	}
+	cfg, err := ValidateDocument(d.Kind, d.Name, d.Document, false)
+	if err != nil {
+		return d, err
+	}
+	if d.Kind == "agent" {
+		webInput, hasWebInput := creds[run.WebTool]
+		hasWebTool := configHasTool(cfg, run.WebTool)
+		if hasWebTool {
+			if hasWebInput && webInput.Clear {
+				return d, ErrToolCredentialRequired
+			}
+			if s.ToolCredentials == nil {
+				return d, ErrToolCredentialRequired
+			}
+			if !hasWebInput || webInput.APIKey == "" {
+				ok, credErr := s.ToolCredentials.HasAgentToolCredential(ctx, actor, space, id, run.WebTool)
+				if credErr != nil {
+					return d, credErr
+				}
+				if !ok {
+					return d, ErrToolCredentialRequired
+				}
+			}
+		}
+		if hasWebInput {
+			if s.ToolCredentials == nil {
+				return d, ErrToolCredentialRequired
+			}
+			if webInput.APIKey != "" {
+				if _, credErr := s.ToolCredentials.SaveAgentToolCredential(ctx, actor, space, id, run.WebTool, webInput.APIKey); credErr != nil {
+					return d, credErr
+				}
+			} else if webInput.Clear {
+				if credErr := s.ToolCredentials.DeleteAgentToolCredential(ctx, actor, space, id, run.WebTool); credErr != nil {
+					return d, credErr
+				}
+			}
+		}
+	}
+	saved, err := s.saveDraft(ctx, actor, space, d, nil, nil)
+	if err != nil {
+		return saved, err
+	}
+	if saved.Kind == "agent" {
+		if err := s.attachToolCredentials(ctx, actor, space, &saved); err != nil {
+			return saved, err
+		}
+	}
+	return saved, nil
 }
 
 func (s *Service) saveDraft(ctx context.Context, actor, space string, d Draft, replacement *Asset, data []byte) (Draft, error) {
@@ -179,6 +283,18 @@ func (s *Service) publish(ctx context.Context, actor, space, kind, id, label str
 	if err != nil {
 		return Version{}, err
 	}
+	if configHasTool(b.Config, run.WebTool) {
+		if s.ToolCredentials == nil {
+			return Version{}, ErrToolCredentialRequired
+		}
+		ok, credErr := s.ToolCredentials.HasAgentToolCredential(ctx, actor, space, id, run.WebTool)
+		if credErr != nil {
+			return Version{}, credErr
+		}
+		if !ok {
+			return Version{}, ErrToolCredentialRequired
+		}
+	}
 	raw, err := json.Marshal(b)
 	if err != nil {
 		return Version{}, err
@@ -279,12 +395,21 @@ func (s *Service) Copy(ctx context.Context, actor, space, kind, id, name string)
 		}
 		if c != nil {
 			c.Name = name
+			// Never copy agent-scoped tool credentials; require re-enabling credential-gated tools explicitly.
+			filtered := make([]string, 0, len(c.Tools))
+			for _, t := range c.Tools {
+				if t != run.WebTool {
+					filtered = append(filtered, t)
+				}
+			}
+			c.Tools = filtered
 			raw, _ := json.Marshal(c)
 			d.Document.ConfigYAML = string(raw)
 		}
 	}
 	d.Definition = newDefinition(kind, name)
 	d.Revision = 1
+	d.ToolCredentials = nil
 	return s.createDraft(ctx, actor, space, d)
 }
 
@@ -400,7 +525,13 @@ func (s *Service) SkillUsage(ctx context.Context, actor, space, skillID string) 
 
 // Delete permanently removes an Agent or Skill definition from the space catalog.
 func (s *Service) Delete(ctx context.Context, actor, space, kind, id string) error {
-	return s.Repo.CatalogDelete(ctx, actor, space, kind, id)
+	if err := s.Repo.CatalogDelete(ctx, actor, space, kind, id); err != nil {
+		return err
+	}
+	if kind == "agent" && s.ToolCredentials != nil {
+		_ = s.ToolCredentials.DeleteAgentEncryptedRecords(ctx, actor, space, id)
+	}
+	return nil
 }
 
 // DeleteSkill permanently removes a Skill definition from the space catalog.

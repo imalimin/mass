@@ -787,7 +787,7 @@ func (r *Runner) filterTools(parentTools []run.ToolSpec, mode string, nextDepth,
 				continue
 			}
 			selected = append(selected, t)
-		case "read_file", "glob", "grep", run.CompactContextTool:
+		case "read_file", "glob", "grep", run.CompactContextTool, run.WebTool:
 			selected = append(selected, t)
 		default:
 			if mode == run.SubagentModeWorkspace {

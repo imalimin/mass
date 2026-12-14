@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"regexp"
 	"strings"
@@ -472,6 +473,32 @@ func (s *Service) submitNewRun(ctx context.Context, actor string, session run.Se
 	if session.AgentSourceSpaceID == "" {
 		if _, err = s.Identity.ModelSecret(ctx, actor, space, model.ID); err != nil {
 			return run.View{}, err
+		}
+	}
+	hasWebTool := false
+	for _, t := range definition.Tools {
+		if t.Name == run.WebTool {
+			hasWebTool = true
+			break
+		}
+	}
+	if hasWebTool {
+		if session.AgentSourceSpaceID == "" {
+			key, keyErr := s.Identity.ResolveAgentWebAPIKey(ctx, actor, space, definition.AgentID)
+			if keyErr != nil {
+				if errors.Is(keyErr, identity.ErrNotFound) {
+					return run.View{}, catalog.ErrToolCredentialRequired
+				}
+				return run.View{}, keyErr
+			}
+			clear(key)
+		} else {
+			if keyErr := s.Identity.CheckSharedAgentWebAPIKey(ctx, actor, space, session.AgentSourceSpaceID, definition.AgentID); keyErr != nil {
+				if errors.Is(keyErr, identity.ErrNotFound) {
+					return run.View{}, catalog.ErrToolCredentialRequired
+				}
+				return run.View{}, keyErr
+			}
 		}
 	}
 	o, err := s.Content.Put(ctx, actor, space, uuid.NewString(), "user.message", "text/plain; charset=utf-8", strings.NewReader(in.Text))

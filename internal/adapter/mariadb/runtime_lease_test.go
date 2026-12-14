@@ -15,11 +15,11 @@ import (
 )
 
 type leaseStubDB struct {
-	mu              sync.Mutex
-	execs           []string
+	mu               sync.Mutex
+	execs            []string
 	nodeCheckQueries int
-	nodeCheckErr    error
-	nodeCheckEmpty  bool
+	nodeCheckErr     error
+	nodeCheckEmpty   bool
 }
 
 func (s *leaseStubDB) Connect(context.Context) (driver.Conn, error) { return s, nil }

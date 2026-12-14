@@ -11,12 +11,26 @@ import (
 )
 
 var (
-	ErrDraft        = errors.New("draft_conflict")
-	ErrVersion      = errors.New("version_conflict")
-	ErrReferenced   = errors.New("version_referenced")
-	ErrConfig       = errors.New("invalid_definition")
-	ErrNameConflict = errors.New("definition_name_conflict")
+	ErrDraft                  = errors.New("draft_conflict")
+	ErrVersion                = errors.New("version_conflict")
+	ErrReferenced             = errors.New("version_referenced")
+	ErrConfig                 = errors.New("invalid_definition")
+	ErrNameConflict           = errors.New("definition_name_conflict")
+	ErrToolCredentialRequired = errors.New("tool_credential_required")
 )
+
+type ToolCredentialInput struct {
+	APIKey string `json:"api_key,omitempty"`
+	Clear  bool   `json:"clear,omitempty"`
+}
+
+type ToolCredentialStore interface {
+	HasAgentToolCredential(ctx context.Context, actor, space, agentID, toolName string) (bool, error)
+	ListAgentToolCredentials(ctx context.Context, actor, space, agentID string) (map[string]identity.ToolCredentialStatus, error)
+	SaveAgentToolCredential(ctx context.Context, actor, space, agentID, toolName, apiKey string) (identity.ToolCredentialStatus, error)
+	DeleteAgentToolCredential(ctx context.Context, actor, space, agentID, toolName string) error
+	DeleteAgentEncryptedRecords(ctx context.Context, actor, space, agentID string) error
+}
 
 type IndexWriteError struct {
 	Err       error
@@ -63,9 +77,10 @@ type Document struct {
 }
 type Draft struct {
 	Definition
-	Revision  int64    `json:"revision"`
-	Document  Document `json:"document"`
-	ContentID string   `json:"-"`
+	Revision        int64                                    `json:"revision"`
+	Document        Document                                 `json:"document"`
+	ToolCredentials map[string]identity.ToolCredentialStatus `json:"tool_credentials,omitempty"`
+	ContentID       string                                   `json:"-"`
 }
 type SkillRef struct {
 	ID      string `json:"id"`

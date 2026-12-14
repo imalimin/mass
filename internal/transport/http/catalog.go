@@ -127,13 +127,14 @@ func registerCatalog(register func(string, bool, endpoint), registerMedia func(s
 		})
 		register("PUT "+base+"/{id}/draft", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 			var b struct {
-				ExpectedRevision int64            `json:"expected_revision"`
-				Document         catalog.Document `json:"document"`
+				ExpectedRevision int64                                  `json:"expected_revision"`
+				Document         catalog.Document                       `json:"document"`
+				ToolCredentials  map[string]catalog.ToolCredentialInput `json:"tool_credentials,omitempty"`
 			}
 			if e := decodeCatalog(w, r, &b, 1<<20); e != nil {
 				return e
 			}
-			v, e := svc.Save(r.Context(), u.ID, r.PathValue("space_id"), kind, r.PathValue("id"), b.ExpectedRevision, b.Document)
+			v, e := svc.SaveWithCredentials(r.Context(), u.ID, r.PathValue("space_id"), kind, r.PathValue("id"), b.ExpectedRevision, b.Document, b.ToolCredentials)
 			if e != nil {
 				return e
 			}

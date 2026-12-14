@@ -23,12 +23,17 @@ type Subagent interface {
 	Execute(context.Context, run.Snapshot, run.Call, map[string]any) (run.ToolResult, error)
 }
 
+type Web interface {
+	Execute(context.Context, run.Snapshot, resource.WebInput) (run.ToolResult, error)
+}
+
 type Handler struct {
 	Files     Files
 	Command   *resource.CommandService
 	Journal   *journal.Journal
 	Subagent  Subagent
 	Compactor Compactor
+	Web       Web
 }
 
 func (h *Handler) Execute(ctx context.Context, s run.Snapshot, call run.Call, args map[string]any) (result run.ToolResult, err error) {
@@ -132,6 +137,26 @@ func (h *Handler) Execute(ctx context.Context, s run.Snapshot, call run.Call, ar
 			return result, run.ErrTool
 		}
 		result, err = h.Subagent.Execute(ctx, s, call, args)
+	case run.WebTool:
+		if h.Web == nil {
+			return result, run.ErrTool
+		}
+		input := resource.WebInput{
+			CallID:      call.ID,
+			Action:      text("action"),
+			Query:       text("query"),
+			OriQuestion: text("ori_question"),
+			URL:         text("url"),
+		}
+		if n, ok := args["count"].(float64); ok {
+			input.Count = int(n)
+			input.HasCount = true
+		}
+		if b, ok := args["need_content"].(bool); ok {
+			input.NeedContent = b
+			input.HasNeedContent = true
+		}
+		result, err = h.Web.Execute(ctx, s, input)
 	default:
 		err = run.ErrTool
 	}

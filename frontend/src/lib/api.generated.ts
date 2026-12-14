@@ -1452,6 +1452,16 @@ export interface components {
             /** @description Explicit directories relative to the Skill root. Parent paths are implied. */
             directories?: string[];
         };
+        ToolCredentialStatus: {
+            configured: boolean;
+            key_hint?: string;
+            /** Format: date-time */
+            updated_at?: string;
+        };
+        ToolCredentialInput: {
+            api_key?: string;
+            clear?: boolean;
+        };
         DefinitionDraft: {
             id: components["schemas"]["DefinitionID"];
             /** @enum {string} */
@@ -1460,6 +1470,9 @@ export interface components {
             archived: boolean;
             revision: number;
             document: components["schemas"]["DefinitionDocument"];
+            tool_credentials?: {
+                [key: string]: components["schemas"]["ToolCredentialStatus"];
+            };
             visibility?: components["schemas"]["AgentVisibility"];
         };
         DefinitionConfig: {
@@ -1565,6 +1578,9 @@ export interface components {
         DefinitionDraftInput: {
             expected_revision: number;
             document: components["schemas"]["DefinitionDocument"];
+            tool_credentials?: {
+                [key: string]: components["schemas"]["ToolCredentialInput"];
+            };
         };
         DefinitionUploadInput: {
             expected_revision: number;
