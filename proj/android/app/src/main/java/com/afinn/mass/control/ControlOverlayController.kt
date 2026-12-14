@@ -25,22 +25,24 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 /**
- * Displays a full-screen transparent TYPE_ACCESSIBILITY_OVERLAY shield while MASS is
- * actively controlling another app, split into three coordinated windows for maximum
+ * Displays a lightweight, translucent single-row TYPE_ACCESSIBILITY_OVERLAY capsule while
+ * MASS is actively controlling another app, split into three coordinated windows for maximum
  * fault tolerance, zero visual flicker, and uninterrupted Emergency Stop responsiveness:
  *
- * 1. [visualRootView]: Always FLAG_NOT_TOUCHABLE. Renders the subtle full-screen veil,
- *    accent border, bottom live Run status card, and centered bottom Emergency Stop pill.
- *    Carries FLAG_KEEP_SCREEN_ON. Hidden only during screenshots and auth prompts.
+ * 1. [visualRootView]: Always FLAG_NOT_TOUCHABLE. Renders a subtle screen-edge border and a
+ *    compact 35%-opacity single-row floating pill (no blur, no bottom scrim so underlying UI
+ *    remains visible to both the user and vision models) containing the live status and a
+ *    translucent red "停止" button. Hidden via View.GONE during screenshots and auth dialogs.
  * 2. [touchBlockerView]: 100% transparent full-screen touch interceptor. Swallows all user
- *    touches outside the Emergency Stop pill (and forwards taps on the pill to Emergency Stop).
+ *    touches outside the "停止" button (and forwards taps on the button to Emergency Stop).
  *    Removed synchronously via [WindowManager.removeViewImmediate] around injected gestures.
- * 3. [stopPillTouchView]: 100% transparent compact hit-target window covering only the
- *    bottom-centered Emergency Stop pill. Stays attached and clickable even mid-swipe /
- *    mid-tap whenever the injected gesture does not intersect the pill area, and is only
- *    detached when a gesture actually targets the pill's screen region.
+ * 3. [stopPillTouchView]: 100% transparent compact hit-target window aligned strictly over the
+ *    right-hand "停止" button. Stays attached and clickable even mid-swipe / mid-tap whenever
+ *    the injected gesture does not intersect the button area, and is only detached when a
+ *    gesture actually targets the button's screen region.
  */
 object ControlOverlayController {
     private const val IDLE_HIDE_MS = 90_000L
@@ -48,7 +50,23 @@ object ControlOverlayController {
     private const val GESTURE_PRE_SETTLE_MS = 80L
     private const val GESTURE_POST_SETTLE_MS = 25L
     private const val ACTION_PRIORITY_MS = 2_500L
-    private const val LOCK_HINT_FLASH_MS = 2_000L
+    private const val LOCK_HINT_FLASH_MS = 1_800L
+
+    // Pure alpha translucency (35% = 0x59) without backdrop blur.
+    private const val COLOR_SHIELD_FILL = "#080A0E17"
+    private const val COLOR_SHIELD_STROKE = "#599333EA"
+    private const val COLOR_CAPSULE_FILL = "#5912141C"
+    private const val COLOR_CAPSULE_STROKE = "#4DFFFFFF"
+    private const val COLOR_CAPSULE_STROKE_LOCKED = "#99FBBF24"
+    private const val COLOR_DOT_ACTIVE = "#CC4ADE80"
+    private const val COLOR_DOT_LOCKED = "#E6FBBF24"
+    private const val COLOR_APP_NORMAL = "#F0E9D5FF"
+    private const val COLOR_TEXT_NORMAL = "#F5F5F7"
+    private const val COLOR_TEXT_LOCKED = "#FDE68A"
+    private const val COLOR_SEP = "#80FFFFFF"
+    private const val COLOR_STOP_FILL = "#59DC2626"
+    private const val COLOR_STOP_STROKE = "#73FECACA"
+    private const val COLOR_TEXT_SHADOW = "#B3000000"
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -59,11 +77,15 @@ object ControlOverlayController {
     @Volatile
     private var stopPillTouchView: View? = null
     @Volatile
+    private var stopPillTouchParams: WindowManager.LayoutParams? = null
+    @Volatile
     private var stopPillView: View? = null
     @Volatile
-    private var headerTextView: TextView? = null
+    private var capsuleBackground: GradientDrawable? = null
     @Volatile
-    private var lockHintView: TextView? = null
+    private var liveDotDrawable: GradientDrawable? = null
+    @Volatile
+    private var appLabelView: TextView? = null
     @Volatile
     private var statusTextView: TextView? = null
     @Volatile
@@ -86,19 +108,19 @@ object ControlOverlayController {
     private var hiddenForScreenshotDepth: Int = 0
     private var suspendedForDialogDepth: Int = 0
     private var lastTouchHintAtMs: Long = 0L
+    private var lockHintActive: Boolean = false
     private var downInStopPill: Boolean = false
     private var stopTriggeredForActiveOverlay: Boolean = false
     private var cachedNavBottomInset: Int = 0
+    private var capsuleStrokeWidthPx: Int = 2
 
     private val idleHideRunnable = Runnable {
         removeAllOverlaysOnMain()
     }
 
     private val restoreLockHintRunnable = Runnable {
-        lockHintView?.apply {
-            text = "触控已锁定"
-            setTextColor(Color.parseColor("#A5A5B2"))
-        }
+        lockHintActive = false
+        refreshLabelsOnMain()
     }
 
     fun currentSessionId(): String = activeSessionId
@@ -133,7 +155,7 @@ object ControlOverlayController {
 
     /**
      * Pushes the latest Run session status (from SSE / UI polling in SessionChatScreen)
-     * into the bottom status bar while the control shield is active.
+     * into the single-row status capsule while the control overlay is active.
      */
     fun updateRunStatus(sessionId: String, statusText: String) {
         val clean = statusText.trim()
@@ -156,6 +178,7 @@ object ControlOverlayController {
         mainHandler.post {
             mainHandler.removeCallbacks(idleHideRunnable)
             mainHandler.removeCallbacks(restoreLockHintRunnable)
+            lockHintActive = false
             removeAllOverlaysOnMain()
             lastActionText = ""
             lastActionTimestampMs = 0L
@@ -167,8 +190,8 @@ object ControlOverlayController {
     /**
      * Synchronously removes the invisible touch-blocker window while an injected
      * AccessibilityService gesture executes, keeping the visual overlay rock-steady
-     * (zero flicker) and keeping the Emergency Stop pill clickable unless [gestureBounds]
-     * overlaps the pill area. Waits [GESTURE_PRE_SETTLE_MS] before injecting and
+     * (zero flicker) and keeping the "停止" button clickable unless [gestureBounds]
+     * overlaps the button area. Waits [GESTURE_PRE_SETTLE_MS] before injecting and
      * [GESTURE_POST_SETTLE_MS] after completion before re-locking.
      */
     suspend fun <T> withPassThroughForGesture(
@@ -208,8 +231,8 @@ object ControlOverlayController {
     }
 
     /**
-     * Temporarily hides the visual overlay and detaches touch windows before taking
-     * a screenshot so neither contaminates the vision model image.
+     * Temporarily hides the visual overlay (View.GONE) and detaches touch windows before
+     * taking a screenshot so neither contaminates the vision model image.
      */
     suspend fun <T> withHiddenForScreenshot(block: suspend () -> T): T {
         val hadVisual = withContext(Dispatchers.Main) {
@@ -260,7 +283,7 @@ object ControlOverlayController {
         }
 
         val shouldHideVisual = hiddenForScreenshotDepth > 0 || suspendedForDialogDepth > 0
-        val desiredVisibility = if (shouldHideVisual) View.INVISIBLE else View.VISIBLE
+        val desiredVisibility = if (shouldHideVisual) View.GONE else View.VISIBLE
         if (visual.visibility != desiredVisibility) {
             visual.visibility = desiredVisibility
         }
@@ -282,8 +305,28 @@ object ControlOverlayController {
     }
 
     private fun refreshLabelsOnMain() {
-        val app = activeAppLabel.take(12)
-        headerTextView?.text = if (app.isNotBlank()) "MASS 控机中 · $app" else "MASS 控机中"
+        if (lockHintActive) {
+            capsuleBackground?.setStroke(capsuleStrokeWidthPx, Color.parseColor(COLOR_CAPSULE_STROKE_LOCKED))
+            liveDotDrawable?.setColor(Color.parseColor(COLOR_DOT_LOCKED))
+            appLabelView?.apply {
+                text = "已锁定"
+                setTextColor(Color.parseColor(COLOR_TEXT_LOCKED))
+            }
+            statusTextView?.apply {
+                text = "控机中，请点右侧「停止」"
+                setTextColor(Color.parseColor(COLOR_TEXT_LOCKED))
+            }
+            return
+        }
+
+        capsuleBackground?.setStroke(capsuleStrokeWidthPx, Color.parseColor(COLOR_CAPSULE_STROKE))
+        liveDotDrawable?.setColor(Color.parseColor(COLOR_DOT_ACTIVE))
+
+        val app = activeAppLabel.take(10).ifBlank { "MASS" }
+        appLabelView?.apply {
+            text = app
+            setTextColor(Color.parseColor(COLOR_APP_NORMAL))
+        }
 
         val now = System.currentTimeMillis()
         val actionFresh = lastActionText.isNotBlank() && (now - lastActionTimestampMs) <= ACTION_PRIORITY_MS
@@ -292,9 +335,12 @@ object ControlOverlayController {
             actionFresh && (runText.isBlank() || runText.startsWith("正在执行")) -> lastActionText
             runText.isNotBlank() -> runText
             lastActionText.isNotBlank() -> lastActionText
-            else -> "正在运行当前任务…"
+            else -> "控机运行中…"
         }
-        statusTextView?.text = displayStatus
+        statusTextView?.apply {
+            text = displayStatus
+            setTextColor(Color.parseColor(COLOR_TEXT_NORMAL))
+        }
     }
 
     private fun resolveNavigationBarBottomInset(service: MassAccessibilityService, wm: WindowManager): Int {
@@ -313,83 +359,95 @@ object ControlOverlayController {
     private fun attachVisualOverlayOnMain(service: MassAccessibilityService) {
         val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val dm = service.resources.displayMetrics
-        fun dp(v: Int): Int = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), dm).toInt()
+        fun dp(v: Float): Int = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, dm).roundToInt()
+        fun dp(v: Int): Int = dp(v.toFloat())
 
         val navBottomInset = resolveNavigationBarBottomInset(service, wm)
         cachedNavBottomInset = navBottomInset
+        capsuleStrokeWidthPx = dp(1f).coerceAtLeast(1)
 
-        // Visual-only full-screen shield (ALWAYS FLAG_NOT_TOUCHABLE).
+        // Visual-only full-screen edge indicator (ALWAYS FLAG_NOT_TOUCHABLE, no blur, no bottom scrim).
         val shield = FrameLayout(service).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                setColor(Color.parseColor("#120A0E17"))
-                setStroke(dp(2), Color.parseColor("#8C68217A"))
+                setColor(Color.parseColor(COLOR_SHIELD_FILL))
+                setStroke(dp(1.5f).coerceAtLeast(1), Color.parseColor(COLOR_SHIELD_STROKE))
             }
         }
 
-        // Bottom dock with soft translucent gradient so status & stop pill remain legible over any app.
-        val bottomDock = LinearLayout(service).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(
-                    Color.parseColor("#000D0E14"),
-                    Color.parseColor("#B80D0E14"),
-                    Color.parseColor("#E60D0E14")
-                )
-            )
-            setPadding(dp(16), dp(26), dp(16), navBottomInset + dp(8))
+        // Single-row compact translucent floating capsule at bottom-center.
+        val pillBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(999).toFloat()
+            setColor(Color.parseColor(COLOR_CAPSULE_FILL))
+            setStroke(capsuleStrokeWidthPx, Color.parseColor(COLOR_CAPSULE_STROKE))
+        }
+        val capsule = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(42)
+            setPadding(dp(12), dp(5), dp(5), dp(5))
+            background = pillBg
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            )
+            ).apply {
+                marginStart = dp(16)
+                marginEnd = dp(16)
+                bottomMargin = navBottomInset + dp(10)
+            }
         }
 
-        // Latest Run status card sitting directly above the centered Emergency Stop pill.
-        val statusCard = LinearLayout(service).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(13), dp(9), dp(13), dp(9))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(14).toFloat()
-                setColor(Color.parseColor("#D9181920"))
-                setStroke(dp(1), Color.parseColor("#5968217A"))
+        val dotDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor(COLOR_DOT_ACTIVE))
+        }
+        val liveDot = View(service).apply {
+            background = dotDrawable
+            layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply {
+                marginEnd = dp(7)
             }
-            elevation = dp(4).toFloat()
+        }
+        capsule.addView(liveDot)
+
+        val shadowColor = Color.parseColor(COLOR_TEXT_SHADOW)
+
+        val appTv = TextView(service).apply {
+            setTextColor(Color.parseColor(COLOR_APP_NORMAL))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setShadowLayer(2.5f, 0f, 1f, shadowColor)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(92)
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        capsule.addView(appTv)
+
+        val sepTv = TextView(service).apply {
+            text = "·"
+            setTextColor(Color.parseColor(COLOR_SEP))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setShadowLayer(2f, 0f, 1f, shadowColor)
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dp(10)
+                marginStart = dp(4)
+                marginEnd = dp(4)
             }
         }
+        capsule.addView(sepTv)
 
-        val headerRow = LinearLayout(service).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val liveDot = View(service).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#A5D2AF"))
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
-                marginEnd = dp(6)
-            }
-        }
-        headerRow.addView(liveDot)
-
-        val headerTv = TextView(service).apply {
-            setTextColor(Color.parseColor("#DFB8F3"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+        val statusTv = TextView(service).apply {
+            setTextColor(Color.parseColor(COLOR_TEXT_NORMAL))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setShadowLayer(2.5f, 0f, 1f, shadowColor)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
@@ -400,77 +458,53 @@ object ControlOverlayController {
                 marginEnd = dp(8)
             }
         }
-        headerRow.addView(headerTv)
+        capsule.addView(statusTv)
 
-        val lockTv = TextView(service).apply {
-            text = "触控已锁定"
-            setTextColor(Color.parseColor("#A5A5B2"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        headerRow.addView(lockTv)
-        statusCard.addView(headerRow)
-
-        val statusTv = TextView(service).apply {
-            setTextColor(Color.parseColor("#F5F5F7"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(4)
-            }
-        }
-        statusCard.addView(statusTv)
-        bottomDock.addView(statusCard)
-
-        // Centered bottom-edge Emergency Stop pill (hit-tested via touchBlockerView & stopPillTouchView).
+        // Compact translucent red "停止" button aligned on the right end of the single-row capsule.
         val stopPill = LinearLayout(service).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(dp(22), dp(10), dp(22), dp(10))
-            minimumHeight = dp(40)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            minimumHeight = dp(32)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(999).toFloat()
-                setColor(Color.parseColor("#D32F2F"))
-                setStroke(dp(1), Color.parseColor("#59FFFFFF"))
+                setColor(Color.parseColor(COLOR_STOP_FILL))
+                setStroke(dp(1f).coerceAtLeast(1), Color.parseColor(COLOR_STOP_STROKE))
             }
-            elevation = dp(8).toFloat()
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
+            )
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                syncStopPillTouchLayoutOnMain(service)
             }
         }
 
         val stopIcon = View(service).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(2).toFloat()
-                setColor(Color.WHITE)
+                cornerRadius = dp(1.5f).toFloat()
+                setColor(Color.parseColor("#F2FFFFFF"))
             }
-            layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply {
-                marginEnd = dp(8)
+            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
+                marginEnd = dp(5)
             }
         }
         stopPill.addView(stopIcon)
 
         val stopLabel = TextView(service).apply {
-            text = "紧急停机"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            text = "停止"
+            setTextColor(Color.parseColor("#F5FFFFFF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setShadowLayer(2f, 0f, 1f, shadowColor)
             maxLines = 1
         }
         stopPill.addView(stopLabel)
-        bottomDock.addView(stopPill)
+        capsule.addView(stopPill)
 
-        shield.addView(bottomDock)
+        shield.addView(capsule)
 
         val shouldHide = hiddenForScreenshotDepth > 0 || suspendedForDialogDepth > 0
         val params = WindowManager.LayoutParams(
@@ -489,7 +523,7 @@ object ControlOverlayController {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
-        shield.visibility = if (shouldHide) View.INVISIBLE else View.VISIBLE
+        shield.visibility = if (shouldHide) View.GONE else View.VISIBLE
 
         val added = runCatching {
             wm.addView(shield, params)
@@ -498,8 +532,9 @@ object ControlOverlayController {
         if (added) {
             visualRootView = shield
             stopPillView = stopPill
-            headerTextView = headerTv
-            lockHintView = lockTv
+            capsuleBackground = pillBg
+            liveDotDrawable = dotDrawable
+            appLabelView = appTv
             statusTextView = statusTv
             boundService = service
             refreshLabelsOnMain()
@@ -520,13 +555,20 @@ object ControlOverlayController {
                 loc[1] + pill.height + pad
             )
         }
-        // Fallback region before first layout pass: bottom-center strip.
+        // Fallback region before first layout pass: bottom-right end of the single-row capsule.
         val (sw, sh, _) = service.getScreenMetrics()
-        val halfW = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 85f, dm) + pad
-        val pillH = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 64f, dm) + pad
-        val cx = sw * 0.5f
-        val bottom = (sh - cachedNavBottomInset).toFloat().coerceAtLeast(0f)
-        return RectF(cx - halfW, (bottom - pillH).coerceAtLeast(0f), cx + halfW, sh.toFloat())
+        val endMargin = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 21f, dm)
+        val bottomMargin = cachedNavBottomInset + TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 15f, dm)
+        val estW = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 72f, dm)
+        val estH = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 36f, dm)
+        val right = (sw - endMargin).coerceAtLeast(estW)
+        val bottom = (sh - bottomMargin).coerceAtLeast(estH)
+        return RectF(
+            (right - estW - pad).coerceAtLeast(0f),
+            (bottom - estH - pad).coerceAtLeast(0f),
+            (right + pad).coerceAtMost(sw.toFloat()),
+            (bottom + pad).coerceAtMost(sh.toFloat())
+        )
     }
 
     private fun isPointInStopPill(service: MassAccessibilityService, rawX: Float, rawY: Float): Boolean {
@@ -539,7 +581,7 @@ object ControlOverlayController {
         gestureBounds: RectF?
     ): Boolean {
         if (gestureBounds == null) return true
-        val pillZone = computeStopPillHitRect(service, extraDp = 24f)
+        val pillZone = computeStopPillHitRect(service, extraDp = 20f)
         return RectF.intersects(pillZone, gestureBounds)
     }
 
@@ -557,16 +599,14 @@ object ControlOverlayController {
                     MotionEvent.ACTION_DOWN -> {
                         if (isPointInStopPill(service, event.rawX, event.rawY)) {
                             downInStopPill = true
-                            stopPillView?.alpha = 0.72f
+                            stopPillView?.alpha = 0.65f
                         } else {
                             downInStopPill = false
                             val now = System.currentTimeMillis()
                             if (now - lastTouchHintAtMs >= LOCK_HINT_FLASH_MS) {
                                 lastTouchHintAtMs = now
-                                lockHintView?.apply {
-                                    text = "已锁定 · 点「紧急停机」接管"
-                                    setTextColor(Color.parseColor("#FDE68A"))
-                                }
+                                lockHintActive = true
+                                refreshLabelsOnMain()
                                 mainHandler.removeCallbacks(restoreLockHintRunnable)
                                 mainHandler.postDelayed(restoreLockHintRunnable, LOCK_HINT_FLASH_MS)
                             }
@@ -575,7 +615,7 @@ object ControlOverlayController {
                     MotionEvent.ACTION_MOVE -> {
                         if (downInStopPill) {
                             stopPillView?.alpha =
-                                if (isPointInStopPill(service, event.rawX, event.rawY)) 0.72f else 1.0f
+                                if (isPointInStopPill(service, event.rawX, event.rawY)) 0.65f else 1.0f
                         }
                     }
                     MotionEvent.ACTION_UP -> {
@@ -620,20 +660,18 @@ object ControlOverlayController {
     }
 
     /**
-     * Attaches a compact transparent hit-target window strictly over the bottom-centered
-     * Emergency Stop pill so Emergency Stop remains immediately clickable even while
+     * Attaches a compact transparent hit-target window aligned strictly over the right-hand
+     * "停止" button so Emergency Stop remains immediately clickable even while
      * [touchBlockerView] is detached during a tap/swipe elsewhere on the screen.
      */
     @SuppressLint("ClickableViewAccessibility")
     private fun ensureStopPillTouchAttachedOnMain(service: MassAccessibilityService) {
-        if (stopPillTouchView != null) return
+        if (stopPillTouchView != null) {
+            syncStopPillTouchLayoutOnMain(service)
+            return
+        }
         val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val dm = service.resources.displayMetrics
-        fun dp(v: Int): Int = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), dm).toInt()
-
-        val pill = stopPillView
-        val hitW = if (pill != null && pill.width > 0) pill.width + dp(20) else dp(156)
-        val hitH = if (pill != null && pill.height > 0) pill.height + dp(16) else dp(56)
+        val hitRect = computeStopPillHitRect(service, extraDp = 10f)
 
         var pillTouchActive = false
         val hitTarget = View(service).apply {
@@ -644,7 +682,7 @@ object ControlOverlayController {
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         pillTouchActive = true
-                        stopPillView?.alpha = 0.72f
+                        stopPillView?.alpha = 0.65f
                     }
                     MotionEvent.ACTION_UP -> {
                         stopPillView?.alpha = 1.0f
@@ -664,16 +702,17 @@ object ControlOverlayController {
         }
 
         val params = WindowManager.LayoutParams(
-            hitW,
-            hitH,
+            hitRect.width().roundToInt().coerceAtLeast(1),
+            hitRect.height().roundToInt().coerceAtLeast(1),
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = cachedNavBottomInset
+            gravity = Gravity.TOP or Gravity.START
+            x = hitRect.left.roundToInt().coerceAtLeast(0)
+            y = hitRect.top.roundToInt().coerceAtLeast(0)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -686,7 +725,27 @@ object ControlOverlayController {
         }.getOrDefault(false)
         if (added) {
             stopPillTouchView = hitTarget
+            stopPillTouchParams = params
         }
+    }
+
+    private fun syncStopPillTouchLayoutOnMain(service: MassAccessibilityService) {
+        val hitTarget = stopPillTouchView ?: return
+        val params = stopPillTouchParams ?: return
+        val rect = computeStopPillHitRect(service, extraDp = 10f)
+        val nextX = rect.left.roundToInt().coerceAtLeast(0)
+        val nextY = rect.top.roundToInt().coerceAtLeast(0)
+        val nextW = rect.width().roundToInt().coerceAtLeast(1)
+        val nextH = rect.height().roundToInt().coerceAtLeast(1)
+        if (params.x == nextX && params.y == nextY && params.width == nextW && params.height == nextH) {
+            return
+        }
+        params.x = nextX
+        params.y = nextY
+        params.width = nextW
+        params.height = nextH
+        val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        runCatching { wm.updateViewLayout(hitTarget, params) }
     }
 
     private fun removeTouchBlockerOnMain() {
@@ -702,6 +761,7 @@ object ControlOverlayController {
     private fun removeStopPillTouchOnMain() {
         val hitTarget = stopPillTouchView ?: return
         stopPillTouchView = null
+        stopPillTouchParams = null
         stopPillView?.alpha = 1.0f
         val svc = boundService ?: return
         val wm = svc.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -714,10 +774,11 @@ object ControlOverlayController {
         val sid = activeSessionId
         mainHandler.removeCallbacks(idleHideRunnable)
         mainHandler.removeCallbacks(restoreLockHintRunnable)
+        lockHintActive = false
         removeAllOverlaysOnMain()
         DeviceControlAuthorizer.triggerEmergencyStop(sid)
         runCatching {
-            Toast.makeText(service, "MASS 已急停：已中止任务并清空授权", Toast.LENGTH_SHORT).show()
+            Toast.makeText(service, "MASS 已停止控机：已中止任务并清空授权", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -728,8 +789,9 @@ object ControlOverlayController {
         val svc = boundService
         visualRootView = null
         stopPillView = null
-        headerTextView = null
-        lockHintView = null
+        capsuleBackground = null
+        liveDotDrawable = null
+        appLabelView = null
         statusTextView = null
         boundService = null
         if (v != null && svc != null) {
