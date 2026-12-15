@@ -1,0 +1,281 @@
+package mass
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/imalimin/mass/internal/domain/run"
+	"github.com/imalimin/mass/internal/domain/storage"
+	"github.com/imalimin/mass/internal/hosts/mass/orchestrator"
+	"github.com/imalimin/mass/internal/journal"
+	"github.com/imalimin/mass/internal/resource"
+	"github.com/imalimin/mass/internal/resource/trace"
+	"github.com/imalimin/mass/pkg/harness"
+)
+
+// RunnerConfig configures a single MASS Run backed by pkg/harness.Engine.
+type RunnerConfig struct {
+	Snapshot               run.Snapshot
+	StartedAt              time.Time
+	MissingLocalFiles      []string
+	Journal                *journal.Journal
+	Content                *resource.ContentStore
+	Recorder               *trace.Recorder
+	Files                  *resource.FileService
+	Command                *resource.CommandService
+	ToolOutputs            *resource.ToolOutputStore
+	Web                    *resource.WebService
+	SubagentHistory        SubagentHistoryLoader
+	ToolResultLookup       func(runID, callID string) json.RawMessage
+	Credentials            Credentials
+	ModelClient            harness.ModelClient
+	ModelSource            string
+	ModelTimeout           time.Duration
+	ModelTransport         http.RoundTripper
+	OnDelta                func(spaceID, runID, attemptID, text string)
+	OnSubagentProgress     func(run.SubagentProgress)
+	OnSpill                func(run.SpilledOutput)
+	InlineBytes            int
+	ContextExcerptBytes    int
+	EmergencyTargetPercent int
+	SubagentMaxDepth       int
+	SubagentMaxSummary     int
+}
+
+type runnerAdapter struct {
+	cfg RunnerConfig
+}
+
+// NewRunner returns an orchestrator.Runner that executes a MASS run through pkg/harness.Engine.
+func NewRunner(cfg RunnerConfig) orchestrator.Runner {
+	return &runnerAdapter{cfg: cfg}
+}
+
+func (r *runnerAdapter) Execute(ctx context.Context, s run.Snapshot) (run.Outcome, error) {
+	cfg := r.cfg
+	cfg.Snapshot = s
+	if cfg.Content == nil || cfg.Journal == nil {
+		return run.Outcome{}, run.ErrUnavailable
+	}
+
+	def, err := loadDefinition(ctx, cfg.Content, s)
+	if err != nil {
+		return run.Outcome{}, err
+	}
+
+	state := newRunState()
+	source := normalizeSource(cfg.ModelSource, strings.ToLower(strings.TrimSpace(s.Definition.Model.Provider)))
+
+	client := cfg.ModelClient
+	if client == nil {
+		if cfg.Credentials == nil {
+			return run.Outcome{}, run.ErrUnavailable
+		}
+		credFn := NewCredentialFunc(cfg.Credentials, s, state.setCredRevision)
+		client = NewModelClient(s.Definition.Model.Provider, credFn, cfg.ModelTimeout, cfg.ModelTransport)
+	}
+	client = &checkedModelClient{inner: client, state: state}
+
+	store := &Store{
+		Snapshot:          s,
+		Journal:           cfg.Journal,
+		Content:           cfg.Content,
+		Recorder:          cfg.Recorder,
+		SubagentHistory:   cfg.SubagentHistory,
+		ToolResultLookup:  cfg.ToolResultLookup,
+		MissingLocalFiles: cfg.MissingLocalFiles,
+		DefaultSource:     source,
+		State:             state,
+	}
+
+	env := &Env{
+		Snapshot:    s,
+		Files:       cfg.Files,
+		Command:     cfg.Command,
+		ToolOutputs: cfg.ToolOutputs,
+		OnSpill:     cfg.OnSpill,
+	}
+
+	obs := &Observer{
+		Snapshot:           s,
+		Journal:            cfg.Journal,
+		Content:            cfg.Content,
+		Recorder:           cfg.Recorder,
+		DefaultSource:      source,
+		State:              state,
+		OnDelta:            cfg.OnDelta,
+		OnSubagentProgress: cfg.OnSubagentProgress,
+	}
+
+	hostTools := []harness.ToolHandler{
+		&askUserTool{interactive: s.Interactive},
+		&updatePlanTool{journal: cfg.Journal, snapshot: s},
+		&webTool{service: cfg.Web, snapshot: s},
+	}
+
+	engine, err := harness.NewEngine(harness.EngineConfig{
+		Model:    client,
+		Store:    store,
+		Env:      env,
+		Observer: obs,
+		Tools:    hostTools,
+	})
+	if err != nil {
+		return run.Outcome{}, mapHarnessError(err)
+	}
+
+	req := buildRunRequest(s, def, cfg)
+	out, err := engine.Run(ctx, req)
+	if err != nil {
+		if fatal := state.getFatalErr(); fatal != nil {
+			return run.Outcome{}, fatal
+		}
+		return run.Outcome{}, mapHarnessError(err)
+	}
+	if fatal := state.getFatalErr(); fatal != nil {
+		return run.Outcome{}, fatal
+	}
+	return run.Outcome{
+		Status:               out.Status,
+		FinalResponseEventID: out.FinalResponseEventID,
+		Error:                out.Error,
+		PendingInteraction:   harnessPendingToRun(out.PendingInteraction),
+		StepsCompleted:       out.StepsCompleted,
+	}, nil
+}
+
+type checkedModelClient struct {
+	inner harness.ModelClient
+	state *runState
+}
+
+func (c *checkedModelClient) Stream(ctx context.Context, req harness.ModelRequest, onDelta func(harness.TextDelta) error) (harness.ModelReply, error) {
+	if c.state != nil {
+		if err := c.state.getFatalErr(); err != nil {
+			return harness.ModelReply{}, mapDomainError(err)
+		}
+	}
+	return c.inner.Stream(ctx, req, onDelta)
+}
+
+func loadDefinition(ctx context.Context, content *resource.ContentStore, s run.Snapshot) (run.Definition, error) {
+	obj, err := content.Object(ctx, s.ActorID, s.SpaceID, s.DefinitionRef.ObjectID)
+	if err != nil {
+		return run.Definition{}, err
+	}
+	if obj.SHA256 != s.DefinitionRef.SHA256 {
+		return run.Definition{}, storage.ErrIntegrity
+	}
+	_, file, err := content.Read(ctx, s.ActorID, s.SpaceID, s.DefinitionRef.ObjectID)
+	if err != nil {
+		return run.Definition{}, err
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(storage.ContextReader{Context: ctx, Reader: file}, obj.Size+1))
+	if err != nil {
+		return run.Definition{}, err
+	}
+	var def run.Definition
+	if json.Unmarshal(raw, &def) != nil {
+		return run.Definition{}, storage.ErrIntegrity
+	}
+	return def, nil
+}
+
+func buildRunRequest(s run.Snapshot, def run.Definition, cfg RunnerConfig) harness.RunRequest {
+	tools := make([]string, 0, len(s.Definition.Tools))
+	for _, t := range s.Definition.Tools {
+		tools = append(tools, t.Name)
+	}
+	skills := make([]harness.SkillMeta, 0, len(def.Skills))
+	for _, sk := range def.Skills {
+		resources := make([]harness.SkillResourceMeta, 0, len(sk.Resources))
+		for _, res := range sk.Resources {
+			resources = append(resources, harness.SkillResourceMeta{
+				Path:      res.Path,
+				Size:      res.Size,
+				MediaType: res.MediaType,
+			})
+		}
+		skills = append(skills, harness.SkillMeta{
+			ID:          sk.ID,
+			Name:        sk.Name,
+			VersionID:   sk.VersionID,
+			Version:     sk.Version,
+			Description: sk.Description,
+			Resources:   resources,
+		})
+	}
+	subagents := make([]harness.SubagentSpec, 0, len(def.Subagents))
+	for _, sub := range def.Subagents {
+		subSkills := make([]harness.SkillMeta, 0, len(sub.Skills))
+		for _, sk := range sub.Skills {
+			resources := make([]harness.SkillResourceMeta, 0, len(sk.Resources))
+			for _, res := range sk.Resources {
+				resources = append(resources, harness.SkillResourceMeta{
+					Path:      res.Path,
+					Size:      res.Size,
+					MediaType: res.MediaType,
+				})
+			}
+			subSkills = append(subSkills, harness.SkillMeta{
+				ID:          sk.ID,
+				Name:        sk.Name,
+				VersionID:   sk.VersionID,
+				Version:     sk.Version,
+				Description: sk.Description,
+				Resources:   resources,
+			})
+		}
+		subTools := make([]string, 0, len(sub.Tools))
+		for _, t := range sub.Tools {
+			subTools = append(subTools, t.Name)
+		}
+		subagents = append(subagents, harness.SubagentSpec{
+			Alias:        sub.Alias,
+			AgentID:      sub.AgentID,
+			AgentName:    sub.AgentName,
+			VersionID:    sub.VersionID,
+			Version:      sub.Version,
+			Description:  sub.Description,
+			Instructions: sub.Instructions,
+			Skills:       subSkills,
+			Tools:        subTools,
+		})
+	}
+
+	timeout := time.Duration(s.Definition.TimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = 30 * time.Minute
+	}
+
+	return harness.RunRequest{
+		SessionID:      s.SessionID,
+		RunID:          s.ID,
+		PlatformPrompt: def.Platform,
+		SystemPrompt:   def.Instructions,
+		Skills:         skills,
+		Subagents:      subagents,
+		Tools:          tools,
+		Model:          harnessModelConfig(s),
+		Budget: harness.BudgetConfig{
+			MaxSteps:               s.Definition.MaxSteps,
+			Timeout:                timeout,
+			MaxInputTokens:         s.Definition.MaxInputTokens,
+			Compression:            s.Definition.Compression,
+			EmergencyTargetPercent: cfg.EmergencyTargetPercent,
+			CommandTimeout:         time.Duration(s.Definition.ToolPolicy.TimeoutMS) * time.Millisecond,
+			MaxLogBytes:            s.Definition.ToolPolicy.MaxLogBytes,
+			InlineBytes:            cfg.InlineBytes,
+			ContextExcerptBytes:    cfg.ContextExcerptBytes,
+			SubagentMaxDepth:       cfg.SubagentMaxDepth,
+			SubagentMaxSummary:     cfg.SubagentMaxSummary,
+		},
+		StepsCompleted: s.StepsCompleted,
+		StartedAt:      cfg.StartedAt,
+	}
+}

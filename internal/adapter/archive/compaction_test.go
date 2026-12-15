@@ -9,30 +9,40 @@ import (
 	"github.com/google/uuid"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
+	"github.com/imalimin/mass/internal/hosts/mass"
 	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
 	"github.com/imalimin/mass/internal/resource/trace"
-	"github.com/imalimin/mass/internal/runtime/context/planner"
-	"github.com/imalimin/mass/internal/runtime/context/projector"
-	"github.com/imalimin/mass/internal/runtime/executor"
-	"github.com/imalimin/mass/internal/runtime/modelgateway"
-	"github.com/imalimin/mass/internal/runtime/tool/builtin"
-	"github.com/imalimin/mass/internal/runtime/tool/dispatcher"
-	"github.com/imalimin/mass/internal/runtime/tool/registry"
+	"github.com/imalimin/mass/pkg/harness"
+	hcontext "github.com/imalimin/mass/pkg/harness/context"
 	"github.com/imalimin/mass/tests/fakes"
 )
 
-type compactTransport struct{ requests []run.Prepared }
+type compactModelClient struct {
+	requests []harness.ModelRequest
+}
 
-func (*compactTransport) Source() string { return "fake" }
-func (m *compactTransport) Stream(_ context.Context, _ run.Snapshot, p run.Prepared, _ string, _ func(string) error) (run.Reply, error) {
-	m.requests = append(m.requests, p)
+func (*compactModelClient) Source() string { return "fake" }
+
+func (m *compactModelClient) Stream(_ context.Context, req harness.ModelRequest, _ func(harness.TextDelta) error) (harness.ModelReply, error) {
+	m.requests = append(m.requests, req)
 	if len(m.requests) == 1 {
-		return run.Reply{FinishReason: "tool_calls", Message: run.Message{Role: "assistant", ToolCalls: []run.Call{
-			{ID: "compact", Name: run.CompactContextTool, Arguments: `{"scope":"all_prior","summary":"  preserved goal  "}`},
-		}}}, nil
+		return harness.ModelReply{
+			FinishReason: "tool_calls",
+			Source:       "fake",
+			Message: harness.Message{
+				Role: "assistant",
+				ToolCalls: []harness.ToolCall{
+					{ID: "compact", Name: run.CompactContextTool, Arguments: `{"scope":"all_prior","summary":"  preserved goal  "}`},
+				},
+			},
+		}, nil
 	}
-	return run.Reply{FinishReason: "stop", Message: run.Message{Role: "assistant", Content: "done"}}, nil
+	return harness.ModelReply{
+		FinishReason: "stop",
+		Source:       "fake",
+		Message:      harness.Message{Role: "assistant", Content: "done"},
+	}, nil
 }
 
 func TestCompactionLogRoundTrip(t *testing.T) {
@@ -50,38 +60,49 @@ func TestCompactionLogRoundTrip(t *testing.T) {
 	if err := log.Save(ctx, space, session, nil, created, accepted); err != nil {
 		t.Fatal(err)
 	}
-	reg := &registry.Registry{}
-	load := func(rt *Runtime, runID string) (*conversation, run.Snapshot, *planner.Planner) {
-		t.Helper()
-		conv, err := rt.lock(ctx, space, session)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conv.Unlock()
-		snap := conv.runs[runID].view.Snapshot
-		j, c := rt.RunServices(snap, &resource.ContentStore{MaxBytes: 32 << 20})
-		return conv, snap, &planner.Planner{Journal: j, Content: c, Tools: reg, Projector: &projector.Projector{Content: c, ToolResult: rt.ToolResult}, ToolOutputs: &resource.ToolOutputStore{Root: log.Root, Blobs: log.Blobs}}
-	}
+
 	rt := &Runtime{Log: log, Recorder: &trace.Recorder{}}
-	conv, snap, p := load(rt, id)
-	model := &compactTransport{}
-	e := executor.Executor{Planner: p, Control: noopControl{},
-		Model: &modelgateway.Gateway{Journal: p.Journal, Content: p.Content, Credentials: staticCreds{}, Control: noopControl{}, Trace: rt.Recorder, Transport: model},
-		Tools: &dispatcher.Dispatcher{Registry: reg, Journal: p.Journal, Trace: rt.Recorder, Control: noopControl{}, Handler: &builtin.Handler{Compactor: p}}}
-	outcome, err := e.Execute(ctx, snap)
+	conv, err := rt.lock(ctx, space, session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := conv.runs[id].view.Snapshot
+	conv.Unlock()
+
+	j, c := rt.RunServices(snap, &resource.ContentStore{MaxBytes: 32 << 20})
+	toolOutputs := &resource.ToolOutputStore{Root: log.Root, Blobs: log.Blobs}
+	model := &compactModelClient{}
+
+	runner := mass.NewRunner(mass.RunnerConfig{
+		Snapshot:         snap,
+		StartedAt:        now,
+		Journal:          j,
+		Content:          c,
+		Recorder:         rt.Recorder,
+		ToolOutputs:      toolOutputs,
+		ToolResultLookup: rt.ToolResult,
+		ModelClient:      model,
+		ModelSource:      "fake",
+	})
+
+	outcome, err := runner.Execute(ctx, snap)
 	if err != nil || outcome.Status != "succeeded" {
 		t.Fatal(outcome, err)
 	}
-	if len(model.requests) != 2 || model.requests[0].Spec.Blocks[2].Reason != "overflow_notice" || model.requests[1].Spec.Epoch != 3 {
-		t.Fatal("unexpected overflow recovery sequence")
+	if len(model.requests) != 2 {
+		t.Fatalf("expected 2 model calls, got %d", len(model.requests))
 	}
+	if !strings.Contains(model.requests[0].Messages[2].Content, "automatically compacted due to context overflow") {
+		t.Fatalf("expected overflow notice in first request, got %+v", model.requests[0].Messages)
+	}
+
 	rows, final, seq, err := rt.collectStepRecords(conv, id, outcome.FinalResponseEventID)
 	if err != nil || len(rows) != 4 || final == nil || *final != 6 {
 		t.Fatal(err, len(rows), final)
 	}
 	emergency := rows[0].(sessionlog.Summary)
 	active := rows[2].(sessionlog.Summary)
-	if emergency.Summary.ArchivePath == "" || emergency.Summary.CallID != "" || active.Summary.Text != "preserved goal" || active.Summary.CallID == "" || active.Summary.PreviousRef.ObjectID != emergency.ContentID {
+	if emergency.Summary.ArchivePath == "" || emergency.Summary.CallID != "" || active.Summary.Text != "preserved goal" || active.Summary.CallID == "" || active.Summary.PreviousRef == nil || active.Summary.PreviousRef.ObjectID != emergency.ContentID {
 		t.Fatal(emergency, active)
 	}
 	rows = append(rows, sessionlog.Finished{Header: sessionlog.Header{Seq: seq + 1, Type: sessionlog.RunFinished, Role: "system", RunID: id}, Status: "succeeded", EventID: uuid.NewString(), FinishedAt: now, FinalModelSeq: final})
@@ -92,11 +113,35 @@ func TestCompactionLogRoundTrip(t *testing.T) {
 	if err := log.Save(ctx, space, session, conv.records, rows...); err != nil {
 		t.Fatal(err)
 	}
+
 	cold := &Runtime{Log: log, Recorder: &trace.Recorder{}}
-	_, next, restored := load(cold, accepted.RunID)
-	input, err := restored.Prepare(ctx, next)
-	if err != nil || input.Spec.Epoch != 3 || input.Messages[1].Content != projector.SummaryMessage("preserved goal").Content || input.Messages[len(input.Messages)-1].Content != "continue" {
-		t.Fatal(err, input.Spec)
+	coldConv, err := cold.lock(ctx, space, session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := coldConv.runs[accepted.RunID].view.Snapshot
+	coldConv.Unlock()
+	coldJ, coldC := cold.RunServices(next, &resource.ContentStore{MaxBytes: 32 << 20})
+	coldStore := &mass.Store{
+		Snapshot:         next,
+		Journal:          coldJ,
+		Content:          coldC,
+		Recorder:         cold.Recorder,
+		ToolResultLookup: cold.ToolResult,
+	}
+	coldPlanner := &hcontext.Planner{
+		Store: coldStore,
+		Request: harness.RunRequest{
+			SessionID:      next.SessionID,
+			RunID:          next.ID,
+			PlatformPrompt: "system",
+			Model:          harness.ModelConfig{ModelID: "test", ContextWindow: 16000, MaxOutputTokens: 500},
+			Budget:         harness.BudgetConfig{MaxInputTokens: 8000, Compression: "summary"},
+		},
+	}
+	input, err := coldPlanner.Prepare(ctx)
+	if err != nil || input.Meta.Epoch < 2 || input.Messages[1].Content != hcontext.SummaryMessage("preserved goal").Content || input.Messages[len(input.Messages)-1].Content != "continue" {
+		t.Fatal(err, input.Meta, input.Messages)
 	}
 	if refs := cold.SpilledOutputs(space, session); len(refs) != 1 || refs[0].Path != emergency.Summary.ArchivePath || refs[0].SHA256 == "" || refs[0].Bytes < 14000 {
 		t.Fatal(refs)

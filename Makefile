@@ -1,7 +1,7 @@
 SHELL := /bin/sh
 .NOTPARALLEL:
 GO := sh scripts/go.sh
-GO_PACKAGES := ./cmd/... ./internal/... ./db/... ./tests/... ./scripts/...
+GO_PACKAGES := ./cmd/... ./pkg/... ./internal/... ./db/... ./tests/... ./scripts/...
 CONFIG ?= mass.yaml
 VERSION ?= $(shell git describe --always --dirty 2>/dev/null || echo dev)
 REVISION := $(shell git rev-parse HEAD 2>/dev/null || echo unknown)

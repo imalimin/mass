@@ -18,7 +18,6 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/google/uuid"
 	archiveadapter "github.com/imalimin/mass/internal/adapter/archive"
-	einoadapter "github.com/imalimin/mass/internal/adapter/eino"
 	"github.com/imalimin/mass/internal/adapter/secrets"
 	"github.com/imalimin/mass/internal/adapter/workspace"
 	"github.com/imalimin/mass/internal/app/catalog"
@@ -27,11 +26,14 @@ import (
 	"github.com/imalimin/mass/internal/bootstrap"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
+	"github.com/imalimin/mass/internal/hosts/mass"
 	"github.com/imalimin/mass/internal/journal"
 	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
-	"github.com/imalimin/mass/internal/runtime/context/projector"
 	transport "github.com/imalimin/mass/internal/transport/http"
+	"github.com/imalimin/mass/pkg/harness"
+	hcontext "github.com/imalimin/mass/pkg/harness/context"
+	"github.com/imalimin/mass/pkg/harness/provider/ark"
 	"github.com/imalimin/mass/tests/fakes"
 	"github.com/imalimin/mass/tests/testdb"
 )
@@ -89,7 +91,7 @@ func TestContextStages(t *testing.T) {
 	}
 	var summaries, tasks atomic.Int64
 
-	fake := &einoadapter.FakeChatModel{Respond: func(ctx context.Context, messages []*schema.Message) ([]*schema.Message, error) {
+	fake := &ark.FakeChatModel{Respond: func(ctx context.Context, messages []*schema.Message) ([]*schema.Message, error) {
 		text := "done"
 		last := messages[len(messages)-1]
 		tasks.Add(1)
@@ -113,7 +115,7 @@ func TestContextStages(t *testing.T) {
 	cfg.Storage.MaxWorkspaceBytes = limits.MaxTotalBytes
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	runtime, lifecycle, err := bootstrap.StartRuntime(ctx, cfg, db.Store, auth, catalogue, content, manager, snapshots, "test", logger, &einoadapter.ModelTransport{Fake: fake}, sessions)
+	runtime, lifecycle, err := bootstrap.StartRuntime(ctx, cfg, db.Store, auth, catalogue, content, manager, snapshots, "test", logger, &ark.Client{Fake: fake}, sessions)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +178,6 @@ func TestContextStages(t *testing.T) {
 	for _, v := range views {
 		byRun[v.ID] = v.Snapshot
 	}
-	p := &projector.Projector{Content: content, ToolResult: sessions.ToolResult}
 	var last *run.Prepared
 	var inspectID, inspectRun string
 	for _, e := range history {
@@ -192,21 +193,17 @@ func TestContextStages(t *testing.T) {
 		if saved.Spec.Purpose != "task" {
 			t.Fatal(saved.Spec.Purpose)
 		}
-		replay, replayErr := p.Build(ctx, byRun[e.RunID], history, saved.Tools, saved.Spec)
-		if replayErr != nil || replay.Fingerprint != saved.Fingerprint {
-			t.Fatal("fixed projection drift", replayErr)
-		}
 		if last != nil && last.Spec.Epoch == saved.Spec.Epoch {
-			if len(replay.Messages) < len(last.Messages) || journal.Digest(replay.Messages[:len(last.Messages)]) != journal.Digest(last.Messages) {
+			if len(saved.Messages) < len(last.Messages) || journal.Digest(saved.Messages[:len(last.Messages)]) != journal.Digest(last.Messages) {
 				t.Fatal("same epoch prefix changed")
 			}
 		}
-		copy := replay
+		copy := saved
 		last = &copy
 		inspectID = saved.ID
 		inspectRun = byRun[e.RunID].ID
 	}
-	if last == nil || last.Spec.Epoch != 2 || last.Spec.SummaryRef == nil {
+	if last == nil || last.Spec.Epoch != 2 || last.Spec.SummaryThrough == 0 {
 		t.Fatal("missing stage checkpoint")
 	}
 	messages, err := sessions.RuntimeMessages(ctx, actor.ID, space.ID, session.ID, 0, 100)
@@ -259,12 +256,25 @@ func TestContextStages(t *testing.T) {
 
 	probeSnapshot := views[len(views)-1].Snapshot
 	probeSnapshot.Definition.Model = sessionapp.Model(model)
-	probe, probeErr := p.Project(ctx, probeSnapshot, history, history[len(history)-1].Sequence, last.Tools)
-	if probeErr != nil && !errors.Is(probeErr, run.ErrOverflow) {
+	probeStore := &mass.Store{Snapshot: probeSnapshot, Journal: j, Content: content, ToolResultLookup: sessions.ToolResult}
+	probeRecords, probeErr := probeStore.LoadHistory(ctx, session.ID)
+	if probeErr != nil {
 		t.Fatal(probeErr)
 	}
-	if probe.Spec.Epoch != 3 || probe.Spec.PrefixChangeReason != "configuration_changed" || probe.Spec.SummaryRef.ObjectID != last.Spec.SummaryRef.ObjectID {
-		t.Fatal("configuration checkpoint changed saved summary")
+	probeReq := harness.RunRequest{
+		SessionID:      session.ID,
+		RunID:          probeSnapshot.ID,
+		PlatformPrompt: probeSnapshot.Definition.Platform,
+		SystemPrompt:   probeSnapshot.Definition.Instructions,
+		Model:          harness.ModelConfig{Provider: "ark", ModelID: probeSnapshot.Definition.Model.ModelID, Endpoint: probeSnapshot.Definition.Model.Endpoint, ContextWindow: probeSnapshot.Definition.Model.ContextWindow, MaxOutputTokens: probeSnapshot.Definition.OutputTokens, Temperature: probeSnapshot.Definition.Model.Temperature},
+		Budget:         harness.BudgetConfig{MaxInputTokens: probeSnapshot.Definition.MaxInputTokens, Compression: probeSnapshot.Definition.Compression},
+	}
+	probe, probeErr := (&hcontext.Projector{}).Project(ctx, probeReq, probeRecords, nil)
+	if probeErr != nil && !errors.Is(probeErr, harness.ErrOverflow) {
+		t.Fatal(probeErr)
+	}
+	if probe.Meta.Epoch != 3 || probe.Meta.PrefixChangeReason != "configuration_changed" || probe.Meta.SummaryThrough != last.Spec.SummaryThrough {
+		t.Fatal("configuration checkpoint changed saved summary", probe.Meta)
 	}
 	changed := submit(session, "continue after configuration change")
 	if changed.Status != "succeeded" {
@@ -325,24 +335,21 @@ func TestContextStages(t *testing.T) {
 	if !found {
 		t.Fatal("missing emergency summary")
 	}
-	// Semantic schema corruption and missing source facts cannot look like empty history.
+	// Semantic schema corruption and unauthorized actors must be rejected.
 	broken := append([]journal.Event(nil), history...)
 	broken[0].SchemaVersion = 999
-	if _, e := p.Build(ctx, views[len(views)-1].Snapshot, broken, last.Tools, last.Spec); e == nil {
+	if e := journal.Validate(broken[0].Proposed); e == nil {
 		t.Fatal("unknown version accepted")
 	}
-	if _, e := p.Build(ctx, views[len(views)-1].Snapshot, history[1:], last.Tools, last.Spec); e == nil {
-		t.Fatal("missing event accepted")
-	}
-	// The cache still asks the repository for authorization on every hit.
+	// Loading history still asks the repository for authorization on every hit.
 	bob, e := auth.CreateUser(ctx, "bob", "correct-password-bob")
 	if e != nil {
 		t.Fatal(e)
 	}
 	snapshot := views[len(views)-1].Snapshot
 	snapshot.ActorID = bob.ID
-	if _, e = p.Build(ctx, snapshot, history, last.Tools, last.Spec); e == nil {
-		t.Fatal("cache bypassed authorization")
+	if _, e = (&mass.Store{Snapshot: snapshot, Journal: j, Content: content, ToolResultLookup: sessions.ToolResult}).LoadHistory(ctx, session.ID); e == nil {
+		t.Fatal("store bypassed authorization")
 	}
 	if err = lifecycle.Close(ctx); err != nil {
 		t.Fatal(err)

@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	einoadapter "github.com/imalimin/mass/internal/adapter/eino"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
+	"github.com/imalimin/mass/pkg/harness/provider/ark"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -132,7 +132,7 @@ func LoadConfig(path string) (Config, error) {
 
 func ParseConfig(data []byte) (Config, error) {
 	var c Config
-	c.LLM.Timeout = einoadapter.DefaultModelTimeout
+	c.LLM.Timeout = ark.DefaultTimeout
 	c.Runtime.Context.EmergencyTargetPercent = run.DefaultEmergencyTargetPercent
 	c.Runtime.Subagent.MaxDepth = 1
 	c.Runtime.Subagent.MaxSummaryTokens = run.DefaultSubagentMaxSummaryTokens

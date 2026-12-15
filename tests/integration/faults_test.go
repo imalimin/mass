@@ -33,6 +33,7 @@ import (
 	"github.com/imalimin/mass/internal/journal"
 	"github.com/imalimin/mass/internal/resource"
 	transport "github.com/imalimin/mass/internal/transport/http"
+	"github.com/imalimin/mass/pkg/harness"
 	"github.com/imalimin/mass/tests/fakes"
 	"github.com/imalimin/mass/tests/testdb"
 )
@@ -62,34 +63,34 @@ type faultModel struct {
 }
 
 func (*faultModel) Source() string { return "fake" }
-func (m *faultModel) Stream(ctx context.Context, snapshot run.Snapshot, p run.Prepared, _ string, delta func(string) error) (run.Reply, error) {
+func (m *faultModel) Stream(ctx context.Context, req harness.ModelRequest, delta func(harness.TextDelta) error) (harness.ModelReply, error) {
 	m.calls.Add(1)
 	task := ""
 	last := 0
-	for i, msg := range p.Messages {
+	for i, msg := range req.Messages {
 		if msg.Role == "user" && !strings.HasPrefix(msg.Content, "[MASS") {
 			task = msg.Content
 			last = i
 		}
 	}
 
-	if endpoint, ok := strings.CutPrefix(task, "code while space locked "); ok && len(p.Messages[last+1:]) == 0 {
+	if endpoint, ok := strings.CutPrefix(task, "code while space locked "); ok && len(req.Messages[last+1:]) == 0 {
 		raw, _ := json.Marshal(map[string]any{
 			"command": "curl -fsS " + strconv.Quote(endpoint) + " && mkdir -p first/second && printf ok > first/second/finished.txt",
 		})
-		return run.Reply{Message: run.Message{Role: "assistant", ToolCalls: []run.Call{{ID: "local-file-tool", Name: run.CommandTool, Arguments: string(raw)}}}, FinishReason: "tool_calls"}, nil
+		return harness.ModelReply{Message: harness.Message{Role: "assistant", ToolCalls: []harness.ToolCall{{ID: "local-file-tool", Name: run.CommandTool, Arguments: string(raw)}}}, FinishReason: "tool_calls", Source: "fake"}, nil
 	}
 
-	if p.Spec.Purpose == "task" && strings.Contains(task, "retry") {
-		if _, seen := m.retries.LoadOrStore(snapshot.ID, true); !seen {
+	if req.Purpose == "task" && strings.Contains(task, "retry") {
+		if _, seen := m.retries.LoadOrStore(task, true); !seen {
 			input := int64(100)
-			return run.Reply{Usage: run.Usage{Input: &input}}, &run.ModelFailure{Code: "model_http_failed", Status: 503, Retryable: true}
+			return harness.ModelReply{Usage: harness.Usage{Input: &input}, Source: "fake"}, &harness.ModelFailure{Code: "model_http_failed", Status: 503, Retryable: true}
 		}
 	}
 	if strings.Contains(task, "wait") {
 		if strings.Contains(task, "partial") {
-			if err := delta("D09 partial output"); err != nil {
-				return run.Reply{}, err
+			if err := delta(harness.TextDelta{Text: "D09 partial output"}); err != nil {
+				return harness.ModelReply{}, err
 			}
 		}
 		select {
@@ -101,15 +102,15 @@ func (m *faultModel) Stream(ctx context.Context, snapshot run.Snapshot, p run.Pr
 		case m.exited <- struct{}{}:
 		default:
 		}
-		return run.Reply{}, ctx.Err()
+		return harness.ModelReply{}, ctx.Err()
 	}
 
 	if strings.Contains(task, "code revocation") {
-		return run.Reply{Message: run.Message{Role: "assistant", ToolCalls: []run.Call{{ID: "revocation-code", Name: run.CommandTool, Arguments: `{"command":"printf kept > revoked.txt && sleep 60"}`}}}, FinishReason: "tool_calls"}, nil
+		return harness.ModelReply{Message: harness.Message{Role: "assistant", ToolCalls: []harness.ToolCall{{ID: "revocation-code", Name: run.CommandTool, Arguments: `{"command":"printf kept > revoked.txt && sleep 60"}`}}}, FinishReason: "tool_calls", Source: "fake"}, nil
 	}
 	if strings.Contains(task, "artifact") {
 		count := 0
-		for _, msg := range p.Messages[last+1:] {
+		for _, msg := range req.Messages[last+1:] {
 			if msg.Role == "tool" {
 				count++
 			}
@@ -124,14 +125,14 @@ func (m *faultModel) Stream(ctx context.Context, snapshot run.Snapshot, p run.Pr
 			args = `{"path":"retained.txt"}`
 		}
 		if name != "" {
-			return run.Reply{Message: run.Message{Role: "assistant", ToolCalls: []run.Call{{ID: "reused-native-id", Name: name, Arguments: args}}}, FinishReason: "tool_calls"}, nil
+			return harness.ModelReply{Message: harness.Message{Role: "assistant", ToolCalls: []harness.ToolCall{{ID: "reused-native-id", Name: name, Arguments: args}}}, FinishReason: "tool_calls", Source: "fake"}, nil
 		}
 	}
-	if err := delta("D09 complete"); err != nil {
-		return run.Reply{}, err
+	if err := delta(harness.TextDelta{Text: "D09 complete"}); err != nil {
+		return harness.ModelReply{}, err
 	}
 	input, output := int64(100), int64(10)
-	return run.Reply{Message: run.Message{Role: "assistant", Content: "D09 complete"}, FinishReason: "stop", Usage: run.Usage{Input: &input, Output: &output}}, nil
+	return harness.ModelReply{Message: harness.Message{Role: "assistant", Content: "D09 complete"}, FinishReason: "stop", Usage: harness.Usage{Input: &input, Output: &output}, Source: "fake"}, nil
 }
 
 type faultRig struct {

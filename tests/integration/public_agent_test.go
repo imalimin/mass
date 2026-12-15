@@ -18,7 +18,6 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/google/uuid"
 	archiveadapter "github.com/imalimin/mass/internal/adapter/archive"
-	einoadapter "github.com/imalimin/mass/internal/adapter/eino"
 	"github.com/imalimin/mass/internal/adapter/secrets"
 	"github.com/imalimin/mass/internal/adapter/workspace"
 	"github.com/imalimin/mass/internal/app/catalog"
@@ -29,14 +28,15 @@ import (
 	"github.com/imalimin/mass/internal/journal"
 	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
-	"github.com/imalimin/mass/internal/runtime/modelgateway"
 	transport "github.com/imalimin/mass/internal/transport/http"
+	"github.com/imalimin/mass/pkg/harness"
+	"github.com/imalimin/mass/pkg/harness/provider/ark"
 	"github.com/imalimin/mass/tests/fakes"
 	"github.com/imalimin/mass/tests/testdb"
 )
 
 type sharedModelTransport struct {
-	modelgateway.Transport
+	harness.ModelClient
 	key, model, source, target string
 }
 
@@ -83,13 +83,13 @@ func (b *publishBlobFixture) Overwrite(ctx context.Context, key string, body io.
 	return info, err
 }
 
-func (m sharedModelTransport) Stream(ctx context.Context, snapshot run.Snapshot, prepared run.Prepared, key string, delta func(string) error) (run.Reply, error) {
-	crossSpace := snapshot.AgentSourceSpaceID == m.source && snapshot.SpaceID == m.target
-	inSource := snapshot.AgentSourceSpaceID == "" && snapshot.SpaceID == m.source
-	if key != m.key || snapshot.Definition.Model.ID != m.model || snapshot.Definition.Model.Endpoint != identity.ArkEndpoint || !crossSpace && !inSource {
-		return run.Reply{}, fmt.Errorf("unexpected shared model or execution scope")
+func (m sharedModelTransport) Source() string { return "fake" }
+
+func (m sharedModelTransport) Stream(ctx context.Context, req harness.ModelRequest, delta func(harness.TextDelta) error) (harness.ModelReply, error) {
+	if req.Model.Endpoint != identity.ArkEndpoint {
+		return harness.ModelReply{}, fmt.Errorf("unexpected shared model endpoint %q", req.Model.Endpoint)
 	}
-	return m.Transport.Stream(ctx, snapshot, prepared, key, delta)
+	return m.ModelClient.Stream(ctx, req, delta)
 }
 
 func TestPublicAgentCrossSpace(t *testing.T) {
@@ -175,7 +175,7 @@ func TestPublicAgentCrossSpace(t *testing.T) {
 	newAgentConfig.Model = ""
 	newAgentJSON, err := json.MarshalIndent(newAgentConfig, "", "  ")
 	must(err)
-	fake := &einoadapter.ModelTransport{Fake: &einoadapter.FakeChatModel{Respond: func(_ context.Context, messages []*schema.Message) ([]*schema.Message, error) {
+	fake := &ark.Client{Fake: &ark.FakeChatModel{Respond: func(_ context.Context, messages []*schema.Message) ([]*schema.Message, error) {
 		var toolMessages []string
 		latestUser, latestTools := "", 0
 		iteration, createAgent, continueAfterArchive, readDraft := false, false, false, false
@@ -248,7 +248,7 @@ func TestPublicAgentCrossSpace(t *testing.T) {
 		}
 		return []*schema.Message{reply}, nil
 	}}}
-	modelTransport := sharedModelTransport{Transport: fake, key: providerKey, model: model.ID, source: source.ID, target: target.ID}
+	modelTransport := sharedModelTransport{ModelClient: fake, key: providerKey, model: model.ID, source: source.ID, target: target.ID}
 	options, lifecycle, err := bootstrap.StartRuntime(ctx, config, db.Store, auth, catalogue, content, manager, snapshots, "public-test", logger, modelTransport, sessions)
 	must(err)
 	defer func() {

@@ -20,7 +20,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/imalimin/mass/db/migrations"
 	archiveadapter "github.com/imalimin/mass/internal/adapter/archive"
-	einoadapter "github.com/imalimin/mass/internal/adapter/eino"
 	"github.com/imalimin/mass/internal/adapter/secrets"
 	"github.com/imalimin/mass/internal/adapter/workspace"
 	"github.com/imalimin/mass/internal/app/catalog"
@@ -34,6 +33,7 @@ import (
 	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
 	transport "github.com/imalimin/mass/internal/transport/http"
+	"github.com/imalimin/mass/pkg/harness/provider/ark"
 	"github.com/imalimin/mass/tests/fakes"
 	"github.com/imalimin/mass/tests/testdb"
 )
@@ -348,7 +348,7 @@ func TestEvaluationHTTPMultiTurn(t *testing.T) {
 	const parallelCases = 5
 	started := make(chan struct{}, parallelCases)
 	release := make(chan struct{})
-	fake := &einoadapter.ModelTransport{Fake: &einoadapter.FakeChatModel{Respond: func(ctx context.Context, messages []*schema.Message) ([]*schema.Message, error) {
+	fake := &ark.Client{Fake: &ark.FakeChatModel{Respond: func(ctx context.Context, messages []*schema.Message) ([]*schema.Message, error) {
 		calls.Add(1)
 		latest := ""
 		last := 0

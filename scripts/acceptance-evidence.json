@@ -124,8 +124,8 @@
         "anchor": "TestContextStages"
       },
       {
-        "path": "internal/runtime/context/projector/projector_test.go",
-        "anchor": "TestCompleteGroupsAndExplicitFailures"
+        "path": "pkg/harness/context/context_test.go",
+        "anchor": "TestProjectionSystemNoticeCompactionAndEmergencyOverflow"
       }
     ]
   },
@@ -165,7 +165,7 @@
     "note": "Source evidence is checked; functional tests are run by verify-d09-local.",
     "sources": [
       {
-        "path": "internal/adapter/eino/protocol_test.go",
+        "path": "pkg/harness/provider/ark/client_test.go",
         "anchor": "TestActualProtocolMatrix"
       },
       {
@@ -184,7 +184,7 @@
     "note": "Source evidence is checked; functional tests are run by verify-d09-local.",
     "sources": [
       {
-        "path": "internal/adapter/eino/protocol_test.go",
+        "path": "pkg/harness/provider/ark/client_test.go",
         "anchor": "TestActualProtocolMatrix"
       },
       {
@@ -252,12 +252,12 @@
     "note": "Source evidence is checked; functional tests are run by verify-d09-local.",
     "sources": [
       {
-        "path": "internal/runtime/control/control_test.go",
+        "path": "pkg/harness/budget/control_test.go",
         "anchor": "TestReservationsAndUnknownUsage"
       },
       {
-        "path": "internal/runtime/executor/executor_test.go",
-        "anchor": "TestConsumerContracts"
+        "path": "pkg/harness/loop/loop_test.go",
+        "anchor": "TestLoopSchedulesSuspendableToolsAfterRegularCalls"
       },
       {
         "path": "tests/integration/tools_test.go",
@@ -415,8 +415,8 @@
         "anchor": "TestContextStages"
       },
       {
-        "path": "internal/runtime/context/projector/projector_test.go",
-        "anchor": "TestCompleteGroupsAndExplicitFailures"
+        "path": "pkg/harness/context/context_test.go",
+        "anchor": "TestProjectionSystemNoticeCompactionAndEmergencyOverflow"
       },
       {
         "path": "tests/integration/long_history_test.go",
@@ -430,8 +430,8 @@
     "note": "Source evidence is checked; functional tests are run by verify-d09-local.",
     "sources": [
       {
-        "path": "internal/runtime/context/projector/projector_test.go",
-        "anchor": "TestCompleteGroupsAndExplicitFailures"
+        "path": "pkg/harness/context/context_test.go",
+        "anchor": "TestProjectionSystemNoticeCompactionAndEmergencyOverflow"
       },
       {
         "path": "tests/integration/tools_test.go",
@@ -490,8 +490,8 @@
     "note": "Source evidence is checked; functional tests are run by verify-d09-local.",
     "sources": [
       {
-        "path": "internal/runtime/context/projector/projector_test.go",
-        "anchor": "TestCompleteGroupsAndExplicitFailures"
+        "path": "pkg/harness/context/context_test.go",
+        "anchor": "TestProjectionSystemNoticeCompactionAndEmergencyOverflow"
       },
       {
         "path": "tests/integration/faults_test.go",
@@ -576,7 +576,7 @@
         "anchor": "TestRuntimeVertical"
       },
       {
-        "path": "internal/runtime/supervisor/supervisor_test.go",
+        "path": "internal/hosts/mass/orchestrator/orchestrator_test.go",
         "anchor": "TestPanicStillFinishesOnce"
       },
       {
@@ -662,7 +662,7 @@
         "anchor": "TestCommandSeatbelt"
       },
       {
-        "path": "internal/runtime/tool/builtin/files_test.go",
+        "path": "pkg/harness/stdtools/tools_test.go",
         "anchor": "TestRunCommandShellDefaultAndExplicitArgs"
       }
     ]

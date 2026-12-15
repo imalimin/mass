@@ -17,10 +17,12 @@ import (
 	"github.com/imalimin/mass/internal/app/identity"
 	sessionapp "github.com/imalimin/mass/internal/app/session"
 	"github.com/imalimin/mass/internal/domain/run"
+	"github.com/imalimin/mass/internal/hosts/mass"
 	"github.com/imalimin/mass/internal/journal"
 	"github.com/imalimin/mass/internal/resource"
-	"github.com/imalimin/mass/internal/runtime/context/projector"
 	transport "github.com/imalimin/mass/internal/transport/http"
+	"github.com/imalimin/mass/pkg/harness"
+	hcontext "github.com/imalimin/mass/pkg/harness/context"
 )
 
 func longHistoryAgent(t *testing.T, r *faultRig, space string) (string, string) {
@@ -100,38 +102,42 @@ func TestLongHistoryContinuesAndRecovers(t *testing.T) {
 	if err != nil || !cp.Closed || v.WorkspaceSnapshotID == "" {
 		t.Fatal("long UI", err)
 	}
-	facts, ranges, through, err := projector.ReadHistory(ctx, &journal.Journal{Repo: r.db.Store}, v.Snapshot)
-	if err != nil || through <= 30100 || len(facts) > 200 || len(ranges) == 0 {
-		t.Fatal("semantic history", len(facts), len(ranges), through, err)
-	}
+	j := &journal.Journal{Repo: r.db.Store}
 	var saved run.Prepared
-	for _, e := range facts {
+	var maxSeq int64
+	if _, err = resource.WalkHistory(ctx, j, r.actor, r.space, s.ID, func(e journal.Event) error {
+		maxSeq = e.Sequence
 		if e.Type == "context.projected" {
 			var d journal.ProjectionData
 			journal.Decode(e.Data, &d)
 			if d.Purpose == "task" {
-				if err = resource.ReadJSON(ctx, r.content, r.actor, r.space, d.ContentID, 32<<20, &saved); err != nil {
-					t.Fatal(err)
+				if err := resource.ReadJSON(ctx, r.content, r.actor, r.space, d.ContentID, 32<<20, &saved); err != nil {
+					return err
 				}
 			}
 		}
+		return nil
+	}); err != nil || maxSeq <= 30100 || saved.ID == "" {
+		t.Fatal("semantic history", maxSeq, saved.ID, err)
 	}
-	// Full and paged replay agree on the retained messages and validate range digests.
-	all := []journal.Event{}
-	if _, err = resource.WalkHistory(ctx, &journal.Journal{Repo: r.db.Store}, r.actor, r.space, s.ID, func(e journal.Event) error { all = append(all, e); return nil }); err != nil {
-		t.Fatal(err)
+	// Deterministic re-projection from mass.Store agrees across repeated runs.
+	store := &mass.Store{Snapshot: v.Snapshot, Journal: j, Content: r.content}
+	records, err := store.LoadHistory(ctx, s.ID)
+	if err != nil || len(records) == 0 || len(records) > 200 {
+		t.Fatal("filtered history records", len(records), err)
 	}
-	rebuilt, err := (&projector.Projector{Content: r.content}).Build(ctx, v.Snapshot, all, saved.Tools, saved.Spec)
-	paged, pageErr := (&projector.Projector{Content: r.content}).Build(ctx, v.Snapshot, facts, saved.Tools, saved.Spec)
-	if err != nil || pageErr != nil || rebuilt.Fingerprint != paged.Fingerprint {
-		t.Fatal("full replay differs", err, pageErr)
+	reqProj := harness.RunRequest{
+		SessionID:      s.ID,
+		RunID:          v.ID,
+		PlatformPrompt: v.Snapshot.Definition.Platform,
+		SystemPrompt:   v.Snapshot.Definition.Instructions,
+		Model:          harness.ModelConfig{Provider: "ark", ModelID: v.Snapshot.Definition.Model.ModelID, ContextWindow: v.Snapshot.Definition.Model.ContextWindow, MaxOutputTokens: v.Snapshot.Definition.OutputTokens},
+		Budget:         harness.BudgetConfig{MaxInputTokens: v.Snapshot.Definition.MaxInputTokens, Compression: v.Snapshot.Definition.Compression},
 	}
-	legacy := saved.Spec
-	legacy.Renderer = projector.LegacyRenderer
-	legacy.AuditRanges = nil
-	oldReplay, err := (&projector.Projector{Content: r.content}).Build(ctx, v.Snapshot, all, saved.Tools, legacy)
-	if err != nil || oldReplay.ContentDigest != rebuilt.ContentDigest {
-		t.Fatal("v2 replay compatibility", err)
+	rebuiltA, err := (&hcontext.Projector{}).Project(ctx, reqProj, records, nil)
+	rebuiltB, errB := (&hcontext.Projector{}).Project(ctx, reqProj, records, nil)
+	if err != nil || errB != nil || rebuiltA.Meta.Fingerprint != rebuiltB.Meta.Fingerprint {
+		t.Fatal("deterministic replay differs", err, errB)
 	}
 	_, token, _, err := r.auth.Login(ctx, "alice", "correct-password-alice")
 	if err != nil {

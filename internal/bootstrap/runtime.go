@@ -2,7 +2,6 @@ package bootstrap
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,7 +15,6 @@ import (
 
 	storearchive "github.com/imalimin/mass/internal/adapter/archive"
 	"github.com/imalimin/mass/internal/adapter/command"
-	einoadapter "github.com/imalimin/mass/internal/adapter/eino"
 	"github.com/imalimin/mass/internal/adapter/mariadb"
 	"github.com/imalimin/mass/internal/app/catalog"
 	"github.com/imalimin/mass/internal/app/identity"
@@ -24,27 +22,19 @@ import (
 	"github.com/imalimin/mass/internal/diagnostic"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
+	"github.com/imalimin/mass/internal/hosts/mass"
+	"github.com/imalimin/mass/internal/hosts/mass/orchestrator"
 	"github.com/imalimin/mass/internal/journal"
 	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/trace"
-	"github.com/imalimin/mass/internal/runtime/context/planner"
-	"github.com/imalimin/mass/internal/runtime/context/projector"
-	"github.com/imalimin/mass/internal/runtime/control"
-	"github.com/imalimin/mass/internal/runtime/executor"
-	"github.com/imalimin/mass/internal/runtime/modelgateway"
-	"github.com/imalimin/mass/internal/runtime/scheduler"
-	"github.com/imalimin/mass/internal/runtime/subagent"
-	"github.com/imalimin/mass/internal/runtime/supervisor"
-	"github.com/imalimin/mass/internal/runtime/tool/builtin"
-	"github.com/imalimin/mass/internal/runtime/tool/dispatcher"
-	"github.com/imalimin/mass/internal/runtime/tool/registry"
 	"github.com/imalimin/mass/internal/transport/agui"
 	httptransport "github.com/imalimin/mass/internal/transport/http"
+	"github.com/imalimin/mass/pkg/harness"
 )
 
 type runtimeLifecycle struct {
 	lease         *mariadb.RuntimeLease
-	supervisor    *supervisor.Supervisor
+	supervisor    *orchestrator.Supervisor
 	commandRunner *command.Runner
 	cancel        context.CancelFunc
 	saveTraces    func(context.Context) map[string][]run.View
@@ -143,12 +133,12 @@ type runtimeStore interface {
 }
 
 type runCoordinator interface {
-	scheduler.Repository
-	supervisor.Coordinator
+	orchestrator.SchedulerRepository
+	orchestrator.Coordinator
 	RecoveryCandidates(context.Context) ([]run.Snapshot, error)
 }
 
-func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *identity.Service, catalogue *catalog.Service, content *resource.ContentStore, workspaces resource.Workspaces, snapshots *resource.SnapshotStore, build string, logger *slog.Logger, transport modelgateway.Transport, persisted ...*storearchive.Runtime) (options *httptransport.RuntimeOptions, lifecycle *runtimeLifecycle, err error) {
+func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *identity.Service, catalogue *catalog.Service, content *resource.ContentStore, workspaces resource.Workspaces, snapshots *resource.SnapshotStore, build string, logger *slog.Logger, transport harness.ModelClient, persisted ...*storearchive.Runtime) (options *httptransport.RuntimeOptions, lifecycle *runtimeLifecycle, err error) {
 	var lease *mariadb.RuntimeLease
 	if len(persisted) > 0 {
 		instanceRoot := c.Runtime.WorkspaceTempRoot
@@ -207,7 +197,6 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 	}
 	store.UIContent = content
 	store.UIToolState = recorder.ToolState
-	registryService := &registry.Registry{}
 	workspaceService := &resource.RunWorkspaces{Workspaces: workspaces, Repo: repo, Content: content, Journal: journalService,
 		Limits: storage.Limits{MaxArchiveFileBytes: c.Storage.MaxObjectBytes, MaxTotalBytes: c.Storage.MaxWorkspaceBytes}}
 	if sessions != nil {
@@ -221,8 +210,8 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 	}
 	finisher := &resource.Finisher{Scope: scope, Content: content, Workspaces: workspaces, Timeout: c.Runtime.SnapshotTimeout, DiagnosticLog: diagnosticLog}
 	snapshots.DiagnosticLog = diagnosticLog
-	supervisorService := &supervisor.Supervisor{Guard: auth, Coordinator: coordinator, Workspaces: workspaceService, Finisher: finisher, CleanupTimeout: c.Runtime.SnapshotTimeout + 5*time.Second, DiagnosticLog: diagnosticLog}
-	schedulerService := &scheduler.Scheduler{Repo: coordinator, Launcher: supervisorService, Logger: logger}
+	supervisorService := &orchestrator.Supervisor{Guard: auth, Coordinator: coordinator, Workspaces: workspaceService, Finisher: finisher, CleanupTimeout: c.Runtime.SnapshotTimeout + 5*time.Second, DiagnosticLog: diagnosticLog}
+	schedulerService := &orchestrator.Scheduler{Repo: coordinator, Launcher: supervisorService, Logger: logger}
 	fault := func(err error) {
 		schedulerService.Fault(err)
 		cancel(fmt.Errorf("runtime_fault: %w", err))
@@ -230,9 +219,6 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		logger.Error("runtime stopped; restart required", "code", "runtime_unavailable", "error", err)
 	}
 	supervisorService.Fault = fault
-	if transport == nil {
-		transport = &einoadapter.ModelTransport{Timeout: c.LLM.Timeout}
-	}
 	policy := run.ToolPolicy{Version: "mass-tools-v1", TimeoutMS: c.Tools.Code.Timeout.Milliseconds(), MaxLogBytes: c.Tools.Code.MaxLogBytes}
 	if policy.TimeoutMS == 0 {
 		policy.TimeoutMS = 5000
@@ -273,15 +259,11 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		AndroidVMMemoryMB:   c.Tools.Command.AndroidVM.MemoryMB,
 		AndroidVMIdle:       c.Tools.Command.AndroidVM.IdleTimeout,
 	})
-	supervisorService.NewRunner = func(ctx context.Context, s run.Snapshot, started time.Time, missingLocalFiles []string) (supervisor.Runner, error) {
-		budget := control.New(s, started)
-		budget.DiagnosticContext = ctx
+	supervisorService.NewRunner = func(ctx context.Context, s run.Snapshot, started time.Time, missingLocalFiles []string) (orchestrator.Runner, error) {
 		runJournal, runContent := journalService, content
 		if sessions != nil {
 			runJournal, runContent = sessions.RunServices(s, content)
 		}
-		subagentExcerptBytes := run.SubagentResultExcerptBytes(c.Runtime.Subagent.MaxSummaryTokens)
-		contextExcerptBytes := c.Tools.Output.ContextExcerptBytes
 		var archiveMu sync.Mutex
 		var archives []run.SpilledOutput
 		onArchive := func(sp run.SpilledOutput) {
@@ -289,32 +271,29 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			defer archiveMu.Unlock()
 			archives = append(archives, sp)
 		}
-		newPlanner := func(j *journal.Journal, cstore *resource.ContentStore, lookup func(string, string) json.RawMessage) *planner.Planner {
-			return &planner.Planner{
-				Journal: j, Content: cstore, Tools: registryService,
-				ToolOutputs: toolOutputs, EmergencyTargetPercent: c.Runtime.Context.EmergencyTargetPercent, OnArchive: onArchive,
-				Projector: &projector.Projector{
-					Content: cstore, ToolResult: lookup, MissingLocalFiles: missingLocalFiles,
-					ExcerptBytes: contextExcerptBytes, SubagentExcerptBytes: subagentExcerptBytes,
-				},
-			}
-		}
-		contextPlanner := newPlanner(runJournal, runContent, toolResult)
-		var credentials modelgateway.Credentials = auth
+		var credentials mass.Credentials = auth
 		if s.AgentSourceSpaceID != "" {
 			credentials = identity.SharedRunCredentials{Identity: auth, Run: s}
 		}
-		gateway := &modelgateway.Gateway{Journal: runJournal, Content: runContent, Transport: transport, Credentials: credentials, Control: budget, Trace: recorder, Delta: store.LiveUI.Delta}
+		checkCtx := func(ctx context.Context, _ run.Snapshot) error {
+			if err := ctx.Err(); err != nil {
+				if cause := context.Cause(ctx); cause != nil {
+					return cause
+				}
+				return err
+			}
+			return nil
+		}
 		fileService := &resource.FileService{
 			Workspaces:       workspaces,
 			Content:          runContent,
 			Skills:           skillCache,
 			ToolOutputs:      toolOutputs,
-			ReadPreviewBytes: contextExcerptBytes,
+			ReadPreviewBytes: c.Tools.Output.ContextExcerptBytes,
 			InlineBytes:      c.Tools.Output.InlineBytes,
 			MaxBytes:         1 << 20,
 			Limits:           storage.Limits{MaxArchiveFileBytes: c.Storage.MaxObjectBytes, MaxTotalBytes: c.Storage.MaxWorkspaceBytes},
-			Check:            func(ctx context.Context, _ run.Snapshot) error { return budget.Check(ctx) },
+			Check:            checkCtx,
 		}
 		webService := &resource.WebService{
 			Credentials: identity.RunWebCredentials{
@@ -329,7 +308,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			MaxRetries:       c.Tools.Web.MaxRetries,
 			MaxResponseBytes: c.Tools.Web.MaxResponseBytes,
 			InlineBytes:      c.Tools.Output.InlineBytes,
-			Check:            func(ctx context.Context, _ run.Snapshot) error { return budget.Check(ctx) },
+			Check:            checkCtx,
 		}
 		commands := &resource.CommandService{
 			Workspaces:         workspaces,
@@ -364,61 +343,43 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 				return buildCommandEnv(c, auth, s)
 			},
 		}
-		var buildChildFactory func(*control.Control) func(subagent.ChildSpec) (subagent.ChildRunner, error)
-		buildChildFactory = func(parentBudget *control.Control) func(subagent.ChildSpec) (subagent.ChildRunner, error) {
-			return func(spec subagent.ChildSpec) (subagent.ChildRunner, error) {
-				childBudget := parentBudget.SpawnChild(spec.SubagentID, spec.Snapshot.Definition.MaxSteps)
-				childBudget.DiagnosticContext = spec.Context
-				toolLookup := spec.ToolResult
-				if toolLookup == nil {
-					toolLookup = spec.Recorder.ToolResult
-				}
-				childPlanner := newPlanner(spec.Journal, spec.Content, toolLookup)
-				childGateway := &modelgateway.Gateway{
-					Journal:     spec.Journal,
-					Content:     spec.Content,
-					Transport:   transport,
-					Credentials: credentials,
-					Control:     childBudget,
-					Trace:       spec.Recorder,
-				}
-				obsModel := &observedChildModel{inner: childGateway, onModel: spec.OnModel}
-				var nested builtin.Subagent
-				if spec.NewNested != nil {
-					nested = spec.NewNested(childBudget, buildChildFactory(childBudget))
-				}
-				childDispatcher := &dispatcher.Dispatcher{
-					Registry: registryService,
-					Handler:  &builtin.Handler{Files: fileService, Command: commands, Journal: spec.Journal, Compactor: childPlanner, Subagent: nested, Web: webService},
-					Control:  childBudget,
-					Journal:  spec.Journal,
-					Trace:    spec.Recorder,
-				}
-				return &executor.Executor{
-					Planner: childPlanner,
-					Model:   obsModel,
-					Tools:   &observedChildTools{inner: childDispatcher, onStart: spec.OnToolStart, onDone: spec.OnToolDone},
-					Control: childBudget,
-				}, nil
-			}
-		}
-		var historyLoader subagent.HistoryLoader
+		var historyLoader mass.SubagentHistoryLoader
 		if sessions != nil {
 			historyLoader = sessions
 		}
-		subRunner := &subagent.Runner{
-			RootRunID:        s.ID,
-			Depth:            0,
-			MaxDepth:         max(1, c.Runtime.Subagent.MaxDepth),
-			MaxSummaryTokens: c.Runtime.Subagent.MaxSummaryTokens,
-			ExcerptBytes:     contextExcerptBytes,
-			Tools:            registryService,
-			Content:          runContent,
-			Budget:           budget,
-			ParentRecorder:   recorder,
-			History:          historyLoader,
-			NewChild:         buildChildFactory(budget),
-			OnProgress: func(p run.SubagentProgress) {
+		modelSource := ""
+		if transport != nil {
+			if src, ok := transport.(interface{ Source() string }); ok {
+				modelSource = src.Source()
+			} else {
+				modelSource = "fake"
+			}
+		}
+		return mass.NewRunner(mass.RunnerConfig{
+			Snapshot:               s,
+			StartedAt:              started,
+			MissingLocalFiles:      missingLocalFiles,
+			Journal:                runJournal,
+			Content:                runContent,
+			Recorder:               recorder,
+			Files:                  fileService,
+			Command:                commands,
+			ToolOutputs:            toolOutputs,
+			Web:                    webService,
+			SubagentHistory:        historyLoader,
+			ToolResultLookup:       toolResult,
+			Credentials:            credentials,
+			ModelClient:            transport,
+			ModelSource:            modelSource,
+			ModelTimeout:           c.LLM.Timeout,
+			OnDelta:                store.LiveUI.Delta,
+			OnSpill:                onArchive,
+			InlineBytes:            c.Tools.Output.InlineBytes,
+			ContextExcerptBytes:    c.Tools.Output.ContextExcerptBytes,
+			EmergencyTargetPercent: c.Runtime.Context.EmergencyTargetPercent,
+			SubagentMaxDepth:       max(1, c.Runtime.Subagent.MaxDepth),
+			SubagentMaxSummary:     c.Runtime.Subagent.MaxSummaryTokens,
+			OnSubagentProgress: func(p run.SubagentProgress) {
 				if live != nil {
 					live.Subagent(s.SpaceID, s.ID, p)
 				}
@@ -426,9 +387,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 					sessions.SyncStepProgress(ctx, s.ActorID, s.SpaceID, s.ID)
 				}
 			},
-		}
-		tools := &dispatcher.Dispatcher{Registry: registryService, Handler: &builtin.Handler{Files: fileService, Command: commands, Journal: runJournal, Compactor: contextPlanner, Subagent: subRunner, Web: webService}, Control: budget, Journal: runJournal, Trace: recorder}
-		return &executor.Executor{Planner: contextPlanner, Model: gateway, Tools: tools, Control: budget}, nil
+		}), nil
 	}
 	finalizeInterrupted := func(rctx context.Context, s run.Snapshot, reason string) error {
 		plan := run.CleanupPlan{Outcome: run.Outcome{Status: "failed", Error: "interrupted"}, At: time.Now().UTC().Truncate(time.Microsecond), WorkspaceReady: false}
@@ -507,7 +466,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			return nil, nil, err
 		}
 	}
-	service := &sessionapp.Service{ModelAttempts: max(1, c.LLM.MaxAttempts), ContextExcerptBytes: c.Tools.Output.ContextExcerptBytes, ToolPolicy: policy, Repo: repo, Catalog: catalogue, Identity: auth, Content: content, Workspaces: workspaceService, Build: build, Ready: schedulerService.Ready, Notify: schedulerService.Notify, ResolveTools: registryService.Describe}
+	service := &sessionapp.Service{ModelAttempts: max(1, c.LLM.MaxAttempts), ContextExcerptBytes: c.Tools.Output.ContextExcerptBytes, ToolPolicy: policy, Repo: repo, Catalog: catalogue, Identity: auth, Content: content, Workspaces: workspaceService, Build: build, Ready: schedulerService.Ready, Notify: schedulerService.Notify, ResolveTools: mass.DescribeTools}
 	options = &httptransport.RuntimeOptions{Service: service, Repo: repo, UI: &agui.Projector{Repo: repo, Live: live, ResponseText: responseText, ToolState: toolState}, Trace: archive, Workspaces: workspaceService, Snapshots: snapshots, Finisher: finisher, Cancel: supervisorService.Cancel, DiagnosticLog: diagnosticLog}
 	options.CreativityAgentID = c.Creativity.AgentID
 	options.CreativityAgentSpace = c.Creativity.AgentWorkspaceID
@@ -647,34 +606,4 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 	}()
 	success = true
 	return options, lifecycle, nil
-}
-
-type observedChildModel struct {
-	inner   executor.ModelCaller
-	onModel func(purpose string, reply run.Reply)
-}
-
-func (m *observedChildModel) Call(ctx context.Context, s run.Snapshot, p run.Prepared) (run.Reply, error) {
-	reply, err := m.inner.Call(ctx, s, p)
-	if err == nil && m.onModel != nil {
-		m.onModel(p.Spec.Purpose, reply)
-	}
-	return reply, err
-}
-
-type observedChildTools struct {
-	inner   executor.ToolDispatcher
-	onStart func(name string)
-	onDone  func(call run.Call)
-}
-
-func (t *observedChildTools) DispatchAndRecord(ctx context.Context, s run.Snapshot, call run.Call) error {
-	if t.onStart != nil {
-		t.onStart(call.Name)
-	}
-	err := t.inner.DispatchAndRecord(ctx, s, call)
-	if t.onDone != nil {
-		t.onDone(call)
-	}
-	return err
 }

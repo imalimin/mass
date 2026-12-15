@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	einoadapter "github.com/imalimin/mass/internal/adapter/eino"
 	"github.com/imalimin/mass/internal/adapter/secrets"
 	"github.com/imalimin/mass/internal/adapter/workspace"
 	"github.com/imalimin/mass/internal/app/catalog"
@@ -25,6 +24,8 @@ import (
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/journal"
 	"github.com/imalimin/mass/internal/resource"
+	"github.com/imalimin/mass/pkg/harness"
+	"github.com/imalimin/mass/pkg/harness/provider/ark"
 	"github.com/imalimin/mass/tests/testdb"
 )
 
@@ -53,17 +54,17 @@ func (b *paidRequestBudget) RoundTrip(request *http.Request) (*http.Response, er
 // exerciseD07 uses the same durable journal and gateway as production. The
 // wrapper caps actual paid attempts across all purposes, independently of Runs.
 type limitedModel struct {
-	calls     int
-	transport einoadapter.ModelTransport
+	calls  int
+	client ark.Client
 }
 
 func (l *limitedModel) Source() string { return "ark" }
-func (l *limitedModel) Stream(ctx context.Context, s run.Snapshot, p run.Prepared, key string, d func(string) error) (run.Reply, error) {
+func (l *limitedModel) Stream(ctx context.Context, req harness.ModelRequest, d func(harness.TextDelta) error) (harness.ModelReply, error) {
 	l.calls++
 	if l.calls > 7 {
-		return run.Reply{}, run.ErrBudget
+		return harness.ModelReply{}, harness.ErrBudget
 	}
-	return l.transport.Stream(ctx, s, p, key, d)
+	return l.client.Stream(ctx, req, d)
 }
 func exerciseD07(t *testing.T, blobs storage.BlobStore, prefix string) {
 	t.Helper()
@@ -115,7 +116,12 @@ func exerciseD07(t *testing.T, blobs storage.BlobStore, prefix string) {
 		t.Fatal(err)
 	}
 
-	limited := &limitedModel{transport: einoadapter.ModelTransport{Base: realModelHTTPBudget}}
+	limited := &limitedModel{client: ark.Client{
+		Base: realModelHTTPBudget,
+		Credentials: func(context.Context) (string, string, error) {
+			return os.Getenv("MASS_LLM_MODEL_KEY"), os.Getenv("MASS_LLM_MODEL_BASE_URL"), nil
+		},
+	}}
 	limits := storage.Limits{MaxArchiveFileBytes: 1 << 20, MaxTotalBytes: 8 << 20}
 	manager, err := workspace.New(t.TempDir(), limits)
 	if err != nil {

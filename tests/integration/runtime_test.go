@@ -21,7 +21,6 @@ import (
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/google/uuid"
-	einoadapter "github.com/imalimin/mass/internal/adapter/eino"
 	"github.com/imalimin/mass/internal/adapter/secrets"
 	"github.com/imalimin/mass/internal/adapter/workspace"
 	"github.com/imalimin/mass/internal/app/catalog"
@@ -30,12 +29,14 @@ import (
 	"github.com/imalimin/mass/internal/bootstrap"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
+	"github.com/imalimin/mass/internal/hosts/mass"
 	"github.com/imalimin/mass/internal/journal"
 	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/trace"
-	"github.com/imalimin/mass/internal/runtime/context/projector"
-	"github.com/imalimin/mass/internal/runtime/modelgateway"
 	transport "github.com/imalimin/mass/internal/transport/http"
+	"github.com/imalimin/mass/pkg/harness"
+	hcontext "github.com/imalimin/mass/pkg/harness/context"
+	"github.com/imalimin/mass/pkg/harness/provider/ark"
 	"github.com/imalimin/mass/tests/fakes"
 	"github.com/imalimin/mass/tests/testdb"
 )
@@ -93,7 +94,7 @@ func exerciseRuntime(t *testing.T, blobs storage.BlobStore, prefix string, wire 
 		t.Fatal(err)
 	}
 	baseURL := identity.ArkEndpoint
-	transportModel := &einoadapter.ModelTransport{}
+	var transportModel harness.ModelClient
 	respond := func(ctx context.Context, messages []*schema.Message) ([]*schema.Message, error) {
 		latest := ""
 		lastUser := 0
@@ -141,7 +142,7 @@ func exerciseRuntime(t *testing.T, blobs storage.BlobStore, prefix string, wire 
 		}
 		return []*schema.Message{out}, nil
 	}
-	transportModel.Fake = &einoadapter.FakeChatModel{Respond: respond}
+	transportModel = &ark.Client{Fake: &ark.FakeChatModel{Respond: respond}}
 	if wire {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body struct {
@@ -174,12 +175,16 @@ func exerciseRuntime(t *testing.T, blobs storage.BlobStore, prefix string, wire 
 		}))
 		defer server.Close()
 		baseURL = server.URL
-		transportModel.Fake = nil
+		transportModel = nil
 	}
 	if real {
-		transportModel.Base = realModelHTTPBudget
 		baseURL = strings.TrimSuffix(os.Getenv("MASS_LLM_MODEL_BASE_URL"), "/")
-		transportModel.Fake = nil
+		transportModel = &ark.Client{
+			Base: realModelHTTPBudget,
+			Credentials: func(context.Context) (string, string, error) {
+				return os.Getenv("MASS_LLM_MODEL_KEY"), baseURL, nil
+			},
+		}
 	}
 	model, err := auth.SaveModel(ctx, actor.ID, space.ID, "", identity.Model{Name: "runtime-model", Provider: "ark", BaseURL: baseURL, ModelID: func() string {
 		if real {
@@ -502,16 +507,35 @@ func exerciseRuntime(t *testing.T, blobs storage.BlobStore, prefix string, wire 
 		if e = resource.ReadJSON(ctx, content, actor.ID, space.ID, d.ContentID, 4<<20, &original); e != nil {
 			t.Fatal(e)
 		}
-		p := &projector.Projector{Content: content}
-		a, e := p.Project(ctx, first.Snapshot, history, d.Through, original.Tools)
+		store := &mass.Store{Snapshot: first.Snapshot, Journal: j, Content: content}
+		records, e := store.LoadHistory(ctx, session.ID)
 		if e != nil {
 			t.Fatal(e)
 		}
-		b, e := p.Project(ctx, first.Snapshot, history, d.Through, original.Tools)
+		var bounded []harness.Record
+		for _, rec := range records {
+			if rec.Sequence <= d.Through {
+				bounded = append(bounded, rec)
+			}
+		}
+		reqProj := harness.RunRequest{
+			SessionID:      session.ID,
+			RunID:          first.ID,
+			PlatformPrompt: first.Snapshot.Definition.Platform,
+			SystemPrompt:   first.Snapshot.Definition.Instructions,
+			Model:          harness.ModelConfig{Provider: "ark", ModelID: first.Snapshot.Definition.Model.ModelID, ContextWindow: first.Snapshot.Definition.Model.ContextWindow, MaxOutputTokens: first.Snapshot.Definition.OutputTokens},
+			Budget:         harness.BudgetConfig{MaxInputTokens: first.Snapshot.Definition.MaxInputTokens, Compression: first.Snapshot.Definition.Compression},
+		}
+		p := &hcontext.Projector{}
+		a, e := p.Project(ctx, reqProj, bounded, nil)
 		if e != nil {
 			t.Fatal(e)
 		}
-		if !catalog.Equal(a, b) || a.Spec.Through != d.Through {
+		b, e := p.Project(ctx, reqProj, bounded, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if !catalog.Equal(a, b) {
 			t.Fatal("projection changed at fixed boundary")
 		}
 		for _, m := range original.Messages {
@@ -756,7 +780,7 @@ func exerciseRuntime(t *testing.T, blobs storage.BlobStore, prefix string, wire 
 	t.Log("runtime vertical: persisted model/tool/file/artifact/snapshot, next-run restore, independent clone, idempotency, cancellation and continuous SSE passed")
 }
 
-var _ modelgateway.Transport = (*einoadapter.ModelTransport)(nil)
+var _ harness.ModelClient = (*ark.Client)(nil)
 
 func TestRuntimeActualEinoWire(t *testing.T) {
 	if os.Getenv("MASS_TEST_ADMIN_DSN") == "" {

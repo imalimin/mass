@@ -165,7 +165,7 @@ func validateRuntime(e Proposed) (bool, error) {
 		}
 	case "model.attempt.started":
 		var d AttemptData
-		if Decode(e.Data, &d) != nil || (d.RetryOf != "" && !storage.ValidID(d.RetryOf)) || !storage.ValidID(d.ID) || !storage.ValidID(d.ProjectionEventID) || !storage.ValidID(d.MessageID) || d.Purpose != "task" || (d.Source != "ark" && d.Source != "fake") || d.CredentialRevision < 0 {
+		if Decode(e.Data, &d) != nil || (d.RetryOf != "" && !storage.ValidID(d.RetryOf)) || !storage.ValidID(d.ID) || !storage.ValidID(d.ProjectionEventID) || !storage.ValidID(d.MessageID) || d.Purpose != "task" || (d.Source != "ark" && d.Source != "fake" && d.Source != "openai") || d.CredentialRevision < 0 {
 			return bad()
 		}
 	case "model.response.completed":

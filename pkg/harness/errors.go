@@ -1,0 +1,32 @@
+package harness
+
+import "github.com/imalimin/mass/pkg/harness/core"
+
+var (
+	ErrState             = core.ErrState
+	ErrCancelled         = core.ErrCancelled
+	ErrBudget            = core.ErrBudget
+	ErrOverflow          = core.ErrOverflow
+	ErrUnavailable       = core.ErrUnavailable
+	ErrProtocol          = core.ErrProtocol
+	ErrUnknownEffect     = core.ErrUnknownEffect
+	ErrCodeTimeout       = core.ErrCodeTimeout
+	ErrNetworkTimeout    = core.ErrNetworkTimeout
+	ErrTool              = core.ErrTool
+	ErrInvalid           = core.ErrInvalid
+	ErrIntegrity         = core.ErrIntegrity
+	ErrConflict          = core.ErrConflict
+	ErrWorkspace         = core.ErrWorkspace
+	ErrVisionUnsupported = core.ErrVisionUnsupported
+	ErrSpillUnsupported  = core.ErrSpillUnsupported
+	ErrBlobNotFound      = core.ErrBlobNotFound
+
+	ToolFailure       = core.ToolFailure
+	ToolFailureDetail = core.ToolFailureDetail
+)
+
+type (
+	ModelFailure      = core.ModelFailure
+	ToolError         = core.ToolError
+	WaitingInputError = core.WaitingInputError
+)

@@ -22,7 +22,6 @@ import (
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/google/uuid"
-	einoadapter "github.com/imalimin/mass/internal/adapter/eino"
 	"github.com/imalimin/mass/internal/adapter/mariadb"
 	"github.com/imalimin/mass/internal/adapter/secrets"
 	"github.com/imalimin/mass/internal/adapter/workspace"
@@ -32,11 +31,12 @@ import (
 	"github.com/imalimin/mass/internal/bootstrap"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
+	"github.com/imalimin/mass/internal/hosts/mass"
 	"github.com/imalimin/mass/internal/journal"
 	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/trace"
-	"github.com/imalimin/mass/internal/runtime/tool/registry"
 	transport "github.com/imalimin/mass/internal/transport/http"
+	"github.com/imalimin/mass/pkg/harness/provider/ark"
 	"github.com/imalimin/mass/tests/fakes"
 	"github.com/imalimin/mass/tests/testdb"
 )
@@ -107,7 +107,7 @@ func exerciseTools(t *testing.T, blobs storage.BlobStore, prefix string) {
 		t.Fatal(err)
 	}
 	config := catalog.Config{SchemaVersion: 1, Name: agent.Name, Model: model.ID, Skills: []catalog.SkillRef{{ID: skill.ID, Version: "v1"}}, Tools: []string{}}
-	for _, spec := range registry.Specs() {
+	for _, spec := range mass.Specs() {
 		config.Tools = append(config.Tools, spec.Name)
 	}
 	config.Context.MaxInputTokens = 196000
@@ -151,7 +151,7 @@ func exerciseTools(t *testing.T, blobs storage.BlobStore, prefix string) {
 		io.WriteString(w, `{"accepted":true}`)
 	}))
 	defer server.Close()
-	fake := &einoadapter.ModelTransport{Fake: &einoadapter.FakeChatModel{Respond: func(ctx context.Context, messages []*schema.Message) ([]*schema.Message, error) {
+	fake := &ark.Client{Fake: &ark.FakeChatModel{Respond: func(ctx context.Context, messages []*schema.Message) ([]*schema.Message, error) {
 		task := ""
 		lastUser := 0
 		systemPrompt := ""

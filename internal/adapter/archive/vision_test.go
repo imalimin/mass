@@ -15,15 +15,17 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	einoadapter "github.com/imalimin/mass/internal/adapter/eino"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
+	"github.com/imalimin/mass/internal/hosts/mass"
 	"github.com/imalimin/mass/internal/journal"
 	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
 	"github.com/imalimin/mass/internal/resource/trace"
-	"github.com/imalimin/mass/internal/runtime/context/projector"
-	"github.com/imalimin/mass/internal/runtime/modelgateway"
+	"github.com/imalimin/mass/pkg/harness"
+	hcontext "github.com/imalimin/mass/pkg/harness/context"
+	hmodel "github.com/imalimin/mass/pkg/harness/model"
+	"github.com/imalimin/mass/pkg/harness/provider/ark"
 	"github.com/imalimin/mass/tests/fakes"
 )
 
@@ -178,12 +180,6 @@ func (staticCreds) ResolveRunSecret(_ context.Context, _, _ string, m run.ModelC
 	return []byte("test-key"), m.Endpoint, 1, nil
 }
 
-type noopControl struct{}
-
-func (noopControl) Check(context.Context) error                          { return nil }
-func (noopControl) Reserve(context.Context, string, string, int64) error { return nil }
-func (noopControl) Settle(string, run.Usage) error                       { return nil }
-
 // TestColdRestartNewRunRestoresImageContextAndSendsBase64 verifies that after a
 // cold restart (rehydrating purely from session.jsonl + TOS), a new Run in the
 // same session restores prior turns' image attachments, calibrates tokens cleanly,
@@ -276,10 +272,10 @@ func TestColdRestartNewRunRestoresImageContextAndSendsBase64(t *testing.T) {
 		Spec: run.ProjectionSpec{
 			Purpose:     "task",
 			Through:     3,
-			Counter:     projector.Counter,
-			Renderer:    projector.Renderer,
+			Counter:     "usage-calibrated-v3",
+			Renderer:    "mass-context-v4",
 			Parser:      1,
-			Policy:      projector.Policy,
+			Policy:      hcontext.Policy,
 			Epoch:       1,
 			ModelSHA256: journal.Digest(modelCfg),
 		},
@@ -349,15 +345,34 @@ func TestColdRestartNewRunRestoresImageContextAndSendsBase64(t *testing.T) {
 	baseContent := &resource.ContentStore{Repo: coldObjects, Blobs: blobs, Prefix: "prod", MaxBytes: storage.MaxContentObjectBytes, Inline: coldRT}
 	runJournal, runContent := coldRT.RunServices(run2Snap, baseContent)
 
-	// Project Run 2 context from rehydrated history.
-	events, ranges, through, err := projector.ReadHistory(ctx, runJournal, run2Snap)
-	if err != nil {
-		t.Fatalf("ReadHistory failed: %v", err)
+	// Project Run 2 context from rehydrated history via mass.Store + pkg/harness/context.
+	runStore := &mass.Store{
+		Snapshot:         run2Snap,
+		Journal:          runJournal,
+		Content:          runContent,
+		Recorder:         coldRT.Recorder,
+		ToolResultLookup: coldRT.ToolResult,
+		DefaultSource:    "ark",
 	}
-	proj := &projector.Projector{Content: runContent, ToolResult: coldRT.ToolResult}
-	prepared, err := proj.Project(ctx, run2Snap, events, through, nil, ranges)
+	req2 := harness.RunRequest{
+		SessionID:      run2Snap.SessionID,
+		RunID:          run2Snap.ID,
+		PlatformPrompt: "MASS",
+		SystemPrompt:   "Analyze images carefully.",
+		Model: harness.ModelConfig{
+			Provider:        modelCfg.Provider,
+			ModelID:         modelCfg.ModelID,
+			Endpoint:        modelCfg.Endpoint,
+			ContextWindow:   modelCfg.ContextWindow,
+			MaxOutputTokens: 1024,
+			MaxAttempts:     1,
+		},
+		Budget: harness.BudgetConfig{MaxInputTokens: 100000, MaxSteps: 4},
+	}
+	planner := &hcontext.Planner{Store: runStore, Request: req2}
+	prepared, err := planner.Prepare(ctx)
 	if err != nil {
-		t.Fatalf("Project for Run 2 failed: %v", err)
+		t.Fatalf("Prepare for Run 2 failed: %v", err)
 	}
 	if len(prepared.Messages) != 4 {
 		t.Fatalf("Run 2 messages len = %d, want 4 (system, run1 user+img, run1 assistant, run2 user)", len(prepared.Messages))
@@ -365,18 +380,18 @@ func TestColdRestartNewRunRestoresImageContextAndSendsBase64(t *testing.T) {
 	if len(prepared.Messages[1].Parts) != 2 || prepared.Messages[1].Parts[1].Type != "image" || prepared.Messages[1].Parts[1].Image.Path != relPath {
 		t.Fatalf("Run 1 image part not restored in Run 2 context: %+v", prepared.Messages[1])
 	}
-	if prepared.ImageTokens != 1228 {
-		t.Fatalf("Run 2 ImageTokens = %d, want 1228", prepared.ImageTokens)
+	if prepared.Meta.ImageTokens != 1228 {
+		t.Fatalf("Run 2 ImageTokens = %d, want 1228", prepared.Meta.ImageTokens)
 	}
 	// Run 2 should anchor to Run 1's real Usage.Input (1400) + tiny follow-up text delta (NOT re-add 1228).
-	if prepared.InputTokens < 1400 || prepared.InputTokens > 1700 {
-		t.Fatalf("Run 2 InputTokens = %d, expected calibrated near Run 1 anchor 1400", prepared.InputTokens)
+	if prepared.Meta.InputTokens < 1400 || prepared.Meta.InputTokens > 1700 {
+		t.Fatalf("Run 2 InputTokens = %d, expected calibrated near Run 1 anchor 1400", prepared.Meta.InputTokens)
 	}
-	prepared.EventID = uuid.NewString()
 
-	// Execute Run 2 model call through Gateway -> ModelTransport and inspect wire JSON.
+	// Execute Run 2 model call through pkg/harness/model.Gateway -> ark.Client and inspect wire JSON.
 	var wireBody []byte
-	transport := &einoadapter.ModelTransport{
+	arkClient := &ark.Client{
+		Credentials: mass.NewCredentialFunc(staticCreds{}, run2Snap, nil),
 		Base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			wireBody, _ = io.ReadAll(r.Body)
 			return &http.Response{
@@ -386,15 +401,14 @@ func TestColdRestartNewRunRestoresImageContextAndSendsBase64(t *testing.T) {
 			}, nil
 		}),
 	}
-	gw := &modelgateway.Gateway{
-		Journal:     runJournal,
-		Content:     runContent,
-		Transport:   transport,
-		Credentials: staticCreds{},
-		Control:     noopControl{},
-		Trace:       coldRT.Recorder,
+	gw := &hmodel.Gateway{
+		Client:    arkClient,
+		Store:     runStore,
+		SessionID: run2Snap.SessionID,
+		RunID:     run2Snap.ID,
+		Model:     req2.Model,
 	}
-	reply, err := gw.Call(ctx, run2Snap, prepared)
+	reply, err := gw.Call(ctx, prepared)
 	if err != nil {
 		t.Fatalf("Run 2 Gateway.Call failed: %v", err)
 	}
@@ -583,19 +597,37 @@ func TestColdRestartRestoresToolReadImageAndCopySession(t *testing.T) {
 	// Project Run 2 and verify Gateway sends the rehydrated tool image bytes as Base64.
 	baseContent := &resource.ContentStore{Repo: coldObjects, Blobs: blobs, Prefix: "prod", MaxBytes: storage.MaxContentObjectBytes, Inline: coldRT}
 	runJournal, runContent := coldRT.RunServices(run2Snap, baseContent)
-	events, ranges, through, err := projector.ReadHistory(ctx, runJournal, run2Snap)
-	if err != nil {
-		t.Fatalf("ReadHistory failed: %v", err)
+	runStore := &mass.Store{
+		Snapshot:         run2Snap,
+		Journal:          runJournal,
+		Content:          runContent,
+		Recorder:         coldRT.Recorder,
+		ToolResultLookup: coldRT.ToolResult,
+		DefaultSource:    "ark",
 	}
-	proj := &projector.Projector{Content: runContent, ToolResult: coldRT.ToolResult}
-	prepared, err := proj.Project(ctx, run2Snap, events, through, nil, ranges)
-	if err != nil {
-		t.Fatalf("Project for Run 2 failed: %v", err)
+	req2 := harness.RunRequest{
+		SessionID:      run2Snap.SessionID,
+		RunID:          run2Snap.ID,
+		PlatformPrompt: "platform",
+		SystemPrompt:   "agent",
+		Model: harness.ModelConfig{
+			Provider:        modelCfg.Provider,
+			ModelID:         modelCfg.ModelID,
+			Endpoint:        modelCfg.Endpoint,
+			ContextWindow:   modelCfg.ContextWindow,
+			MaxOutputTokens: 2048,
+			MaxAttempts:     1,
+		},
+		Budget: harness.BudgetConfig{MaxInputTokens: 64000, MaxSteps: 4},
 	}
-	prepared.EventID = uuid.NewString()
+	prepared, err := (&hcontext.Planner{Store: runStore, Request: req2}).Prepare(ctx)
+	if err != nil {
+		t.Fatalf("Prepare for Run 2 failed: %v", err)
+	}
 
 	var wireBody []byte
-	transport := &einoadapter.ModelTransport{
+	arkClient := &ark.Client{
+		Credentials: mass.NewCredentialFunc(staticCreds{}, run2Snap, nil),
 		Base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			wireBody, _ = io.ReadAll(r.Body)
 			return &http.Response{
@@ -605,15 +637,14 @@ func TestColdRestartRestoresToolReadImageAndCopySession(t *testing.T) {
 			}, nil
 		}),
 	}
-	gw := &modelgateway.Gateway{
-		Journal:     runJournal,
-		Content:     runContent,
-		Transport:   transport,
-		Credentials: staticCreds{},
-		Control:     noopControl{},
-		Trace:       coldRT.Recorder,
+	gw := &hmodel.Gateway{
+		Client:    arkClient,
+		Store:     runStore,
+		SessionID: run2Snap.SessionID,
+		RunID:     run2Snap.ID,
+		Model:     req2.Model,
 	}
-	if _, err := gw.Call(ctx, run2Snap, prepared); err != nil {
+	if _, err := gw.Call(ctx, prepared); err != nil {
 		t.Fatalf("Run 2 Gateway.Call failed: %v", err)
 	}
 	wantDataURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(imgBytes)
@@ -744,30 +775,31 @@ func TestSameRunToolReadImageLoadsInNextModelStep(t *testing.T) {
 
 	// Immediately in the SAME Run (before run finishes), Gateway.Call must be able to load
 	// the image through runContent.Read (committed=true) without returning not_found / permission_revoked.
-	prepared := run.Prepared{
-		ID:      uuid.NewString(),
-		EventID: uuid.NewString(),
-		Spec: run.ProjectionSpec{
-			Purpose: "task", Through: 2, Counter: projector.Counter,
-			Renderer: projector.Renderer, Parser: 1, Policy: projector.Policy, Epoch: 1,
+	prepared := harness.PreparedContext{
+		Meta: harness.ProjectionMeta{
+			ID:      uuid.NewString(),
+			EventID: uuid.NewString(),
+			Purpose: "task",
+			Through: 2,
+			Epoch:   1,
 		},
-		Messages: []run.Message{
+		Messages: []harness.Message{
 			{Role: "system", Content: "agent"},
 			{
 				Role:    "user",
 				Content: "[MASS tool image (read_file): .android-ctl/screen-0.jpg (image/jpeg, 720x1600)]",
-				Parts: []run.ContentPart{
+				Parts: []harness.ContentPart{
 					{Type: "text", Text: "[MASS tool image (read_file): .android-ctl/screen-0.jpg (image/jpeg, 720x1600)]"},
 					{
 						Type: "image",
-						Image: &run.ImagePart{
+						Image: &harness.ImagePart{
 							Name:      ".android-ctl/screen-0.jpg",
 							MediaType: "image/jpeg",
 							Path:      relPath,
 							Size:      obj.Size,
 							Width:     720,
 							Height:    1600,
-							Ref:       storage.Ref{Role: "attachment", ObjectID: obj.ID, SHA256: obj.SHA256},
+							Ref:       harness.BlobRef{ID: obj.ID, SHA256: obj.SHA256, MediaType: "image/jpeg", Size: obj.Size, Path: relPath},
 						},
 					},
 				},
@@ -776,7 +808,8 @@ func TestSameRunToolReadImageLoadsInNextModelStep(t *testing.T) {
 	}
 
 	var wireBody []byte
-	transport := &einoadapter.ModelTransport{
+	arkClient := &ark.Client{
+		Credentials: mass.NewCredentialFunc(staticCreds{}, snap, nil),
 		Base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			wireBody, _ = io.ReadAll(r.Body)
 			return &http.Response{
@@ -786,15 +819,28 @@ func TestSameRunToolReadImageLoadsInNextModelStep(t *testing.T) {
 			}, nil
 		}),
 	}
-	gw := &modelgateway.Gateway{
-		Journal:     runJournal,
-		Content:     runContent,
-		Transport:   transport,
-		Credentials: staticCreds{},
-		Control:     noopControl{},
-		Trace:       rt.Recorder,
+	runStore := &mass.Store{
+		Snapshot:      snap,
+		Journal:       runJournal,
+		Content:       runContent,
+		Recorder:      rt.Recorder,
+		DefaultSource: "ark",
 	}
-	if _, err := gw.Call(ctx, snap, prepared); err != nil {
+	gw := &hmodel.Gateway{
+		Client:    arkClient,
+		Store:     runStore,
+		SessionID: snap.SessionID,
+		RunID:     snap.ID,
+		Model: harness.ModelConfig{
+			Provider:        modelCfg.Provider,
+			ModelID:         modelCfg.ModelID,
+			Endpoint:        modelCfg.Endpoint,
+			ContextWindow:   modelCfg.ContextWindow,
+			MaxOutputTokens: 2048,
+			MaxAttempts:     1,
+		},
+	}
+	if _, err := gw.Call(ctx, prepared); err != nil {
 		t.Fatalf("same-run Gateway.Call failed to load tool-read image: %v", err)
 	}
 	wantDataURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(imgBytes)

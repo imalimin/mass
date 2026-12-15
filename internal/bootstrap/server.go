@@ -22,10 +22,10 @@ import (
 	"github.com/imalimin/mass/internal/app/identity"
 	"github.com/imalimin/mass/internal/diagnostic"
 	"github.com/imalimin/mass/internal/domain/storage"
+	"github.com/imalimin/mass/internal/hosts/mass"
 	"github.com/imalimin/mass/internal/journal"
 	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
-	"github.com/imalimin/mass/internal/runtime/tool/registry"
 	httptransport "github.com/imalimin/mass/internal/transport/http"
 	"github.com/imalimin/mass/internal/transport/http/ui"
 )
@@ -132,7 +132,7 @@ func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) e
 	}
 	defer listener.Close()
 	listeners := []net.Listener{listener}
-	toolSpecs := registry.Specs()
+	toolSpecs := mass.Specs()
 	platformTools := make([]httptransport.PlatformTool, 0, len(toolSpecs))
 	for _, spec := range toolSpecs {
 		platformTools = append(platformTools, httptransport.PlatformTool{
