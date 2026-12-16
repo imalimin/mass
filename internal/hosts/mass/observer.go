@@ -38,6 +38,16 @@ func (o *Observer) Emit(ctx context.Context, ev harness.Event) {
 		return
 	case harness.EventSubagentFinished:
 		return
+	case harness.EventGateAction:
+		if ev.GateAudit != nil {
+			level := "info"
+			if ev.GateAudit.TerminationCode != "" {
+				level = "warn"
+			}
+			diagnostic.Record(ctx, level, "gate.action", "event=%s gate=%s action=%s priority=%d termination=%s evidence=%s",
+				ev.GateAudit.Event, ev.GateAudit.GateName, ev.GateAudit.Action, ev.GateAudit.Priority, ev.GateAudit.TerminationCode, ev.GateAudit.Evidence)
+		}
+		return
 	case harness.EventDiagnostic:
 		level := ev.Level
 		if level == "" {
@@ -152,19 +162,31 @@ func (o *Observer) Emit(ctx context.Context, ev harness.Event) {
 		}
 
 	case harness.EventModelAttemptFailed:
-		if o.Recorder != nil && ev.Reply != nil {
-			var elapsed time.Duration
-			if o.State != nil {
-				if _, at := o.State.getAttemptStart(ev.AttemptID); !at.IsZero() {
-					elapsed = time.Since(at)
-				}
-			}
-			status := ev.Status
-			if status == "" {
-				status = "failed"
-			}
-			o.Recorder.ModelDone(o.Snapshot.ID, harnessReplyToRun(*ev.Reply, o.DefaultSource), status, ev.Error, elapsed)
+		status := ev.Status
+		if status == "" {
+			status = "failed"
 		}
+		var httpStatus int
+		var durMS int64
+		var reqID string
+		if ev.Reply != nil {
+			if ev.Reply.Observation != nil {
+				httpStatus = ev.Reply.Observation.HTTPStatus
+				durMS = ev.Reply.Observation.DurationMS
+			}
+			reqID = ev.Reply.Trace.ProviderRequestID
+			if o.Recorder != nil {
+				var elapsed time.Duration
+				if o.State != nil {
+					if _, at := o.State.getAttemptStart(ev.AttemptID); !at.IsZero() {
+						elapsed = time.Since(at)
+					}
+				}
+				o.Recorder.ModelDone(o.Snapshot.ID, harnessReplyToRun(*ev.Reply, o.DefaultSource), status, ev.Error, elapsed)
+			}
+		}
+		diagnostic.Record(ctx, "error", "model.attempt_failed", "attempt_id=%s purpose=%s status=%s code=%s http_status=%d duration_ms=%d request_id=%s detail=%s",
+			ev.AttemptID, ev.Purpose, status, ev.Error, httpStatus, durMS, reqID, ev.Message)
 
 	case harness.EventToolStarted:
 		diagnostic.Record(ctx, "info", "tool.execution_started", "tool=%s call_id=%s", ev.ToolName, ev.CallID)

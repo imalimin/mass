@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -152,7 +153,12 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 		if base == nil {
 			base = http.DefaultTransport
 		}
-		capture := &observedTransport{base: base, wire: wire, allowLargeBody: hasImages}
+		capture := &observedTransport{
+			base:             base,
+			wire:             wire,
+			allowLargeBody:   hasImages,
+			maxResponseBytes: maxResponseBodyBytesFor(req.Model.MaxOutputTokens),
+		}
 		zero := 0
 		temperature := float32(req.Model.Temperature)
 		output := req.Model.MaxOutputTokens
@@ -195,7 +201,7 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 		if isVisionUnsupported(wire.httpStatus(), wire.errorBody(), err) {
 			return reply, core.ErrVisionUnsupported
 		}
-		return reply, errors.New("model_transport_failed")
+		return reply, fmt.Errorf("model_transport_failed: %w", err)
 	}
 	defer stream.Close()
 
@@ -222,7 +228,7 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 			break
 		}
 		if err != nil {
-			return reply, errors.New("model_stream_failed")
+			return reply, fmt.Errorf("model_stream_failed: %w", err)
 		}
 		if chunk == nil {
 			return reply, core.ErrProtocol

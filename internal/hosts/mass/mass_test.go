@@ -578,3 +578,132 @@ func TestRunnerPreservesSameEpochAppendAndIncrementalCalibration(t *testing.T) {
 			lastPD.Epoch, lastPD.PrefixChangeReason)
 	}
 }
+
+func TestStoreRunScopedSystemNoticesPreserveAnchorOrder(t *testing.T) {
+	ctx := t.Context()
+	actorID := uuid.NewString()
+	spaceID := storage.NewShortID()
+	sessionID := storage.NewShortID()
+	runID := storage.NewShortID()
+
+	jRepo := &memJournalRepo{}
+	j := &journal.Journal{Repo: jRepo}
+	bRepo := newMemBlobRepo()
+	content := &resource.ContentStore{Repo: bRepo, Blobs: bRepo, MaxBytes: 16 << 20}
+	recorder := &trace.Recorder{}
+
+	uObj, err := content.Put(ctx, actorID, spaceID, uuid.NewString(), "user.message", "text/plain", bytes.NewReader([]byte("Check bug")))
+	if err != nil {
+		t.Fatalf("put user: %v", err)
+	}
+	uEv := journal.New(actorID, "user.message.accepted", "", journal.UserMessageData{ID: uuid.NewString(), ContentID: uObj.ID})
+	if _, err := j.Append(ctx, actorID, journal.Request{
+		SpaceID: spaceID, SessionID: sessionID, AppendKey: "seed-notice-order",
+		Events: []journal.Proposed{uEv},
+	}); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+
+	snap := run.Snapshot{
+		ID:        runID,
+		ActorID:   actorID,
+		SpaceID:   spaceID,
+		SessionID: sessionID,
+		Definition: run.Definition{
+			Model: run.ModelConfig{Provider: "ark", ModelID: "m1"},
+		},
+	}
+	store := &mass.Store{
+		Snapshot:         snap,
+		Journal:          j,
+		Content:          content,
+		Recorder:         recorder,
+		ToolResultLookup: recorder.ToolResult,
+		DefaultSource:    "fake",
+		State:            nil,
+	}
+
+	// Simulate Step 1 attempt + response completed -> Append standalone BeforeStop notice -> Step 2 attempt + response.
+	att1 := uuid.NewString()
+	msg1 := uuid.NewString()
+	proj1 := uuid.NewString()
+	attEv1 := journal.New(actorID, "model.attempt.started", runID, journal.AttemptData{
+		ID: att1, ProjectionEventID: proj1, MessageID: msg1, Purpose: "task", Source: "fake",
+	})
+	attEv1.OperationID = att1
+	attEv1.CausationID = proj1
+	if _, err := resource.AppendRun(ctx, j, snap, attEv1); err != nil {
+		t.Fatalf("attempt 1: %v", err)
+	}
+	resp1ID := uuid.NewString()
+	if err := store.Append(ctx, sessionID, harness.Record{
+		EventID: resp1ID,
+		RunID:   runID,
+		Kind:    harness.RecordAssistantStep,
+		AssistantStep: &harness.AssistantStepRecord{
+			Step: 1, AttemptID: att1, MessageID: msg1, Purpose: "task", Status: "succeeded", FinishReason: "stop",
+			Message: harness.Message{Role: "assistant", Content: "early stop"},
+		},
+	}); err != nil {
+		t.Fatalf("append step 1: %v", err)
+	}
+	if err := store.Append(ctx, sessionID, harness.Record{
+		EventID: "notice-after-step1",
+		RunID:   runID,
+		Kind:    harness.RecordSystemNotice,
+		SystemNotice: &harness.SystemNoticeRecord{
+			Kind: "gate_stop_block",
+			Text: "Please verify your edit first.",
+		},
+	}); err != nil {
+		t.Fatalf("append notice: %v", err)
+	}
+
+	att2 := uuid.NewString()
+	msg2 := uuid.NewString()
+	proj2 := uuid.NewString()
+	attEv2 := journal.New(actorID, "model.attempt.started", runID, journal.AttemptData{
+		ID: att2, ProjectionEventID: proj2, MessageID: msg2, Purpose: "task", Source: "fake",
+	})
+	attEv2.OperationID = att2
+	attEv2.CausationID = proj2
+	if _, err := resource.AppendRun(ctx, j, snap, attEv2); err != nil {
+		t.Fatalf("attempt 2: %v", err)
+	}
+	resp2ID := uuid.NewString()
+	if err := store.Append(ctx, sessionID, harness.Record{
+		EventID: resp2ID,
+		RunID:   runID,
+		Kind:    harness.RecordAssistantStep,
+		AssistantStep: &harness.AssistantStepRecord{
+			Step: 2, AttemptID: att2, MessageID: msg2, Purpose: "task", Status: "succeeded", FinishReason: "stop",
+			Message: harness.Message{Role: "assistant", Content: "verified stop"},
+		},
+	}); err != nil {
+		t.Fatalf("append step 2: %v", err)
+	}
+
+	// Verify LoadHistory keeps notice strictly between step 1 and step 2 (immutable prefix!),
+	// and never writes any new journal event type (zero DB schema / journal whitelist changes).
+	recs, err := store.LoadHistory(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("LoadHistory: %v", err)
+	}
+	wantKinds := []harness.RecordKind{
+		harness.RecordUserTurn,
+		harness.RecordAssistantStep,
+		harness.RecordSystemNotice,
+		harness.RecordAssistantStep,
+	}
+	if len(recs) != len(wantKinds) {
+		t.Fatalf("got %d records, want %d: %+v", len(recs), len(wantKinds), recs)
+	}
+	for i, wk := range wantKinds {
+		if recs[i].Kind != wk {
+			t.Fatalf("record[%d].Kind = %s, want %s", i, recs[i].Kind, wk)
+		}
+	}
+	if recs[1].EventID != resp1ID || recs[2].EventID != "notice-after-step1" || recs[3].EventID != resp2ID {
+		t.Fatalf("notice was not anchored strictly between step 1 and step 2: ids=[%s, %s, %s]", recs[1].EventID, recs[2].EventID, recs[3].EventID)
+	}
+}

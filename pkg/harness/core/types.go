@@ -544,9 +544,12 @@ type ContextSummaryRecord struct {
 
 // SystemNoticeRecord carries host-supplied environment or lifecycle notices
 // projected verbatim into model context (e.g., missing_local_files, workspace_restore, failed_run).
+// When AttachToCallID is non-empty, the projector appends the reminder as a suffix
+// to the matching tool result message instead of emitting a standalone user turn.
 type SystemNoticeRecord struct {
-	Kind string `json:"kind"`
-	Text string `json:"text"`
+	Kind           string `json:"kind"`
+	Text           string `json:"text"`
+	AttachToCallID string `json:"attach_to_call_id,omitempty"`
 }
 
 // SubagentTurn captures one full delegated execution turn of a Sub-Agent for
@@ -684,8 +687,20 @@ const (
 	EventToolWaitingInput      EventKind = "tool.waiting_input"
 	EventSubagentProgress      EventKind = "subagent.progress"
 	EventSubagentFinished      EventKind = "subagent.finished"
+	EventGateAction            EventKind = "gate.action"
 	EventDiagnostic            EventKind = "diagnostic"
 )
+
+// GateAuditRecord captures a non-noop Event-driven Gate action for host observability.
+type GateAuditRecord struct {
+	Event           string         `json:"event"`
+	GateName        string         `json:"gate_name"`
+	Action          string         `json:"action"`
+	Priority        int            `json:"priority,omitempty"`
+	TerminationCode string         `json:"termination_code,omitempty"`
+	Evidence        string         `json:"evidence,omitempty"`
+	Metadata        map[string]any `json:"metadata,omitempty"`
+}
 
 // Event is a structured observability record delivered synchronously to Observer.Emit.
 type Event struct {
@@ -715,6 +730,7 @@ type Event struct {
 	Summary          *ContextSummary   `json:"summary,omitempty"`
 	SubagentProgress *SubagentProgress `json:"subagent_progress,omitempty"`
 	SubagentTurn     *SubagentTurn     `json:"subagent_turn,omitempty"`
+	GateAudit        *GateAuditRecord  `json:"gate_audit,omitempty"`
 }
 
 // --- Environment request/response types ---

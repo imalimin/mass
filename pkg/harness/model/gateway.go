@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -251,6 +252,7 @@ func (g *Gateway) callOnce(ctx context.Context, prepared core.PreparedContext, s
 				Purpose:    purpose,
 				Status:     status,
 				Error:      code,
+				Message:    sanitizeFailureDetail(err),
 				Reply:      &replyCopy,
 			})
 			var saveErr error
@@ -390,4 +392,15 @@ func (g *Gateway) callOnce(ctx context.Context, prepared core.PreparedContext, s
 		err = g.Budget.Settle(attemptID, reply.Usage)
 	}
 	return reply, err
+}
+
+func sanitizeFailureDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := strings.Join(strings.Fields(err.Error()), " ")
+	if len(s) > 512 {
+		s = core.TruncateUTF8Prefix(s, 512) + "…"
+	}
+	return s
 }

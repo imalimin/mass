@@ -64,9 +64,9 @@ func (d *Dispatcher) Capabilities(toolName string) (core.ToolCapabilities, bool)
 // DispatchAndRecord validates, runs, observes, and persists one tool invocation.
 // If the handler returns *core.WaitingInputError, the error is propagated directly
 // without writing a terminal ToolOutcome so the host can later inject the answer.
-func (d *Dispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) error {
+func (d *Dispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) (core.ToolResult, error) {
 	if call.ResponseEventID == "" {
-		return core.ErrTool
+		return core.ToolResult{}, core.ErrTool
 	}
 	var result core.ToolResult
 	var actionErr error
@@ -86,7 +86,7 @@ func (d *Dispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) 
 	} else {
 		if d.Budget != nil {
 			if err := d.Budget.Reserve(ctx, call.ID, "tool", 0); err != nil {
-				return err
+				return core.ToolResult{}, err
 			}
 		}
 		handler, allowed := d.resolveEnabled(call.Name)
@@ -111,7 +111,7 @@ func (d *Dispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) 
 			if len(spec.Schema) > 0 {
 				compiled, err := d.schemas().Compile(spec.Schema)
 				if err != nil {
-					return fmt.Errorf("%w: %v", core.ErrProtocol, err)
+					return core.ToolResult{}, fmt.Errorf("%w: %v", core.ErrProtocol, err)
 				}
 				argErr = json.Unmarshal([]byte(call.Arguments), &args)
 				if argErr == nil {
@@ -167,7 +167,7 @@ func (d *Dispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) 
 			DurationMS: elapsed,
 			Status:     "waiting_input",
 		})
-		return waitErr
+		return core.ToolResult{}, waitErr
 	}
 
 	if actionErr != nil && result.Status == "" {
@@ -213,7 +213,7 @@ func (d *Dispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) 
 	result.CallID = call.ID
 	raw, _ := json.Marshal(result)
 	if len(raw) > maxToolResultBytes {
-		return core.ErrOverflow
+		return core.ToolResult{}, core.ErrOverflow
 	}
 
 	resultCopy := result
@@ -260,23 +260,23 @@ func (d *Dispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) 
 				Images:          result.Images,
 			},
 		}); err != nil {
-			return err
+			return result, err
 		}
 	}
 
 	if result.SideEffect == "unknown" {
 		if errors.Is(actionErr, core.ErrCodeTimeout) || errors.Is(actionErr, core.ErrNetworkTimeout) {
-			return actionErr
+			return result, actionErr
 		}
-		return core.ErrUnknownEffect
+		return result, core.ErrUnknownEffect
 	}
 	if actionErr != nil && ctx.Err() != nil {
 		if cause := context.Cause(ctx); cause != nil {
-			return cause
+			return result, cause
 		}
-		return actionErr
+		return result, actionErr
 	}
-	return nil
+	return result, nil
 }
 
 func (d *Dispatcher) resolveEnabled(name string) (core.ToolHandler, bool) {

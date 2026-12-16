@@ -13,7 +13,24 @@ import (
 	"github.com/imalimin/mass/pkg/harness/provider/openai"
 )
 
-const maxErrorBodyBytes = 8192
+const (
+	maxErrorBodyBytes       = 8192
+	minResponseBodyBytes    = 64 << 20
+	maxResponseBodyBytesCap = 256 << 20
+)
+
+func maxResponseBodyBytesFor(maxOutputTokens int) int64 {
+	limit := int64(minResponseBodyBytes)
+	if maxOutputTokens > 0 {
+		if derived := int64(maxOutputTokens) * 1024; derived > limit {
+			limit = derived
+		}
+	}
+	if limit > maxResponseBodyBytesCap {
+		limit = maxResponseBodyBytesCap
+	}
+	return limit
+}
 
 type responseWire struct {
 	mu              sync.Mutex
@@ -124,9 +141,10 @@ func (w *responseWire) observeLine(line []byte) {
 }
 
 type observedTransport struct {
-	base           http.RoundTripper
-	wire           *responseWire
-	allowLargeBody bool
+	base             http.RoundTripper
+	wire             *responseWire
+	allowLargeBody   bool
+	maxResponseBytes int64
 }
 
 func (t *observedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -162,7 +180,11 @@ func (t *observedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		t.wire.requestID = response.Header.Get("X-Tt-Logid")
 	}
 	t.wire.mu.Unlock()
-	response.Body = &observedBody{ReadCloser: response.Body, ctx: req.Context(), wire: t.wire, remaining: 8 << 20}
+	respLimit := t.maxResponseBytes
+	if respLimit <= 0 {
+		respLimit = minResponseBodyBytes
+	}
+	response.Body = &observedBody{ReadCloser: response.Body, ctx: req.Context(), wire: t.wire, remaining: respLimit}
 	return response, nil
 }
 

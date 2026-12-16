@@ -97,6 +97,7 @@ type (
 	Outcome              = core.Outcome
 	EventKind            = core.EventKind
 	Event                = core.Event
+	GateAuditRecord      = core.GateAuditRecord
 	Range                = core.Range
 	ReadFileReq          = core.ReadFileReq
 	ReadFileResp         = core.ReadFileResp
@@ -135,6 +136,7 @@ const (
 	EventToolWaitingInput      = core.EventToolWaitingInput
 	EventSubagentProgress      = core.EventSubagentProgress
 	EventSubagentFinished      = core.EventSubagentFinished
+	EventGateAction            = core.EventGateAction
 	EventDiagnostic            = core.EventDiagnostic
 )
 

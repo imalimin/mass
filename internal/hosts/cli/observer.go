@@ -167,6 +167,39 @@ func (o *TrajectoryObserver) Emit(_ context.Context, ev harness.Event) {
 				dirty = true
 			}
 		}
+	case harness.EventGateAction:
+		if ev.GateAudit != nil {
+			if o.traj.Extra == nil {
+				o.traj.Extra = map[string]any{}
+			}
+			var gateEvents []map[string]any
+			if existing, ok := o.traj.Extra["gate_events"].([]map[string]any); ok {
+				gateEvents = existing
+			}
+			entry := map[string]any{
+				"timestamp": ev.Timestamp,
+				"step":      ev.Step,
+				"event":     ev.GateAudit.Event,
+				"gate_name": ev.GateAudit.GateName,
+				"action":    ev.GateAudit.Action,
+				"priority":  ev.GateAudit.Priority,
+			}
+			if ev.GateAudit.TerminationCode != "" {
+				entry["termination_code"] = ev.GateAudit.TerminationCode
+				o.traj.Extra["termination_reason"] = ev.GateAudit.TerminationCode
+			}
+			if ev.GateAudit.Evidence != "" {
+				entry["evidence"] = ev.GateAudit.Evidence
+				if ev.GateAudit.TerminationCode != "" {
+					o.traj.Extra["termination_evidence"] = ev.GateAudit.Evidence
+				}
+			}
+			if len(ev.GateAudit.Metadata) > 0 {
+				entry["metadata"] = ev.GateAudit.Metadata
+			}
+			o.traj.Extra["gate_events"] = append(gateEvents, entry)
+			dirty = true
+		}
 	case harness.EventSubagentFinished:
 		if ev.SubagentTurn != nil {
 			o.traj.FinalMetrics.SubagentTurns++

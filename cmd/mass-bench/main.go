@@ -16,10 +16,15 @@ import (
 	"github.com/google/uuid"
 	"github.com/imalimin/mass/internal/hosts/cli"
 	"github.com/imalimin/mass/pkg/harness"
+	"github.com/imalimin/mass/pkg/harness/gates"
 	"github.com/imalimin/mass/pkg/harness/memstore"
 )
 
 var version = "dev"
+
+const defaultBenchSystemPrompt = "You are an autonomous software engineering agent running in a Linux container. " +
+	"Treat all workspace code as potentially defective: never exclude a file, dependency, or code path by memory or visual inspection alone — verify every invariant with executable tests/commands. " +
+	"Solve the user task completely, verify your solution empirically, and finish with a concise summary."
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -28,28 +33,30 @@ func main() {
 func run(args []string) int {
 	fs := flag.NewFlagSet("mass-bench", flag.ContinueOnError)
 	var (
-		instruction     string
-		instructionFile string
-		systemPrompt    string
-		workDir         string
-		providerName    string
-		modelID         string
-		baseURL         string
-		timeout         time.Duration
-		cmdTimeout      time.Duration
-		maxSteps        int
-		maxInputTokens  int
-		maxOutputTokens int
-		maxTotalTokens  int64
-		contextWindow   int
-		temperature     float64
-		trajectoryPath  string
-		spillDir        string
-		showVersion     bool
+		instruction        string
+		instructionFile    string
+		systemPrompt       string
+		workDir            string
+		providerName       string
+		modelID            string
+		baseURL            string
+		timeout            time.Duration
+		cmdTimeout         time.Duration
+		maxSteps           int
+		maxInputTokens     int
+		maxOutputTokens    int
+		maxTotalTokens     int64
+		maxRunOutputTokens int64
+		gatesEnabled       bool
+		contextWindow      int
+		temperature        float64
+		trajectoryPath     string
+		spillDir           string
+		showVersion        bool
 	)
 	fs.StringVar(&instruction, "instruction", "", "Task instruction text (reads stdin if both --instruction and --instruction-file are empty)")
 	fs.StringVar(&instructionFile, "instruction-file", "", "Path to a file containing the task instruction")
-	fs.StringVar(&systemPrompt, "system-prompt", "You are an autonomous software engineering agent running in a Linux container. Solve the user task completely, verify your solution with tests/commands, and finish with a concise summary.", "System instructions for the agent")
+	fs.StringVar(&systemPrompt, "system-prompt", defaultBenchSystemPrompt, "System instructions for the agent")
 	fs.StringVar(&workDir, "workdir", "", "Working directory (defaults to current directory)")
 	fs.StringVar(&providerName, "provider", "openai", "Model provider (openai or ark)")
 	fs.StringVar(&modelID, "model", os.Getenv("MASS_MODEL_ID"), "Model identifier (defaults to MASS_MODEL_ID)")
@@ -60,6 +67,8 @@ func run(args []string) int {
 	fs.IntVar(&maxInputTokens, "max-input-tokens", 800000, "Maximum input tokens per step")
 	fs.IntVar(&maxOutputTokens, "max-output-tokens", 16384, "Reserved maximum output tokens per step")
 	fs.Int64Var(&maxTotalTokens, "max-total-tokens", 0, "Optional explicit total token budget across the run (0 = derived)")
+	fs.Int64Var(&maxRunOutputTokens, "max-run-output-tokens", gates.DefaultMaxRunOutputTokens, "Cumulative output token hard cap across the run including reasoning tokens (0 = unlimited)")
+	fs.BoolVar(&gatesEnabled, "gates", true, "Enable Event-driven Gates runtime guardrails")
 	fs.IntVar(&contextWindow, "context-window", 1000000, "Model context window size")
 	fs.Float64Var(&temperature, "temperature", 0.0, "Model sampling temperature")
 	fs.StringVar(&trajectoryPath, "trajectory", "/logs/agent/trajectory.json", "Path to write Harbor ATIF trajectory JSON (empty disables)")
@@ -120,11 +129,16 @@ func run(args []string) int {
 	obs := cli.NewTrajectoryObserver(trajectoryPath, sessionID, version, modelID, instruction)
 	defer func() { _ = obs.Flush() }()
 
+	gateCfg := gates.DefaultConfig()
+	gateCfg.Enabled = gatesEnabled
+	gateCfg.Budget.MaxRunOutputTokens = maxRunOutputTokens
+
 	engine, err := harness.NewEngine(harness.EngineConfig{
-		Model:    modelClient,
-		Store:    memstore.New(),
-		Env:      env,
-		Observer: obs,
+		Model:      modelClient,
+		Store:      memstore.New(),
+		Env:        env,
+		Observer:   obs,
+		GateConfig: &gateCfg,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: init harness engine: %v\n", err)
@@ -176,6 +190,9 @@ func run(args []string) int {
 	})
 	_ = obs.Flush()
 	if err != nil {
+		if outcome.FinalText != "" {
+			fmt.Fprintf(os.Stderr, "%s\n", outcome.FinalText)
+		}
 		fmt.Fprintf(os.Stderr, "run failed: %v\n", err)
 		return 1
 	}

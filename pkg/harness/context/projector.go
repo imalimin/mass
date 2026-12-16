@@ -225,8 +225,10 @@ func (p *Projector) Project(ctx context.Context, req core.RunRequest, records []
 		addBlock([]core.Message{SummaryMessage(sm.Text)}, []string{activeSummary.EventID}, sm.Through, activeSummary.RunID, "saved_summary")
 	}
 
-	// Index ToolOutcome records by CallID for O(1) pairing with AssistantStep ToolCalls.
+	// Index ToolOutcome records by CallID for O(1) pairing with AssistantStep ToolCalls,
+	// and pre-index ToolSuffix SystemNotices attached to specific CallIDs.
 	outcomesByCall := make(map[string]core.Record)
+	toolSuffixByCall := make(map[string][]core.Record)
 	for idx, r := range records {
 		seq := recordSeq(r, idx)
 		if seq <= meta.SummaryThrough {
@@ -234,6 +236,9 @@ func (p *Projector) Project(ctx context.Context, req core.RunRequest, records []
 		}
 		if r.Kind == core.RecordToolOutcome && r.ToolOutcome != nil {
 			outcomesByCall[r.ToolOutcome.CallID] = r
+		}
+		if r.Kind == core.RecordSystemNotice && r.SystemNotice != nil && r.SystemNotice.AttachToCallID != "" {
+			toolSuffixByCall[r.SystemNotice.AttachToCallID] = append(toolSuffixByCall[r.SystemNotice.AttachToCallID], r)
 		}
 	}
 
@@ -252,6 +257,11 @@ func (p *Projector) Project(ctx context.Context, req core.RunRequest, records []
 				addBlock([]core.Message{OverflowNotice(archivePath)}, []string{r.EventID}, seq, r.RunID, "overflow_notice")
 			}
 		case core.RecordSystemNotice:
+			// Notices targeting a ToolCallID are rendered as ToolSuffix on that tool message
+			// (or dropped automatically if that tool call was compacted out by SummaryThrough).
+			if r.SystemNotice != nil && r.SystemNotice.AttachToCallID != "" {
+				continue
+			}
 			if r.SystemNotice != nil && r.SystemNotice.Text != "" {
 				reason := r.SystemNotice.Kind
 				if reason == "" {
@@ -313,6 +323,34 @@ func (p *Projector) Project(ctx context.Context, req core.RunRequest, records []
 				rendered, truncated := p.renderToolOutcome(call.Name, *out)
 				if truncated {
 					reason = "fixed_result_excerpt"
+				}
+				if suffixes := toolSuffixByCall[call.ID]; len(suffixes) > 0 {
+					var sb strings.Builder
+					sb.WriteString(rendered)
+					for _, sr := range suffixes {
+						if sr.EventID != "" {
+							ids = append(ids, sr.EventID)
+						}
+						if sr.Sequence > maxSeq {
+							maxSeq = sr.Sequence
+						}
+						if sr.SystemNotice == nil {
+							continue
+						}
+						text := strings.TrimSpace(sr.SystemNotice.Text)
+						if text == "" {
+							continue
+						}
+						sb.WriteString("\n\n")
+						if strings.HasPrefix(text, "<system-reminder") {
+							sb.WriteString(text)
+						} else {
+							sb.WriteString("<system-reminder>\n")
+							sb.WriteString(text)
+							sb.WriteString("\n</system-reminder>")
+						}
+					}
+					rendered = sb.String()
 				}
 				nativeID := call.NativeID
 				if nativeID == "" {

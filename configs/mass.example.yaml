@@ -36,6 +36,8 @@ runtime:
   subagent:
     max_depth: 1
     max_summary_tokens: 4000
+  gates:
+    enabled: true # Event-driven Gates runtime guardrails (default true when omitted).
 creativity:
   agent_id: ""
   agent_workspace_id: ""

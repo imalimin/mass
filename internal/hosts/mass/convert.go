@@ -852,6 +852,8 @@ func mapHarnessError(err error) error {
 		return storage.ErrIntegrity
 	case errors.Is(err, harness.ErrWorkspace):
 		return storage.ErrWorkspace
+	case errors.Is(err, harness.ErrVerificationFailed):
+		return harness.ErrVerificationFailed
 	default:
 		return err
 	}

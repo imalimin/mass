@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/imalimin/mass/pkg/harness/budget"
 	hcontext "github.com/imalimin/mass/pkg/harness/context"
+	"github.com/imalimin/mass/pkg/harness/gates"
 	"github.com/imalimin/mass/pkg/harness/loop"
 	"github.com/imalimin/mass/pkg/harness/memstore"
 	"github.com/imalimin/mass/pkg/harness/model"
@@ -24,6 +25,8 @@ type EngineConfig struct {
 	Observer      Observer
 	Tools         []ToolHandler
 	DisableStdEnv bool
+	GateConfig    *gates.Config // nil defaults to gates.DefaultConfig()
+	Gates         []gates.Gate  // optional custom/verifier gates appended alongside builtins
 }
 
 // Engine is the single entry point for executing Agent Runs on pkg/harness.
@@ -160,7 +163,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (Outcome, error) {
 	if maxDepth <= 0 {
 		maxDepth = 1
 	}
-	reg.Register(&subagent.Runner{
+	subRunner := &subagent.Runner{
 		ParentRequest:    req,
 		Depth:            0,
 		MaxDepth:         maxDepth,
@@ -171,12 +174,14 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (Outcome, error) {
 		ParentBudget:     ctrl,
 		Registry:         reg,
 		Observer:         wrappedObs,
-	})
+	}
+	reg.Register(subRunner)
 
 	// Align compact_context in explicit tool lists when compression == "summary".
 	if len(req.Tools) > 0 {
 		req.Tools = alignCompactTool(req.Tools, req.Budget.Compression)
 		planner.Request = req
+		subRunner.ParentRequest = req
 	}
 
 	gw := &model.Gateway{
@@ -200,16 +205,114 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (Outcome, error) {
 		RunID:     req.RunID,
 	}
 
+	gateCfg := gates.DefaultConfig()
+	if e.cfg.GateConfig != nil {
+		gateCfg = *e.cfg.GateConfig
+	}
+
+	var engineering bool
+	if len(req.Tools) > 0 {
+		engineering = gates.HasEngineeringToolNames(req.Tools)
+	} else {
+		if resolved, rerr := reg.Resolve(nil); rerr == nil {
+			engineering = gates.HasEngineeringToolSpecs(resolved)
+		}
+	}
+
+	activeGates := gates.BuildBuiltinGates(gateCfg, engineering)
+	if len(e.cfg.Gates) > 0 {
+		activeGates = append(activeGates, e.cfg.Gates...)
+	}
+
+	var gateEngine *gates.Engine
+	var factTracker *gates.FactTracker
+	var envProbe gates.EnvProbe
+	if len(activeGates) > 0 {
+		gateEngine = gates.NewEngine(activeGates, gates.EngineOption{
+			GlobalCooldownSteps: gateCfg.GlobalCooldownSteps,
+			MaxStopBlocks:       gateCfg.RedBeforeGreen.MaxStopBlocks,
+		})
+		origInstr := ""
+		if req.InitialInput != nil {
+			origInstr = req.InitialInput.Text
+		}
+		factTracker = gates.NewFactTracker(
+			req.Budget.MaxSteps,
+			int64(req.Model.ContextWindow),
+			gateCfg.Budget.MaxRunOutputTokens,
+			origInstr,
+		)
+		envProbe = gates.NewEnvProbe(e.cfg.Env)
+	}
+
 	exec := &loop.Executor{
-		Planner:     planner,
-		Model:       gw,
-		Tools:       disp,
-		Control:     ctrl,
-		MaxSteps:    req.Budget.MaxSteps,
-		Compression: req.Budget.Compression,
+		Planner:       planner,
+		Model:         gw,
+		Tools:         disp,
+		Control:       ctrl,
+		Store:         e.cfg.Store,
+		Observer:      wrappedObs,
+		SessionID:     req.SessionID,
+		RunID:         req.RunID,
+		MaxSteps:      req.Budget.MaxSteps,
+		Compression:   req.Budget.Compression,
+		Gates:         gateEngine,
+		Facts:         factTracker,
+		EnvProbe:      envProbe,
+		SubAgentSpawn: &gateSubAgentSpawner{runner: subRunner, env: e.cfg.Env, commandTimeout: req.Budget.CommandTimeout},
 	}
 
 	return exec.Execute(ctx, req.StepsCompleted)
+}
+
+type gateSubAgentSpawner struct {
+	runner         *subagent.Runner
+	env            Environment
+	commandTimeout time.Duration
+}
+
+func (s *gateSubAgentSpawner) SpawnGateSubAgent(ctx context.Context, parentCallID string, req gates.SubAgentRequest) (gates.SubAgentResult, error) {
+	allowed := []string{ReadFileTool, GlobTool, GrepTool}
+	var extra []ToolHandler
+	if req.EnableReadOnlyExec && s.env != nil {
+		extra = append(extra, gates.NewReadOnlyCommandTool(s.env, s.commandTimeout))
+		allowed = append(allowed, gates.ReadOnlyCommandToolName)
+	}
+	maxSteps := req.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = 8
+	}
+	maxOut := req.MaxOutputTokens
+	if maxOut <= 0 {
+		maxOut = 15_000
+	}
+	role := req.Role
+	if role == "" {
+		role = string(req.Mode)
+	}
+	res, err := s.runner.Run(ctx, subagent.RunSpec{
+		ParentCallID:    parentCallID,
+		Role:            role,
+		Mode:            SubagentModeReadOnly,
+		Task:            req.Prompt,
+		SystemPrompt:    req.SystemPrompt,
+		Instructions:    req.SystemPrompt,
+		AllowedTools:    allowed,
+		ExtraTools:      extra,
+		MaxSteps:        maxSteps,
+		MaxOutputTokens: maxOut,
+		AllowNested:     false,
+		EnableCompact:   false,
+		PriorRecords:    nil,
+	})
+	return gates.SubAgentResult{
+		SubagentID: res.SubagentID,
+		Status:     res.Status,
+		FinalText:  res.FinalText,
+		ErrorCode:  res.ErrorCode,
+		StepsUsed:  res.StepsUsed,
+		FatalErr:   res.FatalErr,
+	}, err
 }
 
 func alignCompactTool(tools []string, compression string) []string {

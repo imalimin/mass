@@ -21,12 +21,26 @@ import (
 )
 
 const (
-	DefaultBaseURL       = "https://api.openai.com/v1"
-	DefaultTimeout       = 30 * time.Minute
-	maxRequestBodyBytes  = 4 << 20
-	maxResponseBodyBytes = 8 << 20
-	maxErrorBodyBytes    = 8192
+	DefaultBaseURL          = "https://api.openai.com/v1"
+	DefaultTimeout          = 30 * time.Minute
+	maxRequestBodyBytes     = 4 << 20
+	minResponseBodyBytes    = 64 << 20
+	maxResponseBodyBytesCap = 256 << 20
+	maxErrorBodyBytes       = 8192
 )
+
+func maxResponseBodyBytesFor(maxOutputTokens int) int64 {
+	limit := int64(minResponseBodyBytes)
+	if maxOutputTokens > 0 {
+		if derived := int64(maxOutputTokens) * 1024; derived > limit {
+			limit = derived
+		}
+	}
+	if limit > maxResponseBodyBytesCap {
+		limit = maxResponseBodyBytesCap
+	}
+	return limit
+}
 
 // Client implements core.ModelClient for OpenAI-compatible Chat Completions SSE endpoints
 // (OpenAI, DeepSeek, vLLM, Volcengine Ark OpenAI-compatible endpoints, etc.).
@@ -124,7 +138,7 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 			}
 			return reply, ctx.Err()
 		}
-		return reply, errors.New("model_transport_failed")
+		return reply, fmt.Errorf("model_transport_failed: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -149,7 +163,7 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 		return reply, &core.ModelFailure{Code: fmt.Sprintf("model_http_%d", resp.StatusCode), Status: resp.StatusCode, Retryable: false}
 	}
 
-	limited := &boundedReader{r: resp.Body, ctx: ctx, remaining: maxResponseBodyBytes}
+	limited := &boundedReader{r: resp.Body, ctx: ctx, remaining: maxResponseBodyBytesFor(req.Model.MaxOutputTokens)}
 	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 64<<10), 2<<20)
 
@@ -257,7 +271,7 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 			}
 			return reply, ctx.Err()
 		}
-		return reply, errors.New("model_stream_failed")
+		return reply, fmt.Errorf("model_stream_failed: %w", err)
 	}
 	if !sawDone && finishReason == "" {
 		return reply, core.ErrProtocol

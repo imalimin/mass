@@ -30,7 +30,7 @@ type recordDispatcher struct {
 	mu    sync.Mutex
 	order []string
 	caps  map[string]core.ToolCapabilities
-	fn    func(ctx context.Context, call core.ToolCall) error
+	fn    func(ctx context.Context, call core.ToolCall) (core.ToolResult, error)
 }
 
 func (d *recordDispatcher) Capabilities(name string) (core.ToolCapabilities, bool) {
@@ -38,14 +38,14 @@ func (d *recordDispatcher) Capabilities(name string) (core.ToolCapabilities, boo
 	return c, ok
 }
 
-func (d *recordDispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) error {
+func (d *recordDispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) (core.ToolResult, error) {
 	d.mu.Lock()
 	d.order = append(d.order, call.Name)
 	d.mu.Unlock()
 	if d.fn != nil {
 		return d.fn(ctx, call)
 	}
-	return nil
+	return core.ToolResult{CallID: call.ID, Status: "completed", SideEffect: "none", Complete: true}, nil
 }
 
 func TestLoopSchedulesSuspendableToolsAfterRegularCalls(t *testing.T) {
@@ -54,11 +54,11 @@ func TestLoopSchedulesSuspendableToolsAfterRegularCalls(t *testing.T) {
 			"custom_ask": {SuspendsRun: true},
 			"read_file":  {ReadOnly: true},
 		},
-		fn: func(_ context.Context, call core.ToolCall) error {
+		fn: func(_ context.Context, call core.ToolCall) (core.ToolResult, error) {
 			if call.Name == "custom_ask" {
-				return &core.WaitingInputError{Interaction: core.PendingInteraction{CallID: call.ID}}
+				return core.ToolResult{}, &core.WaitingInputError{Interaction: core.PendingInteraction{CallID: call.ID}}
 			}
-			return nil
+			return core.ToolResult{CallID: call.ID, Status: "completed", SideEffect: "none", Complete: true}, nil
 		},
 	}
 	exec := &Executor{

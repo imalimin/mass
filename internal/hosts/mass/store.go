@@ -101,6 +101,11 @@ func (rs *runState) getFatalErr() error {
 	return rs.fatalErr
 }
 
+type anchoredNotice struct {
+	afterAssistantEventID string
+	record                harness.Record
+}
+
 // Store bridges pkg/harness.RunStore to MASS's journal.Journal, resource.ContentStore,
 // trace.Recorder, and optional *storearchive.Runtime. It supports both archived
 // session.jsonl mode and SQL-only mariadb.Store mode.
@@ -117,6 +122,48 @@ type Store struct {
 
 	cacheMu sync.Mutex
 	cache   map[string][]byte
+
+	noticeMu        sync.Mutex
+	lastAssistantID string
+	runNotices      []anchoredNotice
+}
+
+func (s *Store) setLastAssistantID(id string) {
+	if id == "" {
+		return
+	}
+	s.noticeMu.Lock()
+	s.lastAssistantID = id
+	s.noticeMu.Unlock()
+}
+
+func (s *Store) appendRunNotice(rec harness.Record) {
+	if rec.EventID == "" {
+		rec.EventID = uuid.NewString()
+	}
+	if rec.RunID == "" {
+		rec.RunID = s.Snapshot.ID
+	}
+	if rec.OccurredAt.IsZero() {
+		rec.OccurredAt = time.Now().UTC()
+	}
+	s.noticeMu.Lock()
+	s.runNotices = append(s.runNotices, anchoredNotice{
+		afterAssistantEventID: s.lastAssistantID,
+		record:                rec,
+	})
+	s.noticeMu.Unlock()
+}
+
+func (s *Store) snapshotRunNotices() []anchoredNotice {
+	s.noticeMu.Lock()
+	defer s.noticeMu.Unlock()
+	if len(s.runNotices) == 0 {
+		return nil
+	}
+	out := make([]anchoredNotice, len(s.runNotices))
+	copy(out, s.runNotices)
+	return out
 }
 
 func (s *Store) readContent(ctx context.Context, objectID string, maxBytes int64) ([]byte, error) {
@@ -235,6 +282,18 @@ func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, er
 	usedTools := map[string]bool{}
 	var records []harness.Record
 	stepCounter := 0
+	notices := s.snapshotRunNotices()
+	noticesByAnchor := map[string][]harness.Record{}
+	var unanchoredNotices []harness.Record
+	for _, n := range notices {
+		if n.afterAssistantEventID != "" {
+			noticesByAnchor[n.afterAssistantEventID] = append(noticesByAnchor[n.afterAssistantEventID], n.record)
+		} else {
+			unanchoredNotices = append(unanchoredNotices, n.record)
+		}
+	}
+	emittedAnchor := map[string]bool{}
+	var maxSeenSeq int64
 
 	for _, e := range events {
 		if err := ctx.Err(); err != nil {
@@ -446,6 +505,29 @@ func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, er
 				},
 			})
 			records = append(records, toolRecords...)
+			stepMaxSeq := e.Sequence
+			for _, tr := range toolRecords {
+				if tr.Sequence > stepMaxSeq {
+					stepMaxSeq = tr.Sequence
+				}
+			}
+			if stepMaxSeq > maxSeenSeq {
+				maxSeenSeq = stepMaxSeq
+			}
+			if e.RunID == s.Snapshot.ID {
+				s.noticeMu.Lock()
+				if s.lastAssistantID == "" {
+					s.lastAssistantID = e.EventID
+				}
+				s.noticeMu.Unlock()
+			}
+			if anchored := noticesByAnchor[e.EventID]; len(anchored) > 0 {
+				emittedAnchor[e.EventID] = true
+				for _, n := range anchored {
+					n.Sequence = stepMaxSeq
+					records = append(records, n)
+				}
+			}
 
 		case "workspace.restored":
 			var d journal.RestoreData
@@ -511,6 +593,28 @@ func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, er
 		}
 	}
 
+	// Append any remaining run-scoped notices whose anchor wasn't seen yet.
+	for _, rec := range records {
+		if rec.Sequence > maxSeenSeq {
+			maxSeenSeq = rec.Sequence
+		}
+	}
+	for _, n := range notices {
+		if n.afterAssistantEventID != "" && emittedAnchor[n.afterAssistantEventID] {
+			continue
+		}
+		if n.afterAssistantEventID == "" {
+			continue
+		}
+		rec := n.record
+		rec.Sequence = maxSeenSeq
+		records = append(records, rec)
+	}
+	for _, rec := range unanchoredNotices {
+		rec.Sequence = maxSeenSeq
+		records = append(records, rec)
+	}
+
 	return records, nil
 }
 
@@ -545,6 +649,11 @@ func (s *Store) Append(ctx context.Context, _ string, records ...harness.Record)
 			if err := s.appendContextSummary(ctx, rec); err != nil {
 				return mapDomainError(err)
 			}
+		case harness.RecordSystemNotice:
+			if rec.SystemNotice == nil {
+				continue
+			}
+			s.appendRunNotice(rec)
 		}
 	}
 	return nil
@@ -587,6 +696,9 @@ func (s *Store) appendAssistantStep(ctx context.Context, rec harness.Record) err
 			}
 		}
 		_, err = resource.AppendRun(ctx, s.Journal, s.Snapshot, e)
+		if err == nil {
+			s.setLastAssistantID(e.EventID)
+		}
 		return err
 	}
 

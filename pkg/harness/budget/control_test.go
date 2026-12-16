@@ -62,7 +62,7 @@ func TestChildBudgetTokenRollupAndExplicitMaxTotalTokens(t *testing.T) {
 		MaxOutput:      500,
 		MaxTotalTokens: 300,
 	})
-	child := root.SpawnChild("sub1", 5)
+	child := root.SpawnChild("sub1", ChildOptions{MaxSteps: 5})
 
 	if err := child.Reserve(ctx, "c1", "model", 200); err != nil {
 		t.Fatalf("child reserve c1: %v", err)
@@ -91,5 +91,47 @@ func TestCheckPropagatesCancelCause(t *testing.T) {
 	ctrl := New(Config{MaxSteps: 2, Timeout: time.Minute})
 	if err := ctrl.Check(ctx); !errors.Is(err, sentinel) {
 		t.Fatalf("expected cancel cause %v, got %v", sentinel, err)
+	}
+}
+
+func TestChildMaxRunOutputTokensDoesNotPoisonParent(t *testing.T) {
+	ctx := context.Background()
+	root := New(Config{
+		StartedAt:          time.Now(),
+		Timeout:            time.Minute,
+		MaxSteps:           10,
+		MaxInputTokens:     10000,
+		MaxOutput:          5000,
+		MaxRunOutputTokens: 200000,
+	})
+	child := root.SpawnChild("audit1", ChildOptions{
+		MaxSteps:           8,
+		MaxRunOutputTokens: 15000,
+	})
+
+	if err := child.Reserve(ctx, "c1", "model", 5000); err != nil {
+		t.Fatalf("child reserve c1: %v", err)
+	}
+	// Child settles 15_000 output tokens -> exact boundary allowed on settle, next reserve hits cap.
+	if err := child.Settle("c1", core.Usage{Input: i64(2000), Output: i64(15000)}); err != nil {
+		t.Fatalf("child settle c1: %v", err)
+	}
+	if err := child.Reserve(ctx, "c2", "model", 1000); !errors.Is(err, core.ErrBudget) {
+		t.Fatalf("expected ErrBudget on child MaxRunOutputTokens, got %v", err)
+	}
+	if !child.OutputBudgetExceeded() {
+		t.Fatal("expected child OutputBudgetExceeded() == true")
+	}
+	if root.TokenBudgetExceeded() || root.OutputBudgetExceeded() {
+		t.Fatal("child MaxRunOutputTokens must NOT mark parent tokenBudgetExceeded")
+	}
+	// Parent can still reserve normally.
+	if err := root.Reserve(ctx, "p1", "model", 1000); err != nil {
+		t.Fatalf("parent reserve after child output cap should succeed: %v", err)
+	}
+	// Usage still rolls up to parent.
+	u := root.Usage()
+	if u.Output == nil || *u.Output != 15000 {
+		t.Fatalf("expected child output rolled up to root, got %+v", u)
 	}
 }

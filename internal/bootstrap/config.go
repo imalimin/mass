@@ -71,6 +71,9 @@ type Config struct {
 			MaxDepth         int `yaml:"max_depth"`
 			MaxSummaryTokens int `yaml:"max_summary_tokens"`
 		} `yaml:"subagent"`
+		Gates struct {
+			Enabled *bool `yaml:"enabled"`
+		} `yaml:"gates"`
 	} `yaml:"runtime"`
 	Creativity struct {
 		AgentID          string `yaml:"agent_id"`

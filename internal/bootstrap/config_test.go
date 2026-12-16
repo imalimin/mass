@@ -291,3 +291,28 @@ func TestToolOutputConfiguration(t *testing.T) {
 		})
 	}
 }
+
+func TestGatesConfigurationParsing(t *testing.T) {
+	// Omitted runtime.gates.enabled leaves pointer nil (default true at runtime).
+	c1, err := ParseConfig([]byte("runtime:\n  workspace_temp_root: /tmp/w\n"))
+	if err != nil {
+		t.Fatalf("parse omitted gates config: %v", err)
+	}
+	if c1.Runtime.Gates.Enabled != nil {
+		t.Fatalf("expected nil Runtime.Gates.Enabled when omitted, got %v", *c1.Runtime.Gates.Enabled)
+	}
+
+	// Explicit false parses cleanly.
+	c2, err := ParseConfig([]byte("runtime:\n  gates:\n    enabled: false\n"))
+	if err != nil {
+		t.Fatalf("parse gates.enabled=false: %v", err)
+	}
+	if c2.Runtime.Gates.Enabled == nil || *c2.Runtime.Gates.Enabled {
+		t.Fatalf("expected Runtime.Gates.Enabled=false, got %v", c2.Runtime.Gates.Enabled)
+	}
+
+	// Unknown extra gate fields are rejected (mass.yaml exposes only runtime.gates.enabled).
+	if _, err := ParseConfig([]byte("runtime:\n  gates:\n    enabled: true\n    max_output_tokens: 100000\n")); err == nil {
+		t.Fatal("expected unknown runtime.gates field to be rejected")
+	}
+}

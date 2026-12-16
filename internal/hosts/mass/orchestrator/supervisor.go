@@ -128,6 +128,7 @@ func Code(err error) string {
 		run.ErrPermission,
 		run.ErrVisionUnsupported, harness.ErrVisionUnsupported,
 		storage.ErrWorkspace, harness.ErrWorkspace,
+		harness.ErrVerificationFailed,
 	} {
 		if errors.Is(err, candidate) {
 			return candidate.Error()

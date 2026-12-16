@@ -15,6 +15,7 @@ import (
 	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/trace"
 	"github.com/imalimin/mass/pkg/harness"
+	"github.com/imalimin/mass/pkg/harness/gates"
 )
 
 // RunnerConfig configures a single MASS Run backed by pkg/harness.Engine.
@@ -44,6 +45,7 @@ type RunnerConfig struct {
 	EmergencyTargetPercent int
 	SubagentMaxDepth       int
 	SubagentMaxSummary     int
+	GatesEnabled           *bool // nil defaults to true
 }
 
 type runnerAdapter struct {
@@ -117,12 +119,18 @@ func (r *runnerAdapter) Execute(ctx context.Context, s run.Snapshot) (run.Outcom
 		&webTool{service: cfg.Web, snapshot: s},
 	}
 
+	gateCfg := gates.DefaultConfig()
+	if cfg.GatesEnabled != nil {
+		gateCfg.Enabled = *cfg.GatesEnabled
+	}
+
 	engine, err := harness.NewEngine(harness.EngineConfig{
-		Model:    client,
-		Store:    store,
-		Env:      env,
-		Observer: obs,
-		Tools:    hostTools,
+		Model:      client,
+		Store:      store,
+		Env:        env,
+		Observer:   obs,
+		Tools:      hostTools,
+		GateConfig: &gateCfg,
 	})
 	if err != nil {
 		return run.Outcome{}, mapHarnessError(err)

@@ -53,7 +53,7 @@ func TestDispatcherValidationWaitingInputAndUnknownEffect(t *testing.T) {
 	disp := &Dispatcher{Registry: reg, Store: store, SessionID: "s1", RunID: "r1"}
 
 	// 1. WaitingInputError passes straight through without writing a ToolOutcome record.
-	err := disp.DispatchAndRecord(ctx, core.ToolCall{
+	_, err := disp.DispatchAndRecord(ctx, core.ToolCall{
 		ID:              "c1",
 		Name:            "ask_user",
 		Arguments:       `{"q":"continue?"}`,
@@ -69,13 +69,17 @@ func TestDispatcherValidationWaitingInputAndUnknownEffect(t *testing.T) {
 	}
 
 	// 2. Invalid schema arguments produce recoverable failed ToolOutcome (nil returned).
-	if err := disp.DispatchAndRecord(ctx, core.ToolCall{
+	res, err := disp.DispatchAndRecord(ctx, core.ToolCall{
 		ID:              "c2",
 		Name:            "ask_user",
 		Arguments:       `{}`,
 		ResponseEventID: "resp1",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("expected recoverable invalid_tool_input, got %v", err)
+	}
+	if res.Error != "invalid_tool_input" || res.Status != "failed" {
+		t.Fatalf("unexpected returned ToolResult: %+v", res)
 	}
 	hist, _ = store.LoadHistory(ctx, "s1")
 	if len(hist) != 1 || hist[0].ToolOutcome.Error != "invalid_tool_input" {
@@ -83,7 +87,7 @@ func TestDispatcherValidationWaitingInputAndUnknownEffect(t *testing.T) {
 	}
 
 	// 3. Unclassified error triggers ErrUnknownEffect.
-	err = disp.DispatchAndRecord(ctx, core.ToolCall{
+	_, err = disp.DispatchAndRecord(ctx, core.ToolCall{
 		ID:              "c3",
 		Name:            "boom",
 		Arguments:       `{}`,

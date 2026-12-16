@@ -388,6 +388,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			EmergencyTargetPercent: c.Runtime.Context.EmergencyTargetPercent,
 			SubagentMaxDepth:       max(1, c.Runtime.Subagent.MaxDepth),
 			SubagentMaxSummary:     c.Runtime.Subagent.MaxSummaryTokens,
+			GatesEnabled:           c.Runtime.Gates.Enabled,
 			OnSubagentProgress: func(p run.SubagentProgress) {
 				if live != nil {
 					live.Subagent(s.SpaceID, s.ID, p)

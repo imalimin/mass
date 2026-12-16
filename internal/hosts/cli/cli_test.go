@@ -135,4 +135,34 @@ func TestTrajectoryObserverIncrementalAtomicFlushAndSubagentUsage(t *testing.T) 
 	if got.FinalMetrics.TotalPromptTokens != 150 || got.FinalMetrics.TotalCompletionTokens != 35 || got.FinalMetrics.SubagentTurns != 1 {
 		t.Fatalf("unexpected trajectory metrics: %+v", got.FinalMetrics)
 	}
+
+	// Emit a gate termination audit event and verify ATIF extra fields flush cleanly.
+	obs.Emit(context.Background(), harness.Event{
+		Kind:      harness.EventGateAction,
+		Timestamp: time.Now().UTC(),
+		Step:      4,
+		GateAudit: &harness.GateAuditRecord{
+			Event:           "before_stop",
+			GateName:        "declarative_verifier",
+			Action:          "terminate",
+			Priority:        90,
+			TerminationCode: "verification_failed",
+			Evidence:        "missing deliverable.txt",
+		},
+	})
+	raw, err = os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read trajectory after gate action: %v", err)
+	}
+	var gotAfter ATIFTrajectory
+	if err := json.Unmarshal(raw, &gotAfter); err != nil {
+		t.Fatalf("unmarshal trajectory after gate action: %v", err)
+	}
+	if gotAfter.Extra["termination_reason"] != "verification_failed" || gotAfter.Extra["termination_evidence"] != "missing deliverable.txt" {
+		t.Fatalf("expected ATIF termination fields, got extra=%+v", gotAfter.Extra)
+	}
+	events, ok := gotAfter.Extra["gate_events"].([]any)
+	if !ok || len(events) != 1 {
+		t.Fatalf("expected 1 gate_event in ATIF extra, got %+v", gotAfter.Extra["gate_events"])
+	}
 }

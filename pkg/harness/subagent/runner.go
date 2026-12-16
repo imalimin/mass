@@ -1,5 +1,7 @@
-// Package subagent implements the built-in run_subagent ToolHandler using an
-// isolated per-invocation memstore plus RunStore-backed cross-turn resume_id persistence.
+// Package subagent implements the built-in run_subagent ToolHandler and the shared
+// Runner.Run execution kernel reused by Event-driven Gate sub-agents (advisory audits
+// and pre-stop verifiers), using isolated per-invocation memstores plus RunStore-backed
+// cross-turn resume_id persistence.
 package subagent
 
 import (
@@ -36,7 +38,49 @@ func newShortID() string {
 	return string(out[:])
 }
 
-// Runner implements core.ToolHandler for run_subagent with bounded nesting depth.
+// RunSpec describes a single isolated sub-agent execution executed by Runner.Run.
+// Shared by both the run_subagent tool and Event-driven Gate sub-agents.
+type RunSpec struct {
+	SubagentID      string             // auto-generated shortID when empty
+	ParentCallID    string             // call.ID for run_subagent; synthetic ID e.g. "gate:<name>:step-<n>" for Gates
+	Role            string             // e.g. "independent_audit" / "task_verifier"
+	Mode            string             // "read_only" | "workspace"
+	Task            string             // injected as the child memstore's UserTurn
+	PlatformPrompt  string             // non-empty overrides default subagentPlatformInstructions
+	SystemPrompt    string             // child system prompt
+	Instructions    string             // persisted on SubagentTurn.Instructions
+	Skills          []core.SkillMeta   // optional bound skills (overrides parent skills when non-nil)
+	AllowedTools    []string           // explicit tool allowlist cloned from parent Registry
+	ExtraTools      []core.ToolHandler // optional extra handlers (e.g. Gate's read_only_command)
+	MaxSteps        int                // >0 overrides parent MaxSteps
+	MaxOutputTokens int64              // >0 imposes child cumulative output token hard cap
+	AllowNested     bool               // Gate sub-agents always set false
+	EnableCompact   bool               // Gate sub-agents always set false
+	PriorRecords    []core.Record      // populated only by run_subagent resume_id; Gate sets nil
+
+	AgentAlias  string
+	AgentID     string
+	VersionID   string
+	ResumedFrom string
+}
+
+// RunResult is the structured execution summary returned by Runner.Run.
+type RunResult struct {
+	SubagentID   string
+	Status       string // "succeeded" | "failed" | "cancelled"
+	FinalText    string
+	ErrorCode    string
+	ErrorDetail  string
+	SideEffect   string
+	StepsUsed    int
+	DurationMS   int64
+	TouchedFiles []string
+	Usage        core.Usage
+	FatalErr     error // non-nil only on parent cancellation/timeout/parent global budget exhaustion/unknown effect
+}
+
+// Runner implements core.ToolHandler for run_subagent and serves as the unified
+// execution engine for Gate-spawned isolated sub-agents.
 type Runner struct {
 	ParentRequest    core.RunRequest
 	ParentSubagentID string
@@ -85,6 +129,352 @@ func (r *Runner) Spec() core.ToolSpec {
 	}
 }
 
+// Run executes an isolated sub-agent according to spec.
+// Child loop.Executor always runs with Gates: nil to prevent recursive gate triggers.
+func (r *Runner) Run(ctx context.Context, spec RunSpec) (RunResult, error) {
+	if err := ctx.Err(); err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return RunResult{FatalErr: cause}, cause
+		}
+		return RunResult{FatalErr: err}, err
+	}
+
+	startedAt := time.Now().UTC()
+	subagentID := spec.SubagentID
+	if subagentID == "" {
+		subagentID = newShortID()
+	}
+	mode := spec.Mode
+	if mode == "" {
+		mode = core.SubagentModeReadOnly
+	}
+	nextDepth := r.Depth + 1
+	maxDepth := r.MaxDepth
+	if maxDepth < 1 {
+		maxDepth = 1
+	}
+
+	// Isolated memstore for this turn, falling back to ParentStore for shared blobs & subagent history.
+	childStore := memstore.NewWithParent(r.ParentStore)
+	if len(spec.PriorRecords) > 0 {
+		if err := childStore.Append(ctx, r.ParentRequest.SessionID, spec.PriorRecords...); err != nil {
+			return RunResult{SubagentID: subagentID, FatalErr: err}, err
+		}
+	}
+	userEventID := uuid.NewString()
+	if err := childStore.Append(ctx, r.ParentRequest.SessionID, core.Record{
+		EventID:    userEventID,
+		RunID:      subagentID,
+		OccurredAt: startedAt,
+		Kind:       core.RecordUserTurn,
+		UserTurn:   &core.UserTurnRecord{Text: spec.Task},
+	}); err != nil {
+		return RunResult{SubagentID: subagentID, FatalErr: err}, err
+	}
+
+	// Assemble child Registry strictly from spec.AllowedTools + spec.ExtraTools (never leaking parent tools).
+	childReg := tool.NewRegistry()
+	seenTool := make(map[string]bool, len(spec.AllowedTools)+len(spec.ExtraTools))
+	effectiveAllowed := make([]string, 0, len(spec.AllowedTools)+len(spec.ExtraTools))
+	for _, name := range spec.AllowedTools {
+		if seenTool[name] || name == "" {
+			continue
+		}
+		if name == core.CompactContextTool && !spec.EnableCompact {
+			continue
+		}
+		if name == core.SubagentTool && !spec.AllowNested {
+			continue
+		}
+		if r.Registry != nil {
+			if h, ok := r.Registry.Get(name); ok {
+				childReg.Register(h)
+				seenTool[name] = true
+				effectiveAllowed = append(effectiveAllowed, name)
+			}
+		}
+	}
+	for _, extra := range spec.ExtraTools {
+		if extra == nil {
+			continue
+		}
+		name := extra.Spec().Name
+		if name == "" {
+			continue
+		}
+		childReg.Register(extra)
+		if !seenTool[name] {
+			seenTool[name] = true
+			effectiveAllowed = append(effectiveAllowed, name)
+		}
+	}
+
+	childReq := r.ParentRequest
+	childReq.RunID = subagentID
+	if spec.PlatformPrompt != "" {
+		childReq.PlatformPrompt = spec.PlatformPrompt
+	} else {
+		childReq.PlatformPrompt = subagentPlatformInstructions(mode, spec.Role, r.ParentRequest.Budget.ContextExcerptBytes)
+	}
+	childReq.SystemPrompt = spec.SystemPrompt
+	childReq.Subagents = nil
+	childReq.Tools = effectiveAllowed
+	childReq.InitialInput = nil
+	childReq.StepsCompleted = 0
+	if spec.Skills != nil {
+		childReq.Skills = append([]core.SkillMeta(nil), spec.Skills...)
+	}
+	if spec.MaxSteps > 0 {
+		childReq.Budget.MaxSteps = spec.MaxSteps
+	}
+	if childReq.Budget.MaxSteps <= 0 {
+		childReq.Budget.MaxSteps = 8
+	}
+	if !spec.EnableCompact {
+		childReq.Budget.Compression = ""
+	}
+
+	var childBudget *budget.Controller
+	if r.ParentBudget != nil {
+		childBudget = r.ParentBudget.SpawnChild(subagentID, budget.ChildOptions{
+			MaxSteps:           childReq.Budget.MaxSteps,
+			MaxRunOutputTokens: spec.MaxOutputTokens,
+		})
+	} else {
+		childBudget = budget.New(budget.Config{
+			SessionID:          childReq.SessionID,
+			RunID:              subagentID,
+			StartedAt:          startedAt,
+			Timeout:            childReq.Budget.Timeout,
+			MaxSteps:           childReq.Budget.MaxSteps,
+			MaxInputTokens:     childReq.Budget.MaxInputTokens,
+			MaxOutput:          childReq.Model.MaxOutputTokens,
+			MaxTotalTokens:     childReq.Budget.MaxTotalTokens,
+			MaxRunOutputTokens: spec.MaxOutputTokens,
+			Observer:           r.obs(),
+		})
+	}
+
+	tracker := &progressTracker{
+		sessionID:    r.ParentRequest.SessionID,
+		rootRunID:    r.ParentRequest.RunID,
+		subagentID:   subagentID,
+		parentCallID: spec.ParentCallID,
+		role:         spec.Role,
+		agentAlias:   spec.AgentAlias,
+		resumedFrom:  spec.ResumedFrom,
+		mode:         mode,
+		startedAt:    startedAt,
+		observer:     r.obs(),
+		touched:      map[string]bool{},
+	}
+	tracker.emit(ctx, "running", "")
+
+	childPlanner := &hcontext.Planner{
+		Store:                  childStore,
+		Env:                    r.Env,
+		Observer:               tracker,
+		Tools:                  childReg,
+		Request:                childReq,
+		SubagentID:             subagentID,
+		EmergencyTargetPercent: childReq.Budget.EmergencyTargetPercent,
+	}
+	if spec.EnableCompact && hasName(effectiveAllowed, core.CompactContextTool) {
+		childReg.Register(hcontext.NewCompactTool(childPlanner))
+	}
+	if spec.AllowNested && nextDepth < maxDepth && hasName(effectiveAllowed, core.SubagentTool) {
+		childReg.Register(&Runner{
+			ParentRequest:    childReq,
+			ParentSubagentID: subagentID,
+			Depth:            nextDepth,
+			MaxDepth:         maxDepth,
+			MaxSummaryTokens: r.MaxSummaryTokens,
+			Client:           r.Client,
+			ParentStore:      r.ParentStore,
+			Env:              r.Env,
+			ParentBudget:     childBudget,
+			Registry:         childReg,
+			Observer:         r.obs(),
+		})
+	}
+
+	childModel := &model.Gateway{
+		Client:     r.Client,
+		Store:      childStore,
+		Budget:     childBudget,
+		Observer:   tracker,
+		SessionID:  childReq.SessionID,
+		RunID:      subagentID,
+		SubagentID: subagentID,
+		Model:      childReq.Model,
+	}
+	childDisp := &tool.Dispatcher{
+		Registry:   childReg,
+		Enabled:    effectiveAllowed,
+		Budget:     childBudget,
+		Store:      childStore,
+		Observer:   tracker,
+		SessionID:  childReq.SessionID,
+		RunID:      subagentID,
+		SubagentID: subagentID,
+	}
+	// Invariant: child loops ALWAYS run with Gates: nil to eliminate recursive gate triggers.
+	childLoop := &loop.Executor{
+		Planner:     childPlanner,
+		Model:       childModel,
+		Tools:       childDisp,
+		Control:     childBudget,
+		Store:       childStore,
+		Observer:    tracker,
+		SessionID:   childReq.SessionID,
+		RunID:       subagentID,
+		MaxSteps:    childReq.Budget.MaxSteps,
+		Compression: childReq.Budget.Compression,
+		Gates:       nil,
+	}
+
+	outcome, execErr := childLoop.Execute(ctx, 0)
+	finishedAt := time.Now().UTC()
+	durationMS := finishedAt.Sub(startedAt).Milliseconds()
+
+	stepsUsed, touchedFiles, sideEffect := tracker.snapshot()
+	usage := childBudget.Usage()
+	if mode == core.SubagentModeReadOnly {
+		sideEffect = "none"
+	}
+
+	status := "succeeded"
+	errCode := ""
+	errDetail := ""
+	var fatalErr error
+
+	if execErr != nil {
+		status = "failed"
+		switch {
+		case ctx.Err() != nil:
+			if errors.Is(context.Cause(ctx), core.ErrCancelled) {
+				status = "cancelled"
+				errCode = "run_cancelled"
+			} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				errCode = "run_timeout"
+			} else {
+				errCode = "interrupted"
+			}
+			fatalErr = context.Cause(ctx)
+			if fatalErr == nil {
+				fatalErr = ctx.Err()
+			}
+		case errors.Is(execErr, core.ErrCancelled):
+			status = "cancelled"
+			errCode = "run_cancelled"
+			fatalErr = execErr
+		case errors.Is(execErr, core.ErrUnknownEffect) || sideEffect == "unknown":
+			errCode = "tool_effect_unknown"
+			sideEffect = "unknown"
+			fatalErr = core.ErrUnknownEffect
+		case errors.Is(execErr, core.ErrBudget):
+			if r.ParentBudget != nil && (r.ParentBudget.Check(ctx) != nil || r.ParentBudget.TokenBudgetExceeded()) {
+				errCode = "budget_exceeded"
+				fatalErr = core.ErrBudget
+			} else if childBudget.OutputBudgetExceeded() {
+				errCode = "subagent_max_output"
+				errDetail = fmt.Sprintf("Sub-Agent reached its output token cap (%d tokens) without a final response.", spec.MaxOutputTokens)
+			} else {
+				errCode = "subagent_max_steps"
+				errDetail = fmt.Sprintf("Sub-Agent reached the step limit (%d steps) without a final response.", childReq.Budget.MaxSteps)
+			}
+		case errors.Is(execErr, core.ErrOverflow):
+			errCode = "subagent_context_overflow"
+			errDetail = "Sub-Agent exceeded its context window."
+		default:
+			errCode = "subagent_model_failed"
+			errDetail = fmt.Sprintf("Sub-Agent failed (%v).", execErr)
+		}
+	}
+
+	// Collect records produced exclusively in this turn for cross-turn resume_id persistence.
+	allChildRecords, _ := childStore.LoadHistory(context.WithoutCancel(ctx), childReq.SessionID)
+	turnRecords := make([]core.Record, 0)
+	var turnSummaries []core.ContextSummaryRecord
+	seenUser := false
+	for _, rec := range allChildRecords {
+		if rec.EventID == userEventID {
+			seenUser = true
+		}
+		if !seenUser {
+			continue
+		}
+		turnRecords = append(turnRecords, rec)
+		if rec.Kind == core.RecordContextSummary && rec.ContextSummary != nil {
+			turnSummaries = append(turnSummaries, *rec.ContextSummary)
+		}
+	}
+
+	turn := core.SubagentTurn{
+		RunID:            r.ParentRequest.RunID,
+		UserEventID:      userEventID,
+		SubagentID:       subagentID,
+		ParentCallID:     spec.ParentCallID,
+		ParentSubagentID: r.ParentSubagentID,
+		Depth:            nextDepth,
+		Role:             spec.Role,
+		Mode:             mode,
+		Tools:            effectiveAllowed,
+		Task:             spec.Task,
+		Instructions:     spec.Instructions,
+		AgentAlias:       spec.AgentAlias,
+		AgentID:          spec.AgentID,
+		VersionID:        spec.VersionID,
+		ResumedFrom:      spec.ResumedFrom,
+		StartedAt:        startedAt,
+		FinishedAt:       finishedAt,
+		DurationMS:       durationMS,
+		Status:           status,
+		Error:            errCode,
+		SideEffect:       sideEffect,
+		StepsUsed:        stepsUsed,
+		FinalEventID:     outcome.FinalResponseEventID,
+		TouchedFiles:     touchedFiles,
+		Usage:            usage,
+		Records:          turnRecords,
+		Summaries:        turnSummaries,
+	}
+	if r.ParentStore != nil {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = r.ParentStore.SaveSubagentTurn(saveCtx, r.ParentRequest.SessionID, turn)
+		cancel()
+	}
+
+	turnCopy := turn
+	tracker.emit(context.WithoutCancel(ctx), status, errCode)
+	r.obs().Emit(context.WithoutCancel(ctx), core.Event{
+		Kind:         core.EventSubagentFinished,
+		Timestamp:    finishedAt,
+		SessionID:    r.ParentRequest.SessionID,
+		RunID:        r.ParentRequest.RunID,
+		SubagentID:   subagentID,
+		CallID:       spec.ParentCallID,
+		Status:       status,
+		Error:        errCode,
+		DurationMS:   &durationMS,
+		SubagentTurn: &turnCopy,
+	})
+
+	return RunResult{
+		SubagentID:   subagentID,
+		Status:       status,
+		FinalText:    outcome.FinalText,
+		ErrorCode:    errCode,
+		ErrorDetail:  errDetail,
+		SideEffect:   sideEffect,
+		StepsUsed:    stepsUsed,
+		DurationMS:   durationMS,
+		TouchedFiles: touchedFiles,
+		Usage:        usage,
+		FatalErr:     fatalErr,
+	}, fatalErr
+}
+
 func (r *Runner) Execute(ctx context.Context, call core.ToolCall, args map[string]any) (core.ToolResult, error) {
 	if err := ctx.Err(); err != nil {
 		if cause := context.Cause(ctx); cause != nil {
@@ -93,7 +483,6 @@ func (r *Runner) Execute(ctx context.Context, call core.ToolCall, args map[strin
 		return core.ToolResult{}, err
 	}
 
-	startedAt := time.Now().UTC()
 	task, _ := args["task"].(string)
 	role, _ := args["role"].(string)
 	instructions, _ := args["instructions"].(string)
@@ -121,6 +510,7 @@ func (r *Runner) Execute(ctx context.Context, call core.ToolCall, args map[strin
 	var agentAlias, agentID, versionID string
 	var namedSpec *core.SubagentSpec
 	var priorToolFilter map[string]bool
+	var priorRecords []core.Record
 
 	if resumeID != "" {
 		if r.ParentStore == nil {
@@ -162,6 +552,9 @@ func (r *Runner) Execute(ctx context.Context, call core.ToolCall, args map[strin
 				priorToolFilter[name] = true
 			}
 		}
+		for _, prevTurn := range hist.Turns {
+			priorRecords = append(priorRecords, prevTurn.Records...)
+		}
 	} else {
 		subagentID = newShortID()
 		if alias != "" {
@@ -197,266 +590,43 @@ func (r *Runner) Execute(ctx context.Context, call core.ToolCall, args map[strin
 	mode := resolveMode(requestedMode, resumed, namedSpec, parentSpecs)
 	allowedNames := r.filterToolNames(parentSpecs, namedSpec, priorToolFilter, mode, nextDepth, maxDepth)
 
-	// Isolated memstore for this turn, falling back to ParentStore for shared blobs & subagent history.
-	childStore := memstore.NewWithParent(r.ParentStore)
-	if resumed != nil {
-		for _, prevTurn := range resumed.Turns {
-			if len(prevTurn.Records) > 0 {
-				if err := childStore.Append(ctx, r.ParentRequest.SessionID, prevTurn.Records...); err != nil {
-					return core.ToolResult{}, err
-				}
-			}
-		}
-	}
-	userEventID := uuid.NewString()
-	if err := childStore.Append(ctx, r.ParentRequest.SessionID, core.Record{
-		EventID:    userEventID,
-		RunID:      subagentID,
-		OccurredAt: startedAt,
-		Kind:       core.RecordUserTurn,
-		UserTurn:   &core.UserTurnRecord{Text: task},
-	}); err != nil {
-		return core.ToolResult{}, err
-	}
-
-	childReq := r.ParentRequest
-	childReq.RunID = subagentID
-	childReq.PlatformPrompt = subagentPlatformInstructions(mode, role, r.ParentRequest.Budget.ContextExcerptBytes)
-	childReq.SystemPrompt = buildChildInstructions(namedSpec, instructions, role, mode)
-	childReq.Subagents = nil
-	childReq.Tools = allowedNames
-	childReq.InitialInput = nil
-	childReq.StepsCompleted = 0
+	var skills []core.SkillMeta
 	if namedSpec != nil {
-		childReq.Skills = append([]core.SkillMeta(nil), namedSpec.Skills...)
+		skills = append([]core.SkillMeta(nil), namedSpec.Skills...)
 	}
 
-	var childBudget *budget.Controller
-	if r.ParentBudget != nil {
-		childBudget = r.ParentBudget.SpawnChild(subagentID, childReq.Budget.MaxSteps)
-	} else {
-		childBudget = budget.New(budget.Config{
-			SessionID:      childReq.SessionID,
-			RunID:          subagentID,
-			StartedAt:      startedAt,
-			Timeout:        childReq.Budget.Timeout,
-			MaxSteps:       childReq.Budget.MaxSteps,
-			MaxInputTokens: childReq.Budget.MaxInputTokens,
-			MaxOutput:      childReq.Model.MaxOutputTokens,
-			MaxTotalTokens: childReq.Budget.MaxTotalTokens,
-			Observer:       r.obs(),
-		})
-	}
-
-	tracker := &progressTracker{
-		sessionID:    r.ParentRequest.SessionID,
-		rootRunID:    r.ParentRequest.RunID,
-		subagentID:   subagentID,
-		parentCallID: call.ID,
-		role:         role,
-		agentAlias:   agentAlias,
-		resumedFrom:  resumedFrom,
-		mode:         mode,
-		startedAt:    startedAt,
-		observer:     r.obs(),
-		touched:      map[string]bool{},
-	}
-	tracker.emit(ctx, "running", "")
-
-	childReg := r.Registry.Clone(allowedNames)
-	childPlanner := &hcontext.Planner{
-		Store:                  childStore,
-		Env:                    r.Env,
-		Observer:               tracker,
-		Tools:                  childReg,
-		Request:                childReq,
-		SubagentID:             subagentID,
-		EmergencyTargetPercent: childReq.Budget.EmergencyTargetPercent,
-	}
-	if hasName(allowedNames, core.CompactContextTool) {
-		childReg.Register(hcontext.NewCompactTool(childPlanner))
-	}
-	if nextDepth < maxDepth && hasName(allowedNames, core.SubagentTool) {
-		childReg.Register(&Runner{
-			ParentRequest:    childReq,
-			ParentSubagentID: subagentID,
-			Depth:            nextDepth,
-			MaxDepth:         maxDepth,
-			MaxSummaryTokens: r.MaxSummaryTokens,
-			Client:           r.Client,
-			ParentStore:      r.ParentStore,
-			Env:              r.Env,
-			ParentBudget:     childBudget,
-			Registry:         childReg,
-			Observer:         r.obs(),
-		})
-	}
-
-	childModel := &model.Gateway{
-		Client:     r.Client,
-		Store:      childStore,
-		Budget:     childBudget,
-		Observer:   tracker,
-		SessionID:  childReq.SessionID,
-		RunID:      subagentID,
-		SubagentID: subagentID,
-		Model:      childReq.Model,
-	}
-	childDisp := &tool.Dispatcher{
-		Registry:   childReg,
-		Enabled:    allowedNames,
-		Budget:     childBudget,
-		Store:      childStore,
-		Observer:   tracker,
-		SessionID:  childReq.SessionID,
-		RunID:      subagentID,
-		SubagentID: subagentID,
-	}
-	childLoop := &loop.Executor{
-		Planner:     childPlanner,
-		Model:       childModel,
-		Tools:       childDisp,
-		Control:     childBudget,
-		MaxSteps:    childReq.Budget.MaxSteps,
-		Compression: childReq.Budget.Compression,
-	}
-
-	outcome, execErr := childLoop.Execute(ctx, 0)
-	finishedAt := time.Now().UTC()
-	durationMS := finishedAt.Sub(startedAt).Milliseconds()
-
-	stepsUsed, touchedFiles, sideEffect := tracker.snapshot()
-	usage := childBudget.Usage()
-	if mode == core.SubagentModeReadOnly {
-		sideEffect = "none"
-	}
-
-	status := "succeeded"
-	errCode := ""
-	errDetail := ""
-	var fatalErr error
-	summary := outcome.FinalText
-
-	if execErr != nil {
-		status = "failed"
-		switch {
-		case ctx.Err() != nil:
-			if errors.Is(context.Cause(ctx), core.ErrCancelled) {
-				status = "cancelled"
-				errCode = "run_cancelled"
-			} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				errCode = "run_timeout"
-			} else {
-				errCode = "interrupted"
-			}
-			fatalErr = context.Cause(ctx)
-			if fatalErr == nil {
-				fatalErr = ctx.Err()
-			}
-		case errors.Is(execErr, core.ErrCancelled):
-			status = "cancelled"
-			errCode = "run_cancelled"
-			fatalErr = execErr
-		case errors.Is(execErr, core.ErrUnknownEffect) || sideEffect == "unknown":
-			errCode = "tool_effect_unknown"
-			sideEffect = "unknown"
-			fatalErr = core.ErrUnknownEffect
-		case errors.Is(execErr, core.ErrBudget):
-			if r.ParentBudget != nil && (r.ParentBudget.Check(ctx) != nil || r.ParentBudget.TokenBudgetExceeded()) {
-				errCode = "budget_exceeded"
-				fatalErr = core.ErrBudget
-			} else {
-				errCode = "subagent_max_steps"
-				errDetail = fmt.Sprintf("Sub-Agent reached the step limit (%d steps) without a final response.", childReq.Budget.MaxSteps)
-			}
-		case errors.Is(execErr, core.ErrOverflow):
-			errCode = "subagent_context_overflow"
-			errDetail = "Sub-Agent exceeded its context window."
-		default:
-			errCode = "subagent_model_failed"
-			errDetail = fmt.Sprintf("Sub-Agent failed (%v).", execErr)
-		}
-	}
-
-	// Collect records produced exclusively in this turn for cross-turn resume_id persistence.
-	allChildRecords, _ := childStore.LoadHistory(context.WithoutCancel(ctx), childReq.SessionID)
-	turnRecords := make([]core.Record, 0)
-	var turnSummaries []core.ContextSummaryRecord
-	seenUser := false
-	for _, rec := range allChildRecords {
-		if rec.EventID == userEventID {
-			seenUser = true
-		}
-		if !seenUser {
-			continue
-		}
-		turnRecords = append(turnRecords, rec)
-		if rec.Kind == core.RecordContextSummary && rec.ContextSummary != nil {
-			turnSummaries = append(turnSummaries, *rec.ContextSummary)
-		}
-	}
-
-	turn := core.SubagentTurn{
-		RunID:            r.ParentRequest.RunID,
-		UserEventID:      userEventID,
-		SubagentID:       subagentID,
-		ParentCallID:     call.ID,
-		ParentSubagentID: r.ParentSubagentID,
-		Depth:            nextDepth,
-		Role:             role,
-		Mode:             mode,
-		Tools:            allowedNames,
-		Task:             task,
-		Instructions:     instructions,
-		AgentAlias:       agentAlias,
-		AgentID:          agentID,
-		VersionID:        versionID,
-		ResumedFrom:      resumedFrom,
-		StartedAt:        startedAt,
-		FinishedAt:       finishedAt,
-		DurationMS:       durationMS,
-		Status:           status,
-		Error:            errCode,
-		SideEffect:       sideEffect,
-		StepsUsed:        stepsUsed,
-		FinalEventID:     outcome.FinalResponseEventID,
-		TouchedFiles:     touchedFiles,
-		Usage:            usage,
-		Records:          turnRecords,
-		Summaries:        turnSummaries,
-	}
-	if r.ParentStore != nil {
-		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		_ = r.ParentStore.SaveSubagentTurn(saveCtx, r.ParentRequest.SessionID, turn)
-		cancel()
-	}
-
-	turnCopy := turn
-	tracker.emit(context.WithoutCancel(ctx), status, errCode)
-	r.obs().Emit(context.WithoutCancel(ctx), core.Event{
-		Kind:         core.EventSubagentFinished,
-		Timestamp:    finishedAt,
-		SessionID:    r.ParentRequest.SessionID,
-		RunID:        r.ParentRequest.RunID,
-		SubagentID:   subagentID,
-		CallID:       call.ID,
-		Status:       status,
-		Error:        errCode,
-		DurationMS:   &durationMS,
-		SubagentTurn: &turnCopy,
+	res, runErr := r.Run(ctx, RunSpec{
+		SubagentID:    subagentID,
+		ParentCallID:  call.ID,
+		Role:          role,
+		Mode:          mode,
+		Task:          task,
+		SystemPrompt:  buildChildInstructions(namedSpec, instructions, role, mode),
+		Instructions:  instructions,
+		Skills:        skills,
+		AllowedTools:  allowedNames,
+		AllowNested:   nextDepth < maxDepth,
+		EnableCompact: hasName(allowedNames, core.CompactContextTool),
+		PriorRecords:  priorRecords,
+		AgentAlias:    agentAlias,
+		AgentID:       agentID,
+		VersionID:     versionID,
+		ResumedFrom:   resumedFrom,
 	})
-
-	if status != "succeeded" {
-		return failedResult(subagentID, role, agentAlias, agentID, versionID, resumedFrom, mode, errCode, errDetail, sideEffect, stepsUsed, durationMS, usage, touchedFiles), fatalErr
+	if res.Status != "succeeded" {
+		if res.Status == "" && runErr != nil {
+			return core.ToolResult{}, runErr
+		}
+		return failedResult(res.SubagentID, role, agentAlias, agentID, versionID, resumedFrom, mode, res.ErrorCode, res.ErrorDetail, res.SideEffect, res.StepsUsed, res.DurationMS, res.Usage, res.TouchedFiles), res.FatalErr
 	}
 
 	maxSummary := r.MaxSummaryTokens
 	if maxSummary <= 0 {
 		maxSummary = core.DefaultSubagentMaxSummaryTokens
 	}
-	summary, truncated := truncateToTokens(summary, maxSummary)
+	summary, truncated := truncateToTokens(res.FinalText, maxSummary)
 	out := core.SubagentOutput{
-		SubagentID:   subagentID,
+		SubagentID:   res.SubagentID,
 		Role:         role,
 		AgentAlias:   agentAlias,
 		AgentID:      agentID,
@@ -466,17 +636,17 @@ func (r *Runner) Execute(ctx context.Context, call core.ToolCall, args map[strin
 		Status:       "succeeded",
 		Summary:      summary,
 		Truncated:    truncated,
-		StepsUsed:    stepsUsed,
-		DurationMS:   durationMS,
-		Usage:        usage,
-		TouchedFiles: touchedFiles,
+		StepsUsed:    res.StepsUsed,
+		DurationMS:   res.DurationMS,
+		Usage:        res.Usage,
+		TouchedFiles: res.TouchedFiles,
 	}
 	raw, _ := json.Marshal(out)
 	return core.ToolResult{
 		CallID:     call.ID,
 		Status:     "completed",
 		Data:       raw,
-		SideEffect: sideEffect,
+		SideEffect: res.SideEffect,
 		Complete:   !truncated,
 		Truncated:  truncated,
 	}, nil

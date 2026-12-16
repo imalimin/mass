@@ -82,7 +82,7 @@ func TestSupervisorWaitsForExitAndMapsPermissionRevoked(t *testing.T) {
 	if len(finisher.plans) != 1 || finisher.plans[0].Outcome.Error != "permission_revoked" {
 		t.Fatalf("expected permission_revoked cleanup plan, got %+v", finisher.plans)
 	}
-	if Code(harness.ErrBudget) != "budget_exceeded" || Code(harness.ErrOverflow) != "context_overflow" {
+	if Code(harness.ErrBudget) != "budget_exceeded" || Code(harness.ErrOverflow) != "context_overflow" || Code(harness.ErrVerificationFailed) != "verification_failed" {
 		t.Fatal("harness error mapping mismatch")
 	}
 }

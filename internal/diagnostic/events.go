@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"regexp"
+	"strings"
 	"syscall"
 
 	"github.com/go-sql-driver/mysql"
@@ -176,14 +177,25 @@ func Cause(err error) string {
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return "network_timeout"
 	}
-	switch err.Error() {
+	msg := err.Error()
+	switch msg {
 	case "forbidden", "not_found", "unauthenticated", "invalid_request", "unsupported_capability", "runtime_unavailable",
 		"model_transport_failed", "model_stream_failed":
-		return err.Error()
+		return msg
 	case "model request exceeds size limit":
 		return "model_request_bytes_exceeded"
 	case "model response exceeds size limit":
 		return "model_wire_response_bytes_exceeded"
+	}
+	switch {
+	case strings.Contains(msg, "model response exceeds size limit"):
+		return "model_wire_response_bytes_exceeded"
+	case strings.Contains(msg, "model request exceeds size limit"):
+		return "model_request_bytes_exceeded"
+	case strings.HasPrefix(msg, "model_stream_failed"):
+		return "model_stream_failed"
+	case strings.HasPrefix(msg, "model_transport_failed"):
+		return "model_transport_failed"
 	default:
 		return "unknown"
 	}

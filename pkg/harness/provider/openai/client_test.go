@@ -127,4 +127,13 @@ func TestOpenAIClientErrorClassification(t *testing.T) {
 			t.Fatalf("status=%d body=%s unexpected err=%v", tc.status, tc.body, err)
 		}
 	}
+	if got := maxResponseBodyBytesFor(32000); got != 64<<20 {
+		t.Fatalf("maxResponseBodyBytesFor(32000) = %d, want %d", got, 64<<20)
+	}
+	if got := maxResponseBodyBytesFor(128000); got != 128000*1024 {
+		t.Fatalf("maxResponseBodyBytesFor(128000) = %d, want %d", got, 128000*1024)
+	}
+	if got := maxResponseBodyBytesFor(1_000_000); got != 256<<20 {
+		t.Fatalf("maxResponseBodyBytesFor(1_000_000) = %d, want cap %d", got, 256<<20)
+	}
 }

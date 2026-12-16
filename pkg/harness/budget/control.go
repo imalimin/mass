@@ -21,20 +21,23 @@ type reservation struct {
 
 // Controller tracks and enforces execution budgets for a Run or Sub-Agent.
 type Controller struct {
-	mu                  sync.Mutex
-	parent              *Controller
-	namespace           string
-	observer            core.Observer
-	sessionID           string
-	runID               string
-	subagentID          string
-	started             time.Time
-	deadline            time.Time
-	maxCalls, maxTools  int
-	calls, tools        int
-	maxTokens, charged  int64
-	tokenBudgetExceeded bool
-	items               map[string]reservation
+	mu                   sync.Mutex
+	parent               *Controller
+	namespace            string
+	observer             core.Observer
+	sessionID            string
+	runID                string
+	subagentID           string
+	started              time.Time
+	deadline             time.Time
+	maxCalls, maxTools   int
+	calls, tools         int
+	maxTokens, charged   int64
+	maxRunOutput         int64
+	chargedOutput        int64
+	tokenBudgetExceeded  bool
+	outputBudgetExceeded bool
+	items                map[string]reservation
 
 	// Aggregated settled usage across this controller and its children.
 	usageCalls int
@@ -44,16 +47,23 @@ type Controller struct {
 
 // Config configures a root budget Controller.
 type Config struct {
-	SessionID      string
-	RunID          string
-	StartedAt      time.Time
-	Timeout        time.Duration
-	MaxSteps       int
-	StepsCompleted int
-	MaxInputTokens int
-	MaxOutput      int
-	MaxTotalTokens int64
-	Observer       core.Observer
+	SessionID          string
+	RunID              string
+	StartedAt          time.Time
+	Timeout            time.Duration
+	MaxSteps           int
+	StepsCompleted     int
+	MaxInputTokens     int
+	MaxOutput          int
+	MaxTotalTokens     int64
+	MaxRunOutputTokens int64
+	Observer           core.Observer
+}
+
+// ChildOptions configures ceilings for a spawned child budget Controller.
+type ChildOptions struct {
+	MaxSteps           int
+	MaxRunOutputTokens int64
 }
 
 // New creates a root budget Controller.
@@ -83,42 +93,45 @@ func New(cfg Config) *Controller {
 		obs = core.NopObserver{}
 	}
 	return &Controller{
-		observer:  obs,
-		sessionID: cfg.SessionID,
-		runID:     cfg.RunID,
-		started:   started,
-		deadline:  deadline,
-		maxCalls:  maxSteps,
-		calls:     cfg.StepsCompleted,
-		maxTools:  maxSteps * core.MaxToolCallsPerStep,
-		maxTokens: maxTokens,
-		items:     make(map[string]reservation),
+		observer:     obs,
+		sessionID:    cfg.SessionID,
+		runID:        cfg.RunID,
+		started:      started,
+		deadline:     deadline,
+		maxCalls:     maxSteps,
+		calls:        cfg.StepsCompleted,
+		maxTools:     maxSteps * core.MaxToolCallsPerStep,
+		maxTokens:    maxTokens,
+		maxRunOutput: cfg.MaxRunOutputTokens,
+		items:        make(map[string]reservation),
 	}
 }
 
-// SpawnChild derives a child budget controller with independent step/tool ceilings
+// SpawnChild derives a child budget controller with independent step/tool/output ceilings
 // while inheriting the root deadline and rolling token charges up to the root.
-func (c *Controller) SpawnChild(namespace string, maxSteps int) *Controller {
+func (c *Controller) SpawnChild(namespace string, opts ChildOptions) *Controller {
 	c.mu.Lock()
 	started, deadline, maxTokens := c.started, c.deadline, c.maxTokens
 	obs, sess, runID := c.observer, c.sessionID, c.runID
 	c.mu.Unlock()
+	maxSteps := opts.MaxSteps
 	if maxSteps < 1 {
 		maxSteps = 1
 	}
 	return &Controller{
-		parent:     c,
-		namespace:  namespace,
-		observer:   obs,
-		sessionID:  sess,
-		runID:      runID,
-		subagentID: namespace,
-		started:    started,
-		deadline:   deadline,
-		maxCalls:   maxSteps,
-		maxTools:   maxSteps * core.MaxToolCallsPerStep,
-		maxTokens:  maxTokens,
-		items:      make(map[string]reservation),
+		parent:       c,
+		namespace:    namespace,
+		observer:     obs,
+		sessionID:    sess,
+		runID:        runID,
+		subagentID:   namespace,
+		started:      started,
+		deadline:     deadline,
+		maxCalls:     maxSteps,
+		maxTools:     maxSteps * core.MaxToolCallsPerStep,
+		maxTokens:    maxTokens,
+		maxRunOutput: opts.MaxRunOutputTokens,
+		items:        make(map[string]reservation),
 	}
 }
 
@@ -151,6 +164,23 @@ func (c *Controller) TokenBudgetExceeded() bool {
 		return parent.TokenBudgetExceeded()
 	}
 	return false
+}
+
+// OutputBudgetExceeded reports whether this controller itself hit its cumulative output token cap.
+func (c *Controller) OutputBudgetExceeded() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.outputBudgetExceeded
+}
+
+func usageOutputTokens(u core.Usage) int64 {
+	if u.Output != nil {
+		return *u.Output
+	}
+	if u.ReasoningTokens != nil {
+		return *u.ReasoningTokens
+	}
+	return 0
 }
 
 // Usage returns the aggregated settled token usage recorded through this controller.
@@ -223,6 +253,16 @@ func (c *Controller) Reserve(ctx context.Context, id, kind string, upper int64) 
 			c.emitLimit(ctx, fmt.Sprintf("limit=model_calls calls=%d max_calls=%d", calls, maxCalls))
 			return core.ErrBudget
 		}
+		if c.maxRunOutput > 0 && c.chargedOutput >= c.maxRunOutput {
+			c.outputBudgetExceeded = true
+			if c.parent == nil {
+				c.tokenBudgetExceeded = true
+			}
+			chargedOut, maxOut := c.chargedOutput, c.maxRunOutput
+			c.mu.Unlock()
+			c.emitLimit(ctx, fmt.Sprintf("limit=run_output_tokens stage=reserve charged_output=%d max_run_output=%d", chargedOut, maxOut))
+			return core.ErrBudget
+		}
 		if c.parent != nil {
 			parent, childKey := c.parent, c.namespace+":"+id
 			c.mu.Unlock()
@@ -241,6 +281,13 @@ func (c *Controller) Reserve(ctx context.Context, id, kind string, upper int64) 
 				calls, maxCalls := c.calls, c.maxCalls
 				c.mu.Unlock()
 				c.emitLimit(ctx, fmt.Sprintf("limit=model_calls calls=%d max_calls=%d", calls, maxCalls))
+				return core.ErrBudget
+			}
+			if c.maxRunOutput > 0 && c.chargedOutput >= c.maxRunOutput {
+				c.outputBudgetExceeded = true
+				chargedOut, maxOut := c.chargedOutput, c.maxRunOutput
+				c.mu.Unlock()
+				c.emitLimit(ctx, fmt.Sprintf("limit=run_output_tokens stage=reserve charged_output=%d max_run_output=%d", chargedOut, maxOut))
 				return core.ErrBudget
 			}
 		} else if upper > c.maxTokens-c.charged {
@@ -298,6 +345,13 @@ func (c *Controller) reserveChildTokens(ctx context.Context, id string, upper in
 			}
 			return nil
 		}
+	} else if c.maxRunOutput > 0 && c.chargedOutput >= c.maxRunOutput {
+		c.outputBudgetExceeded = true
+		c.tokenBudgetExceeded = true
+		chargedOut, maxOut := c.chargedOutput, c.maxRunOutput
+		c.mu.Unlock()
+		c.emitLimit(ctx, fmt.Sprintf("limit=run_output_tokens stage=reserve charged_output=%d max_run_output=%d", chargedOut, maxOut))
+		return core.ErrBudget
 	} else if upper > c.maxTokens-c.charged {
 		c.tokenBudgetExceeded = true
 		charged, maxTokens := c.charged, c.maxTokens
@@ -322,15 +376,22 @@ func (c *Controller) Settle(id string, u core.Usage) error {
 	digest := core.Digest(u)
 	if old.Settled {
 		exceeded := c.charged > c.maxTokens
+		outExceeded := c.maxRunOutput > 0 && c.chargedOutput > c.maxRunOutput
 		parent, childKey := c.parent, c.namespace+":"+id
 		c.mu.Unlock()
 		if old.Digest != digest {
 			return core.ErrState
 		}
 		if parent != nil {
-			return parent.settleChildTokens(childKey, u)
+			if err := parent.settleChildTokens(childKey, u); err != nil {
+				return err
+			}
+			if outExceeded {
+				return core.ErrBudget
+			}
+			return nil
 		}
-		if exceeded {
+		if exceeded || outExceeded {
 			return core.ErrBudget
 		}
 		return nil
@@ -343,6 +404,12 @@ func (c *Controller) Settle(id string, u core.Usage) error {
 		}
 		c.charged += actual - old.Upper
 	}
+	if outTok := usageOutputTokens(u); outTok > 0 {
+		c.chargedOutput += outTok
+	} else if outTok < 0 {
+		c.mu.Unlock()
+		return core.ErrBudget
+	}
 	c.addUsageLocked(u)
 	old.Settled = true
 	old.Digest = digest
@@ -350,16 +417,35 @@ func (c *Controller) Settle(id string, u core.Usage) error {
 	c.items[id] = old
 	parent, childKey := c.parent, c.namespace+":"+id
 	exceeded := c.parent == nil && c.charged > c.maxTokens
+	outExceeded := c.maxRunOutput > 0 && c.chargedOutput > c.maxRunOutput
+	if outExceeded {
+		c.outputBudgetExceeded = true
+		if c.parent == nil {
+			c.tokenBudgetExceeded = true
+		}
+	}
 	if exceeded {
 		c.tokenBudgetExceeded = true
 	}
 	charged, maxTokens := c.charged, c.maxTokens
+	chargedOut, maxOut := c.chargedOutput, c.maxRunOutput
 	c.mu.Unlock()
 	if parent != nil {
-		return parent.settleChildTokens(childKey, u)
+		if err := parent.settleChildTokens(childKey, u); err != nil {
+			return err
+		}
+		if outExceeded {
+			c.emitLimit(context.Background(), fmt.Sprintf("limit=run_output_tokens stage=settle charged_output=%d max_run_output=%d", chargedOut, maxOut))
+			return core.ErrBudget
+		}
+		return nil
 	}
 	if exceeded {
 		c.emitLimit(context.Background(), fmt.Sprintf("limit=tokens stage=settle charged=%d max_tokens=%d", charged, maxTokens))
+		return core.ErrBudget
+	}
+	if outExceeded {
+		c.emitLimit(context.Background(), fmt.Sprintf("limit=run_output_tokens stage=settle charged_output=%d max_run_output=%d", chargedOut, maxOut))
 		return core.ErrBudget
 	}
 	return nil
@@ -375,15 +461,22 @@ func (c *Controller) settleChildTokens(id string, u core.Usage) error {
 	digest := core.Digest(u)
 	if old.Settled {
 		exceeded := c.charged > c.maxTokens
+		outExceeded := c.maxRunOutput > 0 && c.chargedOutput > c.maxRunOutput
 		parent, childKey := c.parent, c.namespace+":"+id
 		c.mu.Unlock()
 		if old.Digest != digest {
 			return core.ErrState
 		}
 		if parent != nil {
-			return parent.settleChildTokens(childKey, u)
+			if err := parent.settleChildTokens(childKey, u); err != nil {
+				return err
+			}
+			if outExceeded {
+				return core.ErrBudget
+			}
+			return nil
 		}
-		if exceeded {
+		if exceeded || outExceeded {
 			return core.ErrBudget
 		}
 		return nil
@@ -396,6 +489,12 @@ func (c *Controller) settleChildTokens(id string, u core.Usage) error {
 		}
 		c.charged += actual - old.Upper
 	}
+	if outTok := usageOutputTokens(u); outTok > 0 {
+		c.chargedOutput += outTok
+	} else if outTok < 0 {
+		c.mu.Unlock()
+		return core.ErrBudget
+	}
 	c.addUsageLocked(u)
 	old.Settled = true
 	old.Digest = digest
@@ -403,16 +502,35 @@ func (c *Controller) settleChildTokens(id string, u core.Usage) error {
 	c.items[id] = old
 	parent, childKey := c.parent, c.namespace+":"+id
 	exceeded := c.parent == nil && c.charged > c.maxTokens
+	outExceeded := c.maxRunOutput > 0 && c.chargedOutput > c.maxRunOutput
+	if outExceeded {
+		c.outputBudgetExceeded = true
+		if c.parent == nil {
+			c.tokenBudgetExceeded = true
+		}
+	}
 	if exceeded {
 		c.tokenBudgetExceeded = true
 	}
 	charged, maxTokens := c.charged, c.maxTokens
+	chargedOut, maxOut := c.chargedOutput, c.maxRunOutput
 	c.mu.Unlock()
 	if parent != nil {
-		return parent.settleChildTokens(childKey, u)
+		if err := parent.settleChildTokens(childKey, u); err != nil {
+			return err
+		}
+		if outExceeded {
+			c.emitLimit(context.Background(), fmt.Sprintf("limit=run_output_tokens stage=settle charged_output=%d max_run_output=%d", chargedOut, maxOut))
+			return core.ErrBudget
+		}
+		return nil
 	}
 	if exceeded {
 		c.emitLimit(context.Background(), fmt.Sprintf("limit=tokens stage=settle charged=%d max_tokens=%d", charged, maxTokens))
+		return core.ErrBudget
+	}
+	if outExceeded {
+		c.emitLimit(context.Background(), fmt.Sprintf("limit=run_output_tokens stage=settle charged_output=%d max_run_output=%d", chargedOut, maxOut))
 		return core.ErrBudget
 	}
 	return nil
