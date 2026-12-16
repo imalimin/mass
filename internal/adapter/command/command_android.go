@@ -43,6 +43,7 @@ func (r *Runner) ensureAndroidVM() *androidVMManager {
 			NativeLibDir:  r.cfg.AndroidNativeLibDir,
 			VMDir:         r.cfg.AndroidVMDir,
 			WorkspaceRoot: r.cfg.WorkspaceRoot,
+			SkillRoot:     r.cfg.AndroidSkillRoot,
 			MemoryMB:      r.cfg.AndroidVMMemoryMB,
 			IdleTimeout:   r.cfg.AndroidVMIdle,
 			Logger:        r.logger(),

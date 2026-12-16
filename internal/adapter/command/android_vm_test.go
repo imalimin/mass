@@ -90,6 +90,7 @@ func TestBuildAndroidQEMUArgs(t *testing.T) {
 	libDir := t.TempDir()
 	vmDir := t.TempDir()
 	wsRoot := t.TempDir()
+	skillRoot := t.TempDir()
 	if err := os.WriteFile(filepath.Join(libDir, androidQEMUBinaryName), []byte("elf"), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -100,12 +101,16 @@ func TestBuildAndroidQEMUArgs(t *testing.T) {
 		InitrdFile: "initrd.img",
 		RootfsFile: "rootfs.sqsh",
 	}
-	bin, args, err := buildAndroidQEMUArgs(libDir, vmDir, wsRoot, inst, 19999, 512, "tok123")
+	bin, args, err := buildAndroidQEMUArgs(libDir, vmDir, wsRoot, skillRoot, inst, 19999, 512, "tok123")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasSuffix(bin, androidQEMUBinaryName) {
 		t.Fatalf("unexpected qemu binary path: %q", bin)
+	}
+	resolvedSkills, err := filepath.EvalSymlinks(skillRoot)
+	if err != nil {
+		t.Fatal(err)
 	}
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
@@ -116,6 +121,8 @@ func TestBuildAndroidQEMUArgs(t *testing.T) {
 		"mass.token=tok123",
 		"format=raw,readonly=on",
 		"mount_tag=mass_root",
+		"id=fs_skills,path=" + resolvedSkills + ",security_model=none,readonly=on",
+		"mount_tag=mass_skills",
 		"hostfwd=tcp:127.0.0.1:19999-10.0.2.15:19090",
 		"romfile=",
 	} {
@@ -129,7 +136,8 @@ func TestAndroidVMManagerLifecycleAndIdleShutdown(t *testing.T) {
 	vmDir := t.TempDir()
 	wsRoot := t.TempDir()
 	wsDir := filepath.Join(wsRoot, "space1_sess1")
-	skillDir := filepath.Join(wsRoot, ".skill-cache", "sha999")
+	skillRoot := t.TempDir()
+	skillDir := filepath.Join(skillRoot, "sha999")
 	if err := os.MkdirAll(wsDir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -178,6 +186,7 @@ func TestAndroidVMManagerLifecycleAndIdleShutdown(t *testing.T) {
 	mgr := newAndroidVMManager(androidVMConfig{
 		VMDir:         vmDir,
 		WorkspaceRoot: wsRoot,
+		SkillRoot:     skillRoot,
 		IdleTimeout:   80 * time.Millisecond,
 		httpClient:    client,
 		startProcess: func(context.Context, androidVMConfig, AndroidVMInstalled) (*runningAndroidVM, error) {
@@ -211,7 +220,7 @@ func TestAndroidVMManagerLifecycleAndIdleShutdown(t *testing.T) {
 	if !out.Started || out.Stdout != "guest-ok" || out.ExitCode == nil || *out.ExitCode != 0 {
 		t.Fatalf("unexpected output: %+v", out)
 	}
-	if lastReq.WorkspaceRel != "space1_sess1" || lastReq.SkillMounts["demo"] != ".skill-cache/sha999" {
+	if lastReq.WorkspaceRel != "space1_sess1" || lastReq.SkillMounts["demo"] != androidVMSkillMount+"/sha999" {
 		t.Fatalf("unexpected guest paths: %+v", lastReq)
 	}
 	if !slices.Contains(lastReq.Env, "MASS_API_URL=http://10.0.2.2:15336") {

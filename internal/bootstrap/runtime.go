@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -226,8 +227,15 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 	if policy.MaxLogBytes == 0 {
 		policy.MaxLogBytes = 65536
 	}
+	skillCacheRoot := filepath.Join(traceRoot, ".skill-cache")
+	var androidSkillRoot string
+	if runtime.GOOS == "android" {
+		// Keep immutable packages outside the Android VM's writable workspace export.
+		androidSkillRoot = filepath.Join(filepath.Dir(traceRoot), "."+filepath.Base(traceRoot)+"-skills")
+		skillCacheRoot = androidSkillRoot
+	}
 	skillCache := &resource.SkillCache{
-		Root:               filepath.Join(traceRoot, ".skill-cache"),
+		Root:               skillCacheRoot,
 		SharedSkillPackage: catalogue.OpenPublicAgentSkillPackage,
 	}
 	toolOutputRoot := filepath.Join(traceRoot, ".sessions")
@@ -256,6 +264,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		Logger:              logger,
 		AndroidNativeLibDir: c.Tools.Command.AndroidVM.NativeLibDir,
 		AndroidVMDir:        c.Tools.Command.AndroidVM.VMDir,
+		AndroidSkillRoot:    androidSkillRoot,
 		AndroidVMMemoryMB:   c.Tools.Command.AndroidVM.MemoryMB,
 		AndroidVMIdle:       c.Tools.Command.AndroidVM.IdleTimeout,
 	})

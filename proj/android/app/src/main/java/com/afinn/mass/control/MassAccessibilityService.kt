@@ -33,6 +33,10 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -46,6 +50,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.coroutines.resumeWithException
 
 class MassAccessibilityService : AccessibilityService() {
 
@@ -55,6 +60,7 @@ class MassAccessibilityService : AccessibilityService() {
         val timestampMs: Long
     )
 
+    private val screenshotMutex = Mutex()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lastSnapshotRef = AtomicReference<UiSnapshot?>(null)
     private val lastTapRef = AtomicReference<TapMarker?>(null)
@@ -543,7 +549,12 @@ class MassAccessibilityService : AccessibilityService() {
         FAILED
     }
 
-    suspend fun dispatchTap(x: Float, y: Float, durationMs: Long = 60L): Boolean {
+    suspend fun dispatchTap(
+        x: Float,
+        y: Float,
+        durationMs: Long = 60L,
+        beforeDispatch: (() -> Unit)? = null
+    ): Boolean {
         val (w, h, _) = getScreenMetrics()
         val cx = x.coerceIn(1f, max(1f, (w - 1).toFloat()))
         val cy = y.coerceIn(1f, max(1f, (h - 1).toFloat()))
@@ -551,7 +562,7 @@ class MassAccessibilityService : AccessibilityService() {
         val normY = if (h > 0) ((cy / h.toFloat()) * 1000f).roundToInt().coerceIn(0, 1000) else 0
         val path = Path().apply { moveTo(cx, cy) }
         val bounds = RectF(cx - 2f, cy - 2f, cx + 2f, cy + 2f)
-        val ok = dispatchPathGesture(path, durationMs.coerceIn(25L, 4000L), bounds)
+        val ok = dispatchPathGesture(path, durationMs.coerceIn(25L, 4000L), bounds, beforeDispatch)
         if (ok) {
             lastTapRef.set(TapMarker(normX = normX, normY = normY, timestampMs = System.currentTimeMillis()))
         }
@@ -668,7 +679,8 @@ class MassAccessibilityService : AccessibilityService() {
     private suspend fun dispatchPathGesture(
         path: Path,
         durationMs: Long,
-        gestureBounds: RectF
+        gestureBounds: RectF,
+        beforeDispatch: (() -> Unit)? = null
     ): Boolean {
         suspend fun runOnce(): GestureDispatchOutcome {
             return ControlOverlayController.withPassThroughForGesture(gestureBounds) {
@@ -676,6 +688,7 @@ class MassAccessibilityService : AccessibilityService() {
                 val gesture = GestureDescription.Builder().addStroke(stroke).build()
                 val done = CompletableDeferred<GestureDispatchOutcome>()
                 val scheduled = withContext(Dispatchers.Main) {
+                    beforeDispatch?.invoke()
                     dispatchGesture(
                         gesture,
                         object : GestureResultCallback() {
@@ -699,7 +712,7 @@ class MassAccessibilityService : AccessibilityService() {
         if (first == GestureDispatchOutcome.COMPLETED) return true
         // Retry once if the gesture was transiently cancelled (e.g. accidental finger touch
         // during the brief pass-through window), unless the user triggered Emergency Stop.
-        if (first == GestureDispatchOutcome.CANCELLED) {
+        if (first == GestureDispatchOutcome.CANCELLED && beforeDispatch == null) {
             val sid = ControlOverlayController.currentSessionId()
             if (!DeviceControlAuthorizer.isEmergencyStopped(sid)) {
                 delay(150L)
@@ -970,118 +983,120 @@ class MassAccessibilityService : AccessibilityService() {
         }.getOrDefault(false)
     }
 
-    suspend fun captureScreenshot(withSom: Boolean, withGrid: Boolean? = null, maxWidth: Int = 900): CapturedScreenshot {
+    internal suspend fun <T> withScreenshotFrame(
+        beforeCapture: (() -> Unit)? = null,
+        useFrame: (Bitmap) -> T
+    ): T = screenshotMutex.withLock {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             throw ControlException(501, "screenshot_requires_api_30", "Accessibility screenshot requires Android 11 (API 30) or higher.")
         }
+        val raw = ControlOverlayController.withHiddenForScreenshot {
+            beforeCapture?.invoke()
+            captureSoftwareBitmapApi30()
+        }
+        try {
+            useFrame(raw)
+        } finally {
+            raw.recycle()
+        }
+    }
+
+    internal fun sampleScreenshot(raw: Bitmap): ScreenSample {
+        val ratio = 256.0 / max(raw.width, raw.height)
+        val width = max(1, (raw.width * ratio).roundToInt())
+        val height = max(1, (raw.height * ratio).roundToInt())
+        val scaled = Bitmap.createScaledBitmap(raw, width, height, true)
+        try {
+            val pixels = IntArray(width * height)
+            scaled.getPixels(pixels, 0, width, 0, 0, width, height)
+            return ScreenSample(width, height, pixels)
+        } finally {
+            if (scaled !== raw) scaled.recycle()
+        }
+    }
+
+    internal fun encodeScreenshot(
+        raw: Bitmap,
+        withSom: Boolean,
+        withGrid: Boolean?,
+        maxWidth: Int
+    ): CapturedScreenshot {
         val (screenW, screenH, _) = getScreenMetrics()
         val snapshot = if (withSom) dumpUiTree(interactiveOnly = true, maxNodes = 80) else null
         val fgPkg = snapshot?.packageName ?: getForegroundPackage()
         val imeVisible = snapshot?.imeVisible ?: isImeVisible()
         val interactiveCount = snapshot?.nodes?.count { it.isInteractive } ?: 0
-        // Default the 0..1000 coordinate grid ON whenever caller did not pass grid=false and
-        // either SoM was omitted or accessibility exposed fewer than 5 interactive nodes.
-        val effectiveGrid = when (withGrid) {
-            true -> true
-            false -> false
-            null -> !withSom || interactiveCount < 5
-        }
-
-        val rawBitmap = ControlOverlayController.withHiddenForScreenshot {
-            captureSoftwareBitmapApi30()
+        val effectiveGrid = withGrid ?: (!withSom || interactiveCount < 5)
+        val targetMaxWidth = maxWidth.coerceIn(320, 2160)
+        val scaled = if (raw.width > targetMaxWidth) {
+            val ratio = targetMaxWidth.toFloat() / raw.width.toFloat()
+            Bitmap.createScaledBitmap(raw, targetMaxWidth, max(1, (raw.height * ratio).roundToInt()), true)
+        } else {
+            raw
         }
         try {
-            val targetMaxWidth = maxWidth.coerceIn(320, 2160)
-            val scaled = if (rawBitmap.width > targetMaxWidth) {
-                val ratio = targetMaxWidth.toFloat() / rawBitmap.width.toFloat()
-                val dstH = max(1, (rawBitmap.height * ratio).roundToInt())
-                Bitmap.createScaledBitmap(rawBitmap, targetMaxWidth, dstH, true)
-            } else {
-                rawBitmap.copy(Bitmap.Config.ARGB_8888, true)
-            }
-            try {
-                if (effectiveGrid) {
-                    drawCoordinateGrid(scaled)
-                }
-                if (withSom && snapshot != null && interactiveCount > 0) {
-                    drawSetOfMark(scaled, snapshot)
-                }
-                if (effectiveGrid || withSom) {
-                    drawRecentTapMarker(scaled)
-                }
-                val jpeg = compressJpegWithinBudget(scaled, MAX_SCREENSHOT_BYTES)
-                return CapturedScreenshot(
-                    jpegBytes = jpeg,
-                    width = scaled.width,
-                    height = scaled.height,
-                    screenWidth = screenW,
-                    screenHeight = screenH,
-                    packageName = fgPkg,
-                    imeVisible = imeVisible,
-                    snapshotId = snapshot?.snapshotId.orEmpty(),
-                    nodeCount = snapshot?.nodes?.size ?: 0,
-                    somApplied = withSom && interactiveCount > 0,
-                    gridApplied = effectiveGrid
-                )
-            } finally {
-                scaled.recycle()
-            }
+            if (effectiveGrid) drawCoordinateGrid(scaled)
+            if (withSom && snapshot != null && interactiveCount > 0) drawSetOfMark(scaled, snapshot)
+            if (effectiveGrid || withSom) drawRecentTapMarker(scaled)
+            val jpeg = compressJpegWithinBudget(scaled, MAX_SCREENSHOT_BYTES)
+            return CapturedScreenshot(
+                jpegBytes = jpeg,
+                width = scaled.width,
+                height = scaled.height,
+                screenWidth = screenW,
+                screenHeight = screenH,
+                packageName = fgPkg,
+                imeVisible = imeVisible,
+                snapshotId = snapshot?.snapshotId.orEmpty(),
+                nodeCount = snapshot?.nodes?.size ?: 0,
+                somApplied = withSom && interactiveCount > 0,
+                gridApplied = effectiveGrid
+            )
         } finally {
-            rawBitmap.recycle()
+            if (scaled !== raw) scaled.recycle()
         }
     }
 
-    private suspend fun captureSoftwareBitmapApi30(): Bitmap {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            throw ControlException(501, "screenshot_requires_api_30", "Requires API 30+.")
-        }
-        val deferred = CompletableDeferred<Result<Bitmap>>()
-        takeScreenshot(
-            Display.DEFAULT_DISPLAY,
-            mainExecutor,
-            object : TakeScreenshotCallback {
-                override fun onSuccess(screenshot: android.accessibilityservice.AccessibilityService.ScreenshotResult) {
-                    val hb = screenshot.hardwareBuffer
-                    try {
-                        val hw = Bitmap.wrapHardwareBuffer(hb, screenshot.colorSpace)
-                        if (hw == null) {
-                            deferred.complete(Result.failure(ControlException(500, "screenshot_failed", "Failed to wrap hardware buffer.")))
-                            return
-                        }
-                        try {
-                            val soft = hw.copy(Bitmap.Config.ARGB_8888, true)
-                            if (soft == null) {
-                                deferred.complete(Result.failure(ControlException(500, "screenshot_failed", "Failed to copy screenshot bitmap.")))
-                            } else {
-                                deferred.complete(Result.success(soft))
+    @RequiresApi(Build.VERSION_CODES.R)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun captureSoftwareBitmapApi30(): Bitmap =
+        withTimeoutOrNull(8000L) {
+            suspendCancellableCoroutine { continuation ->
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: android.accessibilityservice.AccessibilityService.ScreenshotResult) {
+                            try {
+                                screenshot.hardwareBuffer.use { buffer ->
+                                    if (!continuation.isActive) return
+                                    val hardware = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                                        ?: throw ControlException(500, "screenshot_failed", "Failed to wrap hardware buffer.")
+                                    try {
+                                        val software = hardware.copy(Bitmap.Config.ARGB_8888, true)
+                                            ?: throw ControlException(500, "screenshot_failed", "Failed to copy screenshot bitmap.")
+                                        continuation.resume(software) { software.recycle() }
+                                    } finally {
+                                        hardware.recycle()
+                                    }
+                                }
+                            } catch (error: Exception) {
+                                continuation.resumeWithException(error)
                             }
-                        } finally {
-                            hw.recycle()
                         }
-                    } catch (t: Throwable) {
-                        deferred.complete(Result.failure(ControlException(500, "screenshot_failed", t.message ?: "Screenshot decode error.")))
-                    } finally {
-                        runCatching { hb.close() }
-                    }
-                }
 
-                override fun onFailure(errorCode: Int) {
-                    deferred.complete(
-                        Result.failure(
-                            ControlException(
-                                500,
-                                "screenshot_failed",
-                                "System takeScreenshot failed (code=$errorCode; wait 1s if rate-limited or check FLAG_SECURE)."
-                            )
-                        )
-                    )
-                }
+                        override fun onFailure(errorCode: Int) {
+                            val rateLimited = errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT
+                            continuation.resumeWithException(ControlException(
+                                if (rateLimited) 429 else 500,
+                                if (rateLimited) "screenshot_rate_limited" else "screenshot_failed",
+                                "System takeScreenshot failed (code=$errorCode)."
+                            ))
+                        }
+                    }
+                )
             }
-        )
-        val outcome = withTimeoutOrNull(8000L) { deferred.await() }
-            ?: throw ControlException(504, "screenshot_timeout", "Timed out waiting for system screenshot.")
-        return outcome.getOrElse { throw it }
-    }
+        } ?: throw ControlException(504, "screenshot_timeout", "Timed out waiting for system screenshot.")
 
     private fun drawCoordinateGrid(bitmap: Bitmap) {
         val w = bitmap.width.toFloat()

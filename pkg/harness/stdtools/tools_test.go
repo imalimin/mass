@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io/fs"
 	"strings"
 	"testing"
 
@@ -128,5 +129,72 @@ func TestRunCommandShellDefaultAndExplicitArgs(t *testing.T) {
 	}
 	if len(env.reqs) != 2 || !env.reqs[0].UseShell || env.reqs[1].UseShell || len(env.reqs[1].Args) != 1 || env.reqs[1].Args[0] != "hi" {
 		t.Fatalf("unexpected ExecReq dispatch: %+v", env.reqs)
+	}
+}
+
+type commandImageEnv struct {
+	stubEnv
+	creates  bool
+	executes int
+}
+
+func (e *commandImageEnv) ReadFile(ctx context.Context, req core.ReadFileReq) (core.ReadFileResp, error) {
+	if !e.readResp.IsImage {
+		return core.ReadFileResp{}, fs.ErrNotExist
+	}
+	return e.stubEnv.ReadFile(ctx, req)
+}
+
+func (e *commandImageEnv) Exec(ctx context.Context, req core.ExecReq) (core.ExecResp, error) {
+	e.executes++
+	e.readResp.IsImage = e.creates
+	return e.stubEnv.Exec(ctx, req)
+}
+
+func TestRunCommandAttachesOnlyNewImage(t *testing.T) {
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 4, 4))); err != nil {
+		t.Fatal(err)
+	}
+	zero := 0
+	for _, tc := range []struct {
+		name            string
+		exists, creates bool
+	}{
+		{name: "created", creates: true},
+		{name: "already exists", exists: true},
+		{name: "missing after success"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := &commandImageEnv{
+				creates: tc.creates,
+				stubEnv: stubEnv{
+					execResp: core.ExecResp{Started: true, ExitCode: &zero, Stdout: "gesture completed"},
+					readResp: core.ReadFileResp{
+						Path: "shot.png", IsImage: tc.exists, ImageMedia: "image/png", RawImageData: buf.Bytes(),
+					},
+				},
+			}
+			tool := runCommandTool{env: env, store: memstore.New()}
+			res, err := tool.Execute(t.Context(), core.ToolCall{ID: "cmd"}, map[string]any{
+				"command": "example", "image_output": "shot.png",
+			})
+			if tc.exists {
+				if err == nil || err.Error() != "image_output_exists" || env.executes != 0 {
+					t.Fatalf("existing output did not prevent execution: %v, executions=%d", err, env.executes)
+				}
+				return
+			}
+			if err != nil || env.executes != 1 || res.SideEffect != "committed" {
+				t.Fatalf("unexpected result: %+v, %v", res, err)
+			}
+			if tc.creates {
+				if len(res.Images) != 1 || res.Images[0].Width != 4 {
+					t.Fatalf("missing expected image: %+v", res.Images)
+				}
+			} else if len(res.Images) != 0 || !strings.Contains(string(res.Data), "image_output_error") {
+				t.Fatalf("missing output error: %+v", res)
+			}
+		})
 	}
 }

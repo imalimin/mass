@@ -31,6 +31,7 @@ const (
 	androidVMGuestHost       = "10.0.2.2"
 	androidVMDNSEnvKey       = "MASS_ANDROID_VM_DNS"
 	androidVMMaxNameservers  = 3
+	androidVMSkillMount      = ".vm-skill-mount"
 )
 
 var androidVMFallbackDNS = []string{"223.5.5.5", "8.8.8.8", "119.29.29.29"}
@@ -222,7 +223,7 @@ func relativeVMPath(workspaceRoot, target string) (string, error) {
 	return rel, nil
 }
 
-func buildAndroidQEMUArgs(nativeLibDir, vmDir, workspaceRoot string, installed AndroidVMInstalled, hostPort, memoryMB int, guestToken string) (string, []string, error) {
+func buildAndroidQEMUArgs(nativeLibDir, vmDir, workspaceRoot, skillRoot string, installed AndroidVMInstalled, hostPort, memoryMB int, guestToken string) (string, []string, error) {
 	if strings.TrimSpace(nativeLibDir) == "" {
 		return "", nil, errors.New("Android native library directory is not configured")
 	}
@@ -264,6 +265,20 @@ func buildAndroidQEMUArgs(nativeLibDir, vmDir, workspaceRoot string, installed A
 		"-netdev", fmt.Sprintf("user,id=net0,hostfwd=tcp:127.0.0.1:%d-10.0.2.15:19090", hostPort),
 		"-device", "virtio-net-pci,netdev=net0,romfile=",
 	)
+	if skillRoot != "" {
+		resolvedSkills, err := filepath.EvalSymlinks(skillRoot)
+		if err != nil {
+			return "", nil, err
+		}
+		if rel, err := filepath.Rel(resolvedRoot, resolvedSkills); err != nil ||
+			(rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+			return "", nil, errors.New("Android VM Skill export must be outside its writable workspace export")
+		}
+		args = append(args,
+			"-fsdev", fmt.Sprintf("local,id=fs_skills,path=%s,security_model=none,readonly=on", resolvedSkills),
+			"-device", "virtio-9p-pci,fsdev=fs_skills,mount_tag=mass_skills",
+		)
+	}
 	return qemuBin, args, nil
 }
 
@@ -271,6 +286,7 @@ type androidVMConfig struct {
 	NativeLibDir  string
 	VMDir         string
 	WorkspaceRoot string
+	SkillRoot     string
 	MemoryMB      int
 	IdleTimeout   time.Duration
 	Logger        *slog.Logger
@@ -340,13 +356,16 @@ func (m *androidVMManager) Execute(ctx context.Context, workspace, name string, 
 	}
 	var skillMounts map[string]string
 	if len(opts.SkillDirs) > 0 {
+		if m.cfg.SkillRoot == "" {
+			return out, errors.New("Android VM Skill export is not configured")
+		}
 		skillMounts = make(map[string]string, len(opts.SkillDirs))
 		for skillName, dir := range opts.SkillDirs {
-			rel, err := relativeVMPath(workspaceRoot, dir)
+			rel, err := relativeVMPath(m.cfg.SkillRoot, dir)
 			if err != nil {
 				return out, fmt.Errorf("skill %s: %w", skillName, err)
 			}
-			skillMounts[skillName] = rel
+			skillMounts[skillName] = androidVMSkillMount + "/" + rel
 		}
 	}
 
@@ -379,41 +398,37 @@ func (m *androidVMManager) Execute(ctx context.Context, workspace, name string, 
 		MaxOutputBytes: maxOutput,
 	}
 
-	// Retry once if the long-lived VM died unexpectedly (e.g. Android LMK).
-	for attempt := 0; attempt < 2; attempt++ {
-		vm, err := m.acquireVM(ctx)
-		if err != nil {
-			return out, err
-		}
-		resp, transportErr := m.postExec(ctx, vm, reqPayload)
-		m.releaseVM()
-		if transportErr != nil {
-			if ctx.Err() != nil {
-				return out, ctx.Err()
-			}
-			if attempt == 0 && !vm.alive() {
-				m.dropDeadVM(vm)
-				continue
-			}
-			return out, transportErr
-		}
-		out.Started = resp.Started
-		out.ExitCode = resp.ExitCode
-		out.Stdout = resp.Stdout
-		out.Stderr = resp.Stderr
-		out.Truncated = resp.Truncated
-		if resp.TimedOut {
-			return out, context.DeadlineExceeded
-		}
-		if resp.Canceled {
-			return out, context.Canceled
-		}
-		if resp.Error != "" {
-			return out, errors.New(resp.Error)
-		}
-		return out, nil
+	vm, err := m.acquireVM(ctx)
+	if err != nil {
+		return out, err
 	}
-	return out, errors.New("Android Linux VM failed to execute command")
+	resp, transportErr := m.postExec(ctx, vm, reqPayload)
+	m.releaseVM()
+	if transportErr != nil {
+		if !vm.alive() {
+			m.dropDeadVM(vm)
+		}
+		if ctx.Err() != nil {
+			return out, ctx.Err()
+		}
+		// The command may have executed before the response was lost.
+		return out, fmt.Errorf("Android VM command outcome unavailable; command may already have executed: %w", transportErr)
+	}
+	out.Started = resp.Started
+	out.ExitCode = resp.ExitCode
+	out.Stdout = resp.Stdout
+	out.Stderr = resp.Stderr
+	out.Truncated = resp.Truncated
+	if resp.TimedOut {
+		return out, context.DeadlineExceeded
+	}
+	if resp.Canceled {
+		return out, context.Canceled
+	}
+	if resp.Error != "" {
+		return out, errors.New(resp.Error)
+	}
+	return out, nil
 }
 
 func (m *androidVMManager) acquireVM(ctx context.Context) (*runningAndroidVM, error) {
@@ -549,7 +564,12 @@ func (m *androidVMManager) startQEMUProcess(ctx context.Context, installed Andro
 	if workspaceRoot == "" {
 		return nil, errors.New("workspace root is required to start Android Linux VM")
 	}
-	qemuBin, args, err := buildAndroidQEMUArgs(m.cfg.NativeLibDir, m.cfg.VMDir, workspaceRoot, installed, hostPort, m.cfg.MemoryMB, token)
+	if m.cfg.SkillRoot != "" {
+		if err := os.MkdirAll(m.cfg.SkillRoot, 0700); err != nil {
+			return nil, err
+		}
+	}
+	qemuBin, args, err := buildAndroidQEMUArgs(m.cfg.NativeLibDir, m.cfg.VMDir, workspaceRoot, m.cfg.SkillRoot, installed, hostPort, m.cfg.MemoryMB, token)
 	if err != nil {
 		return nil, err
 	}
@@ -594,9 +614,39 @@ func (m *androidVMManager) startQEMUProcess(ctx context.Context, installed Andro
 		}
 		return nil, fmt.Errorf("Android Linux VM failed to boot: %w", err)
 	}
+	if m.cfg.SkillRoot != "" {
+		if err := m.mountGuestSkills(readyCtx, vm, workspaceRoot); err != nil {
+			m.shutdownVM(vm)
+			return nil, err
+		}
+	}
 	m.configureGuestDNS(readyCtx, vm, workspaceRoot)
 	m.cfg.Logger.Info("Android Linux VM ready", "version", installed.Version, "port", hostPort)
 	return vm, nil
+}
+
+func (m *androidVMManager) mountGuestSkills(ctx context.Context, vm *runningAndroidVM, workspaceRoot string) error {
+	mountPoint := filepath.Join(workspaceRoot, androidVMSkillMount)
+	if err := os.Mkdir(mountPoint, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("create Android VM Skill mount point: %w", err)
+	}
+	if info, err := os.Lstat(mountPoint); err != nil || !info.IsDir() {
+		return errors.New("Android VM Skill mount point is not a directory")
+	}
+	resp, err := m.postExec(ctx, vm, guestExecRequest{
+		WorkspaceRel:   androidVMSkillMount,
+		Command:        "mount",
+		Args:           []string{"-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=131072,ro", "mass_skills", "/mnt/mass/" + androidVMSkillMount},
+		TimeoutMS:      3000,
+		MaxOutputBytes: 1024,
+	})
+	if err != nil {
+		return fmt.Errorf("mount read-only Android VM Skills: %w", err)
+	}
+	if resp.Error != "" || resp.ExitCode == nil || *resp.ExitCode != 0 {
+		return fmt.Errorf("mount read-only Android VM Skills: %s %s", resp.Error, strings.TrimSpace(resp.Stderr))
+	}
+	return nil
 }
 
 func (m *androidVMManager) configureGuestDNS(ctx context.Context, vm *runningAndroidVM, workspaceRoot string) {

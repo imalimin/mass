@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"strings"
 	"time"
 
@@ -56,7 +57,7 @@ func All(env core.Environment, store core.RunStore, opts Options) []core.ToolHan
 		&editFileTool{env: env},
 		&globTool{env: env, opts: opts},
 		&grepTool{env: env, opts: opts},
-		&runCommandTool{env: env, opts: opts},
+		&runCommandTool{env: env, store: store, opts: opts},
 	}
 }
 
@@ -569,18 +570,20 @@ func trimGrepMatches(matches []core.GrepMatch, budget int) []core.GrepMatch {
 // --- run_command ---
 
 type runCommandTool struct {
-	env  core.Environment
-	opts Options
+	env   core.Environment
+	store core.RunStore
+	opts  Options
 }
 
 func (t *runCommandTool) Spec() core.ToolSpec {
 	return core.ToolSpec{
 		Name:        core.CommandTool,
 		Version:     "1",
-		Description: "Run a command in the execution environment. By default command is executed as a shell script via sh -c (supporting pipes, redirects, &&, globs, CLI tools, read-only bound skills under $MASS_SKILLS_DIR, and read-only spilled tool outputs under $MASS_SESSION_DIR/tool-outputs). Optionally pass args to execute an installed binary from PATH directly without a shell.",
+		Description: "Run a command in the execution environment. By default command is executed as a shell script via sh -c (supporting pipes, redirects, &&, globs, CLI tools, read-only bound skills under $MASS_SKILLS_DIR, and read-only spilled tool outputs under $MASS_SESSION_DIR/tool-outputs). Optionally pass args to execute an installed binary from PATH directly without a shell. Use image_output for a new workspace image written by the command to include it in the tool result.",
 		Schema: objSchema(map[string]any{
-			"command": map[string]any{"type": "string", "minLength": 1, "maxLength": 65536},
-			"args":    map[string]any{"type": "array", "items": strProp()},
+			"command":      map[string]any{"type": "string", "minLength": 1, "maxLength": 65536},
+			"args":         map[string]any{"type": "array", "items": strProp()},
+			"image_output": pathProp(),
 		}, "command"),
 		Capabilities: core.ToolCapabilities{SubagentAllowed: true},
 	}
@@ -622,6 +625,23 @@ func (t *runCommandTool) Execute(ctx context.Context, call core.ToolCall, args m
 		req.Args = argv
 	}
 
+	imageOutput, _ := args["image_output"].(string)
+	if imageOutput != "" {
+		if !fs.ValidPath(imageOutput) || imageOutput == "." ||
+			strings.HasPrefix(imageOutput, "$") || strings.ContainsAny(imageOutput, "\\\r\n\x00") {
+			return core.ToolResult{}, core.ErrInvalid
+		}
+		offset, length := int64(0), int64(1)
+		_, err := t.env.ReadFile(ctx, core.ReadFileReq{
+			Path: imageOutput, Range: &core.Range{Offset: &offset, Length: &length},
+		})
+		if err == nil {
+			return core.ToolResult{}, core.ToolFailureDetail("image_output_exists", "none", "Choose a new image output path before running the command.")
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return core.ToolResult{}, err
+		}
+	}
 	resp, err := t.env.Exec(ctx, req)
 	if err != nil && ctx.Err() != nil {
 		if cause := context.Cause(ctx); cause != nil {
@@ -690,10 +710,21 @@ func (t *runCommandTool) Execute(ctx context.Context, call core.ToolCall, args m
 	if resp.Detail != "" {
 		payload["error_detail"] = resp.Detail
 	}
+	var images []core.ImagePart
+	if imageOutput != "" && code == "" && resp.ExitCode != nil && *resp.ExitCode == 0 {
+		reader := readFileTool{env: t.env, store: t.store, opts: t.opts}
+		imageResult, imageErr := reader.Execute(ctx, call, map[string]any{"path": imageOutput})
+		if imageErr != nil || len(imageResult.Images) == 0 {
+			payload["image_output_error"] = "Command completed but no image could be attached from " + imageOutput + "."
+		} else {
+			images = imageResult.Images
+		}
+	}
 	res := dataResult(payload, effect)
 	res.Complete = !resp.Truncated
 	res.Truncated = resp.Truncated
 	res.SpilledOutputs = spilled
+	res.Images = images
 	if code != "" {
 		res.Status = "failed"
 		res.Error = code

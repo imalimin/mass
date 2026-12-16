@@ -37,6 +37,7 @@ type Config struct {
 	// Android QEMU VM settings (used on GOOS=android).
 	AndroidNativeLibDir string
 	AndroidVMDir        string
+	AndroidSkillRoot    string
 	AndroidVMMemoryMB   int
 	AndroidVMIdle       time.Duration
 }

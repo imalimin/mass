@@ -198,33 +198,26 @@ object ControlOverlayController {
         gestureBounds: RectF? = null,
         block: suspend () -> T
     ): T {
-        val (detachedAny, detachedStopPill) = withContext(Dispatchers.Main) {
-            val svc = boundService
-            val overlapsPill = svc == null || gestureOverlapsStopPillOnMain(svc, gestureBounds)
-            passThroughDepth += 1
-            if (overlapsPill) {
-                stopPillPassThroughDepth += 1
-            }
-            val hadTouchWindow = touchBlockerView != null || (overlapsPill && stopPillTouchView != null)
-            applyOverlayStateOnMain()
-            hadTouchWindow to overlapsPill
-        }
-        if (detachedAny) {
-            delay(GESTURE_PRE_SETTLE_MS)
-        }
+        var active = false
+        var detachedAny = false
+        var detachedStopPill = false
         return try {
+            withContext(Dispatchers.Main) {
+                val svc = boundService
+                detachedStopPill = svc == null || gestureOverlapsStopPillOnMain(svc, gestureBounds)
+                passThroughDepth += 1
+                active = true
+                if (detachedStopPill) stopPillPassThroughDepth += 1
+                detachedAny = touchBlockerView != null || (detachedStopPill && stopPillTouchView != null)
+                applyOverlayStateOnMain()
+            }
+            if (detachedAny) delay(GESTURE_PRE_SETTLE_MS)
             block()
         } finally {
-            if (detachedAny) {
-                withContext(NonCancellable) {
-                    delay(GESTURE_POST_SETTLE_MS)
-                }
-            }
-            withContext(Dispatchers.Main + NonCancellable) {
-                passThroughDepth = (passThroughDepth - 1).coerceAtLeast(0)
-                if (detachedStopPill) {
-                    stopPillPassThroughDepth = (stopPillPassThroughDepth - 1).coerceAtLeast(0)
-                }
+            if (active) withContext(Dispatchers.Main + NonCancellable) {
+                if (detachedAny) delay(GESTURE_POST_SETTLE_MS)
+                passThroughDepth -= 1
+                if (detachedStopPill) stopPillPassThroughDepth -= 1
                 applyOverlayStateOnMain()
             }
         }
@@ -235,20 +228,20 @@ object ControlOverlayController {
      * taking a screenshot so neither contaminates the vision model image.
      */
     suspend fun <T> withHiddenForScreenshot(block: suspend () -> T): T {
-        val hadVisual = withContext(Dispatchers.Main) {
-            hiddenForScreenshotDepth += 1
-            val active = visualRootView != null
-            applyOverlayStateOnMain()
-            active
-        }
-        if (hadVisual) {
-            delay(SCREENSHOT_HIDE_SETTLE_MS)
-        }
+        var hidden = false
         return try {
+            val hadVisual = withContext(Dispatchers.Main) {
+                hiddenForScreenshotDepth += 1
+                hidden = true
+                val active = visualRootView != null
+                applyOverlayStateOnMain()
+                active
+            }
+            if (hadVisual) delay(SCREENSHOT_HIDE_SETTLE_MS)
             block()
         } finally {
-            withContext(Dispatchers.Main + NonCancellable) {
-                hiddenForScreenshotDepth = (hiddenForScreenshotDepth - 1).coerceAtLeast(0)
+            if (hidden) withContext(Dispatchers.Main + NonCancellable) {
+                hiddenForScreenshotDepth -= 1
                 applyOverlayStateOnMain()
             }
         }
@@ -259,15 +252,17 @@ object ControlOverlayController {
      * interactive authorization prompt is shown (e.g., switching to another app).
      */
     suspend fun <T> withSuspendedForDialog(block: suspend () -> T): T {
-        withContext(Dispatchers.Main) {
-            suspendedForDialogDepth += 1
-            applyOverlayStateOnMain()
-        }
+        var suspended = false
         return try {
+            withContext(Dispatchers.Main) {
+                suspendedForDialogDepth += 1
+                suspended = true
+                applyOverlayStateOnMain()
+            }
             block()
         } finally {
-            withContext(Dispatchers.Main + NonCancellable) {
-                suspendedForDialogDepth = (suspendedForDialogDepth - 1).coerceAtLeast(0)
+            if (suspended) withContext(Dispatchers.Main + NonCancellable) {
+                suspendedForDialogDepth -= 1
                 applyOverlayStateOnMain()
             }
         }

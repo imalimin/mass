@@ -1,11 +1,11 @@
 ---
 name: android-control
-description: Control the local Android device (inspect UI trees, capture Set-of-Mark and coordinate-grid screenshots, launch apps, tap, swipe, scroll, enter Chinese/Unicode text, press system keys, send local notifications, and return to MASS) via the MASS Android Accessibility DeviceControlServer.
+description: Control the local Android device (inspect UI trees, capture Set-of-Mark and coordinate-grid screenshots, launch apps, tap, swipe, scroll, enter Chinese/Unicode text, press system keys, send local notifications, batch taps, wait for a stable screen change, and return to MASS) via the MASS Android Accessibility DeviceControlServer.
 ---
 
 # Android 本机自控 Skill (`android-control`)
 
-通过本 Skill 内置的轻量命令行工具 `android-ctl`（原生 `sh + curl`，单次调用仅 ~50ms，**禁止加 `python3` 前缀**），可以直接操控当前运行 MASS 的 Android 设备。
+本 Skill 内置 `linux/arm64` 的 C / musl 静态客户端 `android-ctl`，在 Android 的 QEMU 沙箱内直接运行。
 
 ## 命令入口
 
@@ -22,7 +22,7 @@ CTL="$MASS_SKILLS_DIR/android-control/scripts/android-ctl"
 
 ## 高效控机工作流（少步骤、合并命令、精准定位）
 
-1. **尽量在同一次 `run_command` 中合并连续动作**，减少模型往返轮次（每次调用 `CTL` 很快，不要把 `open` / `sleep` / `ui` / `screenshot` 拆成多轮）：
+1. **尽量在同一次 `run_command` 中合并连续动作**，减少模型往返轮次（例如打开应用后读取界面）：
    ```sh
    CTL="$MASS_SKILLS_DIR/android-control/scripts/android-ctl"
    "$CTL" app open 微信 && sleep 0.6 && "$CTL" ui
@@ -36,10 +36,11 @@ CTL="$MASS_SKILLS_DIR/android-control/scripts/android-ctl"
 3. **无障碍树为空（`node_count: 0`）或纯视觉控件时，直接切视觉网格模式**：
    - **重要提速规则**：一旦某个 App 首次 `ui` 返回 `node_count: 0`，**后续在该 App 内不要反复再调 `ui`**，直接用 `screenshot`！
    - `screenshot` 默认（未传 `--no-grid` 时，或在 `--som` 控件 `< 5` 时）**自动叠加 `0..1000` 归一化坐标网格**（青色主线每 `100` 格、琥珀色水平辅线每 `50` 格，且绿色十字 `last(nx,ny)` 标出最近一次点击落点），默认以 **10 图循环覆写**写入 `.android-ctl/screen-0.jpg` ~ `screen-9.jpg`。
-   - 调用 `read_file` 查看截图（不传 `range`），**统一使用 `--norm 0..1000` 对照画面网格线点击，严禁把缩放后的截图像素尺寸 `image_width`/`image_height` 当作 `--xy` 传入**，并尽量合并点击与下一帧截屏：
+   - **直接按画面上的 `0..1000` 网格标号作为 `--norm` / `--tap` 坐标**，切勿把缩放后的截图像素（如 `image_width: 900`）当成 `0..1000` 归一化坐标（否则会出现约 10% 偏移）。优先配合 `run_command` 的 `image_output` 同轮直接回图（无需额外再调 `read_file`），并尽量用 `batch` 合并点击与末帧截屏：
      ```sh
-     "$CTL" tap --norm 400,200 && sleep 0.6 && "$CTL" screenshot
+     "$CTL" batch --tap 400,200 --delay-ms 600 --screenshot --out .android-ctl/step-01.jpg
      ```
+   - **严禁把 `android-ctl` 输出管道给 `python3` 或 `head`**：输出 JSON 本身已精简且 `frame_id` 位于最前面，直接读取即可；在虚拟机内为解析字段而启动 `python3` 会额外浪费 ~1 秒，管道还会掩盖命令的真实退出码。
    - 输入文本时优先用 `"$CTL" input "内容" --norm <x,y>`（点击聚焦并依次尝试 `ACTION_SET_TEXT` 与剪贴板 `ACTION_PASTE`，返回 `verified: true` 表示已写入成功）；若返回 `clipboard_copied: true` 且 `verified: false`（例如微信忽略程序化粘贴），说明文本已进入剪贴板，此时直接截屏看网格点击屏幕上的「粘贴」浮条或输入法剪贴板候选词即可。
 4. **任务完成后切回 MASS**：
    - 确认最后一步操作完成（例如消息已发出、目标信息已读取）后，执行：
@@ -47,6 +48,24 @@ CTL="$MASS_SKILLS_DIR/android-control/scripts/android-ctl"
      "$CTL" app return
      ```
      将 MASS 切回前台，再向用户汇报最终结果（即使忘记调用，MASS 也会在 Run 结束时自动切回前台）。
+
+## 批量操作和画面变化等待
+
+一次 `batch` 可顺序执行一至两次归一化点击、每次点击后最多 1000 毫秒的延时，以及最后一张截图。收到 `failed_index` 和 `completed_taps` 时，用它们判断执行到了哪一步。请求超时、断线或部分执行后先观察当前画面，避免重复点击。
+
+```sh
+"$CTL" batch --tap 300,420 --delay-ms 150 --tap 410,510 \
+  --delay-ms 250 --screenshot --max-width 640 --no-grid
+```
+
+`wait-change` 使用最新截图结果的 `frame_id` 作基准，`--timeout` 取值范围为 **`1..30` 秒**。范围是全屏归一化的左、上、右、下坐标，把计时器和状态栏留在检测范围外。一次调用会阻塞到范围内的画面稳定变化，随即返回完整截图和新 `frame_id`。未变化会返回 `wait_timeout`（不写入新图，且不要用管道吞掉非零退出码；若对方长考可沿用同一个 `frame_id` 再次调用 `wait-change`）。遇到 `stale_frame` 时重新截图。手势成功或画面变化后，仍要按任务确认操作是否生效。
+
+```sh
+"$CTL" wait-change --since "$FRAME_ID" --region 20,265,980,745 \
+  --timeout 10 --max-width 640 --no-grid --out .android-ctl/next-01.jpg
+```
+
+希望同一轮工具结果直接带图时，将 `run_command` 的 `image_output` 设为命令里 `--out` 指定的同一个工作区相对路径。例如上面用 `.android-ctl/next-01.jpg`，每次换一个新文件名。等待秒数应短于外层命令的剩余时限，给截图和回传留出时间。
 
 ---
 
@@ -60,6 +79,8 @@ CTL="$MASS_SKILLS_DIR/android-control/scripts/android-ctl"
 | 返回 MASS | `"$CTL" app return` | 隐藏悬浮胶囊并将 MASS 切回前台（免弹窗） |
 | 读取界面 | `"$CTL" ui [--all] [--max-nodes 120]` | 返回精简控件树与 `ref` 编号 |
 | 截屏 | `"$CTL" screenshot [--som] [--grid\|--no-grid] [--max-width 900]` | API 30+ 截屏（默认画 `0..1000` 网格 + 落点绿十字） |
+| 批量操作 | `"$CTL" batch --tap 400,200 --screenshot` | 点击、可选延时、末帧截图 |
+| 等待画面变化 | `"$CTL" wait-change --since "$FRAME_ID" --region 20,265,980,745` | 同一请求返回稳定的新截图 |
 | 点击 | `"$CTL" tap --ref 3` / `"$CTL" tap --norm 400,200` | 支持 `--ref`、`--text`、`--id`、`--xy`、`--norm` |
 | 长按 | `"$CTL" long-press --norm 400,600 --ms 800` | 同 `tap` 选择器 |
 | 滚动 | `"$CTL" scroll down [--distance 0.5] [--ref 7] [--until-text "目标"] [--fling]` | 默认安全区无惯性精准滚动，支持容器 `--ref`、闭环查找 `--until-text` 与边界检测 `changed` |
@@ -85,3 +106,7 @@ CTL="$MASS_SKILLS_DIR/android-control/scripts/android-ctl"
    - 首次控制目标 App 时手机会弹出授权卡片，等待最多 60 秒；若返回 `user_denied`、`auth_timeout` 或 `emergency_stopped`，**严禁死循环重试**，立即停止并向用户说明。
 4. **软键盘遮挡提醒**：当返回 `ime_visible: true` 且目标按钮被键盘遮挡时，可用 `"$CTL" key back` 收起键盘再继续。
 5. **禁止泄露敏感凭据**：不要在回复中复述验证码、密码或银行卡号等敏感信息。
+
+## 客户端构建
+
+在仓库根目录使用 Zig 0.15.2 执行 `sh scripts/build-android-ctl.sh`。Skill 包中的 `scripts/android-ctl` 是发布产物。开发机可运行 `python3 tests/android_ctl_test.py`，测试会用本机 C 编译器编译同一份源码。

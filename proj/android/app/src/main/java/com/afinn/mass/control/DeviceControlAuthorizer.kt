@@ -16,6 +16,9 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -112,6 +115,7 @@ object DeviceControlAuthorizer {
             emergencyStoppedUntilMs[sessionId] = until
         }
         sessionAllowList.clear()
+        DeviceControlServer.clearScreenFrames()
         dismissActiveDialog()
         ControlOverlayController.hide()
         refreshCount()
@@ -145,6 +149,7 @@ object DeviceControlAuthorizer {
     fun clearSession(sessionId: String) {
         if (sessionId.isBlank()) return
         sessionAllowList.remove(sessionId)
+        DeviceControlServer.clearScreenFrames(sessionId)
         refreshCount()
     }
 
@@ -162,6 +167,7 @@ object DeviceControlAuthorizer {
 
     fun clearAll() {
         sessionAllowList.clear()
+        DeviceControlServer.clearScreenFrames()
         emergencyStoppedUntilMs.clear()
         controlledSessions.clear()
         dismissActiveDialog()
@@ -251,8 +257,10 @@ object DeviceControlAuthorizer {
         actionSummary: String
     ): AuthDecision {
         val deferred = CompletableDeferred<AuthDecision>()
+        var dismissPrompt: (() -> Unit)? = null
 
         mainHandler.post {
+            if (!deferred.isActive) return@post
             val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val dm = service.resources.displayMetrics
             fun dp(value: Int): Int = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), dm).toInt()
@@ -488,7 +496,8 @@ object DeviceControlAuthorizer {
             val added = runCatching {
                 wm.addView(root, params)
                 overlayView = root
-                activeOverlayDismiss = { finishWith(AuthDecision.DENY) }
+                dismissPrompt = { finishWith(AuthDecision.DENY) }
+                activeOverlayDismiss = dismissPrompt
                 mainHandler.postDelayed(tickRunnable, 1000L)
                 true
             }.getOrDefault(false)
@@ -498,6 +507,13 @@ object DeviceControlAuthorizer {
             }
         }
 
-        return deferred.await()
+        return try {
+            deferred.await()
+        } finally {
+            if (deferred.isActive) {
+                deferred.cancel()
+                withContext(Dispatchers.Main + NonCancellable) { dismissPrompt?.invoke() }
+            }
+        }
     }
 }

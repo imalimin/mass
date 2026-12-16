@@ -4,6 +4,7 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -11,6 +12,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,8 +31,10 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 import kotlin.math.roundToInt
 
 object DeviceControlServer {
@@ -43,6 +51,12 @@ object DeviceControlServer {
     }
 
     private val lock = Any()
+    private val controlWrites = Mutex()
+    private val writePaths = setOf("/tap", "/long-press", "/swipe", "/input", "/key", "/app/open", "/app/return", "/batch")
+    private const val SAMPLE_INTERVAL_MS = 500L
+    private const val FRAME_TTL_MS = 5 * 60 * 1000L
+    private const val FRAME_LIMIT = 32
+    private val screenFrames = linkedMapOf<FrameKey, ScreenFrame>()
     private var serverSocket: ServerSocket? = null
     private var scope: CoroutineScope? = null
     private var appContext: Context? = null
@@ -114,7 +128,11 @@ object DeviceControlServer {
                 }
 
                 try {
-                    routeRequest(req, output)
+                    if (req.method == "POST" && (req.path == "/batch" || req.path == "/wait-change")) {
+                        watchDisconnect(sock, input) { dispatchRequest(req, output) }
+                    } else {
+                        dispatchRequest(req, output)
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: IOException) {
@@ -131,6 +149,43 @@ object DeviceControlServer {
             // Normal client disconnect, broken pipe, or connection reset.
         } catch (t: Throwable) {
             Log.w(TAG, "Client handler error", t)
+        }
+    }
+
+    private suspend fun watchDisconnect(
+        socket: Socket,
+        input: BufferedInputStream,
+        block: suspend () -> Unit
+    ) = coroutineScope {
+        socket.soTimeout = 250
+        val request = launch { block() }
+        val reader = launch {
+            while (isActive) {
+                try {
+                    // These endpoints use one request per connection. EOF or more input ends it.
+                    input.read()
+                    request.cancel()
+                    break
+                } catch (_: SocketTimeoutException) {
+                    continue
+                } catch (_: IOException) {
+                    request.cancel()
+                    break
+                }
+            }
+        }
+        try {
+            request.join()
+        } finally {
+            reader.cancel()
+        }
+    }
+
+    private suspend fun dispatchRequest(req: HttpRequest, output: OutputStream) {
+        if (req.method == "POST" && req.path in writePaths) {
+            controlWrites.withLock { routeRequest(req, output) }
+        } else {
+            routeRequest(req, output)
         }
     }
 
@@ -187,32 +242,17 @@ object DeviceControlServer {
             }
 
             req.method == "POST" && req.path == "/screenshot" -> {
-                val svc = requireReadyService()
-                val body = parseJsonBody(req.body)
-                val som = body.optBoolean("som", false)
-                val grid: Boolean? = if (body.has("grid") && !body.isNull("grid")) {
-                    body.optBoolean("grid")
-                } else {
-                    null
-                }
-                val maxWidth = body.optInt("max_width", 900)
-                val fgPkg = svc.getForegroundPackage()
-                val action = if (som) "截取当前屏幕并标注控件编号" else "截取当前屏幕画面"
-                requireAuthorization(svc, headerSessionId, fgPkg, "", action)
-                val shot = svc.captureScreenshot(withSom = som, withGrid = grid, maxWidth = maxWidth)
-                val extraHeaders = linkedMapOf(
-                    "X-Mass-Width" to shot.width.toString(),
-                    "X-Mass-Height" to shot.height.toString(),
-                    "X-Mass-Screen-Width" to shot.screenWidth.toString(),
-                    "X-Mass-Screen-Height" to shot.screenHeight.toString(),
-                    "X-Mass-Package" to shot.packageName,
-                    "X-Mass-Ime-Visible" to shot.imeVisible.toString(),
-                    "X-Mass-Snapshot-Id" to shot.snapshotId,
-                    "X-Mass-Nodes" to shot.nodeCount.toString(),
-                    "X-Mass-Som" to shot.somApplied.toString(),
-                    "X-Mass-Grid" to shot.gridApplied.toString()
-                )
-                writeBytes(output, 200, "image/jpeg", shot.jpegBytes, extraHeaders)
+                val target = screenTarget(headerSessionId)
+                val options = screenshotOptions(parseJsonBody(req.body))
+                writeScreen(output, target, captureScreen(target, options))
+            }
+
+            req.method == "POST" && req.path == "/batch" -> {
+                batch(parseJsonBody(req.body), headerSessionId, output)
+            }
+
+            req.method == "POST" && req.path == "/wait-change" -> {
+                waitForScreenChange(parseJsonBody(req.body), headerSessionId, output)
             }
 
             req.method == "POST" && (req.path == "/tap" || req.path == "/long-press") -> {
@@ -712,6 +752,244 @@ object DeviceControlServer {
         }
     }
 
+    private data class FrameKey(val sessionId: String, val packageName: String)
+    private data class ScreenTarget(
+        val service: MassAccessibilityService,
+        val key: FrameKey,
+        val metrics: Triple<Int, Int, Int>
+    )
+    private data class ScreenshotOptions(val som: Boolean, val grid: Boolean?, val maxWidth: Int)
+    private data class ScreenFrame(
+        val id: String,
+        val sample: ScreenSample,
+        val metrics: Triple<Int, Int, Int>,
+        val expiresAt: Long
+    )
+    private data class ScreenshotFrame(val sample: ScreenSample, val screenshot: CapturedScreenshot)
+    private sealed interface BatchAction {
+        data class Tap(val x: Double, val y: Double) : BatchAction
+        data class Delay(val ms: Long) : BatchAction
+        data class Screenshot(val options: ScreenshotOptions) : BatchAction
+    }
+
+    internal fun clearScreenFrames(sessionId: String? = null) {
+        synchronized(screenFrames) {
+            if (sessionId == null) screenFrames.clear()
+            else screenFrames.keys.removeAll { it.sessionId == sessionId }
+        }
+    }
+
+    private fun screenTarget(headerSessionId: String?): ScreenTarget {
+        val svc = requireReadyService()
+        return ScreenTarget(
+            svc,
+            FrameKey(DeviceControlAuthorizer.resolveSessionId(headerSessionId), svc.getForegroundPackage()),
+            svc.getScreenMetrics()
+        )
+    }
+
+    private fun checkScreenTarget(target: ScreenTarget, grant: AuthDecision? = null) {
+        val svc = requireReadyService()
+        val (sessionId, pkg) = target.key
+        if (DeviceControlAuthorizer.isEmergencyStopped(sessionId)) {
+            throw ControlException(403, "emergency_stopped", "The user stopped device control.")
+        }
+        if (svc !== target.service || svc.getForegroundPackage() != pkg || svc.getScreenMetrics() != target.metrics) {
+            throw ControlException(409, "target_changed", "Foreground app or display changed. Observe the new screen before continuing.")
+        }
+        val guard = SensitiveScreenGuard.check(pkg, svc.getForegroundActivity(pkg))
+        if (guard.blocked) throw ControlException(403, "sensitive_screen_blocked", guard.reason)
+        if (grant != null && grant != AuthDecision.ALLOW_ONCE && !DeviceControlAuthorizer.isAuthorized(sessionId, pkg)) {
+            throw ControlException(403, "user_denied", "Device control authorization was revoked.")
+        }
+    }
+
+    private suspend fun authorizeScreen(target: ScreenTarget, summary: String): AuthDecision {
+        checkScreenTarget(target)
+        val grant = requireAuthorization(target.service, target.key.sessionId, target.key.packageName, "", summary)
+        checkScreenTarget(target, grant)
+        return grant
+    }
+
+    private fun screenshotOptions(body: JSONObject) = ScreenshotOptions(
+        body.optBoolean("som", false),
+        if (body.has("grid") && !body.isNull("grid")) body.optBoolean("grid") else null,
+        body.optInt("max_width", 900)
+    )
+
+    private suspend fun captureScreen(target: ScreenTarget, options: ScreenshotOptions): ScreenshotFrame {
+        val grant = authorizeScreen(target, "截取当前屏幕画面")
+        val svc = target.service
+        try {
+            return svc.withScreenshotFrame({ checkScreenTarget(target, grant) }) { raw ->
+                checkScreenTarget(target, grant)
+                val sample = svc.sampleScreenshot(raw)
+                val shot = svc.encodeScreenshot(raw, options.som, options.grid, options.maxWidth)
+                checkScreenTarget(target, grant)
+                ScreenshotFrame(sample, shot)
+            }
+        } catch (e: ControlException) {
+            if (e.code != "screenshot_rate_limited") throw e
+            throw ControlException(500, "screenshot_failed", e.message)
+        }
+    }
+
+    private fun writeScreen(output: OutputStream, target: ScreenTarget, frame: ScreenshotFrame, elapsedMs: Long? = null) {
+        val now = SystemClock.elapsedRealtime()
+        val id = UUID.randomUUID().toString()
+        synchronized(screenFrames) {
+            screenFrames.entries.removeAll { it.value.expiresAt <= now }
+            screenFrames.remove(target.key)
+            if (screenFrames.size >= FRAME_LIMIT) screenFrames.remove(screenFrames.keys.first())
+            screenFrames[target.key] = ScreenFrame(id, frame.sample, target.metrics, now + FRAME_TTL_MS)
+        }
+        val shot = frame.screenshot
+        val headers = linkedMapOf(
+            "X-Mass-Width" to shot.width.toString(),
+            "X-Mass-Height" to shot.height.toString(),
+            "X-Mass-Screen-Width" to shot.screenWidth.toString(),
+            "X-Mass-Screen-Height" to shot.screenHeight.toString(),
+            "X-Mass-Package" to shot.packageName,
+            "X-Mass-Ime-Visible" to shot.imeVisible.toString(),
+            "X-Mass-Snapshot-Id" to shot.snapshotId,
+            "X-Mass-Nodes" to shot.nodeCount.toString(),
+            "X-Mass-Som" to shot.somApplied.toString(),
+            "X-Mass-Grid" to shot.gridApplied.toString(),
+            "X-Mass-Frame-Id" to id
+        )
+        if (elapsedMs != null) headers["X-Mass-Elapsed-Ms"] = elapsedMs.toString()
+        writeBytes(output, 200, "image/jpeg", shot.jpegBytes, headers)
+    }
+
+    private fun parseBatch(body: JSONObject): List<BatchAction> {
+        fun invalid(): Nothing = throw ControlException(400, "bad_request",
+            "Batch requires one or two normalized taps, optional delays up to 1000 ms after taps, and a final screenshot.")
+        val actions = body.optJSONArray("actions") ?: invalid()
+        if (actions.length() !in 2..5) invalid()
+        var taps = 0
+        var lastWasTap = false
+        return List(actions.length()) { i ->
+            val action = actions.optJSONObject(i) ?: invalid()
+            val last = i == actions.length() - 1
+            when (action.optString("type")) {
+                "tap" -> {
+                    val x = action.optDouble("norm_x")
+                    val y = action.optDouble("norm_y")
+                    if (last || ++taps > 2 || x !in 0.0..1000.0 || y !in 0.0..1000.0) invalid()
+                    lastWasTap = true
+                    BatchAction.Tap(x, y)
+                }
+                "delay" -> {
+                    val ms = action.optDouble("ms")
+                    if (last || !lastWasTap || ms !in 0.0..1000.0 || ms != ms.toLong().toDouble()) invalid()
+                    lastWasTap = false
+                    BatchAction.Delay(ms.toLong())
+                }
+                "screenshot" -> {
+                    if (!last || taps == 0) invalid()
+                    BatchAction.Screenshot(screenshotOptions(action))
+                }
+                else -> invalid()
+            }
+        }
+    }
+
+    private suspend fun batch(body: JSONObject, headerSessionId: String?, output: OutputStream) {
+        val actions = parseBatch(body)
+        val target = screenTarget(headerSessionId)
+        var completedTaps = 0
+        for ((index, action) in actions.withIndex()) {
+            try {
+                when (action) {
+                    is BatchAction.Tap -> {
+                        val grant = authorizeScreen(target, "点击归一化坐标 (${action.x.roundToInt()}, ${action.y.roundToInt()})")
+                        val (w, h) = target.metrics
+                        val ok = target.service.dispatchTap(
+                            (action.x * w / 1000).toFloat(),
+                            (action.y * h / 1000).toFloat(),
+                            beforeDispatch = { checkScreenTarget(target, grant) }
+                        )
+                        if (!ok) throw ControlException(500, "gesture_failed", "System rejected or cancelled gesture dispatch.")
+                        completedTaps++
+                    }
+                    is BatchAction.Delay -> delay(action.ms)
+                    is BatchAction.Screenshot -> writeScreen(output, target, captureScreen(target, action.options))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                throw e
+            } catch (e: Exception) {
+                val failure = e as? ControlException
+                    ?: ControlException(500, "internal_error", e.message ?: "Unexpected batch error.")
+                writeJson(output, failure.httpStatus, errorJson(failure.code, failure.message)
+                    .put("failed_index", index)
+                    .put("completed_taps", completedTaps))
+                return
+            }
+        }
+    }
+
+    private suspend fun waitForScreenChange(body: JSONObject, headerSessionId: String?, output: OutputStream) {
+        val since = body.optString("since").takeIf { it.isNotBlank() }
+            ?: throw ControlException(400, "bad_request", "Provide since with the last screenshot frame ID.")
+        fun invalidRegion(): Nothing = throw ControlException(400, "bad_request",
+            "Provide region as [left, top, right, bottom] in integer normalized coordinates 0–1000.")
+        val coords = body.optJSONArray("region") ?: invalidRegion()
+        if (coords.length() != 4) invalidRegion()
+        val values = IntArray(4) { i ->
+            val value = coords.optDouble(i)
+            if (value !in 0.0..1000.0 || value != value.toInt().toDouble()) invalidRegion()
+            value.toInt()
+        }
+        if (values[0] >= values[2] || values[1] >= values[3]) invalidRegion()
+        val region = ScreenRegion(values[0], values[1], values[2], values[3])
+        val seconds = body.optDouble("timeout_sec", 10.0)
+        if (seconds !in 1.0..30.0) throw ControlException(400, "bad_request", "timeout_sec must be from 1 to 30.")
+        val target = screenTarget(headerSessionId)
+        val baseline = synchronized(screenFrames) { screenFrames[target.key] }
+        if (baseline == null || baseline.id != since || baseline.metrics != target.metrics ||
+            baseline.expiresAt <= SystemClock.elapsedRealtime()
+        ) {
+            throw ControlException(409, "stale_frame", "This screenshot is no longer the current baseline. Take a new screenshot.")
+        }
+
+        val grant = authorizeScreen(target, "等待屏幕指定区域变化")
+        val options = screenshotOptions(body)
+        val started = SystemClock.elapsedRealtime()
+        val frame = withTimeoutOrNull((seconds * 1000).toLong()) {
+            awaitScreenChange(target, grant, ScreenChange(baseline.sample, region), options)
+        } ?: throw ControlException(408, "wait_timeout", "No stable screen change within ${seconds}s.")
+        checkScreenTarget(target, grant)
+        writeScreen(output, target, frame, SystemClock.elapsedRealtime() - started)
+    }
+
+    private suspend fun awaitScreenChange(
+        target: ScreenTarget,
+        grant: AuthDecision,
+        change: ScreenChange,
+        options: ScreenshotOptions
+    ): ScreenshotFrame {
+        val svc = target.service
+        while (true) {
+            val frame = try {
+                svc.withScreenshotFrame({ checkScreenTarget(target, grant) }) { raw ->
+                    checkScreenTarget(target, grant)
+                    val sample = svc.sampleScreenshot(raw)
+                    if (change.confirm(sample)) {
+                        ScreenshotFrame(sample, svc.encodeScreenshot(raw, options.som, options.grid, options.maxWidth))
+                    } else null
+                }
+            } catch (e: ControlException) {
+                if (e.code != "screenshot_rate_limited") throw e
+                delay(1000)
+                continue
+            }
+            if (frame != null) return frame
+            delay(SAMPLE_INTERVAL_MS)
+        }
+    }
+
     private fun requireReadyService(): MassAccessibilityService {
         val svc = MassAccessibilityService.instance()
             ?: throw ControlException(
@@ -736,7 +1014,7 @@ object DeviceControlServer {
         targetAppName: String,
         actionSummary: String,
         allowOnSensitiveScreen: Boolean = false
-    ) {
+    ): AuthDecision {
         if (!allowOnSensitiveScreen) {
             val guard = SensitiveScreenGuard.check(targetPackage, svc.getForegroundActivity(targetPackage))
             if (guard.blocked) {
@@ -781,6 +1059,7 @@ object DeviceControlServer {
                 )
             }
         }
+        return decision
     }
 
     private data class HttpRequest(
@@ -834,7 +1113,8 @@ object DeviceControlServer {
                 if (n < 0) break
                 offset += n
             }
-            if (offset < contentLen) buf.copyOf(offset) else buf
+            if (offset < contentLen) return ReadRequestResult.Malformed("Incomplete request body.")
+            buf
         } else {
             ByteArray(0)
         }
@@ -911,6 +1191,7 @@ object DeviceControlServer {
             408 -> "Request Timeout"
             409 -> "Conflict"
             423 -> "Locked"
+            429 -> "Too Many Requests"
             501 -> "Not Implemented"
             503 -> "Service Unavailable"
             504 -> "Gateway Timeout"
