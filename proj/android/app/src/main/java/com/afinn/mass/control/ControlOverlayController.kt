@@ -10,11 +10,14 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -55,14 +58,19 @@ object ControlOverlayController {
     // Pure alpha translucency (35% = 0x59) without backdrop blur.
     private const val COLOR_SHIELD_FILL = "#080A0E17"
     private const val COLOR_SHIELD_STROKE = "#599333EA"
+    private const val COLOR_SHIELD_STROKE_TAKEOVER = "#6638BDF8"
     private const val COLOR_CAPSULE_FILL = "#5912141C"
     private const val COLOR_CAPSULE_STROKE = "#4DFFFFFF"
     private const val COLOR_CAPSULE_STROKE_LOCKED = "#99FBBF24"
+    private const val COLOR_CAPSULE_STROKE_TAKEOVER = "#9938BDF8"
     private const val COLOR_DOT_ACTIVE = "#CC4ADE80"
     private const val COLOR_DOT_LOCKED = "#E6FBBF24"
+    private const val COLOR_DOT_TAKEOVER = "#E638BDF8"
     private const val COLOR_APP_NORMAL = "#F0E9D5FF"
+    private const val COLOR_APP_TAKEOVER = "#BAE6FD"
     private const val COLOR_TEXT_NORMAL = "#F5F5F7"
     private const val COLOR_TEXT_LOCKED = "#FDE68A"
+    private const val COLOR_TEXT_TAKEOVER = "#E0F2FE"
     private const val COLOR_SEP = "#80FFFFFF"
     private const val COLOR_STOP_FILL = "#59DC2626"
     private const val COLOR_STOP_STROKE = "#73FECACA"
@@ -72,6 +80,10 @@ object ControlOverlayController {
 
     @Volatile
     private var visualRootView: View? = null
+    @Volatile
+    private var shieldBackground: GradientDrawable? = null
+    @Volatile
+    private var capsuleView: View? = null
     @Volatile
     private var touchBlockerView: View? = null
     @Volatile
@@ -109,9 +121,16 @@ object ControlOverlayController {
     private var suspendedForDialogDepth: Int = 0
     private var lastTouchHintAtMs: Long = 0L
     private var lockHintActive: Boolean = false
+    private var manualTakeoverActive: Boolean = false
+    private var manualTakeoverDeadlineUptimeMs: Long = 0L
+    private var lastAgentGestureEndUptimeMs: Long = 0L
+    private var longPressPending: Boolean = false
+    private var longPressDownX: Float = 0f
+    private var longPressDownY: Float = 0f
     private var downInStopPill: Boolean = false
     private var stopTriggeredForActiveOverlay: Boolean = false
     private var cachedNavBottomInset: Int = 0
+    private var shieldStrokeWidthPx: Int = 2
     private var capsuleStrokeWidthPx: Int = 2
 
     private val idleHideRunnable = Runnable {
@@ -121,6 +140,43 @@ object ControlOverlayController {
     private val restoreLockHintRunnable = Runnable {
         lockHintActive = false
         refreshLabelsOnMain()
+    }
+
+    private val longPressRunnable = Runnable {
+        if (!longPressPending || downInStopPill || manualTakeoverActive) return@Runnable
+        longPressPending = false
+        touchBlockerView?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        enterManualTakeoverOnMain()
+    }
+
+    private val manualTakeoverExpireRunnable: Runnable = object : Runnable {
+        override fun run() {
+            if (!manualTakeoverActive) return
+            val now = SystemClock.uptimeMillis()
+            val rem = ManualTakeoverPolicy.remainingMs(manualTakeoverDeadlineUptimeMs, now)
+            if (rem > 0L) {
+                mainHandler.postDelayed(this, rem)
+                return
+            }
+            exitManualTakeoverOnMain()
+        }
+    }
+
+    private val manualTakeoverTickRunnable: Runnable = object : Runnable {
+        override fun run() {
+            if (!manualTakeoverActive) return
+            val now = SystemClock.uptimeMillis()
+            val rem = ManualTakeoverPolicy.remainingMs(manualTakeoverDeadlineUptimeMs, now)
+            if (rem <= 0L) {
+                exitManualTakeoverOnMain()
+                return
+            }
+            refreshLabelsOnMain()
+            mainHandler.postDelayed(
+                this,
+                ManualTakeoverPolicy.COUNTDOWN_TICK_MS.coerceAtMost(rem)
+            )
+        }
     }
 
     fun currentSessionId(): String = activeSessionId
@@ -218,6 +274,9 @@ object ControlOverlayController {
                 if (detachedAny) delay(GESTURE_POST_SETTLE_MS)
                 passThroughDepth -= 1
                 if (detachedStopPill) stopPillPassThroughDepth -= 1
+                if (passThroughDepth == 0) {
+                    lastAgentGestureEndUptimeMs = SystemClock.uptimeMillis()
+                }
                 applyOverlayStateOnMain()
             }
         }
@@ -283,7 +342,11 @@ object ControlOverlayController {
             visual.visibility = desiredVisibility
         }
 
-        val shouldBlockFullScreen = !shouldHideVisual && passThroughDepth == 0
+        val shouldBlockFullScreen = ManualTakeoverPolicy.shouldBlockFullScreen(
+            shouldHideVisual = shouldHideVisual,
+            passThroughDepth = passThroughDepth,
+            manualTakeoverActive = manualTakeoverActive
+        )
         val shouldKeepStopPillTouchable = !shouldHideVisual && stopPillPassThroughDepth == 0
 
         if (shouldBlockFullScreen) {
@@ -299,7 +362,77 @@ object ControlOverlayController {
         }
     }
 
+    private fun enterManualTakeoverOnMain() {
+        val now = SystemClock.uptimeMillis()
+        manualTakeoverActive = true
+        manualTakeoverDeadlineUptimeMs = now + ManualTakeoverPolicy.IDLE_TIMEOUT_MS
+        lockHintActive = false
+        mainHandler.removeCallbacks(restoreLockHintRunnable)
+        scheduleManualTakeoverTimersOnMain()
+        refreshLabelsOnMain()
+        applyOverlayStateOnMain()
+        mainHandler.removeCallbacks(idleHideRunnable)
+        mainHandler.postDelayed(idleHideRunnable, IDLE_HIDE_MS)
+    }
+
+    private fun resetManualTakeoverIdleTimerOnMain(nowUptimeMs: Long) {
+        manualTakeoverDeadlineUptimeMs = nowUptimeMs + ManualTakeoverPolicy.IDLE_TIMEOUT_MS
+        scheduleManualTakeoverTimersOnMain()
+        refreshLabelsOnMain()
+        mainHandler.removeCallbacks(idleHideRunnable)
+        mainHandler.postDelayed(idleHideRunnable, IDLE_HIDE_MS)
+    }
+
+    private fun scheduleManualTakeoverTimersOnMain() {
+        mainHandler.removeCallbacks(manualTakeoverExpireRunnable)
+        mainHandler.removeCallbacks(manualTakeoverTickRunnable)
+        mainHandler.postDelayed(manualTakeoverExpireRunnable, ManualTakeoverPolicy.IDLE_TIMEOUT_MS)
+        mainHandler.postDelayed(manualTakeoverTickRunnable, ManualTakeoverPolicy.COUNTDOWN_TICK_MS)
+    }
+
+    private fun exitManualTakeoverOnMain() {
+        val wasActive = manualTakeoverActive
+        cancelManualTakeoverStateOnMain()
+        if (wasActive && visualRootView != null) {
+            refreshLabelsOnMain()
+            applyOverlayStateOnMain()
+        }
+    }
+
+    private fun cancelManualTakeoverStateOnMain() {
+        manualTakeoverActive = false
+        manualTakeoverDeadlineUptimeMs = 0L
+        mainHandler.removeCallbacks(manualTakeoverExpireRunnable)
+        mainHandler.removeCallbacks(manualTakeoverTickRunnable)
+    }
+
+    private fun cancelPendingLongPressOnMain() {
+        longPressPending = false
+        mainHandler.removeCallbacks(longPressRunnable)
+    }
+
     private fun refreshLabelsOnMain() {
+        if (manualTakeoverActive) {
+            shieldBackground?.setStroke(shieldStrokeWidthPx, Color.parseColor(COLOR_SHIELD_STROKE_TAKEOVER))
+            capsuleBackground?.setStroke(capsuleStrokeWidthPx, Color.parseColor(COLOR_CAPSULE_STROKE_TAKEOVER))
+            liveDotDrawable?.setColor(Color.parseColor(COLOR_DOT_TAKEOVER))
+            appLabelView?.apply {
+                text = "人工接管"
+                setTextColor(Color.parseColor(COLOR_APP_TAKEOVER))
+            }
+            val remainSec = ManualTakeoverPolicy.remainingSecondsCeil(
+                deadlineUptimeMs = manualTakeoverDeadlineUptimeMs,
+                nowUptimeMs = SystemClock.uptimeMillis()
+            ).coerceAtLeast(1)
+            statusTextView?.apply {
+                text = "可自由操作 · ${remainSec}s 后恢复锁定"
+                setTextColor(Color.parseColor(COLOR_TEXT_TAKEOVER))
+            }
+            return
+        }
+
+        shieldBackground?.setStroke(shieldStrokeWidthPx, Color.parseColor(COLOR_SHIELD_STROKE))
+
         if (lockHintActive) {
             capsuleBackground?.setStroke(capsuleStrokeWidthPx, Color.parseColor(COLOR_CAPSULE_STROKE_LOCKED))
             liveDotDrawable?.setColor(Color.parseColor(COLOR_DOT_LOCKED))
@@ -308,7 +441,7 @@ object ControlOverlayController {
                 setTextColor(Color.parseColor(COLOR_TEXT_LOCKED))
             }
             statusTextView?.apply {
-                text = "控机中，请点右侧「停止」"
+                text = "长按空白处接管 · 点右侧「停止」"
                 setTextColor(Color.parseColor(COLOR_TEXT_LOCKED))
             }
             return
@@ -359,15 +492,17 @@ object ControlOverlayController {
 
         val navBottomInset = resolveNavigationBarBottomInset(service, wm)
         cachedNavBottomInset = navBottomInset
+        shieldStrokeWidthPx = dp(1.5f).coerceAtLeast(1)
         capsuleStrokeWidthPx = dp(1f).coerceAtLeast(1)
 
         // Visual-only full-screen edge indicator (ALWAYS FLAG_NOT_TOUCHABLE, no blur, no bottom scrim).
+        val shieldBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(Color.parseColor(COLOR_SHIELD_FILL))
+            setStroke(shieldStrokeWidthPx, Color.parseColor(COLOR_SHIELD_STROKE))
+        }
         val shield = FrameLayout(service).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                setColor(Color.parseColor(COLOR_SHIELD_FILL))
-                setStroke(dp(1.5f).coerceAtLeast(1), Color.parseColor(COLOR_SHIELD_STROKE))
-            }
+            background = shieldBg
         }
 
         // Single-row compact translucent floating capsule at bottom-center.
@@ -526,6 +661,8 @@ object ControlOverlayController {
         }.getOrDefault(false)
         if (added) {
             visualRootView = shield
+            shieldBackground = shieldBg
+            capsuleView = capsule
             stopPillView = stopPill
             capsuleBackground = pillBg
             liveDotDrawable = dotDrawable
@@ -571,6 +708,15 @@ object ControlOverlayController {
         return rect.contains(rawX, rawY)
     }
 
+    private fun isPointInCapsule(rawX: Float, rawY: Float): Boolean {
+        val cap = capsuleView ?: return false
+        if (cap.width <= 0 || cap.height <= 0) return false
+        val loc = IntArray(2)
+        cap.getLocationOnScreen(loc)
+        return rawX >= loc[0] && rawX <= loc[0] + cap.width &&
+            rawY >= loc[1] && rawY <= loc[1] + cap.height
+    }
+
     private fun gestureOverlapsStopPillOnMain(
         service: MassAccessibilityService,
         gestureBounds: RectF?
@@ -584,6 +730,10 @@ object ControlOverlayController {
     private fun ensureTouchBlockerAttachedOnMain(service: MassAccessibilityService) {
         if (touchBlockerView != null) return
         val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val touchSlopPx = ViewConfiguration.get(service).scaledTouchSlop.toFloat()
+        val longPressTimeoutMs = ManualTakeoverPolicy.resolveLongPressTimeoutMs(
+            ViewConfiguration.getLongPressTimeout().toLong()
+        )
 
         val blocker = View(service).apply {
             setBackgroundColor(Color.TRANSPARENT)
@@ -592,11 +742,18 @@ object ControlOverlayController {
             setOnTouchListener { _, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        cancelPendingLongPressOnMain()
                         if (isPointInStopPill(service, event.rawX, event.rawY)) {
                             downInStopPill = true
                             stopPillView?.alpha = 0.65f
                         } else {
                             downInStopPill = false
+                            if (!isPointInCapsule(event.rawX, event.rawY)) {
+                                longPressPending = true
+                                longPressDownX = event.rawX
+                                longPressDownY = event.rawY
+                                mainHandler.postDelayed(longPressRunnable, longPressTimeoutMs)
+                            }
                             val now = System.currentTimeMillis()
                             if (now - lastTouchHintAtMs >= LOCK_HINT_FLASH_MS) {
                                 lastTouchHintAtMs = now
@@ -607,13 +764,27 @@ object ControlOverlayController {
                             }
                         }
                     }
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        cancelPendingLongPressOnMain()
+                    }
                     MotionEvent.ACTION_MOVE -> {
                         if (downInStopPill) {
                             stopPillView?.alpha =
                                 if (isPointInStopPill(service, event.rawX, event.rawY)) 0.65f else 1.0f
+                        } else if (longPressPending &&
+                            !ManualTakeoverPolicy.isWithinTouchSlop(
+                                downX = longPressDownX,
+                                downY = longPressDownY,
+                                currentX = event.rawX,
+                                currentY = event.rawY,
+                                touchSlopPx = touchSlopPx
+                            )
+                        ) {
+                            cancelPendingLongPressOnMain()
                         }
                     }
                     MotionEvent.ACTION_UP -> {
+                        cancelPendingLongPressOnMain()
                         stopPillView?.alpha = 1.0f
                         val hit = downInStopPill && isPointInStopPill(service, event.rawX, event.rawY)
                         downInStopPill = false
@@ -622,6 +793,7 @@ object ControlOverlayController {
                         }
                     }
                     MotionEvent.ACTION_CANCEL -> {
+                        cancelPendingLongPressOnMain()
                         stopPillView?.alpha = 1.0f
                         downInStopPill = false
                     }
@@ -675,6 +847,19 @@ object ControlOverlayController {
             isFocusable = false
             setOnTouchListener { _, event ->
                 when (event.actionMasked) {
+                    MotionEvent.ACTION_OUTSIDE -> {
+                        val now = SystemClock.uptimeMillis()
+                        if (ManualTakeoverPolicy.shouldResetIdleTimer(
+                                manualTakeoverActive = manualTakeoverActive,
+                                passThroughDepth = passThroughDepth,
+                                nowUptimeMs = now,
+                                lastAgentGestureEndUptimeMs = lastAgentGestureEndUptimeMs
+                            )
+                        ) {
+                            resetManualTakeoverIdleTimerOnMain(now)
+                        }
+                        return@setOnTouchListener false
+                    }
                     MotionEvent.ACTION_DOWN -> {
                         pillTouchActive = true
                         stopPillView?.alpha = 0.65f
@@ -702,6 +887,7 @@ object ControlOverlayController {
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -744,6 +930,7 @@ object ControlOverlayController {
     }
 
     private fun removeTouchBlockerOnMain() {
+        cancelPendingLongPressOnMain()
         val blocker = touchBlockerView ?: return
         touchBlockerView = null
         downInStopPill = false
@@ -778,11 +965,16 @@ object ControlOverlayController {
     }
 
     private fun removeAllOverlaysOnMain() {
+        cancelPendingLongPressOnMain()
+        cancelManualTakeoverStateOnMain()
+        lastAgentGestureEndUptimeMs = 0L
         removeTouchBlockerOnMain()
         removeStopPillTouchOnMain()
         val v = visualRootView
         val svc = boundService
         visualRootView = null
+        shieldBackground = null
+        capsuleView = null
         stopPillView = null
         capsuleBackground = null
         liveDotDrawable = null
