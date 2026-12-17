@@ -48,7 +48,21 @@ func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) e
 	if err != nil {
 		return err
 	}
-	blobs, err := tos.New(os.Getenv(c.TOS.EndpointEnv), os.Getenv(c.TOS.RegionEnv), os.Getenv(c.TOS.BucketEnv), os.Getenv(c.TOS.AccessKeyEnv), os.Getenv(c.TOS.SecretKeyEnv))
+	blobs, err := tos.NewWithOptions(
+		os.Getenv(c.TOS.EndpointEnv),
+		os.Getenv(c.TOS.RegionEnv),
+		os.Getenv(c.TOS.BucketEnv),
+		os.Getenv(c.TOS.AccessKeyEnv),
+		os.Getenv(c.TOS.SecretKeyEnv),
+		tos.Options{
+			MaxRetries:           c.TOS.MaxRetries,
+			SocketTimeout:        c.TOS.SocketTimeout,
+			UploadTimeout:        c.TOS.UploadTimeout,
+			MultipartThreshold:   c.TOS.MultipartThreshold,
+			MultipartPartSize:    c.TOS.MultipartPartSize,
+			MultipartConcurrency: c.TOS.MultipartConcurrency,
+		},
+	)
 	if err != nil {
 		return err
 	}

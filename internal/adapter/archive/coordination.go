@@ -850,7 +850,7 @@ func (r *Runtime) RetryUploads(ctx context.Context) error {
 		s := value.(*conversation)
 		s.Lock()
 		for _, state := range s.runs {
-			if state.final != nil && !state.finished {
+			if state.needsPublish() {
 				targets = append(targets, pending{sessionID: s.session.ID, conv: s})
 				break
 			}
@@ -869,7 +869,7 @@ func (r *Runtime) RetryUploads(ctx context.Context) error {
 			defer s.Unlock()
 			var sessionErr error
 			for _, state := range s.runs {
-				if state.final != nil && !state.finished {
+				if state.needsPublish() {
 					if err := r.publishSummary(ctx, s, state); err != nil {
 						sessionErr = errors.Join(sessionErr, err)
 					}

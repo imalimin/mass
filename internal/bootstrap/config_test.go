@@ -316,3 +316,66 @@ func TestGatesConfigurationParsing(t *testing.T) {
 		t.Fatal("expected unknown runtime.gates field to be rejected")
 	}
 }
+
+func TestTOSConfiguration(t *testing.T) {
+	data, err := os.ReadFile("../../configs/mass.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := ParseConfig(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.TOS.MaxRetries != 2 ||
+		base.TOS.SocketTimeout != 30*time.Second ||
+		base.TOS.UploadTimeout != 2*time.Minute ||
+		base.TOS.MultipartThreshold != 16<<20 ||
+		base.TOS.MultipartPartSize != 8<<20 ||
+		base.TOS.MultipartConcurrency != 3 {
+		t.Fatalf("unexpected default tos config: %+v", base.TOS)
+	}
+
+	// Omitting the new optional TOS tuning fields falls back to defaults.
+	minimal, err := ParseConfig([]byte("tos:\n  prefix: mass/\n"))
+	if err != nil {
+		t.Fatalf("parse minimal tos config: %v", err)
+	}
+	if minimal.TOS.MaxRetries != base.TOS.MaxRetries ||
+		minimal.TOS.SocketTimeout != base.TOS.SocketTimeout ||
+		minimal.TOS.UploadTimeout != base.TOS.UploadTimeout ||
+		minimal.TOS.MultipartThreshold != base.TOS.MultipartThreshold ||
+		minimal.TOS.MultipartPartSize != base.TOS.MultipartPartSize ||
+		minimal.TOS.MultipartConcurrency != base.TOS.MultipartConcurrency {
+		t.Fatalf("omitted tos defaults = %+v, want %+v", minimal.TOS, base.TOS)
+	}
+
+	// Explicit max_retries: 0 is preserved rather than overwritten by default 2.
+	zeroRetry, err := ParseConfig([]byte("tos:\n  max_retries: 0\n"))
+	if err != nil || zeroRetry.TOS.MaxRetries != 0 {
+		t.Fatalf("explicit max_retries=0 got %d, err=%v", zeroRetry.TOS.MaxRetries, err)
+	}
+
+	invalid := []struct {
+		name string
+		mut  func(*Config)
+	}{
+		{"negative_retries", func(c *Config) { c.TOS.MaxRetries = -1 }},
+		{"too_many_retries", func(c *Config) { c.TOS.MaxRetries = 4 }},
+		{"zero_socket_timeout", func(c *Config) { c.TOS.SocketTimeout = 0 }},
+		{"zero_upload_timeout", func(c *Config) { c.TOS.UploadTimeout = 0 }},
+		{"part_size_too_small", func(c *Config) { c.TOS.MultipartPartSize = (5 << 20) - 1 }},
+		{"part_size_too_large", func(c *Config) { c.TOS.MultipartPartSize = (128 << 20) + 1 }},
+		{"threshold_below_part_size", func(c *Config) { c.TOS.MultipartThreshold = c.TOS.MultipartPartSize - 1 }},
+		{"concurrency_too_low", func(c *Config) { c.TOS.MultipartConcurrency = 0 }},
+		{"concurrency_too_high", func(c *Config) { c.TOS.MultipartConcurrency = 9 }},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			tc.mut(&c)
+			if err := c.ValidateService(fixtureEnv); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}

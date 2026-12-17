@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/imalimin/mass/internal/adapter/tos"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/pkg/harness/provider/ark"
@@ -34,12 +35,18 @@ type Config struct {
 		MigrationDSNEnv string `yaml:"migration_dsn_env"`
 	} `yaml:"database"`
 	TOS struct {
-		EndpointEnv  string `yaml:"endpoint_env"`
-		RegionEnv    string `yaml:"region_env"`
-		BucketEnv    string `yaml:"bucket_env"`
-		Prefix       string `yaml:"prefix"`
-		AccessKeyEnv string `yaml:"access_key_env"`
-		SecretKeyEnv string `yaml:"secret_key_env"`
+		EndpointEnv          string        `yaml:"endpoint_env"`
+		RegionEnv            string        `yaml:"region_env"`
+		BucketEnv            string        `yaml:"bucket_env"`
+		Prefix               string        `yaml:"prefix"`
+		AccessKeyEnv         string        `yaml:"access_key_env"`
+		SecretKeyEnv         string        `yaml:"secret_key_env"`
+		MaxRetries           int           `yaml:"max_retries"`
+		SocketTimeout        time.Duration `yaml:"socket_timeout"`
+		UploadTimeout        time.Duration `yaml:"upload_timeout"`
+		MultipartThreshold   int64         `yaml:"multipart_threshold"`
+		MultipartPartSize    int64         `yaml:"multipart_part_size"`
+		MultipartConcurrency int           `yaml:"multipart_concurrency"`
 	} `yaml:"tos"`
 	Storage struct {
 		MaxObjectBytes    int64 `yaml:"max_object_bytes"`
@@ -135,6 +142,12 @@ func LoadConfig(path string) (Config, error) {
 
 func ParseConfig(data []byte) (Config, error) {
 	var c Config
+	c.TOS.MaxRetries = tos.DefaultMaxRetries
+	c.TOS.SocketTimeout = tos.DefaultSocketTimeout
+	c.TOS.UploadTimeout = tos.DefaultUploadTimeout
+	c.TOS.MultipartThreshold = tos.DefaultMultipartThreshold
+	c.TOS.MultipartPartSize = tos.DefaultMultipartPartSize
+	c.TOS.MultipartConcurrency = tos.DefaultMultipartConcurrency
 	c.LLM.Timeout = ark.DefaultTimeout
 	c.Runtime.Context.EmergencyTargetPercent = run.DefaultEmergencyTargetPercent
 	c.Runtime.Subagent.MaxDepth = 1
@@ -232,6 +245,21 @@ func (c Config) ValidateService(getenv func(string) string) error {
 	}
 	if c.TOS.Prefix == "" || strings.HasPrefix(c.TOS.Prefix, "/") || strings.Contains(c.TOS.Prefix, "..") {
 		return errors.New("tos.prefix must be a relative object prefix")
+	}
+	if c.TOS.MaxRetries < 0 || c.TOS.MaxRetries > 3 {
+		return errors.New("tos.max_retries must be between 0 and 3")
+	}
+	if c.TOS.SocketTimeout <= 0 || c.TOS.UploadTimeout <= 0 {
+		return errors.New("tos timeouts must be positive")
+	}
+	if c.TOS.MultipartPartSize < tos.MinMultipartPartSize || c.TOS.MultipartPartSize > tos.MaxMultipartPartSize {
+		return errors.New("tos.multipart_part_size must be between 5 MiB and 128 MiB")
+	}
+	if c.TOS.MultipartThreshold < c.TOS.MultipartPartSize {
+		return errors.New("tos.multipart_threshold must be at least tos.multipart_part_size")
+	}
+	if c.TOS.MultipartConcurrency < 1 || c.TOS.MultipartConcurrency > 8 {
+		return errors.New("tos.multipart_concurrency must be between 1 and 8")
 	}
 	if c.Storage.MaxObjectBytes < 1 || c.Storage.MaxObjectBytes > c.Storage.MaxWorkspaceBytes {
 		return errors.New("invalid storage limits")

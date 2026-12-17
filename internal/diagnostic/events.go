@@ -154,6 +154,7 @@ func Cause(err error) string {
 		{fs.ErrNotExist, "file_not_found"}, {fs.ErrPermission, "permission_denied"},
 		{syscall.ENOSPC, "no_space_left"}, {syscall.ENOTDIR, "not_a_directory"},
 		{syscall.ECONNREFUSED, "connection_refused"}, {syscall.ECONNRESET, "connection_reset"},
+		{syscall.EPIPE, "broken_pipe"},
 		{io.ErrUnexpectedEOF, "unexpected_eof"}, {storage.ErrWorkspace, "workspace_unavailable"},
 		{storage.ErrIntegrity, "content_unavailable"}, {storage.ErrConflict, "conflict"},
 		{storage.ErrBlobNotFound, "object_not_found"}, {run.ErrOverflow, "context_overflow"},
@@ -176,6 +177,16 @@ func Cause(err error) string {
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return "network_timeout"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "dns_error"
+	}
+	var causeCoder interface{ TransportCause() string }
+	if errors.As(err, &causeCoder) {
+		if code := causeCoder.TransportCause(); safeCode.MatchString(code) {
+			return code
+		}
 	}
 	msg := err.Error()
 	switch msg {

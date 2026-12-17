@@ -66,16 +66,21 @@ type conversation struct {
 }
 
 type runState struct {
-	uploadFailure  bool
-	summaryFailure bool
-	view           run.View
-	key            string
-	digest         string
-	finished       bool
-	plan           *run.CleanupPlan
-	final          *sessionlog.Finished
-	answered       map[string]string
-	subagentUsage  []run.Usage
+	uploadFailure        bool
+	summaryFailure       bool
+	view                 run.View
+	key                  string
+	digest               string
+	finished             bool
+	plan                 *run.CleanupPlan
+	final                *sessionlog.Finished
+	pendingSnapshotEvent *journal.Proposed
+	answered             map[string]string
+	subagentUsage        []run.Usage
+}
+
+func (s *runState) needsPublish() bool {
+	return s != nil && s.final != nil && (!s.finished || s.uploadFailure || s.summaryFailure)
 }
 
 type inline struct {

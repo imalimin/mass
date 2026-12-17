@@ -103,6 +103,52 @@ func (r ContextReader) Read(p []byte) (int, error) {
 	return r.Reader.Read(p)
 }
 
+// ContextReadSeeker wraps a seekable reader with context cancellation checks
+// while preserving io.Seeker (and io.ReaderAt when supported by Source) so
+// storage adapters can safely retry uploads and slice concurrent parts.
+type ContextReadSeeker struct {
+	Context context.Context
+	Source  io.ReadSeeker
+	MD5     string
+}
+
+func (r ContextReadSeeker) ContentMD5() string { return r.MD5 }
+
+func (r ContextReadSeeker) Read(p []byte) (int, error) {
+	if err := r.Context.Err(); err != nil {
+		return 0, err
+	}
+	return r.Source.Read(p)
+}
+
+func (r ContextReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	if err := r.Context.Err(); err != nil {
+		return 0, err
+	}
+	return r.Source.Seek(offset, whence)
+}
+
+// ReaderAt returns a context-aware io.ReaderAt if Source implements io.ReaderAt.
+func (r ContextReadSeeker) ReaderAt() (io.ReaderAt, bool) {
+	ra, ok := r.Source.(io.ReaderAt)
+	if !ok {
+		return nil, false
+	}
+	return contextReaderAt{ctx: r.Context, ra: ra}, true
+}
+
+type contextReaderAt struct {
+	ctx context.Context
+	ra  io.ReaderAt
+}
+
+func (r contextReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.ra.ReadAt(p, off)
+}
+
 const MaxContentObjectBytes = 256 << 20
 
 func UsesContentObjectLimit(kind string) bool {

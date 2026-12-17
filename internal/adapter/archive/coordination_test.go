@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -11,9 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/imalimin/mass/internal/adapter/mariadb"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
+	"github.com/imalimin/mass/internal/journal"
+	"github.com/imalimin/mass/internal/resource/sessionlog"
+	"github.com/imalimin/mass/tests/fakes"
 )
 
 type coordQueryCall struct {
@@ -367,5 +372,157 @@ func TestRecoverStaleClaimsOnlyRemoteExpiredRunningRun(t *testing.T) {
 	stub.mu.Unlock()
 	if !sawRemoteOnly {
 		t.Fatal("expected RecoverStale UPDATE SQL to enforce remote-only + stale grace predicate")
+	}
+}
+
+func TestAttachSnapshotFailureRecoveredByRetryUploads(t *testing.T) {
+	var failSummarySQL bool
+	var logSeqUpdates []int64
+	stub := &coordStubDB{
+		queryHandler: func(query string, _ []driver.NamedValue) (driver.Rows, error) {
+			if strings.Contains(query, "SELECT log_seq,title,updated_at FROM sessions") {
+				return &coordRows{
+					cols: []string{"log_seq", "title", "updated_at"},
+					data: [][]driver.Value{{int64(2), nil, nil}},
+				}, nil
+			}
+			return &coordRows{}, nil
+		},
+		execHandler: func(query string, args []driver.NamedValue) (driver.Result, error) {
+			if strings.Contains(query, "UPDATE sessions SET log_seq=?") && len(args) > 0 {
+				if seq, ok := args[0].Value.(int64); ok {
+					logSeqUpdates = append(logSeqUpdates, seq)
+				}
+			}
+			if failSummarySQL && strings.Contains(query, "UPDATE runs SET status=?") {
+				return nil, errors.New("transient db error")
+			}
+			return driver.RowsAffected(1), nil
+		},
+	}
+
+	rt, spaceID, sessionID, runID, conv := newCoordinationTestRuntime(t, "node-a", stub)
+	blobs := fakes.NewBlobs()
+	rt.Log = &sessionlog.Store{Root: t.TempDir(), Prefix: "mass", Blobs: blobs}
+	rt.Objects = &Objects{}
+
+	// Seed session with seq=1 (session_created) and seq=2 (run_finished with snapshot_error).
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	created := sessionlog.Created{
+		Header:        sessionlog.Header{Seq: 1, Type: sessionlog.SessionCreated, Role: "system"},
+		SchemaVersion: 1, SessionID: sessionID, SpaceID: spaceID, CreatedAt: now, ActorID: "actor-1", EventID: uuid.NewString(),
+	}
+	finished := sessionlog.Finished{
+		Header:        sessionlog.Header{Seq: 2, Type: sessionlog.RunFinished, Role: "system", RunID: runID},
+		Status:        "failed",
+		Error:         ptr("workspace_snapshot_failed"),
+		SnapshotError: "workspace_snapshot_failed",
+		StartedAt:     ptr(now.Add(-time.Second)),
+		FinishedAt:    now,
+		EventID:       uuid.NewString(),
+	}
+	createdRaw, _ := json.Marshal(created)
+	finishedRaw, _ := json.Marshal(finished)
+	conv.records = []json.RawMessage{createdRaw, finishedRaw}
+	conv.session.WorkspaceError = "workspace_snapshot_failed"
+	conv.runs[runID].finished = true
+	conv.runs[runID].final = &finished
+	conv.runs[runID].view.Status = "failed"
+	conv.runs[runID].view.SnapshotError = "workspace_snapshot_failed"
+	conv.runs[runID].view.FinishedAt = ptr(now)
+
+	// Prepare snapshot archive + inline manifest for explicit snapshot retry.
+	snapID := uuid.NewString()
+	archiveObjID := uuid.NewString()
+	manifestObjID := uuid.NewString()
+	eventID := uuid.NewString()
+	conv.blobs[archiveObjID] = Reference(storage.Object{ID: archiveObjID, Kind: "workspace.archive", MediaType: "application/gzip", Size: 42, SHA256: strings.Repeat("a", 64), Key: "mass/archive.tar.gz"})
+	manifestRaw, _ := json.Marshal(storage.Manifest{FormatVersion: 1})
+	_ = rt.StoreInline(context.Background(), storage.Object{SpaceID: spaceID, ID: manifestObjID, Kind: "workspace.manifest", State: "ready", Size: int64(len(manifestRaw))}, manifestRaw)
+
+	snap := storage.Snapshot{
+		ID: snapID, SpaceID: spaceID, SessionID: sessionID, SourceRunID: runID,
+		ObjectID: archiveObjID, ManifestRef: manifestObjID, SHA256: strings.Repeat("a", 64), FormatVersion: 1,
+	}
+	snapRaw, _ := json.Marshal(snap)
+
+	// Step 1: Inject TOS outage during attachSnapshot upload.
+	blobs.SetFailure(true)
+	_, err := rt.appendEvents(context.Background(), journal.Batch{
+		Request: journal.Request{
+			SpaceID: spaceID, SessionID: sessionID,
+			Events: []journal.Proposed{{
+				EventID: eventID, RunID: runID, Type: "workspace.snapshot.created",
+				SchemaVersion: 1, Actor: journal.Actor{Kind: "user", ID: "actor-1"},
+				OccurredAt: now, Data: snapRaw,
+			}},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected attachSnapshot upload failure while TOS is down")
+	}
+	state := conv.runs[runID]
+	if !state.uploadFailure || !state.needsPublish() {
+		t.Fatalf("expected uploadFailure=true and needsPublish=true, got uploadFailure=%v finished=%v", state.uploadFailure, state.finished)
+	}
+	if state.view.WorkspaceSnapshotID != "" {
+		t.Fatalf("WorkspaceSnapshotID mutated prematurely before upload succeeded: %q", state.view.WorkspaceSnapshotID)
+	}
+	if conv.session.WorkspaceError != "workspace_snapshot_failed" {
+		t.Fatalf("WorkspaceError cleared prematurely: %q", conv.session.WorkspaceError)
+	}
+	if conv.syncedSeq != 2 {
+		t.Fatalf("syncedSeq advanced on failed upload: %d", conv.syncedSeq)
+	}
+
+	// Step 2: Recover TOS, but fail SQL updateSummary once to verify summaryFailure is also retried.
+	blobs.SetFailure(false)
+	failSummarySQL = true
+	if err := rt.RetryUploads(context.Background()); err == nil {
+		t.Fatal("expected RetryUploads to return error when SQL updateSummary fails")
+	}
+	if state.uploadFailure || !state.summaryFailure || !state.needsPublish() {
+		t.Fatalf("expected uploadFailure=false summaryFailure=true needsPublish=true, got upload=%v summary=%v", state.uploadFailure, state.summaryFailure)
+	}
+
+	// Step 3: Recover SQL -> RetryUploads completes summary, advances log_seq, and restores hot-memory invariants.
+	failSummarySQL = false
+	if err := rt.RetryUploads(context.Background()); err != nil {
+		t.Fatalf("RetryUploads failed after recovery: %v", err)
+	}
+	if state.uploadFailure || state.summaryFailure || state.needsPublish() {
+		t.Fatalf("state still pending after RetryUploads: upload=%v summary=%v", state.uploadFailure, state.summaryFailure)
+	}
+	if conv.session.WorkspaceError != "" || conv.session.LatestSnapshotID != snapID || state.view.WorkspaceSnapshotID != snapID || state.view.SnapshotError != "" {
+		t.Fatalf("session/view not updated: err=%q latest=%q viewSnap=%q viewErr=%q",
+			conv.session.WorkspaceError, conv.session.LatestSnapshotID, state.view.WorkspaceSnapshotID, state.view.SnapshotError)
+	}
+	if conv.syncedSeq <= 2 || len(logSeqUpdates) == 0 || logSeqUpdates[len(logSeqUpdates)-1] <= 2 {
+		t.Fatalf("expected log_seq to advance past 2, syncedSeq=%d updates=%v", conv.syncedSeq, logSeqUpdates)
+	}
+	// Verify remote TOS session.jsonl contains the attached snapshot.
+	remoteRecords, err := rt.Log.ReadRemote(context.Background(), spaceID, sessionID)
+	if err != nil {
+		t.Fatalf("ReadRemote failed: %v", err)
+	}
+	if len(remoteRecords) != 2 {
+		t.Fatalf("remote records len=%d, want 2", len(remoteRecords))
+	}
+	var remoteFinished sessionlog.Finished
+	if err := json.Unmarshal(remoteRecords[1], &remoteFinished); err != nil {
+		t.Fatalf("unmarshal remote finished: %v", err)
+	}
+	if remoteFinished.WorkspaceSnapshot == nil || remoteFinished.WorkspaceSnapshot.ID != snapID || remoteFinished.SnapshotError != "" {
+		t.Fatalf("remote finished missing attached snapshot: %+v", remoteFinished)
+	}
+	// Verify hot-memory s.events received workspace.snapshot.created once.
+	var snapEvents int
+	for _, ev := range conv.events {
+		if ev.EventID == eventID && ev.Type == "workspace.snapshot.created" {
+			snapEvents++
+		}
+	}
+	if snapEvents != 1 {
+		t.Fatalf("expected 1 workspace.snapshot.created event in hot memory, got %d", snapEvents)
 	}
 }

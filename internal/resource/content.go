@@ -2,7 +2,9 @@ package resource
 
 import (
 	"context"
+	"crypto/md5"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -11,10 +13,19 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 )
+
+type writeVerifiedBlobStore interface {
+	VerifiesOnWrite() bool
+}
+
+type sizeBlobStore interface {
+	Size(context.Context, string) (int64, error)
+}
 
 type ContentRepository interface {
 	Object(context.Context, string, string, string, bool) (storage.Object, error)
@@ -82,11 +93,12 @@ func (c *ContentStore) PutAt(ctx context.Context, actor, space, id, kind, media,
 	defer os.Remove(file.Name())
 	defer file.Close()
 	hash := sha256.New()
+	md5Hash := md5.New()
 	var reader io.Reader = storage.ContextReader{Context: ctx, Reader: source}
 	if bounded {
 		reader = io.LimitReader(reader, c.MaxBytes+1)
 	}
-	n, err := io.Copy(io.MultiWriter(file, hash), reader)
+	n, err := io.Copy(io.MultiWriter(file, hash, md5Hash), reader)
 	if err != nil {
 		return storage.Object{}, err
 	}
@@ -94,6 +106,7 @@ func (c *ContentStore) PutAt(ctx context.Context, actor, space, id, kind, media,
 		return storage.Object{}, storage.ErrInvalid
 	}
 	digest := hex.EncodeToString(hash.Sum(nil))
+	contentMD5 := base64.StdEncoding.EncodeToString(md5Hash.Sum(nil))
 	object := storage.Object{SpaceID: space, ID: id, Kind: kind, MediaType: media, Size: n, SHA256: digest, Key: key, URI: c.Blobs.URI(key), State: "uploading"}
 	object, err = c.Repo.BeginObject(ctx, actor, object)
 	if err != nil {
@@ -103,14 +116,19 @@ func (c *ContentStore) PutAt(ctx context.Context, actor, space, id, kind, media,
 		if _, err = file.Seek(0, 0); err != nil {
 			return object, err
 		}
-		info, putErr := c.Blobs.PutNew(ctx, key, storage.ContextReader{Context: ctx, Reader: file}, n, media)
-		// Read-back also resolves a lost upload response or a ForbidOverwrite retry.
-		// A failed/mismatched read never creates a ready reference.
-		verified, verifyErr := c.verify(ctx, object)
-		if verifyErr != nil {
-			return object, errors.Join(putErr, verifyErr)
+		uploadReader := storage.ContextReadSeeker{Context: ctx, Source: file, MD5: contentMD5}
+		info, putErr := c.Blobs.PutNew(ctx, key, uploadReader, n, media)
+		if putErr != nil {
+			if err := c.recoverPutError(ctx, object, putErr); err != nil {
+				return object, err
+			}
+		} else if !verifiesOnWrite(c.Blobs) {
+			verified, verifyErr := c.verify(ctx, object)
+			if verifyErr != nil {
+				return object, verifyErr
+			}
+			verified.Close()
 		}
-		verified.Close()
 		object.ETag = info.ETag
 		object.VersionID = info.VersionID
 		if err = c.Repo.ReadyObject(ctx, actor, object); err != nil {
@@ -125,6 +143,65 @@ func (c *ContentStore) PutAt(ctx context.Context, actor, space, id, kind, media,
 		file.Close()
 	}
 	return object, nil
+}
+
+func verifiesOnWrite(b storage.BlobStore) bool {
+	v, ok := b.(writeVerifiedBlobStore)
+	return ok && v.VerifiesOnWrite()
+}
+
+func httpStatusOf(err error) int {
+	var httpErr interface{ HTTPStatus() int }
+	if errors.As(err, &httpErr) {
+		return httpErr.HTTPStatus()
+	}
+	return 0
+}
+
+func (c *ContentStore) recoverPutError(ctx context.Context, object storage.Object, putErr error) error {
+	if ctx.Err() != nil {
+		return putErr
+	}
+	status := httpStatusOf(putErr)
+	// Explicit 4xx errors other than 412 (ForbidOverwrite), 408, or 429 never
+	// represent a committed upload and must not trigger read-back verification.
+	if status >= 400 && status < 500 && status != 408 && status != 412 && status != 429 {
+		return putErr
+	}
+	if status == 412 {
+		verified, verifyErr := c.verify(ctx, object)
+		if verifyErr != nil {
+			return verifyErr
+		}
+		verified.Close()
+		return nil
+	}
+	if errors.Is(putErr, storage.ErrInvalid) || errors.Is(putErr, storage.ErrIntegrity) {
+		return putErr
+	}
+	// For ambiguous 5xx / transport errors (possible lost upload response),
+	// prefer a lightweight HeadObject probe when supported so missing objects
+	// fail fast with the original upload error instead of wasting a full GET.
+	if sizer, ok := c.Blobs.(sizeBlobStore); ok {
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		remoteSize, sizeErr := sizer.Size(probeCtx, object.Key)
+		cancel()
+		if sizeErr != nil {
+			return putErr
+		}
+		if remoteSize != object.Size {
+			return errors.Join(storage.ErrIntegrity, putErr)
+		}
+	}
+	verified, mismatch, verifyErr := c.verifyForRecovery(ctx, object)
+	if verifyErr == nil {
+		verified.Close()
+		return nil
+	}
+	if mismatch {
+		return errors.Join(storage.ErrIntegrity, putErr)
+	}
+	return putErr
 }
 
 func (c *ContentStore) inlineBytes(ctx context.Context, actor, space, id string, limit int64) ([]byte, error) {
@@ -160,6 +237,41 @@ func (c *ContentStore) verify(ctx context.Context, o storage.Object) (*File, err
 	}
 	defer reader.Close()
 	return c.verifiedFile(ctx, o, reader)
+}
+
+// verifyForRecovery reads back a remote object after an ambiguous upload error.
+// It distinguishes a genuine remote content mismatch (mismatch=true) from a
+// missing object or transport error (mismatch=false) so callers do not mask an
+// upload failure as storage.ErrIntegrity.
+func (c *ContentStore) verifyForRecovery(ctx context.Context, o storage.Object) (*File, bool, error) {
+	if o.Size < 0 || (storage.UsesContentObjectLimit(o.Kind) && o.Size > c.MaxBytes) {
+		return nil, true, storage.ErrIntegrity
+	}
+	reader, err := c.Blobs.Open(ctx, o.Key, o.VersionID)
+	if err != nil {
+		return nil, false, err
+	}
+	defer reader.Close()
+	f, err := os.CreateTemp("", "mass-verified-*")
+	if err != nil {
+		return nil, false, err
+	}
+	result := &File{f}
+	hash := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, hash), io.LimitReader(storage.ContextReader{Context: ctx, Reader: reader}, o.Size+1))
+	if err != nil {
+		result.Close()
+		return nil, false, err
+	}
+	if n != o.Size || hex.EncodeToString(hash.Sum(nil)) != o.SHA256 {
+		result.Close()
+		return nil, true, storage.ErrIntegrity
+	}
+	if _, err = f.Seek(0, 0); err != nil {
+		result.Close()
+		return nil, false, err
+	}
+	return result, false, nil
 }
 
 func (c *ContentStore) verifiedFile(ctx context.Context, o storage.Object, reader io.Reader) (*File, error) {

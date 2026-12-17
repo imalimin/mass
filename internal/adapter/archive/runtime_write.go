@@ -381,12 +381,16 @@ func (r *Runtime) appendEventsLocked(ctx context.Context, batch journal.Batch) (
 			s.snapshots[snap.ID] = snap
 			if snap.SourceRunID != "" {
 				state := s.runs[snap.SourceRunID]
-				state.view.WorkspaceSnapshotID = snap.ID
 				if state.finished {
-					if err := r.attachSnapshot(ctx, s, state, snap); err != nil {
+					if err := r.attachSnapshot(ctx, s, state, snap, p); err != nil {
 						return nil, err
 					}
+					if len(s.events) > 0 && s.events[len(s.events)-1].EventID == p.EventID {
+						items = append(items, s.events[len(s.events)-1])
+					}
+					continue
 				}
+				state.view.WorkspaceSnapshotID = snap.ID
 			}
 		case "workspace.restored":
 			v := fromJSON[journal.RestoreData](p.Data)
@@ -812,6 +816,7 @@ func (r *Runtime) updateSummary(ctx context.Context, s *conversation, state *run
 	s.session.WorkspaceError = end.SnapshotError
 	if end.WorkspaceSnapshot != nil {
 		s.session.LatestSnapshotID = end.WorkspaceSnapshot.ID
+		state.view.WorkspaceSnapshotID = end.WorkspaceSnapshot.ID
 	}
 	if s.active == end.RunID {
 		s.active = ""
@@ -819,9 +824,27 @@ func (r *Runtime) updateSummary(ctx context.Context, s *conversation, state *run
 	if !state.finished {
 		s.append(finishedEvent(state.view, *end))
 	}
+	if state.pendingSnapshotEvent != nil {
+		ev := *state.pendingSnapshotEvent
+		exists := false
+		for i := len(s.events) - 1; i >= 0; i-- {
+			if s.events[i].EventID == ev.EventID {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			s.append(ev)
+		}
+		state.pendingSnapshotEvent = nil
+	}
 	state.finished = true
-	r.Recorder.Forget(end.RunID)
-	r.Live.Finished(s.session.SpaceID, end.RunID)
+	if r.Recorder != nil {
+		r.Recorder.Forget(end.RunID)
+	}
+	if r.Live != nil {
+		r.Live.Finished(s.session.SpaceID, end.RunID)
+	}
 	return nil
 }
 
@@ -839,7 +862,7 @@ func (r *Runtime) snapshotRecord(s *conversation, snap storage.Snapshot) (*sessi
 }
 
 // Explicit retry enriches the terminal record with the first committed snapshot.
-func (r *Runtime) attachSnapshot(ctx context.Context, s *conversation, state *runState, snap storage.Snapshot) error {
+func (r *Runtime) attachSnapshot(ctx context.Context, s *conversation, state *runState, snap storage.Snapshot, event journal.Proposed) error {
 	spec, err := r.snapshotRecord(s, snap)
 	if err != nil {
 		return err
@@ -856,7 +879,8 @@ func (r *Runtime) attachSnapshot(ctx context.Context, s *conversation, state *ru
 		r.persistFailed(s, f.RunID, "local_save", f.Seq, err)
 		return err
 	}
-	s.records, state.final = records, &f
+	ev := event
+	s.records, state.final, state.pendingSnapshotEvent = records, &f, &ev
 	return r.publishSummary(ctx, s, state)
 }
 
