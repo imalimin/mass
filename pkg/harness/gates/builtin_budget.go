@@ -85,7 +85,7 @@ func (g *BudgetWindDownGate) Evaluate(_ context.Context, _ EventType, snap *RunS
 		return GateAction{Type: ActionNoop}, nil
 	}
 
-	stepHit := snap.MaxSteps > 0 && float64(snap.Step+1) >= float64(snap.MaxSteps)*g.softRatio
+	stepHit := snap.MaxSteps > 0 && float64(snap.Step) >= float64(snap.MaxSteps)*g.softRatio
 	outHit := snap.MaxRunOutputTokens > 0 && float64(snap.TotalOutputTokens) >= float64(snap.MaxRunOutputTokens)*g.softRatio
 	if !stepHit && !outHit {
 		g.mu.Unlock()
@@ -102,7 +102,7 @@ func (g *BudgetWindDownGate) Evaluate(_ context.Context, _ EventType, snap *RunS
 	}
 	reminder := fmt.Sprintf(
 		"Budget notice: you have reached %.0f%% of your execution budget (step %d/%d, output tokens %d/%d). Stop open-ended exploration, converge on your highest-confidence fix, run verification now, and prepare a concise final response.",
-		g.softRatio*100, snap.Step+1, snap.MaxSteps, snap.TotalOutputTokens, snap.MaxRunOutputTokens,
+		g.softRatio*100, snap.Step, snap.MaxSteps, snap.TotalOutputTokens, snap.MaxRunOutputTokens,
 	)
 	return GateAction{
 		Type:         ActionInjectReminder,
@@ -111,7 +111,7 @@ func (g *BudgetWindDownGate) Evaluate(_ context.Context, _ EventType, snap *RunS
 		ReminderText: reminder,
 		Metadata: map[string]any{
 			"reason":                reason,
-			"step":                  snap.Step + 1,
+			"step":                  snap.Step,
 			"max_steps":             snap.MaxSteps,
 			"total_output_tokens":   snap.TotalOutputTokens,
 			"max_run_output_tokens": snap.MaxRunOutputTokens,

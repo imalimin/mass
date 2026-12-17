@@ -345,7 +345,12 @@ donePrefix:
 	if idx >= len(tokens) {
 		return nil
 	}
-	cmd := baseCmdName(tokens[idx])
+	rawCmd := tokens[idx]
+	if strings.HasPrefix(rawCmd, "./") || strings.HasPrefix(rawCmd, "../") ||
+		strings.HasPrefix(rawCmd, "/tmp/") || strings.HasPrefix(rawCmd, "/var/tmp/") {
+		return fmt.Errorf("%w: local executable %q is not permitted in read-only mode", ErrUnsafeReadOnlyCommand, rawCmd)
+	}
+	cmd := baseCmdName(rawCmd)
 	args := tokens[idx+1:]
 
 	switch cmd {

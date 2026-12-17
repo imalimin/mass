@@ -3,13 +3,12 @@ package gates
 import "github.com/imalimin/mass/pkg/harness/core"
 
 const (
-	contextRotAuditRatio = 0.50
-	contextRotAuditCap   = int64(80_000)
-
 	DefaultMaxRunOutputTokens = int64(200_000)
 	DefaultBudgetSoftRatio    = 0.80
 	DefaultGlobalCooldown     = 2
 	DefaultMaxStopBlocks      = 2
+	DefaultMaxTotalStopBlocks = 4
+	DefaultDiffReviewMinSteps = 4
 )
 
 // Config holds code-cohesive defaults and tuning knobs for built-in Event-driven Gates.
@@ -17,6 +16,7 @@ const (
 type Config struct {
 	Enabled             bool
 	GlobalCooldownSteps int
+	MaxTotalStopBlocks  int
 
 	Budget struct {
 		MaxRunOutputTokens int64
@@ -34,13 +34,20 @@ type Config struct {
 	}
 
 	FreshContextAudit struct {
-		MinStepForContextRot int
 		OutputTokenThreshold int64
 		SameErrorThreshold   int
 		MaxTriggers          int
 		SubAgentMaxSteps     int
 		SubAgentMaxOutput    int64
 		EnableReadOnlyExec   bool
+	}
+
+	DiffReview struct {
+		MinSteps           int
+		MaxReviews         int
+		SubAgentMaxSteps   int
+		SubAgentMaxOutput  int64
+		EnableReadOnlyExec bool
 	}
 }
 
@@ -49,6 +56,7 @@ func DefaultConfig() Config {
 	var cfg Config
 	cfg.Enabled = true
 	cfg.GlobalCooldownSteps = DefaultGlobalCooldown
+	cfg.MaxTotalStopBlocks = DefaultMaxTotalStopBlocks
 
 	cfg.Budget.MaxRunOutputTokens = DefaultMaxRunOutputTokens
 	cfg.Budget.SoftRatio = DefaultBudgetSoftRatio
@@ -59,27 +67,19 @@ func DefaultConfig() Config {
 	cfg.RedBeforeGreen.CooldownSteps = 6
 	cfg.RedBeforeGreen.MaxStopBlocks = DefaultMaxStopBlocks
 
-	cfg.FreshContextAudit.MinStepForContextRot = 10
 	cfg.FreshContextAudit.OutputTokenThreshold = 40_000
 	cfg.FreshContextAudit.SameErrorThreshold = 3
 	cfg.FreshContextAudit.MaxTriggers = 2
-	cfg.FreshContextAudit.SubAgentMaxSteps = 8
-	cfg.FreshContextAudit.SubAgentMaxOutput = 15_000
+	cfg.FreshContextAudit.SubAgentMaxSteps = 14
+	cfg.FreshContextAudit.SubAgentMaxOutput = 20_000
 	cfg.FreshContextAudit.EnableReadOnlyExec = false
-	return cfg
-}
 
-// DeriveContextRotAuditTokens computes the prompt-token audit threshold from the
-// model's ContextWindow using a fixed 50% ratio capped at 80K tokens.
-func DeriveContextRotAuditTokens(maxContextWindow int64) int64 {
-	if maxContextWindow <= 0 {
-		return contextRotAuditCap
-	}
-	derived := int64(float64(maxContextWindow) * contextRotAuditRatio)
-	if derived <= 0 {
-		return contextRotAuditCap
-	}
-	return min(derived, contextRotAuditCap)
+	cfg.DiffReview.MinSteps = DefaultDiffReviewMinSteps
+	cfg.DiffReview.MaxReviews = 1
+	cfg.DiffReview.SubAgentMaxSteps = 14
+	cfg.DiffReview.SubAgentMaxOutput = 20_000
+	cfg.DiffReview.EnableReadOnlyExec = false
+	return cfg
 }
 
 // HasEngineeringToolNames reports whether any engineering write/exec tool is present.
@@ -105,7 +105,7 @@ func HasEngineeringToolSpecs(specs []core.ToolSpec) bool {
 }
 
 // BuildBuiltinGates assembles the built-in Gate set for cfg.
-// Engineering-oriented gates (ExplorationStall, RedBeforeGreen, FreshContextAudit)
+// Engineering-oriented gates (FreshContextAudit, RedBeforeGreen, DiffReview, ExplorationStall)
 // are activated ONLY when engineering == true (i.e. write_file, edit_file, or run_command enabled).
 func BuildBuiltinGates(cfg Config, engineering bool) []Gate {
 	if !cfg.Enabled {
@@ -119,6 +119,7 @@ func BuildBuiltinGates(cfg Config, engineering bool) []Gate {
 		out = append(out,
 			NewFreshContextAuditGate(cfg),
 			NewRedBeforeGreenGate(cfg.RedBeforeGreen.CooldownSteps),
+			NewDiffReviewGate(cfg),
 			NewExplorationStallGate(cfg.ExplorationStall.ReadOnlyStreak, cfg.ExplorationStall.CooldownSteps),
 		)
 	}

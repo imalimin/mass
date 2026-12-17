@@ -8,11 +8,10 @@ import (
 )
 
 // FreshContextAuditGate triggers an isolated-context read-only investigator sub-agent
-// when the main agent exhibits tunnel vision (repeated identical errors) or prolonged
-// high token/context spend without reproducing the failure or editing source files.
+// when the main agent exhibits deterministic stall signals: repeated identical errors
+// or prolonged high output token spend without editing any source files.
 type FreshContextAuditGate struct {
 	mu                   sync.Mutex
-	minStepForContextRot int
 	outputTokenThreshold int64
 	sameErrorThreshold   int
 	maxTriggers          int
@@ -24,9 +23,6 @@ type FreshContextAuditGate struct {
 
 func NewFreshContextAuditGate(cfg Config) *FreshContextAuditGate {
 	c := cfg.FreshContextAudit
-	if c.MinStepForContextRot <= 0 {
-		c.MinStepForContextRot = 10
-	}
 	if c.OutputTokenThreshold <= 0 {
 		c.OutputTokenThreshold = 40_000
 	}
@@ -37,13 +33,12 @@ func NewFreshContextAuditGate(cfg Config) *FreshContextAuditGate {
 		c.MaxTriggers = 2
 	}
 	if c.SubAgentMaxSteps <= 0 {
-		c.SubAgentMaxSteps = 8
+		c.SubAgentMaxSteps = 14
 	}
 	if c.SubAgentMaxOutput <= 0 {
-		c.SubAgentMaxOutput = 15_000
+		c.SubAgentMaxOutput = 20_000
 	}
 	return &FreshContextAuditGate{
-		minStepForContextRot: c.MinStepForContextRot,
 		outputTokenThreshold: c.OutputTokenThreshold,
 		sameErrorThreshold:   c.SameErrorThreshold,
 		maxTriggers:          c.MaxTriggers,
@@ -56,7 +51,7 @@ func NewFreshContextAuditGate(cfg Config) *FreshContextAuditGate {
 func (g *FreshContextAuditGate) Name() string                  { return "fresh_context_audit" }
 func (g *FreshContextAuditGate) SubscribedEvents() []EventType { return []EventType{EventAfterStep} }
 func (g *FreshContextAuditGate) Priority() int                 { return 80 }
-func (g *FreshContextAuditGate) CooldownSteps() int            { return 6 }
+func (g *FreshContextAuditGate) CooldownSteps() int            { return 10 }
 
 func (g *FreshContextAuditGate) Evaluate(_ context.Context, _ EventType, snap *RunSnapshot, _ EnvProbe) (GateAction, error) {
 	if snap == nil {
@@ -69,15 +64,11 @@ func (g *FreshContextAuditGate) Evaluate(_ context.Context, _ EventType, snap *R
 	}
 
 	reason := ""
-	noProgress := !snap.HasFailingRepro && len(snap.EditedSourceFiles) == 0
 	switch {
 	case snap.StepHadError && hasRepeatedTailHash(snap.RecentErrorHashes, g.sameErrorThreshold):
 		reason = "repeated_same_error"
-	case noProgress && snap.MainOutputTokens >= g.outputTokenThreshold:
+	case !snap.HasSourceEdits() && snap.MainOutputTokens >= g.outputTokenThreshold:
 		reason = "high_output_without_progress"
-	case noProgress && snap.Step >= g.minStepForContextRot &&
-		snap.LastPromptTokens >= DeriveContextRotAuditTokens(snap.MaxContextWindow):
-		reason = "high_context_without_progress"
 	}
 	if reason == "" {
 		g.mu.Unlock()
@@ -97,7 +88,8 @@ func (g *FreshContextAuditGate) Evaluate(_ context.Context, _ EventType, snap *R
 			Role: "independent_audit",
 			SystemPrompt: "You are an independent read-only software engineering auditor with a fresh context window. " +
 				"You have zero prior bias from the main agent's reasoning chain. Inspect the workspace directly with your read-only tools, " +
-				"challenge hidden assumptions, identify overlooked root causes or failure modes, and return a concise, actionable diagnostic brief (max 300 words) with exact file paths, line numbers, and the single highest-value next experiment.",
+				"challenge hidden assumptions, identify overlooked root causes or failure modes, and converge within your step budget " +
+				"to return a concise, actionable diagnostic brief (max 300 words) with exact file paths, line numbers, and the single highest-value next verification experiment.",
 			Prompt:             prompt,
 			MaxSteps:           g.subAgentMaxSteps,
 			MaxOutputTokens:    g.subAgentMaxOutput,
@@ -107,7 +99,6 @@ func (g *FreshContextAuditGate) Evaluate(_ context.Context, _ EventType, snap *R
 			"trigger":              reason,
 			"trigger_count":        triggerNum,
 			"main_output_tokens":   snap.MainOutputTokens,
-			"last_prompt_tokens":   snap.LastPromptTokens,
 			"step":                 snap.Step,
 			"enable_readonly_exec": g.enableReadOnlyExec,
 		},
@@ -133,8 +124,8 @@ func hasRepeatedTailHash(hashes []string, n int) bool {
 func buildAuditPrompt(snap *RunSnapshot, reason string) string {
 	var b strings.Builder
 	b.WriteString("Perform an independent read-only audit for the following task.\n\n")
-	fmt.Fprintf(&b, "Trigger reason: %s (step=%d, main_output_tokens=%d, last_prompt_tokens=%d)\n",
-		reason, snap.Step, snap.MainOutputTokens, snap.LastPromptTokens)
+	fmt.Fprintf(&b, "Trigger reason: %s (step=%d, main_output_tokens=%d)\n",
+		reason, snap.Step, snap.MainOutputTokens)
 	if snap.OriginalInstruction != "" {
 		instr := snap.OriginalInstruction
 		if len(instr) > 4000 {
@@ -142,8 +133,13 @@ func buildAuditPrompt(snap *RunSnapshot, reason string) string {
 		}
 		fmt.Fprintf(&b, "\n## Original Task Instruction\n%s\n", instr)
 	}
+	if len(snap.ReadFiles) > 0 {
+		fmt.Fprintf(&b, "\n## Files Inspected by Main Agent\n- %s\n", strings.Join(snap.ReadFiles, "\n- "))
+	}
 	if len(snap.EditedSourceFiles) > 0 {
 		fmt.Fprintf(&b, "\n## Modified Source Files\n- %s\n", strings.Join(snap.EditedSourceFiles, "\n- "))
+	} else if snap.LastSourceEditStep > 0 {
+		b.WriteString("\n## Modified Source Files\n(modified via shell command)\n")
 	} else {
 		b.WriteString("\n## Modified Source Files\n(none yet)\n")
 	}
@@ -163,6 +159,6 @@ func buildAuditPrompt(snap *RunSnapshot, reason string) string {
 	if len(errSnippets) > 0 {
 		fmt.Fprintf(&b, "\n## Recent Failure Evidence\n%s\n", strings.Join(errSnippets, "\n"))
 	}
-	b.WriteString("\nInspect the relevant workspace files independently and recommend the most likely overlooked root cause and next minimal verification step.")
+	b.WriteString("\nInspect the relevant workspace files independently, check edge cases and unverified assumptions in the inspected files, and recommend the most likely overlooked root cause and next minimal verification step.")
 	return b.String()
 }

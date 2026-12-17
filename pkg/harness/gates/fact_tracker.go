@@ -3,6 +3,7 @@ package gates
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -14,6 +15,11 @@ import (
 const (
 	maxRecentErrorHashes    = 10
 	maxRecentVerifierHashes = 6
+	maxReadFiles            = 30
+	maxChangeRecordBytes    = 2 << 10
+	maxCommandChangeBytes   = 1 << 10
+	maxChangeLogBytes       = 16 << 10
+	maxChangeLogRecords     = 40
 )
 
 var (
@@ -27,11 +33,13 @@ var (
 // FactTracker deterministically maintains factual run state for Gate evaluation.
 // Driven strongly-typed by loop.Executor, guaranteeing zero sub-agent contamination.
 type FactTracker struct {
-	mu           sync.Mutex
-	snap         RunSnapshot
-	sourceSet    map[string]bool
-	testSet      map[string]bool
-	mainInputAcc int64
+	mu             sync.Mutex
+	snap           RunSnapshot
+	readSet        map[string]bool
+	sourceSet      map[string]bool
+	testSet        map[string]bool
+	changeLogBytes int
+	mainInputAcc   int64
 }
 
 // NewFactTracker initializes a FactTracker for a root Run.
@@ -42,17 +50,20 @@ func NewFactTracker(maxSteps int, maxContextWindow, maxRunOutputTokens int64, or
 			MaxContextWindow:    maxContextWindow,
 			MaxRunOutputTokens:  maxRunOutputTokens,
 			OriginalInstruction: originalInstruction,
+			StopBlocksByGate:    map[string]int{},
 		},
+		readSet:   map[string]bool{},
 		sourceSet: map[string]bool{},
 		testSet:   map[string]bool{},
 	}
 }
 
 // OnModelReply records main-agent token accounting after a succeeded model call.
+// step is 0-based from loop.Executor and normalized to 1-based internally.
 func (f *FactTracker) OnModelReply(step int, reply core.ModelReply, totalUsage core.Usage) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.snap.Step = step
+	f.snap.Step = step + 1
 	if reply.Usage.Input != nil {
 		f.snap.LastPromptTokens = *reply.Usage.Input
 		f.mainInputAcc += *reply.Usage.Input
@@ -109,20 +120,20 @@ func outputTokensOf(u core.Usage) int64 {
 }
 
 // OnStepToolsCompleted updates step-level and cumulative factual state once all
-// tools in a step finish executing.
+// tools in a step finish executing. step is 0-based from loop.Executor and
+// stored as 1-based (step+1) in all factual step fields.
 func (f *FactTracker) OnStepToolsCompleted(step int, facts []ToolExecFact, totalUsage core.Usage) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	f.snap.Step = step
+	stepNum := step + 1
+	f.snap.Step = stepNum
 	f.syncUsageLocked(totalUsage)
 
 	f.snap.StepTools = append([]ToolExecFact(nil), facts...)
 	f.snap.LastCallID = ""
 	f.snap.StepHadError = false
 	f.snap.StepHadSourceEdit = false
-	f.snap.StepHadTestPass = false
-	f.snap.StepHadTestFail = false
 	f.snap.LastStderrHash = ""
 
 	if len(facts) == 0 {
@@ -152,7 +163,13 @@ func (f *FactTracker) OnStepToolsCompleted(step int, facts []ToolExecFact, total
 			// Neutral housekeeping tools: neither increment nor reset ReadOnlyStreak.
 			continue
 
-		case core.ReadFileTool, core.GlobTool, core.GrepTool, ReadOnlyCommandToolName, "web_search", "web_fetch":
+		case core.ReadFileTool:
+			sawReadOnly = true
+			if fact.Status == "completed" && fact.TargetPath != "" {
+				f.addReadFileLocked(fact.TargetPath)
+			}
+
+		case core.GlobTool, core.GrepTool, ReadOnlyCommandToolName, "web_search", "web_fetch":
 			sawReadOnly = true
 
 		case core.SubagentTool:
@@ -169,9 +186,10 @@ func (f *FactTracker) OnStepToolsCompleted(step int, facts []ToolExecFact, total
 				if isTestOrTempPath(fact.TargetPath) {
 					f.addTestFileLocked(fact.TargetPath)
 				} else {
-					f.addSourceFileLocked(fact.TargetPath)
-					f.snap.LastSourceEditStep = step
+					normPath := f.addSourceFileLocked(fact.TargetPath)
+					f.snap.LastSourceEditStep = stepNum
 					f.snap.StepHadSourceEdit = true
+					f.appendToolChangeLocked(stepNum, fact.ToolName, normPath, fact.Args)
 				}
 			}
 
@@ -180,29 +198,37 @@ func (f *FactTracker) OnStepToolsCompleted(step int, facts []ToolExecFact, total
 			switch classifyCommand(cmd) {
 			case cmdKindTest:
 				sawNonReadOnly = true
-				f.snap.LastTestStep = step
+				f.snap.LastTestStep = stepNum
+				f.snap.LastVerifyStep = stepNum
 				if fact.ExitCode != nil {
-					code := *fact.ExitCode
-					f.snap.LastTestExitCode = &code
-					if code != 0 {
-						f.snap.StepHadTestFail = true
-						if len(f.snap.EditedSourceFiles) == 0 {
-							f.snap.HasFailingRepro = true
-						}
-					} else {
-						f.snap.StepHadTestPass = true
-					}
+					code1 := *fact.ExitCode
+					code2 := *fact.ExitCode
+					f.snap.LastTestExitCode = &code1
+					f.snap.LastVerifyExitCode = &code2
 				} else {
 					f.snap.LastTestExitCode = nil
+					f.snap.LastVerifyExitCode = nil
 				}
 			case cmdKindSourceWrite:
 				sawNonReadOnly = true
 				if fact.Status == "completed" {
-					f.snap.LastSourceEditStep = step
+					f.snap.LastSourceEditStep = stepNum
 					f.snap.StepHadSourceEdit = true
+					f.appendChangeRecordLocked(ChangeRecord{
+						Step:    stepNum,
+						Tool:    core.CommandTool,
+						Summary: truncateSummary(strings.TrimSpace(cmd), maxCommandChangeBytes),
+					})
 				}
-			case cmdKindOtherWrite:
+			case cmdKindOtherExec:
 				sawNonReadOnly = true
+				f.snap.LastVerifyStep = stepNum
+				if fact.ExitCode != nil {
+					code := *fact.ExitCode
+					f.snap.LastVerifyExitCode = &code
+				} else {
+					f.snap.LastVerifyExitCode = nil
+				}
 			default:
 				sawReadOnly = true
 			}
@@ -219,11 +245,18 @@ func (f *FactTracker) OnStepToolsCompleted(step int, facts []ToolExecFact, total
 	}
 }
 
-// RecordStopBlock increments BeforeStop block telemetry and records the verifier hash.
-func (f *FactTracker) RecordStopBlock(verifierHash, evidence string) {
+// RecordStopBlock increments both global and per-gate BeforeStop block telemetry
+// and records the verifier hash.
+func (f *FactTracker) RecordStopBlock(gateName, verifierHash, evidence string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.snap.StopBlockCount++
+	if f.snap.StopBlocksByGate == nil {
+		f.snap.StopBlocksByGate = map[string]int{}
+	}
+	if gateName != "" {
+		f.snap.StopBlocksByGate[gateName]++
+	}
 	if evidence != "" {
 		f.snap.LastVerifierEvidence = evidence
 	}
@@ -241,24 +274,51 @@ func (f *FactTracker) Snapshot() RunSnapshot {
 	defer f.mu.Unlock()
 	cp := f.snap
 	cp.StepTools = append([]ToolExecFact(nil), f.snap.StepTools...)
+	cp.ReadFiles = append([]string(nil), f.snap.ReadFiles...)
 	cp.EditedSourceFiles = append([]string(nil), f.snap.EditedSourceFiles...)
 	cp.EditedTestFiles = append([]string(nil), f.snap.EditedTestFiles...)
+	cp.ChangeLog = append([]ChangeRecord(nil), f.snap.ChangeLog...)
 	cp.RecentErrorHashes = append([]string(nil), f.snap.RecentErrorHashes...)
 	cp.RecentVerifierHashes = append([]string(nil), f.snap.RecentVerifierHashes...)
 	if f.snap.LastTestExitCode != nil {
 		v := *f.snap.LastTestExitCode
 		cp.LastTestExitCode = &v
 	}
+	if f.snap.LastVerifyExitCode != nil {
+		v := *f.snap.LastVerifyExitCode
+		cp.LastVerifyExitCode = &v
+	}
+	cp.StopBlocksByGate = make(map[string]int, len(f.snap.StopBlocksByGate))
+	for k, v := range f.snap.StopBlocksByGate {
+		cp.StopBlocksByGate[k] = v
+	}
 	return cp
 }
 
-func (f *FactTracker) addSourceFileLocked(path string) {
+func (f *FactTracker) addReadFileLocked(path string) {
 	norm := filepath.ToSlash(strings.TrimSpace(path))
-	if norm == "" || f.sourceSet[norm] {
+	if norm == "" || f.readSet[norm] {
 		return
 	}
-	f.sourceSet[norm] = true
-	f.snap.EditedSourceFiles = append(f.snap.EditedSourceFiles, norm)
+	f.readSet[norm] = true
+	f.snap.ReadFiles = append(f.snap.ReadFiles, norm)
+	for len(f.snap.ReadFiles) > maxReadFiles {
+		evicted := f.snap.ReadFiles[0]
+		f.snap.ReadFiles = f.snap.ReadFiles[1:]
+		delete(f.readSet, evicted)
+	}
+}
+
+func (f *FactTracker) addSourceFileLocked(path string) string {
+	norm := filepath.ToSlash(strings.TrimSpace(path))
+	if norm == "" {
+		return ""
+	}
+	if !f.sourceSet[norm] {
+		f.sourceSet[norm] = true
+		f.snap.EditedSourceFiles = append(f.snap.EditedSourceFiles, norm)
+	}
+	return norm
 }
 
 func (f *FactTracker) addTestFileLocked(path string) {
@@ -268,6 +328,102 @@ func (f *FactTracker) addTestFileLocked(path string) {
 	}
 	f.testSet[norm] = true
 	f.snap.EditedTestFiles = append(f.snap.EditedTestFiles, norm)
+}
+
+func (f *FactTracker) appendToolChangeLocked(stepNum int, toolName, normPath string, args map[string]any) {
+	switch toolName {
+	case core.EditFileTool:
+		summary := formatEditFileSummary(args)
+		f.appendChangeRecordLocked(ChangeRecord{
+			Step:    stepNum,
+			Tool:    core.EditFileTool,
+			Path:    normPath,
+			Summary: summary,
+		})
+	case core.WriteFileTool:
+		summary := formatWriteFileSummary(args)
+		f.appendChangeRecordLocked(ChangeRecord{
+			Step:    stepNum,
+			Tool:    core.WriteFileTool,
+			Path:    normPath,
+			Summary: summary,
+		})
+	}
+}
+
+func (f *FactTracker) appendChangeRecordLocked(rec ChangeRecord) {
+	rec.Summary = truncateSummary(rec.Summary, maxChangeRecordBytes)
+	cost := len(rec.Path) + len(rec.Summary) + 32
+	f.snap.ChangeLog = append(f.snap.ChangeLog, rec)
+	f.changeLogBytes += cost
+	for len(f.snap.ChangeLog) > 1 && (len(f.snap.ChangeLog) > maxChangeLogRecords || f.changeLogBytes > maxChangeLogBytes) {
+		oldest := f.snap.ChangeLog[0]
+		f.snap.ChangeLog = f.snap.ChangeLog[1:]
+		f.changeLogBytes -= len(oldest.Path) + len(oldest.Summary) + 32
+		if f.changeLogBytes < 0 {
+			f.changeLogBytes = 0
+		}
+	}
+}
+
+func formatEditFileSummary(args map[string]any) string {
+	rawEdits, _ := args["edits"].([]any)
+	if len(rawEdits) == 0 {
+		return "(edit_file applied)"
+	}
+	var b strings.Builder
+	for i, item := range rawEdits {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		oldText, _ := m["old_text"].(string)
+		newText, _ := m["new_text"].(string)
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "--- old (hunk %d)\n%s\n+++ new (hunk %d)\n%s",
+			i+1,
+			truncateSummary(oldText, maxChangeRecordBytes/3),
+			i+1,
+			truncateSummary(newText, maxChangeRecordBytes/3),
+		)
+		if b.Len() >= maxChangeRecordBytes {
+			break
+		}
+	}
+	if b.Len() == 0 {
+		return "(edit_file applied)"
+	}
+	return truncateSummary(b.String(), maxChangeRecordBytes)
+}
+
+func formatWriteFileSummary(args map[string]any) string {
+	content, _ := args["content"].(string)
+	lines := 0
+	if content != "" {
+		lines = strings.Count(content, "\n") + 1
+	}
+	header := fmt.Sprintf("wrote %d bytes (%d lines)", len(content), lines)
+	if content == "" {
+		return header
+	}
+	previewBudget := maxChangeRecordBytes - len(header) - 2
+	if previewBudget < 128 {
+		return header
+	}
+	preview := content
+	if len(preview) > previewBudget {
+		preview = core.FormatHeadTailPreview(content, previewBudget, 50, "\n... [truncated; use read_file for full file] ...\n")
+	}
+	return header + "\n" + preview
+}
+
+func truncateSummary(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	return core.TruncateUTF8Prefix(s, maxBytes) + "…"
 }
 
 func (f *FactTracker) appendErrorHashLocked(h string) {
@@ -339,7 +495,7 @@ const (
 	cmdKindReadOnly commandKind = iota
 	cmdKindTest
 	cmdKindSourceWrite
-	cmdKindOtherWrite
+	cmdKindOtherExec
 )
 
 func classifyCommand(cmd string) commandKind {
@@ -347,9 +503,7 @@ func classifyCommand(cmd string) commandKind {
 	if trimmed == "" {
 		return cmdKindReadOnly
 	}
-	// Check test/repro first because commands like `pytest ...` or `python repro.py`
-	// are classified as non-read-only by ValidateReadOnlyCommand.
-	if isTestOrReproCommand(trimmed) {
+	if isStandardTestRunner(trimmed) {
 		return cmdKindTest
 	}
 	if ValidateReadOnlyCommand(trimmed) == nil {
@@ -358,10 +512,12 @@ func classifyCommand(cmd string) commandKind {
 	if isWorkspaceSourceWriteCommand(trimmed) {
 		return cmdKindSourceWrite
 	}
-	return cmdKindOtherWrite
+	return cmdKindOtherExec
 }
 
-func isTestOrReproCommand(cmd string) bool {
+// isStandardTestRunner matches only explicit, unambiguous test runner invocations.
+// Arbitrary python/node/ruby/perl/bash/sh/./ commands are NOT matched here.
+func isStandardTestRunner(cmd string) bool {
 	for _, seg := range splitShellSegments(cmd) {
 		tokens := splitFieldsQuoted(seg)
 		idx := 0
@@ -377,7 +533,7 @@ func isTestOrReproCommand(cmd string) bool {
 		case "pytest", "py.test", "vitest", "jest", "mocha", "rspec", "phpunit", "ctest", "tox", "nox", "bats", "nose2":
 			return true
 		case "go":
-			if len(rest) > 0 && (rest[0] == "test" || rest[0] == "run" || rest[0] == "vet") {
+			if len(rest) > 0 && (rest[0] == "test" || rest[0] == "vet") {
 				return true
 			}
 		case "cargo":
@@ -392,20 +548,21 @@ func isTestOrReproCommand(cmd string) bool {
 			if len(rest) > 0 && (rest[0] == "test" || rest[0] == "check") {
 				return true
 			}
-		case "mvn", "gradle", "./gradlew":
+		case "mvn", "gradle", "gradlew":
 			for _, a := range rest {
 				if a == "test" || a == "check" || a == "verify" {
 					return true
 				}
 			}
-		case "python", "python3", "node", "ruby", "perl", "bash", "sh":
-			// Running an explicit script, unittest/pytest module, or inline -c reproduction check.
-			if len(rest) > 0 {
-				return true
-			}
-		default:
-			if strings.HasPrefix(tokens[idx], "./") || strings.HasPrefix(tokens[idx], "/tmp/") {
-				return true
+		case "python", "python3":
+			for i := 0; i+1 < len(rest); i++ {
+				if rest[i] == "-m" {
+					mod := strings.ToLower(rest[i+1])
+					if mod == "pytest" || mod == "unittest" || mod == "nose2" {
+						return true
+					}
+					break
+				}
 			}
 		}
 	}

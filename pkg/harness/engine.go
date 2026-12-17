@@ -231,6 +231,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (Outcome, error) {
 		gateEngine = gates.NewEngine(activeGates, gates.EngineOption{
 			GlobalCooldownSteps: gateCfg.GlobalCooldownSteps,
 			MaxStopBlocks:       gateCfg.RedBeforeGreen.MaxStopBlocks,
+			MaxTotalStopBlocks:  gateCfg.MaxTotalStopBlocks,
 		})
 		origInstr := ""
 		if req.InitialInput != nil {

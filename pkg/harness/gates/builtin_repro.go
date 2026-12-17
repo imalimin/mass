@@ -7,11 +7,10 @@ import (
 	"sync"
 )
 
-// RedBeforeGreenGate enforces empirical reproduction and post-edit verification:
-//  1. AfterStep (false-positive repro): test passed before any source edit and no failing repro yet.
-//  2. AfterStep (blind edit soft reminder): source edited before any test/repro was run (once per run).
-//  3. BeforeStop (unverified/failing edit): blocks stop (FailOnStopLimit=false) if source edits lack
-//     a subsequent passing test run.
+// RedBeforeGreenGate enforces deterministic post-edit verification:
+//  1. AfterStep (blind edit soft reminder): source edited before any verification command was run (once per run).
+//  2. BeforeStop (unverified/failing edit): blocks stop (FailOnStopLimit=false) if source edits lack
+//     a subsequent passing verification/test run.
 type RedBeforeGreenGate struct {
 	mu              sync.Mutex
 	cooldown        int
@@ -39,22 +38,8 @@ func (g *RedBeforeGreenGate) Evaluate(_ context.Context, event EventType, snap *
 
 	switch event {
 	case EventAfterStep:
-		// 1. False-positive reproduction: tests passed without any failing repro or source edit.
-		if len(snap.EditedSourceFiles) == 0 && snap.StepHadTestPass && !snap.HasFailingRepro {
-			return GateAction{
-				Type:     ActionInjectReminder,
-				GateName: g.Name(),
-				Priority: g.Priority(),
-				ReminderText: "Your test/reproduction command exited 0 before any source code changes, which means the bug or failure mode has not yet been reproduced. " +
-					"Test with adversarial boundary inputs (e.g., async/buffered timing, empty/nil values, -1/out-of-bounds indices, truncated input, interleaved state) until you observe an unambiguous failing reproduction before editing source code.",
-				Metadata: map[string]any{
-					"trigger": "false_positive_repro",
-					"step":    snap.Step,
-				},
-			}, nil
-		}
-		// 2. Blind edit soft reminder (fires at most once per run).
-		if snap.StepHadSourceEdit && !snap.HasFailingRepro && snap.LastTestStep == 0 {
+		// Blind edit soft reminder (fires at most once per run).
+		if snap.StepHadSourceEdit && snap.LastVerifyStep == 0 {
 			g.mu.Lock()
 			alreadyWarned := g.blindEditWarned
 			if !alreadyWarned {
@@ -66,8 +51,8 @@ func (g *RedBeforeGreenGate) Evaluate(_ context.Context, event EventType, snap *
 					Type:     ActionInjectReminder,
 					GateName: g.Name(),
 					Priority: g.Priority(),
-					ReminderText: "You edited source files before running any test or reproduction command. " +
-						"Please add or run an executable test/verification command to confirm the fix and guard against regressions.",
+					ReminderText: "You edited source files before running any verification or test command. " +
+						"Please run an executable verification command to confirm your changes and guard against regressions.",
 					Metadata: map[string]any{
 						"trigger":             "blind_edit",
 						"edited_source_files": snap.EditedSourceFiles,
@@ -78,25 +63,29 @@ func (g *RedBeforeGreenGate) Evaluate(_ context.Context, event EventType, snap *
 
 	case EventBeforeStop:
 		if snap.LastSourceEditStep > 0 {
-			unverified := snap.LastTestStep <= snap.LastSourceEditStep
-			failedOrIncomplete := snap.LastTestExitCode == nil || *snap.LastTestExitCode != 0
+			unverified := snap.LastVerifyStep <= snap.LastSourceEditStep
+			failedOrIncomplete := snap.LastVerifyExitCode == nil || *snap.LastVerifyExitCode != 0
 			if unverified || failedOrIncomplete {
+				filesLabel := strings.Join(snap.EditedSourceFiles, ", ")
+				if filesLabel == "" {
+					filesLabel = "workspace source files"
+				}
 				reason := "unverified_after_edit"
 				detail := fmt.Sprintf(
-					"You modified source files (%s) at step %d, but have not run a passing verification/test command since the latest edit.",
-					strings.Join(snap.EditedSourceFiles, ", "), snap.LastSourceEditStep,
+					"You modified %s at step %d, but have not run a passing verification command since the latest edit.",
+					filesLabel, snap.LastSourceEditStep,
 				)
 				if !unverified && failedOrIncomplete {
-					reason = "latest_test_failed"
-					if snap.LastTestExitCode != nil {
+					reason = "latest_verify_failed"
+					if snap.LastVerifyExitCode != nil {
 						detail = fmt.Sprintf(
-							"Your latest verification/test command at step %d exited with code %d after editing source files (%s).",
-							snap.LastTestStep, *snap.LastTestExitCode, strings.Join(snap.EditedSourceFiles, ", "),
+							"Your latest verification command at step %d exited with code %d after editing %s.",
+							snap.LastVerifyStep, *snap.LastVerifyExitCode, filesLabel,
 						)
 					} else {
 						detail = fmt.Sprintf(
-							"Your latest verification/test command at step %d did not complete cleanly after editing source files (%s).",
-							snap.LastTestStep, strings.Join(snap.EditedSourceFiles, ", "),
+							"Your latest verification command at step %d did not complete cleanly after editing %s.",
+							snap.LastVerifyStep, filesLabel,
 						)
 					}
 				}
@@ -110,7 +99,7 @@ func (g *RedBeforeGreenGate) Evaluate(_ context.Context, event EventType, snap *
 					Metadata: map[string]any{
 						"trigger":               reason,
 						"last_source_edit_step": snap.LastSourceEditStep,
-						"last_test_step":        snap.LastTestStep,
+						"last_verify_step":      snap.LastVerifyStep,
 					},
 				}, nil
 			}

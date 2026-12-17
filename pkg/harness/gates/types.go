@@ -47,7 +47,18 @@ type ToolExecFact struct {
 	TargetPath string // target path for read_file / write_file / edit_file
 }
 
+// ChangeRecord captures one deterministic workspace source modification
+// recorded directly from tool arguments without requiring git.
+type ChangeRecord struct {
+	Step    int    // 1-based step number
+	Tool    string // "edit_file" | "write_file" | "run_command"
+	Path    string // normalized target path (empty for shell source-write commands)
+	Summary string // formatted hunks (- old / + new), write preview, or shell command
+}
+
 // RunSnapshot is a point-in-time deterministic snapshot of factual execution state.
+// Factual step fields (LastSourceEditStep, LastTestStep, LastVerifyStep) are 1-based;
+// 0 strictly means the event has never occurred in this run.
 type RunSnapshot struct {
 	Step                int
 	MaxSteps            int
@@ -66,24 +77,32 @@ type RunSnapshot struct {
 	StepTools         []ToolExecFact
 	StepHadError      bool
 	StepHadSourceEdit bool
-	StepHadTestPass   bool
-	StepHadTestFail   bool
 	LastStderrHash    string
 
 	// Deterministic factual state maintained by FactTracker.
 	ReadOnlyStreak     int
-	EditedSourceFiles  []string
-	EditedTestFiles    []string
-	HasFailingRepro    bool
-	LastSourceEditStep int
-	LastTestStep       int
-	LastTestExitCode   *int
+	ReadFiles          []string       // deduplicated files read via read_file (newest 30)
+	EditedSourceFiles  []string       // deduplicated target source files modified via write_file/edit_file
+	EditedTestFiles    []string       // deduplicated test/temp files modified via write_file/edit_file
+	ChangeLog          []ChangeRecord // kernel tool-level source change records (git-free)
+	LastSourceEditStep int            // 1-based step of latest source edit (0 = none)
+	LastTestStep       int            // 1-based step of latest standard test runner command (0 = none)
+	LastTestExitCode   *int           // exit code of latest standard test runner command
+	LastVerifyStep     int            // 1-based step of latest test or executable verify command (0 = none)
+	LastVerifyExitCode *int           // exit code of latest verify command
 	RecentErrorHashes  []string
 
 	// Independent BeforeStop circuit-breaker state.
 	StopBlockCount       int
+	StopBlocksByGate     map[string]int
 	RecentVerifierHashes []string
 	LastVerifierEvidence string
+}
+
+// HasSourceEdits reports whether any workspace source file has been modified
+// via write_file, edit_file, or a source-writing shell command.
+func (s *RunSnapshot) HasSourceEdits() bool {
+	return s != nil && (len(s.EditedSourceFiles) > 0 || s.LastSourceEditStep > 0)
 }
 
 // ActionType enumerates the actions a Gate may request.

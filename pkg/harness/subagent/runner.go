@@ -320,17 +320,18 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec) (RunResult, error) {
 	}
 	// Invariant: child loops ALWAYS run with Gates: nil to eliminate recursive gate triggers.
 	childLoop := &loop.Executor{
-		Planner:     childPlanner,
-		Model:       childModel,
-		Tools:       childDisp,
-		Control:     childBudget,
-		Store:       childStore,
-		Observer:    tracker,
-		SessionID:   childReq.SessionID,
-		RunID:       subagentID,
-		MaxSteps:    childReq.Budget.MaxSteps,
-		Compression: childReq.Budget.Compression,
-		Gates:       nil,
+		Planner:              childPlanner,
+		Model:                childModel,
+		Tools:                childDisp,
+		Control:              childBudget,
+		Store:                childStore,
+		Observer:             tracker,
+		SessionID:            childReq.SessionID,
+		RunID:                subagentID,
+		MaxSteps:             childReq.Budget.MaxSteps,
+		Compression:          childReq.Budget.Compression,
+		ForceFinalOnLastStep: true,
+		Gates:                nil,
 	}
 
 	outcome, execErr := childLoop.Execute(ctx, 0)

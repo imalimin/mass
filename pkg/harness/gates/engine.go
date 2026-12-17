@@ -14,6 +14,7 @@ type Engine struct {
 	gates                []Gate
 	globalCooldownSteps  int
 	maxStopBlocks        int
+	maxTotalStopBlocks   int
 	lastGlobalActionStep int
 	lastGateStep         map[string]int
 }
@@ -22,6 +23,7 @@ type Engine struct {
 type EngineOption struct {
 	GlobalCooldownSteps int
 	MaxStopBlocks       int
+	MaxTotalStopBlocks  int
 }
 
 // NewEngine constructs a GateEngine sorted by Priority descending.
@@ -39,10 +41,18 @@ func NewEngine(gatesList []Gate, opts EngineOption) *Engine {
 	if maxBlocks <= 0 {
 		maxBlocks = DefaultMaxStopBlocks
 	}
+	maxTotalBlocks := opts.MaxTotalStopBlocks
+	if maxTotalBlocks <= 0 {
+		maxTotalBlocks = DefaultMaxTotalStopBlocks
+	}
+	if maxTotalBlocks < maxBlocks {
+		maxTotalBlocks = maxBlocks
+	}
 	return &Engine{
 		gates:                sorted,
 		globalCooldownSteps:  max(0, opts.GlobalCooldownSteps),
 		maxStopBlocks:        maxBlocks,
+		maxTotalStopBlocks:   maxTotalBlocks,
 		lastGlobalActionStep: -1000,
 		lastGateStep:         make(map[string]int),
 	}
@@ -143,8 +153,8 @@ func (e *Engine) Evaluate(ctx context.Context, event EventType, snap *RunSnapsho
 	return GateAction{Type: ActionNoop}, nil
 }
 
-// ApplyStopBreaker enforces MaxStopBlocks and repeated-failure circuit breaking
-// on EventBeforeStop. When tripped:
+// ApplyStopBreaker enforces per-gate MaxStopBlocks, global MaxTotalStopBlocks, and
+// repeated-failure circuit breaking on EventBeforeStop. When tripped:
 //   - FailOnStopLimit == true  -> escalates to ActionTerminate("verification_failed").
 //   - FailOnStopLimit == false -> downgrades to ActionNoop (with stop_limit_released metadata).
 func (e *Engine) ApplyStopBreaker(action GateAction, snap *RunSnapshot, verifierHash string) GateAction {
@@ -152,20 +162,35 @@ func (e *Engine) ApplyStopBreaker(action GateAction, snap *RunSnapshot, verifier
 		return action
 	}
 	maxBlocks := DefaultMaxStopBlocks
-	if e != nil && e.maxStopBlocks > 0 {
-		maxBlocks = e.maxStopBlocks
+	maxTotalBlocks := DefaultMaxTotalStopBlocks
+	if e != nil {
+		if e.maxStopBlocks > 0 {
+			maxBlocks = e.maxStopBlocks
+		}
+		if e.maxTotalStopBlocks > 0 {
+			maxTotalBlocks = e.maxTotalStopBlocks
+		}
 	}
+
+	gateBlocks := snap.StopBlockCount
+	if snap.StopBlocksByGate != nil {
+		gateBlocks = snap.StopBlocksByGate[action.GateName]
+	}
+
 	repeatedFailure := verifierHash != "" && len(snap.RecentVerifierHashes) > 0 &&
 		snap.RecentVerifierHashes[len(snap.RecentVerifierHashes)-1] == verifierHash
-	limitReached := snap.StopBlockCount >= maxBlocks
+	gateLimitReached := gateBlocks >= maxBlocks
+	totalLimitReached := !action.FailOnStopLimit && snap.StopBlockCount >= maxTotalBlocks
 
-	if !limitReached && !repeatedFailure {
+	if !gateLimitReached && !totalLimitReached && !repeatedFailure {
 		return action
 	}
 
 	meta := copyMeta(action.Metadata)
+	meta["gate_stop_block_count"] = gateBlocks
 	meta["stop_block_count"] = snap.StopBlockCount
 	meta["max_stop_blocks"] = maxBlocks
+	meta["max_total_stop_blocks"] = maxTotalBlocks
 	meta["repeated_failure"] = repeatedFailure
 
 	if action.FailOnStopLimit {
@@ -203,7 +228,7 @@ func subscribesTo(g Gate, ev EventType) bool {
 }
 
 func copyMeta(in map[string]any) map[string]any {
-	out := make(map[string]any, len(in)+4)
+	out := make(map[string]any, len(in)+6)
 	for k, v := range in {
 		out[k] = v
 	}

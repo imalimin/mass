@@ -47,20 +47,21 @@ type GateSubAgentSpawner interface {
 
 // Executor runs the bounded ReAct loop and returns Outcome without mutating host run status.
 type Executor struct {
-	Planner       ContextPreparer
-	Model         ModelCaller
-	Tools         ToolDispatcher
-	Control       RunControl
-	Store         core.RunStore
-	Observer      core.Observer
-	SessionID     string
-	RunID         string
-	MaxSteps      int
-	Compression   string
-	Gates         *gates.Engine
-	Facts         *gates.FactTracker
-	EnvProbe      gates.EnvProbe
-	SubAgentSpawn GateSubAgentSpawner
+	Planner              ContextPreparer
+	Model                ModelCaller
+	Tools                ToolDispatcher
+	Control              RunControl
+	Store                core.RunStore
+	Observer             core.Observer
+	SessionID            string
+	RunID                string
+	MaxSteps             int
+	Compression          string
+	ForceFinalOnLastStep bool
+	Gates                *gates.Engine
+	Facts                *gates.FactTracker
+	EnvProbe             gates.EnvProbe
+	SubAgentSpawn        GateSubAgentSpawner
 }
 
 type indexedCall struct {
@@ -129,6 +130,13 @@ func (e *Executor) Execute(ctx context.Context, stepsCompleted int) (core.Outcom
 		prepared, err := e.Planner.Prepare(ctx)
 		if err == nil && e.Facts != nil {
 			e.Facts.EnsureInstruction(prepared.Messages)
+		}
+		if err == nil && e.ForceFinalOnLastStep && maxSteps >= 2 && step == maxSteps-1 {
+			prepared.Tools = nil
+			prepared.Messages = append(prepared.Messages, core.Message{
+				Role:    "user",
+				Content: "You have reached your final step budget. Do not call any more tools. Synthesize all evidence gathered so far into your required final response format now.",
+			})
 		}
 		var reply core.ModelReply
 		if err == nil {
@@ -384,7 +392,7 @@ func (e *Executor) handleBeforeStop(ctx context.Context, step int) (bool, core.O
 		if vHash == "" && act.Evidence != "" {
 			vHash = gates.NormalizeErrorHash(act.Evidence)
 		}
-		e.Facts.RecordStopBlock(vHash, act.Evidence)
+		e.Facts.RecordStopBlock(act.GateName, vHash, act.Evidence)
 		e.emitGateAudit(ctx, step, gates.EventBeforeStop, act)
 		// EventBeforeStop appends a standalone user reminder strictly after text-only assistant.
 		wrapped := fmt.Sprintf("<system-reminder source=%q>\n%s\n</system-reminder>", act.GateName, strings.TrimSpace(act.ReminderText))

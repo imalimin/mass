@@ -354,3 +354,232 @@ func TestVerifierSubAgentAndHonestDegradationEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected honest degradation outcome: %+v", out2)
 	}
 }
+
+func TestForceFinalOnLastStepForSubagent(t *testing.T) {
+	ctx := context.Background()
+	env := &gateMockEnv{
+		files: map[string]string{"app.go": "package main\nfunc main() {}\n"},
+	}
+
+	var lastSubagentReq harness.ModelRequest
+	model := &gateMockModel{
+		handler: func(idx int, req harness.ModelRequest) (harness.ModelReply, error) {
+			switch idx {
+			case 0:
+				// Main agent calls run_subagent with a 3-step budget (via parent MaxSteps=3).
+				return harness.ModelReply{
+					MessageID: "m0", FinishReason: "tool_calls",
+					Usage: harness.Usage{Input: i64(100), Output: i64(20)},
+					Message: harness.Message{
+						Role: "assistant",
+						ToolCalls: []harness.ToolCall{{
+							ID:        "sub-call-1",
+							Name:      harness.SubagentTool,
+							Arguments: `{"task":"inspect app.go","mode":"read_only"}`,
+						}},
+					},
+				}, nil
+			case 1, 2:
+				// Sub-agent steps 0 and 1 keep calling read_file.
+				return harness.ModelReply{
+					MessageID: "s" + string(rune('0'+idx)), FinishReason: "tool_calls",
+					Usage: harness.Usage{Input: i64(100), Output: i64(20)},
+					Message: harness.Message{
+						Role: "assistant",
+						ToolCalls: []harness.ToolCall{{
+							ID:        "read-" + string(rune('0'+idx)),
+							Name:      harness.ReadFileTool,
+							Arguments: `{"path":"app.go"}`,
+						}},
+					},
+				}, nil
+			case 3:
+				// Sub-agent final step (step == maxSteps-1 == 2): ForceFinalOnLastStep must strip Tools and append final prompt!
+				lastSubagentReq = req
+				return harness.ModelReply{
+					MessageID: "s-final", FinishReason: "stop",
+					Usage:   harness.Usage{Input: i64(120), Output: i64(30)},
+					Message: harness.Message{Role: "assistant", Content: "Final synthesized audit summary."},
+				}, nil
+			default:
+				return harness.ModelReply{
+					MessageID: "m-final", FinishReason: "stop",
+					Usage:   harness.Usage{Input: i64(200), Output: i64(20)},
+					Message: harness.Message{Role: "assistant", Content: "Done using subagent summary."},
+				}, nil
+			}
+		},
+	}
+
+	var subTurns []harness.SubagentTurn
+	obs := harness.ObserverFunc(func(_ context.Context, ev harness.Event) {
+		if ev.Kind == harness.EventSubagentFinished && ev.SubagentTurn != nil {
+			subTurns = append(subTurns, *ev.SubagentTurn)
+		}
+	})
+
+	gateCfg := gates.DefaultConfig()
+	gateCfg.Enabled = false
+	eng, err := harness.NewEngine(harness.EngineConfig{
+		Model:      model,
+		Store:      memstore.New(),
+		Env:        env,
+		Observer:   obs,
+		GateConfig: &gateCfg,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	out, err := eng.Run(ctx, harness.RunRequest{
+		SessionID:    "s-force-final",
+		RunID:        "r-force-final",
+		Tools:        []string{harness.ReadFileTool, harness.SubagentTool},
+		Model:        harness.ModelConfig{ModelID: "m", ContextWindow: 128000, MaxOutputTokens: 4096},
+		Budget:       harness.BudgetConfig{MaxSteps: 3, MaxInputTokens: 100000},
+		InitialInput: &harness.UserInput{Text: "delegate read"},
+	})
+	if err != nil || out.Status != "succeeded" {
+		t.Fatalf("expected succeeded run, got out=%+v err=%v", out, err)
+	}
+	if len(lastSubagentReq.Tools) != 0 {
+		t.Fatalf("expected ForceFinalOnLastStep to clear prepared.Tools, got %d tools", len(lastSubagentReq.Tools))
+	}
+	if len(lastSubagentReq.Messages) == 0 || !strings.Contains(lastSubagentReq.Messages[len(lastSubagentReq.Messages)-1].Content, "final step budget") {
+		t.Fatalf("expected final-step synthesis prompt on last subagent call, got %+v", lastSubagentReq.Messages)
+	}
+	if len(subTurns) != 1 || subTurns[0].Status != "succeeded" {
+		t.Fatalf("expected subagent to succeed instead of subagent_max_steps, got %+v", subTurns)
+	}
+	// Verify temporary synthesis prompt was NOT persisted in subagent turn records (keeps resume_id history clean).
+	for _, rec := range subTurns[0].Records {
+		if rec.UserTurn != nil && strings.Contains(rec.UserTurn.Text, "final step budget") {
+			t.Fatalf("temporary ForceFinalOnLastStep prompt must not be written to subagent store: %+v", rec)
+		}
+	}
+}
+
+func TestDiffReviewGateEndToEndFailThenFixPass(t *testing.T) {
+	ctx := context.Background()
+	env := &gateMockEnv{
+		files: map[string]string{"pkg/calc.go": "package pkg\nfunc Add(a, b int) int { return a - b }\n"},
+		execFunc: func(_ context.Context, req harness.ExecReq) (harness.ExecResp, error) {
+			return harness.ExecResp{ExitCode: iPtr(0), Stdout: "ok", Started: true}, nil
+		},
+	}
+
+	var reviewerPrompt string
+	var afterFailMainReq harness.ModelRequest
+	model := &gateMockModel{
+		handler: func(idx int, req harness.ModelRequest) (harness.ModelReply, error) {
+			switch idx {
+			case 0: // Step 1: read_file
+				return harness.ModelReply{
+					MessageID: "m0", FinishReason: "tool_calls",
+					Usage: harness.Usage{Input: i64(100), Output: i64(20)},
+					Message: harness.Message{
+						Role: "assistant",
+						ToolCalls: []harness.ToolCall{{
+							ID: "c0", Name: harness.ReadFileTool, Arguments: `{"path":"pkg/calc.go"}`,
+						}},
+					},
+				}, nil
+			case 1: // Step 2: edit_file
+				return harness.ModelReply{
+					MessageID: "m1", FinishReason: "tool_calls",
+					Usage: harness.Usage{Input: i64(150), Output: i64(30)},
+					Message: harness.Message{
+						Role: "assistant",
+						ToolCalls: []harness.ToolCall{{
+							ID: "c1", Name: harness.EditFileTool,
+							Arguments: `{"path":"pkg/calc.go","edits":[{"old_text":"return a - b","new_text":"return a + b"}]}`,
+						}},
+					},
+				}, nil
+			case 2: // Step 3: go test ./... (exits 0 -> RedBeforeGreenGate satisfied)
+				return harness.ModelReply{
+					MessageID: "m2", FinishReason: "tool_calls",
+					Usage: harness.Usage{Input: i64(200), Output: i64(20)},
+					Message: harness.Message{
+						Role: "assistant",
+						ToolCalls: []harness.ToolCall{{
+							ID: "c2", Name: harness.CommandTool, Arguments: `{"command":"go test ./..."}`,
+						}},
+					},
+				}, nil
+			case 3: // Step 4: main agent stops (Step==4 >= MinSteps==4 -> triggers DiffReviewGate!)
+				return harness.ModelReply{
+					MessageID: "m3", FinishReason: "stop",
+					Usage:   harness.Usage{Input: i64(220), Output: i64(20)},
+					Message: harness.Message{Role: "assistant", Content: "Fixed Add."},
+				}, nil
+			case 4: // DiffReviewGate isolated reviewer returns FAIL.
+				if len(req.Messages) > 1 {
+					reviewerPrompt = req.Messages[len(req.Messages)-1].Content
+				}
+				return harness.ModelReply{
+					MessageID: "rev1", FinishReason: "stop",
+					Usage:   harness.Usage{Input: i64(180), Output: i64(40)},
+					Message: harness.Message{Role: "assistant", Content: `{"verdict":"FAIL","evidence":"pkg/calc.go:2 missing overflow check"}`},
+				}, nil
+			case 5: // Main agent receives FAIL feedback, edits again.
+				afterFailMainReq = req
+				return harness.ModelReply{
+					MessageID: "m4", FinishReason: "tool_calls",
+					Usage: harness.Usage{Input: i64(260), Output: i64(30)},
+					Message: harness.Message{
+						Role: "assistant",
+						ToolCalls: []harness.ToolCall{{
+							ID: "c3", Name: harness.EditFileTool,
+							Arguments: `{"path":"pkg/calc.go","edits":[{"old_text":"return a + b","new_text":"return a + b // checked"}]}`,
+						}},
+					},
+				}, nil
+			case 6: // Main agent re-runs go test ./... (exits 0).
+				return harness.ModelReply{
+					MessageID: "m5", FinishReason: "tool_calls",
+					Usage: harness.Usage{Input: i64(280), Output: i64(20)},
+					Message: harness.Message{
+						Role: "assistant",
+						ToolCalls: []harness.ToolCall{{
+							ID: "c4", Name: harness.CommandTool, Arguments: `{"command":"go test ./..."}`,
+						}},
+					},
+				}, nil
+			default: // Main agent stops again -> MaxReviews=1 already used, passes cleanly!
+				return harness.ModelReply{
+					MessageID: "m6", FinishReason: "stop",
+					Usage:   harness.Usage{Input: i64(300), Output: i64(20)},
+					Message: harness.Message{Role: "assistant", Content: "Fixed and re-verified."},
+				}, nil
+			}
+		},
+	}
+
+	gateCfg := gates.DefaultConfig()
+	eng, err := harness.NewEngine(harness.EngineConfig{
+		Model:      model,
+		Store:      memstore.New(),
+		Env:        env,
+		GateConfig: &gateCfg,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	out, err := eng.Run(ctx, harness.RunRequest{
+		SessionID:    "s-diff-rev",
+		RunID:        "r-diff-rev",
+		Tools:        []string{harness.ReadFileTool, harness.EditFileTool, harness.CommandTool},
+		Model:        harness.ModelConfig{ModelID: "m", ContextWindow: 128000, MaxOutputTokens: 4096},
+		Budget:       harness.BudgetConfig{MaxSteps: 15, MaxInputTokens: 100000},
+		InitialInput: &harness.UserInput{Text: "Fix Add in pkg/calc.go"},
+	})
+	if err != nil || out.Status != "succeeded" || out.FinalText != "Fixed and re-verified." {
+		t.Fatalf("expected succeeded after diff review fix, got out=%+v err=%v", out, err)
+	}
+	if !strings.Contains(reviewerPrompt, "return a - b") || !strings.Contains(reviewerPrompt, "return a + b") {
+		t.Fatalf("expected kernel ChangeLog edit hunk in reviewer prompt, got:\n%s", reviewerPrompt)
+	}
+	if len(afterFailMainReq.Messages) == 0 || !strings.Contains(afterFailMainReq.Messages[len(afterFailMainReq.Messages)-1].Content, "missing overflow check") {
+		t.Fatalf("expected FAIL feedback injected into main agent, got %+v", afterFailMainReq.Messages)
+	}
+}
