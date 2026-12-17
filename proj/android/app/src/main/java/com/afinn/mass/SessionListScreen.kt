@@ -1,6 +1,6 @@
 package com.afinn.mass
 
-import androidx.compose.foundation.BorderStroke
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,28 +26,34 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshContainer
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import android.widget.Toast
 import com.afinn.mass.ui.theme.MassColors
+
+private val SectionLabelColor = Color(0xFF7D7985)
+private val RowTitleColor = Color(0xFFF0EFF2)
+private val RowTimeColor = Color(0xFF7A7682)
 
 data class SessionListUiState(
     val loadedKey: String = "",
@@ -100,6 +106,11 @@ fun SessionListScreen(
     val openNewDraft: () -> Unit = {
         val agentName = uiState.agentMap[effectiveAgentId]?.name ?: effectiveAgentId
         onNewSession(effectiveSpaceId, effectiveAgentId, agentName)
+    }
+
+    val groupedNowMs = remember(uiState.sessions) { System.currentTimeMillis() }
+    val sections = remember(uiState.sessions, groupedNowMs) {
+        groupSessionsByTime(uiState.sessions, nowMillis = groupedNowMs)
     }
 
     Box(
@@ -155,8 +166,7 @@ fun SessionListScreen(
                     Spacer(modifier = Modifier.height(12.dp))
                     Surface(
                         color = MassColors.ErrorBg,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, MassColors.Danger.copy(alpha = 0.25f)),
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
@@ -171,7 +181,7 @@ fun SessionListScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Button(
                             onClick = onRefresh,
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(999.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MassColors.Accent,
                                 contentColor = Color.White
@@ -179,13 +189,8 @@ fun SessionListScreen(
                         ) {
                             Text("重试")
                         }
-                        OutlinedButton(
-                            onClick = onOpenSettings,
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, MassColors.Border),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Text)
-                        ) {
-                            Text("配置后端 / Token")
+                        TextButton(onClick = onOpenSettings) {
+                            Text("配置后端 / Token", color = MassColors.Muted)
                         }
                     }
                 }
@@ -202,8 +207,7 @@ fun SessionListScreen(
                 ) {
                     Surface(
                         color = MassColors.Surface,
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, MassColors.Border),
+                        shape = RoundedCornerShape(20.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
@@ -224,7 +228,7 @@ fun SessionListScreen(
                             Spacer(modifier = Modifier.height(20.dp))
                             Button(
                                 onClick = openNewDraft,
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(999.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = MassColors.Accent,
                                     contentColor = Color.White
@@ -241,20 +245,18 @@ fun SessionListScreen(
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
-                        start = 14.dp,
-                        end = 14.dp,
-                        top = 12.dp,
-                        bottom = 88.dp
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                        top = 4.dp,
+                        bottom = 92.dp
+                    )
                 ) {
                     if (!backendReady && !config.useRemoteServer) {
                         item(key = "starting-banner") {
                             Surface(
                                 color = MassColors.Surface,
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, MassColors.Border.copy(alpha = 0.65f)),
-                                modifier = Modifier.fillMaxWidth()
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 6.dp)
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
@@ -280,8 +282,10 @@ fun SessionListScreen(
                         item(key = "error-banner") {
                             Surface(
                                 color = MassColors.ErrorBg,
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth()
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 6.dp)
                             ) {
                                 Text(
                                     text = uiState.errorMessage,
@@ -293,21 +297,49 @@ fun SessionListScreen(
                         }
                     }
 
-                    items(uiState.sessions, key = { it.id }) { item ->
-                        val agentName = item.agentName.ifBlank {
-                            uiState.agentMap[item.definitionId]?.name ?: item.definitionId
+                    sections.forEachIndexed { sectionIndex, section ->
+                        item(key = "section-${section.bucket.name}") {
+                            Text(
+                                text = section.bucket.label,
+                                color = SectionLabelColor,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                letterSpacing = 0.2.sp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(
+                                        start = 22.dp,
+                                        end = 22.dp,
+                                        top = if (sectionIndex == 0) 6.dp else 18.dp,
+                                        bottom = 6.dp
+                                    )
+                            )
                         }
-                        SessionListItemCard(
-                            session = item,
-                            onClick = {
-                                if (!backendReady) {
-                                    Toast.makeText(context, "本地服务启动中，请稍候…", Toast.LENGTH_SHORT).show()
-                                    return@SessionListItemCard
-                                }
-                                val spaceId = effectiveSpaceId.ifBlank { item.spaceId }
-                                onSelectSession(spaceId, item, agentName)
+
+                        items(section.items, key = { it.id }) { item ->
+                            val agentName = item.agentName.ifBlank {
+                                uiState.agentMap[item.definitionId]?.name ?: item.definitionId
                             }
-                        )
+                            val timeLabel = remember(item.effectiveUpdatedAt, section.bucket, groupedNowMs) {
+                                formatSessionRowTime(
+                                    iso = item.effectiveUpdatedAt,
+                                    bucket = section.bucket,
+                                    nowMillis = groupedNowMs
+                                )
+                            }
+                            SessionListItemRow(
+                                title = item.displayTitle,
+                                timeLabel = timeLabel,
+                                onClick = {
+                                    if (!backendReady) {
+                                        Toast.makeText(context, "本地服务启动中，请稍候…", Toast.LENGTH_SHORT).show()
+                                        return@SessionListItemRow
+                                    }
+                                    val spaceId = effectiveSpaceId.ifBlank { item.spaceId }
+                                    onSelectSession(spaceId, item, agentName)
+                                }
+                            )
+                        }
                     }
 
                     if (uiState.nextCursor.isNotBlank()) {
@@ -315,26 +347,29 @@ fun SessionListScreen(
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 8.dp),
+                                    .padding(top = 14.dp, bottom = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (uiState.loadingMore) {
                                     CircularProgressIndicator(
                                         color = MassColors.Focus,
                                         strokeWidth = 2.dp,
-                                        modifier = Modifier.size(24.dp)
+                                        modifier = Modifier.size(22.dp)
                                     )
                                 } else {
-                                    OutlinedButton(
-                                        onClick = onLoadMore,
-                                        shape = RoundedCornerShape(10.dp),
-                                        border = BorderStroke(1.dp, MassColors.Border),
-                                        colors = ButtonDefaults.outlinedButtonColors(
-                                            containerColor = MassColors.Surface,
-                                            contentColor = MassColors.Text
-                                        )
+                                    Surface(
+                                        color = Color.White.copy(alpha = 0.045f),
+                                        shape = RoundedCornerShape(999.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .clickable(onClick = onLoadMore)
                                     ) {
-                                        Text("加载更多")
+                                        Text(
+                                            text = "加载更多会话",
+                                            color = Color(0xFF8D8896),
+                                            fontSize = 12.5.sp,
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
+                                        )
                                     }
                                 }
                             }
@@ -354,17 +389,29 @@ fun SessionListScreen(
         }
 
         if (backendReady) {
-            FloatingActionButton(
+            ExtendedFloatingActionButton(
                 onClick = openNewDraft,
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(999.dp),
                 containerColor = MassColors.Accent,
                 contentColor = Color.White,
+                icon = {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(19.dp)
+                    )
+                },
+                text = {
+                    Text(
+                        text = "新对话",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(16.dp)
-            ) {
-                Icon(Icons.Default.Add, contentDescription = "新建会话")
-            }
+                    .padding(end = 18.dp, bottom = 20.dp)
+            )
         }
     }
 }
@@ -409,7 +456,7 @@ private fun LocalServerNotReadyPlaceholder(
             if (serverStatus.error.isNotBlank()) {
                 Surface(
                     color = MassColors.ErrorBg,
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
@@ -431,7 +478,7 @@ private fun LocalServerNotReadyPlaceholder(
             }
             Button(
                 onClick = onOpenSettings,
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(999.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MassColors.Accent,
                     contentColor = Color.White
@@ -444,42 +491,40 @@ private fun LocalServerNotReadyPlaceholder(
 }
 
 @Composable
-private fun SessionListItemCard(
-    session: SessionSummary,
+private fun SessionListItemRow(
+    title: String,
+    timeLabel: String,
     onClick: () -> Unit
 ) {
-    Surface(
-        color = MassColors.Surface,
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, MassColors.Border.copy(alpha = 0.65f)),
+    Row(
         modifier = Modifier
             .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 1.dp)
+            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = session.displayTitle,
-                color = MassColors.Text,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Spacer(modifier = Modifier.width(12.dp))
-            Text(
-                text = formatTimestamp(session.effectiveUpdatedAt),
-                color = MassColors.Muted,
+        Text(
+            text = title,
+            color = RowTitleColor,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = timeLabel,
+            style = TextStyle(
+                color = RowTimeColor,
                 fontSize = 12.sp,
-                maxLines = 1
-            )
-        }
+                fontFeatureSettings = "tnum"
+            ),
+            maxLines = 1
+        )
     }
 }
 

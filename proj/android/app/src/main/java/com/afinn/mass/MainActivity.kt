@@ -337,7 +337,9 @@ private fun MassHomeApp(
                         }
                     }
                 )
-                HorizontalDivider(color = MassColors.Border.copy(alpha = 0.6f), thickness = 1.dp)
+                if (showSettings) {
+                    HorizontalDivider(color = MassColors.Border.copy(alpha = 0.4f), thickness = 0.5.dp)
+                }
             }
         }
     ) { innerPadding ->

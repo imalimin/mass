@@ -33,6 +33,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
@@ -837,12 +838,13 @@ fun SessionChatScreen(
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = errorMessage,
-                        color = MassColors.Danger,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.weight(1f)
-                    )
+                    SelectionContainer(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = errorMessage,
+                            color = MassColors.Danger,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                     IconButton(onClick = { errorMessage = "" }, modifier = Modifier.size(28.dp)) {
                         Icon(
                             Icons.Default.Close,
@@ -1615,25 +1617,29 @@ private fun UserMessageBubble(
                     }
                 }
                 if (fileAttachments.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        fileAttachments.forEach { att ->
-                            Text(
-                                text = "📎 ${att.name}",
-                                color = MassColors.AccentText,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                    SelectionContainer {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            fileAttachments.forEach { att ->
+                                Text(
+                                    text = "📎 ${att.name}",
+                                    color = MassColors.AccentText,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
                 if (message.content.isNotBlank() || !hasMedia) {
-                    Text(
-                        text = message.content.ifEmpty { "(空消息)" },
-                        color = MassColors.Text,
-                        fontSize = 14.5.sp,
-                        lineHeight = 23.sp
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = message.content.ifEmpty { "(空消息)" },
+                            color = MassColors.Text,
+                            fontSize = 14.5.sp,
+                            lineHeight = 23.sp
+                        )
+                    }
                 }
                 if (pending) {
                     Text(
@@ -1755,12 +1761,14 @@ private fun AssistantStepBlock(
             val isLiveUnclosed = step.live != null && (!step.live.closed || step.live.incomplete)
             if (isLiveUnclosed) {
                 val showCursor = !step.live!!.closed && !step.live.incomplete
-                Text(
-                    text = if (showCursor) "${step.text} ▍" else step.text,
-                    color = MassColors.Text,
-                    fontSize = 14.5.sp,
-                    lineHeight = 23.sp
-                )
+                SelectionContainer {
+                    Text(
+                        text = if (showCursor) "${step.text} ▍" else step.text,
+                        color = MassColors.Text,
+                        fontSize = 14.5.sp,
+                        lineHeight = 23.sp
+                    )
+                }
             } else {
                 MassMarkdown(text = step.text)
             }
@@ -1927,13 +1935,15 @@ private fun ToolPayloadBox(label: String, content: String) {
                 .horizontalScroll(rememberScrollState())
                 .padding(10.dp)
         ) {
-            Text(
-                text = content.take(12000),
-                color = MassColors.Text,
-                fontSize = 11.5.sp,
-                lineHeight = 18.sp,
-                fontFamily = FontFamily.Monospace
-            )
+            SelectionContainer {
+                Text(
+                    text = content.take(12000),
+                    color = MassColors.Text,
+                    fontSize = 11.5.sp,
+                    lineHeight = 18.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
         }
     }
 }
@@ -2030,12 +2040,13 @@ private fun RunPlanCard(plan: RunPlan) {
                                     .clip(CircleShape)
                                     .background(dotColor)
                             )
-                            Text(
-                                text = step.title,
-                                color = if (step.status == "skipped") MassColors.Subtle else MassColors.Text,
-                                fontSize = 12.5.sp,
-                                modifier = Modifier.weight(1f)
-                            )
+                            SelectionContainer(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = step.title,
+                                    color = if (step.status == "skipped") MassColors.Subtle else MassColors.Text,
+                                    fontSize = 12.5.sp
+                                )
+                            }
                             if (step.status == "in_progress") {
                                 Text("进行中", color = MassColors.Focus, fontSize = 11.sp)
                             }
@@ -2101,14 +2112,15 @@ private fun RunStatusRow(
             else -> ""
         }
         if (detail.isNotBlank()) {
-            Text(
-                text = detail,
-                color = if (status == "failed") MassColors.Danger else MassColors.Muted,
-                fontSize = 12.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false)
-            )
+            SelectionContainer(modifier = Modifier.weight(1f, fill = false)) {
+                Text(
+                    text = detail,
+                    color = if (status == "failed") MassColors.Danger else MassColors.Muted,
+                    fontSize = 12.sp,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
         if (waiting && onCancelWaiting != null) {
             TextButton(

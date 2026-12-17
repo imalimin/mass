@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -296,25 +297,27 @@ fun SubagentToolCard(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     if (display.subagentId.isNotBlank() || display.resumedFrom.isNotBlank()) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            if (display.subagentId.isNotBlank()) {
-                                Text(
-                                    text = "ID: ${display.subagentId}",
-                                    color = MassColors.Subtle,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            }
-                            if (display.resumedFrom.isNotBlank()) {
-                                Text(
-                                    text = "续聊自 ${display.resumedFrom}",
-                                    color = MassColors.Subtle,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
+                        SelectionContainer {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                if (display.subagentId.isNotBlank()) {
+                                    Text(
+                                        text = "ID: ${display.subagentId}",
+                                        color = MassColors.Subtle,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                                if (display.resumedFrom.isNotBlank()) {
+                                    Text(
+                                        text = "续聊自 ${display.resumedFrom}",
+                                        color = MassColors.Subtle,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
                             }
                         }
                     }
@@ -322,35 +325,39 @@ fun SubagentToolCard(
                     if (display.task.isNotBlank()) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(text = "委派任务", color = MassColors.Subtle, fontSize = 11.sp)
-                            Text(
-                                text = display.task,
-                                color = MassColors.Text,
-                                fontSize = 12.5.sp,
-                                lineHeight = 19.sp
-                            )
+                            SelectionContainer {
+                                Text(
+                                    text = display.task,
+                                    color = MassColors.Text,
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 19.sp
+                                )
+                            }
                         }
                     }
 
                     if (display.touchedFiles.isNotEmpty()) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(text = "修改文件", color = MassColors.Subtle, fontSize = 11.sp)
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                display.touchedFiles.forEach { file ->
-                                    Surface(
-                                        color = MassColors.SurfaceRaised,
-                                        shape = RoundedCornerShape(6.dp),
-                                        border = BorderStroke(1.dp, MassColors.Border.copy(alpha = 0.6f))
-                                    ) {
-                                        Text(
-                                            text = file,
-                                            color = MassColors.AccentText,
-                                            fontSize = 11.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                                        )
+                            SelectionContainer {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    display.touchedFiles.forEach { file ->
+                                        Surface(
+                                            color = MassColors.SurfaceRaised,
+                                            shape = RoundedCornerShape(6.dp),
+                                            border = BorderStroke(1.dp, MassColors.Border.copy(alpha = 0.6f))
+                                        ) {
+                                            Text(
+                                                text = file,
+                                                color = MassColors.AccentText,
+                                                fontSize = 11.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -364,17 +371,19 @@ fun SubagentToolCard(
                             border = BorderStroke(1.dp, MassColors.Danger.copy(alpha = 0.35f)),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                text = if (display.errDetail.isNotBlank()) {
-                                    "${display.errCode}：${display.errDetail}"
-                                } else {
-                                    display.errCode
-                                },
-                                color = MassColors.Danger,
-                                fontSize = 12.sp,
-                                lineHeight = 18.sp,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
-                            )
+                            SelectionContainer {
+                                Text(
+                                    text = if (display.errDetail.isNotBlank()) {
+                                        "${display.errCode}：${display.errDetail}"
+                                    } else {
+                                        display.errCode
+                                    },
+                                    color = MassColors.Danger,
+                                    fontSize = 12.sp,
+                                    lineHeight = 18.sp,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                )
+                            }
                         }
                     }
 
@@ -392,13 +401,15 @@ fun SubagentToolCard(
                                 .horizontalScroll(rememberScrollState())
                                 .padding(10.dp)
                         ) {
-                            Text(
-                                text = tool.result.take(12000),
-                                color = MassColors.Text,
-                                fontSize = 11.5.sp,
-                                lineHeight = 18.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
+                            SelectionContainer {
+                                Text(
+                                    text = tool.result.take(12000),
+                                    color = MassColors.Text,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 18.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
                         }
                     }
                 }

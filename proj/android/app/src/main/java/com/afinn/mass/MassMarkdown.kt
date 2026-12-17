@@ -7,6 +7,8 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,7 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.ClickableText
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
@@ -34,9 +36,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.changedToUp
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -188,32 +193,34 @@ private fun MarkdownCodeBlock(language: String, code: String) {
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MassColors.Surface)
-                    .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = language.ifBlank { "code" },
-                    color = MassColors.Muted,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace
-                )
-                TextButton(
-                    onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("code", code))
-                        copied = true
-                    }
+            DisableSelection {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MassColors.Surface)
+                        .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (copied) "已复制" else "复制",
-                        color = if (copied) MassColors.Success else MassColors.AccentText,
-                        fontSize = 11.5.sp
+                        text = language.ifBlank { "code" },
+                        color = MassColors.Muted,
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace
                     )
+                    TextButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("code", code))
+                            copied = true
+                        }
+                    ) {
+                        Text(
+                            text = if (copied) "已复制" else "复制",
+                            color = if (copied) MassColors.Success else MassColors.AccentText,
+                            fontSize = 11.5.sp
+                        )
+                    }
                 }
             }
             Box(
@@ -287,7 +294,6 @@ private fun MarkdownTable(headers: List<String>, rows: List<List<String>>) {
     }
 }
 
-@Suppress("DEPRECATION")
 @Composable
 private fun MarkdownInlineText(
     raw: String,
@@ -299,23 +305,46 @@ private fun MarkdownInlineText(
     val hasLinks = remember(annotated) {
         annotated.getStringAnnotations(tag = "URL", start = 0, end = annotated.length).isNotEmpty()
     }
-    if (hasLinks) {
-        ClickableText(
-            text = annotated,
-            style = style,
-            modifier = modifier,
-            onClick = { offset ->
-                annotated.getStringAnnotations(tag = "URL", start = offset, end = offset)
-                    .firstOrNull()?.let { onOpenUrl(it.item) }
+    var layoutResult by remember(annotated) { mutableStateOf<TextLayoutResult?>(null) }
+    val linkModifier = if (hasLinks) {
+        Modifier.pointerInput(annotated) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val downPos = down.position
+                val downTime = down.uptimeMillis
+                val touchSlop = viewConfiguration.touchSlop
+                val longPressTimeout = viewConfiguration.longPressTimeoutMillis
+                var moved = false
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (change.changedToUp()) {
+                        val elapsed = change.uptimeMillis - downTime
+                        if (!moved && !change.isConsumed && elapsed < longPressTimeout) {
+                            layoutResult?.let { layout ->
+                                val offset = layout.getOffsetForPosition(change.position)
+                                annotated.getStringAnnotations(tag = "URL", start = offset, end = offset)
+                                    .firstOrNull()?.let { onOpenUrl(it.item) }
+                            }
+                        }
+                        break
+                    }
+                    if (!change.pressed || change.isConsumed) break
+                    if ((change.position - downPos).getDistance() > touchSlop) {
+                        moved = true
+                    }
+                }
             }
-        )
+        }
     } else {
-        Text(
-            text = annotated,
-            style = style,
-            modifier = modifier
-        )
+        Modifier
     }
+    Text(
+        text = annotated,
+        style = style,
+        onTextLayout = { layoutResult = it },
+        modifier = modifier.then(linkModifier)
+    )
 }
 
 private fun openExternalUrl(context: Context, url: String) {
