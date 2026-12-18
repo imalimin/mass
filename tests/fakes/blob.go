@@ -54,6 +54,55 @@ func (b *Blobs) Open(ctx context.Context, key, version string) (io.ReadCloser, e
 	}
 	return io.NopCloser(bytes.NewReader(append([]byte(nil), data...))), nil
 }
+
+type fakeConflictError struct{}
+
+func (fakeConflictError) Error() string   { return "TOS append failed (HTTP 409)" }
+func (fakeConflictError) HTTPStatus() int { return 409 }
+
+func (b *Blobs) Size(_ context.Context, key string) (int64, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.Fail {
+		return 0, errors.New("injected TOS outage")
+	}
+	data, ok := b.Data[key]
+	if !ok {
+		return 0, storage.ErrBlobNotFound
+	}
+	return int64(len(data)), nil
+}
+
+func (b *Blobs) OpenRange(_ context.Context, key string, start, size int64) (io.ReadCloser, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.Fail {
+		return nil, errors.New("injected TOS outage")
+	}
+	data, ok := b.Data[key]
+	if !ok {
+		return nil, storage.ErrBlobNotFound
+	}
+	if start < 0 || size < 0 || start+size > int64(len(data)) {
+		return nil, storage.ErrIntegrity
+	}
+	return io.NopCloser(bytes.NewReader(append([]byte(nil), data[start:start+size]...))), nil
+}
+
+func (b *Blobs) Append(_ context.Context, key string, offset int64, data []byte, _ string) (int64, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.Fail {
+		return 0, errors.New("injected TOS outage")
+	}
+	existing := b.Data[key]
+	if int64(len(existing)) != offset {
+		return 0, fakeConflictError{}
+	}
+	b.Data[key] = append(existing, data...)
+	return int64(len(b.Data[key])), nil
+}
+
 func (b *Blobs) SetFailure(fail bool) { b.mu.Lock(); defer b.mu.Unlock(); b.Fail = fail }
 func (b *Blobs) Corrupt(key string) {
 	b.mu.Lock()

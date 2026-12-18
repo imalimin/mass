@@ -46,7 +46,7 @@ jq -c '{timestamp, level, event, run_id, msg}' "$DIAG_DIR/$LOOKUP_ID.diagnostic.
 - 宿主文件为 `<runtime.workspace_temp_root>/.sessions/<prefix>/<space_id>/sessions/<session_id>/session.jsonl`。
 - TOS 对象键为 `<prefix>/<space_id>/sessions/<session_id>/session.jsonl`。按部署的 `tos.prefix` 和 Bucket 在 TOS 中下载这个对象。前缀为空时省去该段。
 - 诊断接口会省略请求去重信息和快照详情，用 `workspace_snapshot_committed` 表示快照是否提交。原始记录保留 `run_finished.workspace_snapshot` 及其中的 `manifest.local_files`。
-- 排查上传时对照宿主文件和诊断接口的最后一条记录。MASS 先写宿主文件，再覆盖上传到 TOS。如果宿主已有 `run_finished`，而诊断接口仍只有 `run_accepted`，检查 `session upload pending` 等服务日志，必要时下载原始 TOS 对象核对。
+- 排查上传时对照宿主文件和诊断接口的最后一条记录。MASS 先追加宿主文件，再通过 TOS `AppendObject` 增量追加到远端（重试快照时末尾追加 `workspace_snapshot_attached` 记录，不原地改写历史行）。如果宿主已有 `run_finished` 或 `workspace_snapshot_attached`，而诊断接口仍停留在更早记录，检查 `session upload pending` 等服务日志，必要时下载原始 TOS 对象核对。
 
 ## 定位最新 Run 和失败环节
 

@@ -406,14 +406,20 @@ func TestAttachSnapshotFailureRecoveredByRetryUploads(t *testing.T) {
 	rt.Log = &sessionlog.Store{Root: t.TempDir(), Prefix: "mass", Blobs: blobs}
 	rt.Objects = &Objects{}
 
-	// Seed session with seq=1 (session_created) and seq=2 (run_finished with snapshot_error).
+	// Seed session with seq=1 (session_created), seq=2 (run_accepted), and seq=3 (run_finished with snapshot_error).
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	created := sessionlog.Created{
 		Header:        sessionlog.Header{Seq: 1, Type: sessionlog.SessionCreated, Role: "system"},
 		SchemaVersion: 1, SessionID: sessionID, SpaceID: spaceID, CreatedAt: now, ActorID: "actor-1", EventID: uuid.NewString(),
 	}
+	accepted := sessionlog.Accepted{
+		Header:     sessionlog.Header{Seq: 2, Type: sessionlog.RunAccepted, Role: "user", RunID: runID},
+		AcceptedAt: now.Add(-2 * time.Second), ActorID: "actor-1", EventID: uuid.NewString(),
+		MessageID: uuid.NewString(), UserEventID: uuid.NewString(),
+		Message: sessionlog.Message{Text: "hello", Attachments: []run.Attachment{}},
+	}
 	finished := sessionlog.Finished{
-		Header:        sessionlog.Header{Seq: 2, Type: sessionlog.RunFinished, Role: "system", RunID: runID},
+		Header:        sessionlog.Header{Seq: 3, Type: sessionlog.RunFinished, Role: "system", RunID: runID},
 		Status:        "failed",
 		Error:         ptr("workspace_snapshot_failed"),
 		SnapshotError: "workspace_snapshot_failed",
@@ -422,8 +428,16 @@ func TestAttachSnapshotFailureRecoveredByRetryUploads(t *testing.T) {
 		EventID:       uuid.NewString(),
 	}
 	createdRaw, _ := json.Marshal(created)
+	acceptedRaw, _ := json.Marshal(accepted)
 	finishedRaw, _ := json.Marshal(finished)
-	conv.records = []json.RawMessage{createdRaw, finishedRaw}
+	if err := rt.Log.Save(context.Background(), spaceID, sessionID, nil, created, accepted, finished); err != nil {
+		t.Fatalf("seed local session.jsonl: %v", err)
+	}
+	if err := rt.Log.Upload(context.Background(), spaceID, sessionID); err != nil {
+		t.Fatalf("seed remote session.jsonl: %v", err)
+	}
+	conv.syncedSeq = 3
+	conv.records = []json.RawMessage{createdRaw, acceptedRaw, finishedRaw}
 	conv.session.WorkspaceError = "workspace_snapshot_failed"
 	conv.runs[runID].finished = true
 	conv.runs[runID].final = &finished
@@ -471,7 +485,7 @@ func TestAttachSnapshotFailureRecoveredByRetryUploads(t *testing.T) {
 	if conv.session.WorkspaceError != "workspace_snapshot_failed" {
 		t.Fatalf("WorkspaceError cleared prematurely: %q", conv.session.WorkspaceError)
 	}
-	if conv.syncedSeq != 2 {
+	if conv.syncedSeq != 3 {
 		t.Fatalf("syncedSeq advanced on failed upload: %d", conv.syncedSeq)
 	}
 
@@ -497,23 +511,30 @@ func TestAttachSnapshotFailureRecoveredByRetryUploads(t *testing.T) {
 		t.Fatalf("session/view not updated: err=%q latest=%q viewSnap=%q viewErr=%q",
 			conv.session.WorkspaceError, conv.session.LatestSnapshotID, state.view.WorkspaceSnapshotID, state.view.SnapshotError)
 	}
-	if conv.syncedSeq <= 2 || len(logSeqUpdates) == 0 || logSeqUpdates[len(logSeqUpdates)-1] <= 2 {
-		t.Fatalf("expected log_seq to advance past 2, syncedSeq=%d updates=%v", conv.syncedSeq, logSeqUpdates)
+	if conv.syncedSeq <= 3 || len(logSeqUpdates) == 0 || logSeqUpdates[len(logSeqUpdates)-1] <= 3 {
+		t.Fatalf("expected log_seq to advance past 3, syncedSeq=%d updates=%v", conv.syncedSeq, logSeqUpdates)
 	}
-	// Verify remote TOS session.jsonl contains the attached snapshot.
+	// Verify remote TOS session.jsonl preserved original seq=3 run_finished and appended seq=4 workspace_snapshot_attached.
 	remoteRecords, err := rt.Log.ReadRemote(context.Background(), spaceID, sessionID)
 	if err != nil {
 		t.Fatalf("ReadRemote failed: %v", err)
 	}
-	if len(remoteRecords) != 2 {
-		t.Fatalf("remote records len=%d, want 2", len(remoteRecords))
+	if len(remoteRecords) != 4 {
+		t.Fatalf("remote records len=%d, want 4", len(remoteRecords))
 	}
 	var remoteFinished sessionlog.Finished
-	if err := json.Unmarshal(remoteRecords[1], &remoteFinished); err != nil {
+	if err := json.Unmarshal(remoteRecords[2], &remoteFinished); err != nil {
 		t.Fatalf("unmarshal remote finished: %v", err)
 	}
-	if remoteFinished.WorkspaceSnapshot == nil || remoteFinished.WorkspaceSnapshot.ID != snapID || remoteFinished.SnapshotError != "" {
-		t.Fatalf("remote finished missing attached snapshot: %+v", remoteFinished)
+	if remoteFinished.WorkspaceSnapshot != nil || remoteFinished.SnapshotError != "workspace_snapshot_failed" {
+		t.Fatalf("original seq=3 run_finished must remain immutable, got: %+v", remoteFinished)
+	}
+	var remoteAttached sessionlog.SnapshotAttached
+	if err := json.Unmarshal(remoteRecords[3], &remoteAttached); err != nil {
+		t.Fatalf("unmarshal remote snapshot_attached: %v", err)
+	}
+	if remoteAttached.Type != sessionlog.WorkspaceSnapshotAttached || remoteAttached.Seq != 4 || remoteAttached.WorkspaceSnapshot.ID != snapID {
+		t.Fatalf("unexpected appended seq=4 record: %+v", remoteAttached)
 	}
 	// Verify hot-memory s.events received workspace.snapshot.created once.
 	var snapEvents int
@@ -524,5 +545,18 @@ func TestAttachSnapshotFailureRecoveredByRetryUploads(t *testing.T) {
 	}
 	if snapEvents != 1 {
 		t.Fatalf("expected 1 workspace.snapshot.created event in hot memory, got %d", snapEvents)
+	}
+
+	// Verify cold rehydration from append-only session.jsonl restores snapshot state and clears workspace error.
+	coldConv := newConversation()
+	if err := rt.rehydrate(coldConv, remoteRecords); err != nil {
+		t.Fatalf("cold rehydrate failed: %v", err)
+	}
+	coldRun := coldConv.runs[runID]
+	if coldConv.session.WorkspaceError != "" || coldConv.session.LatestSnapshotID != snapID {
+		t.Fatalf("cold session mismatch: err=%q latest=%q", coldConv.session.WorkspaceError, coldConv.session.LatestSnapshotID)
+	}
+	if coldRun == nil || coldRun.view.WorkspaceSnapshotID != snapID || coldRun.view.SnapshotError != "" {
+		t.Fatalf("cold run mismatch: %+v", coldRun)
 	}
 }

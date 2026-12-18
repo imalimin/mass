@@ -11,18 +11,19 @@ import (
 )
 
 const (
-	SessionCreated      = "session_created"
-	RunAccepted         = "run_accepted"
-	ModelStep           = "model_step"
-	ContextSummary      = "context_summary"
-	SubagentRun         = "subagent_run"
-	RunWaiting          = "run_waiting"
-	InteractionAnswered = "interaction_answered"
-	RunFinished         = "run_finished"
-	AttachmentAdded     = "attachment_added"
-	WorkspaceRestored   = "workspace_restored"
-	PublishPlanned      = "creativity_publish_planned"
-	PublishCompleted    = "creativity_publish_completed"
+	SessionCreated            = "session_created"
+	RunAccepted               = "run_accepted"
+	ModelStep                 = "model_step"
+	ContextSummary            = "context_summary"
+	SubagentRun               = "subagent_run"
+	RunWaiting                = "run_waiting"
+	InteractionAnswered       = "interaction_answered"
+	RunFinished               = "run_finished"
+	WorkspaceSnapshotAttached = "workspace_snapshot_attached"
+	AttachmentAdded           = "attachment_added"
+	WorkspaceRestored         = "workspace_restored"
+	PublishPlanned            = "creativity_publish_planned"
+	PublishCompleted          = "creativity_publish_completed"
 )
 
 type Header struct {
@@ -265,13 +266,23 @@ type Finished struct {
 	WorkspaceSnapshot *WorkspaceSnapshot `json:"workspace_snapshot"`
 }
 
+// SnapshotAttached records a workspace snapshot committed via explicit retry
+// after a run finished with snapshot_error, keeping session.jsonl strictly
+// append-only without mutating the earlier run_finished line in place.
+type SnapshotAttached struct {
+	Header
+	EventID           string            `json:"event_id"`
+	OccurredAt        time.Time         `json:"occurred_at"`
+	WorkspaceSnapshot WorkspaceSnapshot `json:"workspace_snapshot"`
+}
+
 func (r Header) valid() bool {
 	if r.Type == InteractionAnswered {
 		return (r.Role == "user" || r.Role == "system") && storage.ValidShortID(r.RunID)
 	}
 	var role string
 	switch r.Type {
-	case SessionCreated, SubagentRun, RunWaiting, RunFinished, AttachmentAdded, WorkspaceRestored, PublishPlanned, PublishCompleted:
+	case SessionCreated, SubagentRun, RunWaiting, RunFinished, WorkspaceSnapshotAttached, AttachmentAdded, WorkspaceRestored, PublishPlanned, PublishCompleted:
 		role = "system"
 	case RunAccepted:
 		role = "user"

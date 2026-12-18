@@ -653,8 +653,14 @@ func TestColdRestartRestoresToolReadImageAndCopySession(t *testing.T) {
 	}
 
 	// CopySession (on a finished session log without active run) migrates tool image blob too.
+	r2Finished := sessionlog.Finished{
+		Header:     sessionlog.Header{Seq: 7, Type: sessionlog.RunFinished, Role: "system", RunID: run2ID},
+		Status:     "succeeded",
+		EventID:    uuid.NewString(),
+		FinishedAt: now.Add(time.Minute),
+	}
 	copyLog := &sessionlog.Store{Root: t.TempDir(), Prefix: "prod", Blobs: blobs}
-	if err := copyLog.Save(ctx, spaceID, sessionID, nil, created, r1Accepted, r1Step, r1ReplyStep, r1Finished); err != nil {
+	if err := copyLog.Save(ctx, spaceID, sessionID, nil, created, r1Accepted, r1Step, r1ReplyStep, r1Finished, r2Accepted, r2Finished); err != nil {
 		t.Fatal(err)
 	}
 	if err := copyLog.Upload(ctx, spaceID, sessionID); err != nil {

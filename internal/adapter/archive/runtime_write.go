@@ -3,7 +3,6 @@ package archive
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"os"
 	"time"
@@ -861,27 +860,39 @@ func (r *Runtime) snapshotRecord(s *conversation, snap storage.Snapshot) (*sessi
 		Manifest: fromJSON[storage.Manifest](raw)}, nil
 }
 
-// Explicit retry enriches the terminal record with the first committed snapshot.
+// Explicit retry appends a workspace_snapshot_attached record to keep
+// session.jsonl strictly append-only without rewriting the terminal line.
 func (r *Runtime) attachSnapshot(ctx context.Context, s *conversation, state *runState, snap storage.Snapshot, event journal.Proposed) error {
+	if state == nil || state.final == nil {
+		return storage.ErrIntegrity
+	}
+	if state.pendingSnapshotEvent != nil && state.pendingSnapshotEvent.EventID == event.EventID {
+		return r.publishSummary(ctx, s, state)
+	}
 	spec, err := r.snapshotRecord(s, snap)
 	if err != nil {
 		return err
 	}
 	f := *state.final
-	f.WorkspaceSnapshot, f.SnapshotError = spec, ""
-	raw, err := json.Marshal(f)
-	if err != nil {
-		return err
+	entry := sessionlog.SnapshotAttached{
+		Header:            sessionlog.Header{Seq: int64(len(s.records)) + 1, Type: sessionlog.WorkspaceSnapshotAttached, Role: "system", RunID: f.RunID},
+		EventID:           event.EventID,
+		OccurredAt:        event.OccurredAt,
+		WorkspaceSnapshot: *spec,
 	}
-	records := append([]json.RawMessage(nil), s.records...)
-	records[f.Seq-1] = raw
-	if err = r.Log.Save(ctx, s.session.SpaceID, s.session.ID, records); err != nil {
-		r.persistFailed(s, f.RunID, "local_save", f.Seq, err)
-		return err
+	err = r.commit(ctx, s, f.RunID, entry)
+	if int64(len(s.records)) == entry.Seq {
+		f.WorkspaceSnapshot, f.SnapshotError = spec, ""
+		ev := event
+		state.final, state.pendingSnapshotEvent = &f, &ev
+		if err != nil {
+			state.uploadFailure = true
+			return err
+		}
+		state.uploadFailure = false
+		return r.updateSummary(ctx, s, state)
 	}
-	ev := event
-	s.records, state.final, state.pendingSnapshotEvent = records, &f, &ev
-	return r.publishSummary(ctx, s, state)
+	return err
 }
 
 func (r *Runtime) Cleanup(s run.Snapshot) resource.CleanupStore {

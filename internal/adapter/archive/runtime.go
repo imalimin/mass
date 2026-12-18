@@ -452,6 +452,14 @@ func (r *Runtime) rehydrate(s *conversation, records []json.RawMessage) error {
 			if err := r.restoreFinished(s, records, d); err != nil {
 				return err
 			}
+		case sessionlog.WorkspaceSnapshotAttached:
+			var d sessionlog.SnapshotAttached
+			if err := json.Unmarshal(raw, &d); err != nil {
+				return err
+			}
+			if err := r.restoreSnapshotAttached(s, d); err != nil {
+				return err
+			}
 		case sessionlog.AttachmentAdded:
 			var d sessionlog.Attachment
 			if err := json.Unmarshal(raw, &d); err != nil {
@@ -828,20 +836,7 @@ func (r *Runtime) restoreFinished(s *conversation, records []json.RawMessage, d 
 		v.FinalResponseEventID = fromJSON[sessionlog.Step](records[seq-1]).EventID
 	}
 	if d.WorkspaceSnapshot != nil {
-		spec := d.WorkspaceSnapshot
-		archiveID, manifestID := stable(d.RunID, "archive"), stable(d.RunID, "manifest")
-		ref := r.fileRef(s, archiveID, "workspace.archive", "application/gzip", spec.ArchiveSHA256, spec.ArchiveSize)
-		ref.Key = r.workspaceKey(s, spec.ID)
-		ref.URI = r.Log.Blobs.URI(ref.Key)
-		s.blobs[archiveID] = ref
-		r.remember(s.session.SpaceID, manifestID, "workspace.manifest", spec.Manifest)
-		snapshot := storage.Snapshot{ID: spec.ID, SpaceID: s.session.SpaceID, SessionID: s.session.ID, SourceRunID: d.RunID,
-			BaseSnapshotID: v.BaseSnapshotID, ObjectID: archiveID, ManifestRef: manifestID, SHA256: spec.ArchiveSHA256, URI: ref.URI, FormatVersion: 1}
-		s.snapshots[spec.ID] = snapshot
-		v.WorkspaceSnapshotID, s.session.LatestSnapshotID = spec.ID, spec.ID
-		e := journal.New(v.ActorID, "workspace.snapshot.created", d.RunID, snapshot)
-		e.EventID, e.OccurredAt = stable(d.RunID, "snapshot.event"), d.FinishedAt
-		s.append(e)
+		r.registerRestoredSnapshot(s, state, *d.WorkspaceSnapshot, stable(d.RunID, "snapshot.event"), d.FinishedAt)
 	}
 	s.append(finishedEvent(*v, d))
 	s.session.WorkspaceError = d.SnapshotError
@@ -850,6 +845,38 @@ func (r *Runtime) restoreFinished(s *conversation, records []json.RawMessage, d 
 		s.active = ""
 	}
 	return nil
+}
+
+func (r *Runtime) restoreSnapshotAttached(s *conversation, d sessionlog.SnapshotAttached) error {
+	state := s.runs[d.RunID]
+	if state == nil || !state.finished || state.final == nil {
+		return storage.ErrIntegrity
+	}
+	r.registerRestoredSnapshot(s, state, d.WorkspaceSnapshot, d.EventID, d.OccurredAt)
+	state.view.SnapshotError = ""
+	s.session.WorkspaceError = ""
+	spec := d.WorkspaceSnapshot
+	f := *state.final
+	f.WorkspaceSnapshot, f.SnapshotError = &spec, ""
+	state.final = &f
+	return nil
+}
+
+func (r *Runtime) registerRestoredSnapshot(s *conversation, state *runState, spec sessionlog.WorkspaceSnapshot, eventID string, occurredAt time.Time) {
+	v := &state.view
+	archiveID, manifestID := stable(v.ID, "archive"), stable(v.ID, "manifest")
+	ref := r.fileRef(s, archiveID, "workspace.archive", "application/gzip", spec.ArchiveSHA256, spec.ArchiveSize)
+	ref.Key = r.workspaceKey(s, spec.ID)
+	ref.URI = r.Log.Blobs.URI(ref.Key)
+	s.blobs[archiveID] = ref
+	r.remember(s.session.SpaceID, manifestID, "workspace.manifest", spec.Manifest)
+	snapshot := storage.Snapshot{ID: spec.ID, SpaceID: s.session.SpaceID, SessionID: s.session.ID, SourceRunID: v.ID,
+		BaseSnapshotID: v.BaseSnapshotID, ObjectID: archiveID, ManifestRef: manifestID, SHA256: spec.ArchiveSHA256, URI: ref.URI, FormatVersion: 1}
+	s.snapshots[spec.ID] = snapshot
+	v.WorkspaceSnapshotID, s.session.LatestSnapshotID = spec.ID, spec.ID
+	e := journal.New(v.ActorID, "workspace.snapshot.created", v.ID, snapshot)
+	e.EventID, e.OccurredAt = eventID, occurredAt
+	s.append(e)
 }
 
 func finishedEvent(v run.View, d sessionlog.Finished) journal.Proposed {

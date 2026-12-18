@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
 
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
@@ -102,12 +101,12 @@ func (r *Runtime) CopySession(ctx context.Context, target storage.BlobStore, pre
 		}
 		lines[0] = line
 	}
-	var body strings.Builder
+	var body bytes.Buffer
 	for _, line := range lines {
 		body.Write(line)
 		body.WriteByte('\n')
 	}
 	key := Key(prefix, space, "sessions", session, "session.jsonl")
-	_, err = target.Overwrite(ctx, key, strings.NewReader(body.String()), int64(body.Len()), "application/x-ndjson")
+	err = sessionlog.WriteRemote(ctx, target, key, body.Bytes())
 	return len(s.blobs) + len(s.draftPackages) + 1, err
 }

@@ -99,6 +99,16 @@ func (l *recoveryLedger) Overwrite(ctx context.Context, key string, r io.Reader,
 	}
 	return info, err
 }
+func (l *recoveryLedger) Append(ctx context.Context, key string, offset int64, data []byte, media string) (int64, error) {
+	if err := l.register(key, nil); err != nil {
+		return 0, err
+	}
+	next, err := l.Store.Append(ctx, key, offset, data, media)
+	if err == nil {
+		err = l.live(key, "")
+	}
+	return next, err
+}
 func (l *recoveryLedger) inventory(ctx context.Context, db *testdb.Database) error {
 	if db == nil {
 		return nil
