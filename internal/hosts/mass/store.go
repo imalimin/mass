@@ -138,6 +138,7 @@ func (s *Store) setLastAssistantID(id string) {
 }
 
 func (s *Store) appendRunNotice(rec harness.Record) {
+	rec.Transient = true
 	if rec.EventID == "" {
 		rec.EventID = uuid.NewString()
 	}
@@ -374,6 +375,7 @@ func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, er
 					RunID:        e.RunID,
 					OccurredAt:   e.OccurredAt,
 					Kind:         harness.RecordSystemNotice,
+					Transient:    true,
 					SystemNotice: &harness.SystemNoticeRecord{Kind: "missing_local_files", Text: notice},
 				})
 			}
@@ -414,6 +416,7 @@ func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, er
 				terminal, durable := durableTools[call.ID]
 				var rawResult []byte
 				var toolSeq int64 = e.Sequence
+				toolEventID := terminal.EventID
 				if durable {
 					hasDurable = true
 					var td journal.ToolData
@@ -429,6 +432,7 @@ func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, er
 					toolSeq = terminal.Sequence
 				} else if s.ToolResultLookup != nil {
 					rawResult = s.ToolResultLookup(e.RunID, call.ID)
+					toolEventID = uuid.NewString()
 				}
 				if len(rawResult) == 0 {
 					missing = true
@@ -440,10 +444,11 @@ func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, er
 				}
 				toolRecords = append(toolRecords, harness.Record{
 					Sequence:   toolSeq,
-					EventID:    uuid.NewString(),
+					EventID:    toolEventID,
 					RunID:      e.RunID,
 					OccurredAt: e.OccurredAt,
 					Kind:       harness.RecordToolOutcome,
+					Transient:  !durable,
 					ToolOutcome: &harness.ToolOutcomeRecord{
 						CallID:          call.ID,
 						NativeCallID:    call.NativeID,
@@ -568,6 +573,7 @@ func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, er
 				RunID:      e.RunID,
 				OccurredAt: e.OccurredAt,
 				Kind:       harness.RecordSystemNotice,
+				Transient:  e.RunID != "", // Only session-level restores are archived.
 				SystemNotice: &harness.SystemNoticeRecord{
 					Kind: "workspace_restore",
 					Text: "[MASS workspace restored from snapshot " + d.SnapshotID + "; reason=" + d.Reason + ". Unsaved changes from an interrupted run may be lost.]",

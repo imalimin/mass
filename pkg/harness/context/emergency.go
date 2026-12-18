@@ -38,7 +38,10 @@ func (p *Planner) EmergencyCompact(ctx context.Context, failed core.PreparedCont
 	if cut == 0 {
 		return core.PreparedContext{}, core.ErrOverflow
 	}
-	summary := newSummary(failed, cut, core.EmergencyOverflow, text)
+	summary, err := newSummary(failed, cut, core.EmergencyOverflow, text)
+	if err != nil {
+		return core.PreparedContext{}, err
+	}
 
 	var archive bytes.Buffer
 	archive.WriteString("MASS context history (one message per line)\n")

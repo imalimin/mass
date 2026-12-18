@@ -3,15 +3,23 @@ package archive
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
+	"github.com/imalimin/mass/internal/hosts/mass"
 	"github.com/imalimin/mass/internal/journal"
+	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
 	"github.com/imalimin/mass/internal/resource/trace"
+	"github.com/imalimin/mass/pkg/harness"
+	hcontext "github.com/imalimin/mass/pkg/harness/context"
+	"github.com/imalimin/mass/tests/fakes"
 )
 
 func TestRehydrateFaithfullyRestoresToolResultsAndNativeMessages(t *testing.T) {
@@ -137,5 +145,124 @@ func TestRehydrateFaithfullyRestoresToolResultsAndNativeMessages(t *testing.T) {
 		if _, exists := row["native_message"]; exists {
 			t.Fatalf("diagnostic record leaked native_message: %s", raw)
 		}
+	}
+}
+
+func TestColdLoadOfCompactedToolContext(t *testing.T) {
+	ctx := t.Context()
+	spaceID, sessionID, runID := storage.NewShortID(), storage.NewShortID(), storage.NewShortID()
+	actorID, callID, noticeID := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	now := time.Now().UTC()
+	blobs := fakes.NewBlobs()
+	rt := &Runtime{Log: &sessionlog.Store{Root: t.TempDir(), Blobs: blobs}, Recorder: &trace.Recorder{}}
+	created := sessionlog.Created{
+		Header:        sessionlog.Header{Seq: 1, Type: sessionlog.SessionCreated, Role: "system"},
+		SchemaVersion: 1, SpaceID: spaceID, SessionID: sessionID, ActorID: actorID, EventID: uuid.NewString(), CreatedAt: now,
+		AgentID: storage.NewShortID(), VersionID: uuid.NewString(),
+	}
+	accepted := sessionlog.Accepted{
+		Header:  sessionlog.Header{Seq: 2, Type: sessionlog.RunAccepted, Role: "user", RunID: runID},
+		ActorID: actorID, EventID: uuid.NewString(), UserEventID: uuid.NewString(), MessageID: uuid.NewString(), AcceptedAt: now,
+		Message: sessionlog.Message{Text: "original request"},
+	}
+	step := func(n int, model trace.Model) sessionlog.Step {
+		return sessionlog.Step{
+			Header: sessionlog.Header{Seq: int64(n + 2), Type: sessionlog.ModelStep, Role: "assistant", RunID: runID},
+			Step:   n, AttemptID: uuid.NewString(), StartID: uuid.NewString(), EventID: uuid.NewString(),
+			MessageID: uuid.NewString(), ProjectionEventID: uuid.NewString(), StartedAt: now, Purpose: "task", Model: model,
+		}
+	}
+	withTool := step(1, trace.Model{Status: "succeeded", FinishReason: "tool_calls",
+		ToolCalls: []run.NativeToolCall{{ID: "wire", Type: "function", Function: run.NativeFunctionCall{Name: "read_file", Arguments: "{}"}}}})
+	withTool.Tools = []sessionlog.Tool{{Role: "tool", ToolCallID: "wire", CallID: callID, Name: "read_file",
+		Status: "completed", Result: json.RawMessage(`{"status":"completed","side_effect":"none","complete":true,"data":"tool output"}`)}}
+	second := step(2, trace.Model{Status: "succeeded", FinishReason: "stop", Text: "second response"})
+	retained := step(3, trace.Model{Status: "succeeded", FinishReason: "stop", Text: "retained response"})
+	if err := rt.Log.Save(ctx, spaceID, sessionID, nil, created, accepted, withTool, second, retained); err != nil {
+		t.Fatal(err)
+	}
+	conv, err := rt.lock(ctx, spaceID, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := conv.runs[runID].view.Snapshot
+	conv.Unlock()
+	req := harness.RunRequest{SessionID: sessionID, RunID: runID, Budget: harness.BudgetConfig{MaxInputTokens: 4000}}
+	newPlanner := func(runtime *Runtime) *hcontext.Planner {
+		j, content := runtime.RunServices(snap, &resource.ContentStore{Blobs: blobs, MaxBytes: storage.MaxContentObjectBytes})
+		store := &mass.Store{Snapshot: snap, Journal: j, Content: content, ToolResultLookup: runtime.ToolResult}
+		return &hcontext.Planner{Store: store, Request: req}
+	}
+	planner := newPlanner(rt)
+	store := planner.Store.(*mass.Store)
+	store.MissingLocalFiles = []string{"missing.txt"}
+	if _, err := planner.Prepare(ctx); err != nil {
+		t.Fatal(err)
+	}
+	call := harness.ToolCall{ID: uuid.NewString(), ResponseEventID: retained.EventID}
+	_, err = planner.Compact(ctx, call, harness.CompactRequest{
+		Scope: harness.CompactOlderTurns, KeepRecentTurns: 1, Summary: "unreplayable boundary",
+	})
+	if !errors.Is(err, harness.ErrIntegrity) {
+		t.Fatalf("unreplayable compaction error = %v", err)
+	}
+	store.MissingLocalFiles = nil
+	if _, err := planner.Prepare(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := planner.Store.Append(ctx, sessionID, harness.Record{EventID: noticeID, Kind: harness.RecordSystemNotice,
+		SystemNotice: &harness.SystemNoticeRecord{Kind: "gate_reminder", Text: "attached reminder", AttachToCallID: callID}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range []harness.CompactRequest{
+		{Scope: harness.CompactRecentSteps, KeepRecentSteps: 2, Summary: "first summary"},
+		{Scope: harness.CompactRecentSteps, KeepRecentSteps: 1, Summary: "latest summary"},
+	} {
+		if _, err := planner.Prepare(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := planner.Compact(ctx, harness.ToolCall{ID: uuid.NewString(), ResponseEventID: retained.EventID}, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finished := journal.New(actorID, "run.finished", runID, journal.FinishData{Status: "succeeded"})
+	conv.Lock()
+	batch, _, err := rt.finishedRecords(conv, runID, finished)
+	if err == nil {
+		err = rt.commit(ctx, conv, runID, batch...)
+	}
+	conv.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch) != 3 {
+		t.Fatalf("archive batch has %d records, want two summaries and the Run finish", len(batch))
+	}
+	first := batch[0].(sessionlog.Summary).Summary
+	if want := []string{accepted.UserEventID, withTool.EventID}; !slices.Equal(first.SourceEventIDs, want) {
+		t.Fatalf("first summary sources = %v, want %v", first.SourceEventIDs, want)
+	}
+	if block := first.Blocks[1]; len(block.EventIDs) != 3 || !slices.Contains(block.EventIDs, noticeID) {
+		t.Fatalf("tool and reminder provenance missing from block: %+v", block)
+	}
+	cold := &Runtime{Log: &sessionlog.Store{Root: t.TempDir(), Blobs: blobs}}
+	prepared, err := newPlanner(cold).Prepare(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var history []string
+	for _, msg := range prepared.Messages[1:] {
+		history = append(history, msg.Content)
+	}
+	if len(history) != 2 || !strings.Contains(history[0], "latest summary") || history[1] != "retained response" {
+		t.Fatalf("unexpected cold model history: %q", history)
+	}
+	reopened, err := cold.lock(ctx, spaceID, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Unlock()
+	if status := reopened.runs[runID].view.Status; status != "succeeded" {
+		t.Fatalf("cold Run status = %q", status)
 	}
 }

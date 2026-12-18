@@ -234,6 +234,9 @@ func (p *Projector) Project(ctx context.Context, req core.RunRequest, records []
 		if seq <= meta.SummaryThrough {
 			continue
 		}
+		if r.Transient && result.SummarySources == nil {
+			result.SummarySources = make(map[string]int64)
+		}
 		if r.Kind == core.RecordToolOutcome && r.ToolOutcome != nil {
 			outcomesByCall[r.ToolOutcome.CallID] = r
 		}
@@ -250,6 +253,9 @@ func (p *Projector) Project(ctx context.Context, req core.RunRequest, records []
 		seq := recordSeq(r, idx)
 		if seq <= meta.SummaryThrough {
 			continue
+		}
+		if result.SummarySources != nil && !r.Transient && r.EventID != "" {
+			result.SummarySources[r.EventID] = seq
 		}
 		switch r.Kind {
 		case core.RecordContextSummary:

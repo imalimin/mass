@@ -45,7 +45,8 @@ func TestProjectionSystemNoticeCompactionAndEmergencyOverflow(t *testing.T) {
 	env := &spillOnlyEnv{}
 
 	_ = store.Append(ctx, "s1",
-		core.Record{Kind: core.RecordSystemNotice, SystemNotice: &core.SystemNoticeRecord{Kind: "workspace_restore", Text: "[MASS workspace restored]"}},
+		core.Record{Kind: core.RecordSystemNotice, EventID: "restore-notice", Transient: true,
+			SystemNotice: &core.SystemNoticeRecord{Kind: "workspace_restore", Text: "[MASS workspace restored]"}},
 		core.Record{Kind: core.RecordUserTurn, UserTurn: &core.UserTurnRecord{Text: strings.Repeat("alpha ", 200)}},
 		core.Record{Kind: core.RecordUserTurn, UserTurn: &core.UserTurnRecord{Text: strings.Repeat("beta ", 200)}},
 		core.Record{Kind: core.RecordUserTurn, UserTurn: &core.UserTurnRecord{Text: "latest question"}},
@@ -86,6 +87,14 @@ func TestProjectionSystemNoticeCompactionAndEmergencyOverflow(t *testing.T) {
 	}
 	if !foundSummary || !foundNotice {
 		t.Fatalf("expected saved summary and overflow notice in recovered context: %+v", recovered.Messages)
+	}
+	records, err := store.LoadHistory(ctx, req.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := records[len(records)-1].ContextSummary.Summary
+	if !slices.Contains(summary.Blocks[0].EventIDs, "restore-notice") || slices.Contains(summary.SourceEventIDs, "restore-notice") {
+		t.Fatalf("unexpected emergency summary provenance: %+v", summary)
 	}
 }
 

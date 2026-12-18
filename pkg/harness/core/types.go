@@ -467,6 +467,9 @@ type PreparedContext struct {
 	Meta     ProjectionMeta `json:"meta"`
 	Messages []Message      `json:"messages"`
 	Tools    []ToolSpec     `json:"tools"`
+
+	// SummarySources maps replayable event IDs to their history sequences when the projection includes transient records.
+	SummarySources map[string]int64 `json:"-"`
 }
 
 // RecordKind enumerates the 5 canonical history record types stored in RunStore.
@@ -487,6 +490,9 @@ type Record struct {
 	RunID      string     `json:"run_id,omitempty"`
 	OccurredAt time.Time  `json:"occurred_at,omitempty"`
 	Kind       RecordKind `json:"kind"`
+
+	// Transient records contribute to the prompt but have no replayable event ID.
+	Transient bool `json:"-"`
 
 	UserTurn       *UserTurnRecord       `json:"user_turn,omitempty"`
 	AssistantStep  *AssistantStepRecord  `json:"assistant_step,omitempty"`

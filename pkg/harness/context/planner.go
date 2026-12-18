@@ -98,7 +98,10 @@ func (p *Planner) Compact(ctx context.Context, call core.ToolCall, req core.Comp
 	}
 	blocks := base.Meta.Blocks
 	cut := compactCut(blocks, req)
-	summary := newSummary(*base, cut, req.Scope, req.Summary)
+	summary, err := newSummary(*base, cut, req.Scope, req.Summary)
+	if err != nil {
+		return core.ToolResult{}, err
+	}
 	data := map[string]any{"scope": req.Scope, "compacted": false}
 	if summary.Through <= base.Meta.SummaryThrough {
 		data["reason"] = "nothing_to_compact"
@@ -178,7 +181,7 @@ func compactCut(blocks []core.ContextBlock, req core.CompactRequest) int {
 	return 1
 }
 
-func newSummary(prepared core.PreparedContext, cut int, scope, text string) core.ContextSummary {
+func newSummary(prepared core.PreparedContext, cut int, scope, text string) (core.ContextSummary, error) {
 	if cut < 1 {
 		cut = 1
 	}
@@ -187,6 +190,23 @@ func newSummary(prepared core.PreparedContext, cut int, scope, text string) core
 	}
 	blocks := prepared.Meta.Blocks[1:cut]
 	ids, coverage := core.SummaryCoverage(blocks)
+	if prepared.SummarySources != nil && coverage > prepared.Meta.SummaryThrough {
+		sources := ids[:0]
+		var replayThrough int64
+		seen := make(map[string]bool)
+		for _, id := range ids {
+			if seq, ok := prepared.SummarySources[id]; ok && !seen[id] {
+				sources = append(sources, id)
+				seen[id] = true
+				replayThrough = max(replayThrough, seq)
+			}
+		}
+		// Reject a cut that cannot cover the same history after replay.
+		if replayThrough != coverage {
+			return core.ContextSummary{}, core.ErrIntegrity
+		}
+		ids = sources
+	}
 	return core.ContextSummary{
 		Text:           text,
 		Scope:          scope,
@@ -195,5 +215,5 @@ func newSummary(prepared core.PreparedContext, cut int, scope, text string) core
 		Blocks:         blocks,
 		SourceEventIDs: ids,
 		Through:        coverage,
-	}
+	}, nil
 }
