@@ -38,6 +38,8 @@ type openapiTestRepo struct {
 	owners   map[string]map[string]bool
 	members  map[string]map[string]bool
 	tokens   map[string]identity.OpenAPIToken
+
+	bearerDeadline time.Time
 }
 
 func newOpenAPITestRepo() *openapiTestRepo {
@@ -181,9 +183,10 @@ func (r *openapiTestRepo) RevokeOpenAPIToken(_ context.Context, actor, space, id
 	return nil
 }
 
-func (r *openapiTestRepo) AuthenticateBearerToken(_ context.Context, hash []byte) (identity.BearerPrincipal, error) {
+func (r *openapiTestRepo) AuthenticateBearerToken(ctx context.Context, hash []byte) (identity.BearerPrincipal, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.bearerDeadline, _ = ctx.Deadline()
 	now := time.Now().UTC()
 	for _, tok := range r.tokens {
 		if bytes.Equal(tok.TokenHash, hash) {
@@ -392,17 +395,28 @@ func TestOpenAPIManagementAndBearerHTTP(t *testing.T) {
 
 	// Whitelisted session endpoints accept Bearer without Origin.
 	sessionID := storage.NewShortID()
-	for _, p := range []string{
-		"/api/v1/spaces/" + spaceA + "/sessions",
-		"/api/v1/spaces/" + spaceA + "/sessions/" + sessionID,
-		"/api/v1/spaces/" + spaceA + "/sessions/" + sessionID + "/runs",
-		"/api/v1/spaces/" + spaceA + "/sessions/" + sessionID + "/messages",
+	for _, tc := range []struct {
+		path    string
+		timeout time.Duration
+	}{
+		{"/sessions", 15 * time.Second},
+		{"/sessions/" + sessionID, time.Minute},
+		{"/sessions/" + sessionID + "/runs", time.Minute},
+		{"/sessions/" + sessionID + "/messages", time.Minute},
 	} {
+		p := "/api/v1/spaces/" + spaceA + tc.path
+		start := time.Now()
 		w = do("GET", p, map[string]string{
 			"Authorization": "bearer " + created.Token,
 		}, "")
 		if w.Code != 200 {
 			t.Fatalf("bearer GET %s: got %d %s", p, w.Code, w.Body.String())
+		}
+		repo.mu.Lock()
+		deadline := repo.bearerDeadline
+		repo.mu.Unlock()
+		if deadline.Before(start.Add(tc.timeout)) || deadline.After(time.Now().Add(tc.timeout)) {
+			t.Fatalf("bearer GET %s: deadline %v, want %s after request start", p, deadline, tc.timeout)
 		}
 	}
 	w = do("POST", "/api/v1/spaces/"+spaceA+"/runs/"+storage.NewShortID()+"/cancel", map[string]string{

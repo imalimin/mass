@@ -222,6 +222,7 @@ class OpenApiException(
 object MassOpenApiClient {
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 20_000
+    private const val SESSION_READ_TIMEOUT_MS = 65_000
 
     fun getContext(baseUrl: String, token: String): OpenApiContext {
         val json = requestJson(
@@ -304,7 +305,8 @@ object MassOpenApiClient {
             baseUrl = baseUrl,
             token = token,
             method = "GET",
-            path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}"
+            path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}",
+            readTimeoutMs = SESSION_READ_TIMEOUT_MS
         )
         return parseSession(json)
     }
@@ -346,7 +348,8 @@ object MassOpenApiClient {
             baseUrl = baseUrl,
             token = token,
             method = "GET",
-            path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}/runs?limit=$limit"
+            path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}/runs?limit=$limit",
+            readTimeoutMs = SESSION_READ_TIMEOUT_MS
         )
         val arr = json.optJSONArray("items") ?: JSONArray()
         return buildList(arr.length()) {
@@ -370,7 +373,8 @@ object MassOpenApiClient {
             baseUrl = baseUrl,
             token = token,
             method = "GET",
-            path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}/messages$query"
+            path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}/messages$query",
+            readTimeoutMs = SESSION_READ_TIMEOUT_MS
         )
         val arr = json.optJSONArray("items") ?: JSONArray()
         val items = buildList(arr.length()) {

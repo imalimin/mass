@@ -124,13 +124,17 @@ func publicSessionEvents(items []journal.Event) []journal.Event {
 	return result
 }
 
-func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), registerBearer func(string, endpoint), options IdentityOptions, query func(*http.Request, identity.User) (identity.Query, int, string, error), token func(*http.Request) string, logger *slog.Logger) {
+func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), registerBearerWithTimeout func(string, time.Duration, endpoint), options IdentityOptions, query func(*http.Request, identity.User) (identity.Query, int, string, error), token func(*http.Request) string, logger *slog.Logger) {
 	runtime := options.Runtime
 	if runtime == nil {
 		return
 	}
 	svc := runtime.Service
 	base := "/api/v1/spaces/{space_id}"
+	const sessionReadTimeout = time.Minute
+	registerBearer := func(pattern string, fn endpoint) {
+		registerBearerWithTimeout(pattern, defaultBearerTimeout, fn)
+	}
 	registerCreativity(register, options, base)
 	registerBearer("POST "+base+"/sessions/{session_id}/attachments", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		var b struct {
@@ -230,7 +234,7 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 	}
 	registerBearer("GET "+base+"/sessions", listSessions)
 	registerBearer("GET "+base+"/agents/{agent_id}/sessions", listSessions)
-	registerBearer("GET "+base+"/sessions/{session_id}", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+	registerBearerWithTimeout("GET "+base+"/sessions/{session_id}", sessionReadTimeout, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		v, err := svc.Repo.RuntimeSession(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("session_id"))
 		if err != nil {
 			return err
@@ -305,7 +309,7 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		writeJSON(w, 202, runtime.runResponse(v))
 		return nil
 	})
-	registerBearer("GET "+base+"/sessions/{session_id}/runs", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+	registerBearerWithTimeout("GET "+base+"/sessions/{session_id}/runs", sessionReadTimeout, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		q, n, scope, err := query(r, u)
 		if err != nil {
 			return err
@@ -380,7 +384,7 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		writeJSON(w, 202, runtime.runResponse(v))
 		return nil
 	})
-	registerBearer("GET "+base+"/sessions/{session_id}/messages", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+	registerBearerWithTimeout("GET "+base+"/sessions/{session_id}/messages", sessionReadTimeout, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		after, _, limit, err := journalQuery(r)
 		if err != nil {
 			return err

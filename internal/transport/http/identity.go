@@ -25,6 +25,9 @@ import (
 )
 
 type endpoint func(http.ResponseWriter, *http.Request, identity.User) error
+
+const defaultBearerTimeout = 15 * time.Second
+
 type PlatformTool struct {
 	Name        string `json:"name"`
 	Version     string `json:"version"`
@@ -233,10 +236,10 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 	register := func(pattern string, auth bool, fn endpoint) {
 		registerMedia(pattern, auth, "application/json", fn)
 	}
-	registerBearerScoped := func(pattern string, scopes []string, fn endpoint) {
+	registerBearerScoped := func(pattern string, scopes []string, timeout time.Duration, fn endpoint) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
-			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(r.Context(), timeout)
 			defer cancel()
 			r = r.WithContext(ctx)
 			bearer, hasAuth, authErr := parseBearerHeader(r)
@@ -277,11 +280,14 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 			}
 		})
 	}
+	registerOpenAPIBearerWithTimeout := func(pattern string, timeout time.Duration, fn endpoint) {
+		registerBearerScoped(pattern, []string{identity.BearerScopeOpenAPI}, timeout, fn)
+	}
 	registerOpenAPIBearer := func(pattern string, fn endpoint) {
-		registerBearerScoped(pattern, []string{identity.BearerScopeOpenAPI}, fn)
+		registerOpenAPIBearerWithTimeout(pattern, defaultBearerTimeout, fn)
 	}
 	registerResourceBearer := func(pattern string, fn endpoint) {
-		registerBearerScoped(pattern, []string{identity.BearerScopeOpenAPI, identity.BearerScopeRunRead}, fn)
+		registerBearerScoped(pattern, []string{identity.BearerScopeOpenAPI, identity.BearerScopeRunRead}, defaultBearerTimeout, fn)
 	}
 	register("POST /api/v1/auth/login", false, func(w http.ResponseWriter, r *http.Request, _ identity.User) error {
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
@@ -359,7 +365,7 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 	}
 	registerCatalog(register, registerMedia, registerResourceBearer, options, query)
 	registerEvaluation(register, options, query)
-	registerRuntime(mux, register, registerOpenAPIBearer, options, query, token, logger)
+	registerRuntime(mux, register, registerOpenAPIBearerWithTimeout, options, query, token, logger)
 	mux.HandleFunc("GET /api/v1/openapi/context", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
