@@ -16,14 +16,25 @@ Play and analyze Chinese Chess (Xiangqi) with zero illegal moves, master-level o
 
 ## Core Workflow
 
-Always verify board state and candidate moves with `scripts/xiangqi_cli.py` instead of calculating Xiangqi board geometry purely in prose. LLMs frequently hallucinate illegal moves (blocked horse legs, elephant eyes, cannon screens, flying general); deterministic verification eliminates this failure mode.
+Always verify board state and candidate moves with the bundled CLI instead of calculating Xiangqi board geometry purely in prose. LLMs frequently hallucinate illegal moves (blocked horse legs, elephant eyes, cannon screens, flying general); deterministic verification eliminates this failure mode.
+
+### CLI Priority (Binary-First, Script Fallback)
+
+1. **Prefer the static C binary `scripts/xiangqi-cli`** (ARM64 Linux/Android static musl binary, zero Python/Node.js dependency, millisecond-level search).
+2. **Fallback to `python3 scripts/xiangqi_cli.py`** (which uses `assets/wukong.js` via Node.js for `analyze`) only if `scripts/xiangqi-cli` cannot execute on the current host (for example, `Exec format error` on macOS/x86_64 or missing execute permission). Both entrypoints accept identical subcommands, flags, and JSON/text output formats.
+
+If running on an unknown host architecture, you can select the binary automatically in one line:
+
+```sh
+if scripts/xiangqi-cli --help >/dev/null 2>&1; then XQ="scripts/xiangqi-cli"; else XQ="python3 scripts/xiangqi_cli.py"; fi
+```
 
 ### Step 1: Normalize Position and Render Board
 
 Convert user input (FEN or space-separated UCI moves) into a verified board state and Chinese move list:
 
 ```bash
-python3 scripts/xiangqi_cli.py board --moves "h2e2 h9g7 h0g2 i9h9"
+scripts/xiangqi-cli board --moves "h2e2 h9g7 h0g2 i9h9"
 ```
 
 If the user gives Chinese notation (for example, `炮二平五`), map it to UCI (`h2e2`) using the coordinate rules below, then verify legality via `analyze --show-all-legal --depth 0` before proceeding.
@@ -33,7 +44,7 @@ If the user gives Chinese notation (for example, `炮二平五`), map it to UCI 
 For opening positions (first 14 plies from the starting board), query the master opening book first so the agent plays sound tournament theory rather than shallow engine moves:
 
 ```bash
-python3 scripts/xiangqi_cli.py book --moves "h2e2 h9g7"
+scripts/xiangqi-cli book --moves "h2e2 h9g7"
 ```
 
 Expected output is JSON containing `in_book`, `total_master_games`, and ranked `candidates` with `uci`, `chinese`, `games`, and `pct`.
@@ -46,10 +57,10 @@ Expected output is JSON containing `in_book`, `total_master_games`, and ranked `
 Once out of book, or whenever analyzing a custom FEN, tactical puzzle, or middlegame/endgame position, run the bundled Wukong engine:
 
 ```bash
-python3 scripts/xiangqi_cli.py analyze --fen "<FEN>" --moves "<optional UCI moves>" --depth 5
+scripts/xiangqi-cli analyze --fen "<FEN>" --moves "<optional UCI moves>" --depth 5
 ```
 
-- Use `--depth 4` for fast interactive replies (< 0.5s) and `--depth 5` or `6` for sharp tactical middlegames and mate-in-2/3 puzzles.
+- Use `--depth 4` or `5` for fast interactive replies (< 50 ms with the C binary) and `--depth 6` for sharp tactical middlegames and mate-in-2/3 puzzles.
 - Check `in_check`, `is_repetition`, `best_move_uci`, `best_move_chinese`, and `search_info` (centipawn score and principal variation `pv`).
 - Never suggest a move that is not in `legal_moves` (pass `--show-all-legal` when checking user moves for legality).
 
@@ -66,10 +77,10 @@ When replying to the user during a game or analysis:
 Sample verified Mate-in-1 through Mate-in-4 puzzles from the 200-puzzle curated set (drawn from 3,386 verified puzzles):
 
 ```bash
-python3 scripts/xiangqi_cli.py puzzle --mate 2 --index 0
+scripts/xiangqi-cli puzzle --mate 2 --index 0
 ```
 
-Verify any proposed puzzle solution by running `analyze --fen "<puzzle FEN>" --depth 5`.
+Verify any proposed puzzle solution by running `scripts/xiangqi-cli analyze --fen "<puzzle FEN>" --depth 5`.
 
 ## Coordinate System Reference
 
@@ -86,7 +97,7 @@ Verify any proposed puzzle solution by running `analyze --fen "<puzzle FEN>" --d
 
 ## Gotchas
 
-- **Horse leg (蹩马腿) and Elephant eye (塞象眼)**: Never trust mental visualization for horse or elephant moves; always verify with `xiangqi_cli.py analyze --show-all-legal`.
+- **Horse leg (蹩马腿) and Elephant eye (塞象眼)**: Never trust mental visualization for horse or elephant moves; always verify with `scripts/xiangqi-cli analyze --show-all-legal` (or fallback `python3 scripts/xiangqi_cli.py analyze --show-all-legal`).
 - **Flying general (将帅照面)**: Moving a piece off the central file can illegally expose the two generals to each other; Wukong's legal move generator enforces this automatically.
 - **Perpetual check / chase (长将 / 长捉)**: In Xiangqi, repeating checks or chasing an unprotected piece is generally a loss for the attacker, not a draw. Check `is_repetition` in `analyze` output and avoid repeating when better alternatives exist.
 - **Cannon captures**: Cannons move like chariots when not capturing, but require exactly one intervening screen piece (`炮架`) to capture.
