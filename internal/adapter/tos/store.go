@@ -8,9 +8,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"hash/crc64"
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -97,6 +99,12 @@ type Store struct {
 	multipartThreshold   int64
 	multipartPartSize    int64
 	multipartConcurrency int
+	appendPoints         sync.Map
+}
+
+type appendPoint struct {
+	offset int64
+	crc    uint64
 }
 
 func New(endpoint, region, bucket, accessKey, secretKey string) (*Store, error) {
@@ -463,16 +471,44 @@ func (s *Store) Check(ctx context.Context) error {
 }
 
 func (s *Store) Size(ctx context.Context, key string) (int64, error) {
+	out, err := s.headObject(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	if crc, ok := headChecksum(out); ok {
+		s.appendPoints.Store(key, appendPoint{offset: out.ContentLength, crc: crc})
+	} else {
+		s.appendPoints.Delete(key)
+	}
+	return out.ContentLength, nil
+}
+
+// ObjectChecksum reports the size and CRC64 from the same HEAD response.
+func (s *Store) ObjectChecksum(ctx context.Context, key string) (size int64, crc uint64, available bool, err error) {
+	out, err := s.headObject(ctx, key)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	crc, available = headChecksum(out)
+	return out.ContentLength, crc, available, nil
+}
+
+func headChecksum(out *sdk.HeadObjectV2Output) (uint64, bool) {
+	crc, err := strconv.ParseUint(out.Header.Get(sdk.HeaderHashCrc64ecma), 10, 64)
+	return crc, err == nil
+}
+
+func (s *Store) headObject(ctx context.Context, key string) (*sdk.HeadObjectV2Output, error) {
 	opCtx, cancel := withDefaultTimeout(ctx, s.controlTimeout)
 	defer cancel()
 	out, err := s.Client.HeadObjectV2(opCtx, &sdk.HeadObjectV2Input{Bucket: s.Bucket, Key: key})
 	if err != nil {
 		if sdk.StatusCode(err) == 404 {
-			return 0, storage.ErrBlobNotFound
+			return nil, storage.ErrBlobNotFound
 		}
-		return 0, safeError(opCtx, "head_object", err)
+		return nil, safeError(opCtx, "head_object", err)
 	}
-	return out.ContentLength, nil
+	return out, nil
 }
 
 func (s *Store) OpenRange(ctx context.Context, key string, start, size int64) (io.ReadCloser, error) {
@@ -494,11 +530,49 @@ func (s *Store) OpenRange(ctx context.Context, key string, start, size int64) (i
 func (s *Store) Append(ctx context.Context, key string, offset int64, data []byte, media string) (int64, error) {
 	opCtx, cancel := withDefaultTimeout(ctx, s.uploadTimeout)
 	defer cancel()
-	out, err := s.Client.AppendObjectV2(opCtx, &sdk.AppendObjectV2Input{Bucket: s.Bucket, Key: key, Offset: offset, Content: bytes.NewReader(data), ContentLength: int64(len(data)), ContentType: media, StorageClass: enum.StorageClassStandard})
+	preCRC, err := s.appendPrefixCRC(opCtx, key, offset)
 	if err != nil {
+		return 0, err
+	}
+	out, err := s.Client.AppendObjectV2(opCtx, &sdk.AppendObjectV2Input{
+		Bucket: s.Bucket, Key: key, Offset: offset, Content: bytes.NewReader(data),
+		ContentLength: int64(len(data)), ContentType: media, StorageClass: enum.StorageClassStandard,
+		PreHashCrc64ecma: preCRC,
+	})
+	if err != nil {
+		s.appendPoints.Delete(key)
 		return 0, safeError(opCtx, "append", err)
 	}
+	crc := out.HashCrc64ecma
+	if out.Header.Get(sdk.HeaderHashCrc64ecma) == "" {
+		crc = crc64.Update(preCRC, sdk.DefaultCrcTable(), data)
+	}
+	s.appendPoints.Store(key, appendPoint{offset: out.NextAppendOffset, crc: crc})
 	return out.NextAppendOffset, nil
+}
+
+// TOS returns a checksum of the entire object, including the prefix already uploaded.
+func (s *Store) appendPrefixCRC(ctx context.Context, key string, offset int64) (uint64, error) {
+	if offset == 0 {
+		return 0, nil
+	}
+	if value, ok := s.appendPoints.Load(key); ok {
+		if point := value.(appendPoint); point.offset == offset {
+			return point.crc, nil
+		}
+	}
+	out, err := s.headObject(ctx, key)
+	if errors.Is(err, storage.ErrBlobNotFound) || err == nil && out.ContentLength != offset {
+		return 0, &Error{Operation: "append", Status: 409}
+	}
+	if err != nil {
+		return 0, err
+	}
+	crc, ok := headChecksum(out)
+	if !ok {
+		return 0, storage.ErrIntegrity
+	}
+	return crc, nil
 }
 
 // Error deliberately omits signed requests, headers, provider messages and secrets.

@@ -86,6 +86,7 @@ func read(ctx context.Context, r io.Reader) ([]json.RawMessage, error) {
 	var records []json.RawMessage
 	in := bufio.NewScanner(r)
 	in.Buffer(make([]byte, 32<<10), 128<<20)
+	in.Split(splitRecord)
 	for in.Scan() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -104,6 +105,16 @@ func read(ctx context.Context, r io.Reader) ([]json.RawMessage, error) {
 		return nil, storage.ErrIntegrity
 	}
 	return records, nil
+}
+
+func splitRecord(data []byte, atEOF bool) (int, []byte, error) {
+	if end := bytes.IndexByte(data, '\n'); end >= 0 {
+		return end + 1, data[:end], nil
+	}
+	if atEOF && len(data) > 0 {
+		return 0, nil, storage.ErrIntegrity
+	}
+	return 0, nil, nil
 }
 
 // Save durably appends validated entries to the local session.jsonl file.

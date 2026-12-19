@@ -535,8 +535,13 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		lastExpiry := time.Time{}
 		lastStaleRecovery := time.Now()
 		lastCacheSweep := time.Time{}
+		lastSessionSweep := time.Time{}
 		for {
 			ready := saveTraces(ctx)
+			if sessions != nil && time.Since(lastSessionSweep) >= time.Minute {
+				lastSessionSweep = time.Now()
+				sessions.SweepIdleSessions(lastSessionSweep)
+			}
 			if time.Since(lastCacheSweep) >= 10*time.Minute {
 				lastCacheSweep = time.Now()
 				toolOutputs.SweepCache(lastCacheSweep)

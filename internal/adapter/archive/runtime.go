@@ -45,9 +45,17 @@ type Runtime struct {
 
 type conversation struct {
 	sync.Mutex
+	lastAccess time.Time
+	logPending bool
+	conversationState
+}
+
+type conversationState struct {
 	loaded         bool
 	persisted      bool
 	syncedSeq      int64
+	cacheReady     bool
+	cacheConflict  bool
 	records        []json.RawMessage
 	session        run.Session
 	definition     run.Definition
@@ -131,28 +139,33 @@ func notFound(err error) error {
 }
 
 func newConversation() *conversation {
-	return &conversation{runs: make(map[string]*runState), attachments: make(map[string]run.Attachment),
-		blobs: make(map[string]Ref), snapshots: make(map[string]storage.Snapshot)}
+	return &conversation{conversationState: conversationState{
+		runs: make(map[string]*runState), attachments: make(map[string]run.Attachment),
+		blobs: make(map[string]Ref), snapshots: make(map[string]storage.Snapshot),
+	}}
 }
 
-func resetConversation(s *conversation) {
-	s.loaded = false
-	s.persisted = false
-	s.syncedSeq = 0
-	s.records = nil
-	s.session = run.Session{}
-	s.definition = run.Definition{}
-	s.runs = make(map[string]*runState)
-	s.events = nil
-	s.attachments = make(map[string]run.Attachment)
-	s.blobs = make(map[string]Ref)
-	s.snapshots = make(map[string]storage.Snapshot)
-	s.draftPackages = nil
-	s.publishPlans = nil
-	s.publications = nil
-	s.lastDebugPlan = run.CreativityPublishPlan{}
-	s.maintenance = false
-	s.active = ""
+// SweepIdleSessions releases replayed history while keeping the same session lock.
+func (r *Runtime) SweepIdleSessions(now time.Time) {
+	idleBefore := now.Add(-5 * time.Minute)
+	r.sessions.Range(func(_, value any) bool {
+		s := value.(*conversation)
+		if !s.TryLock() {
+			return true
+		}
+		defer s.Unlock()
+		if !s.loaded || !s.persisted || !s.cacheReady || s.logPending || s.active != "" ||
+			s.maintenance || s.lastAccess.After(idleBefore) {
+			return true
+		}
+		for _, state := range s.runs {
+			if state.needsPublish() {
+				return true
+			}
+		}
+		s.conversationState = conversationState{}
+		return true
+	})
 }
 
 func (r *Runtime) withSessionLock(ctx context.Context, sessionID string, fn func(context.Context) error) error {
@@ -162,19 +175,40 @@ func (r *Runtime) withSessionLock(ctx context.Context, sessionID string, fn func
 	return r.Lease.WithSessionLock(ctx, sessionID, fn)
 }
 
-func (r *Runtime) readLatestRecords(ctx context.Context, space, id string, remoteSeq int64) ([]json.RawMessage, error) {
-	if remoteSeq == 0 {
-		return r.Log.Read(ctx, space, id)
+// loadConversation publishes a new in-memory version only after a full replay.
+func (r *Runtime) loadConversation(ctx context.Context, s *conversation, space, id string, remoteSeq int64) error {
+	log, err := r.Log.ReadLatest(ctx, space, id, remoteSeq)
+	if err != nil {
+		return notFound(err)
 	}
-	remote, remoteErr := r.Log.ReadRemote(ctx, space, id)
-	if remoteErr == nil {
-		return remote, nil
+	next := newConversation()
+	replay := &Runtime{Log: r.Log}
+	if err := replay.rehydrate(next, log.Records); err != nil {
+		return err
 	}
-	local, localErr := r.Log.Read(ctx, space, id)
-	if localErr == nil && int64(len(local)) >= remoteSeq {
-		return local, nil
+	if next.session.SpaceID != space || next.session.ID != id {
+		return storage.ErrIntegrity
 	}
-	return nil, remoteErr
+	next.cacheReady = log.VerifiedLocal
+	if log.Downloaded {
+		err := r.Log.CacheDownload(ctx, space, id, log.Records)
+		next.cacheReady = err == nil
+		next.cacheConflict = errors.Is(err, storage.ErrConflict)
+		if err != nil {
+			r.persistFailed(next, "", "local_cache", int64(len(log.Records)), err)
+		}
+	}
+	replay.inline.Range(func(key, value any) bool {
+		r.inline.Store(key, value)
+		return true
+	})
+	replay.tools.Range(func(key, value any) bool {
+		r.tools.Store(key, value)
+		return true
+	})
+	next.records, next.loaded, next.persisted, next.syncedSeq = log.Records, true, true, remoteSeq
+	s.conversationState = next.conversationState
+	return nil
 }
 
 // lock returns a conversation reconstructed from its log, with the write lock held.
@@ -192,31 +226,15 @@ func (r *Runtime) lock(ctx context.Context, space, id string) (*conversation, er
 			return nil, notFound(err)
 		}
 	}
-	value, _ := r.sessions.LoadOrStore(space+"/"+id, newConversation())
+	value, _ := r.sessions.LoadOrStore(space+"/"+id, &conversation{})
 	s := value.(*conversation)
 	s.Lock()
+	s.lastAccess = time.Now()
 	if !s.loaded || (hasDB && remoteSeq > s.syncedSeq) {
-		records, err := r.readLatestRecords(ctx, space, id, remoteSeq)
-		if err == nil {
-			resetConversation(s)
-			err = r.rehydrate(s, records)
-		}
-		if err != nil {
-			if !s.loaded {
-				r.sessions.Delete(space + "/" + id)
-			}
+		if err := r.loadConversation(ctx, s, space, id, remoteSeq); err != nil {
 			s.Unlock()
-			return nil, notFound(err)
+			return nil, err
 		}
-		if s.session.SpaceID != space || s.session.ID != id {
-			s.Unlock()
-			r.sessions.Delete(space + "/" + id)
-			return nil, storage.ErrIntegrity
-		}
-		s.records = records
-		s.loaded = true
-		s.persisted = true
-		s.syncedSeq = remoteSeq
 		if storedTitle.Valid {
 			s.session.Title = storedTitle.String
 		}
@@ -225,7 +243,6 @@ func (r *Runtime) lock(ctx context.Context, space, id string) (*conversation, er
 		}
 		if err := r.maybeReconcileAccepted(ctx, space, id, s); err != nil {
 			s.loaded = false
-			r.sessions.Delete(space + "/" + id)
 			s.Unlock()
 			return nil, err
 		}
@@ -292,28 +309,16 @@ func (r *Runtime) maybeReconcileAccepted(ctx context.Context, space, id string, 
 	var storedTitle sql.NullString
 	var storedUpdatedAt sql.NullTime
 	if err := r.DB.DB.QueryRowContext(ctx, "SELECT log_seq,title,updated_at FROM sessions WHERE space_id=? AND id=?", space, id).Scan(&remoteSeq, &storedTitle, &storedUpdatedAt); err == nil {
+		if remoteSeq > s.syncedSeq {
+			if err := r.loadConversation(ctx, s, space, id, remoteSeq); err != nil {
+				return err
+			}
+		}
 		if storedTitle.Valid {
 			s.session.Title = storedTitle.String
 		}
 		if storedUpdatedAt.Valid && storedUpdatedAt.Time.After(s.session.UpdatedAt) {
 			s.session.UpdatedAt = storedUpdatedAt.Time.UTC()
-		}
-		if remoteSeq > s.syncedSeq {
-			if records, err := r.readLatestRecords(ctx, space, id, remoteSeq); err == nil {
-				resetConversation(s)
-				if err := r.rehydrate(s, records); err == nil {
-					s.records = records
-					s.loaded = true
-					s.persisted = true
-					s.syncedSeq = remoteSeq
-					if storedTitle.Valid {
-						s.session.Title = storedTitle.String
-					}
-					if storedUpdatedAt.Valid && storedUpdatedAt.Time.After(s.session.UpdatedAt) {
-						s.session.UpdatedAt = storedUpdatedAt.Time.UTC()
-					}
-				}
-			}
 		}
 	}
 	return nil
@@ -344,10 +349,14 @@ func (r *Runtime) advanceLogSeq(ctx context.Context, s *conversation) error {
 
 func (r *Runtime) commit(ctx context.Context, s *conversation, runID string, records ...any) error {
 	space, session := s.session.SpaceID, s.session.ID
+	if s.cacheConflict {
+		return storage.ErrConflict
+	}
 	if err := r.Log.Save(ctx, space, session, s.records, records...); err != nil {
 		r.persistFailed(s, runID, "local_save", int64(len(s.records)+len(records)), err)
 		return err
 	}
+	s.logPending = true
 	for _, value := range records {
 		raw, _ := json.Marshal(value)
 		s.records = append(s.records, raw)
@@ -361,6 +370,7 @@ func (r *Runtime) commit(ctx context.Context, s *conversation, runID string, rec
 		r.persistFailed(s, runID, "log_seq", int64(len(s.records)), err)
 		return err
 	}
+	s.logPending, s.cacheReady = false, true
 	return nil
 }
 

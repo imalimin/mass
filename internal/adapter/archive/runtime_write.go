@@ -116,6 +116,7 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 		}
 		s.persisted = true
 		s.syncedSeq = int64(len(s.records))
+		s.lastAccess = time.Now()
 		r.sessions.Store(space+"/"+batch.SessionID, s)
 		return batch.SessionID, "", nil
 	}
@@ -211,6 +212,12 @@ func (r *Runtime) ensureRun(ctx context.Context, s *conversation, id string) err
 }
 
 func (r *Runtime) uploadLocal(ctx context.Context, s *conversation) error {
+	if s.cacheConflict {
+		return storage.ErrConflict
+	}
+	if s.cacheReady && !s.logPending {
+		return nil
+	}
 	err := r.Log.Upload(ctx, s.session.SpaceID, s.session.ID)
 	if errors.Is(err, os.ErrNotExist) {
 		// On cold reads the records already came from the committed object.
@@ -219,7 +226,11 @@ func (r *Runtime) uploadLocal(ctx context.Context, s *conversation) error {
 	if err != nil {
 		return err
 	}
-	return r.advanceLogSeq(ctx, s)
+	if err := r.advanceLogSeq(ctx, s); err != nil {
+		return err
+	}
+	s.logPending, s.cacheReady = false, true
+	return nil
 }
 
 func (r *Runtime) insertRun(ctx context.Context, session, id string) error {

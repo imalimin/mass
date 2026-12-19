@@ -54,6 +54,89 @@ func makeResponse(status int, body string, headers map[string]string) *http.Resp
 	}
 }
 
+func TestObjectChecksumReadsHEADMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		crc    uint64
+		known  bool
+	}{
+		{header: "18446744073709551615", crc: ^uint64(0), known: true},
+		{header: "0", known: true},
+		{},
+	} {
+		store := newTestStore(t, DefaultOptions(), roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method != http.MethodHead {
+				t.Fatalf("request method = %s", req.Method)
+			}
+			return makeResponse(http.StatusOK, "", map[string]string{
+				"Content-Length": "219", sdk.HeaderHashCrc64ecma: tc.header,
+			}), nil
+		}))
+		size, crc, known, err := store.ObjectChecksum(t.Context(), "session.jsonl")
+		if err != nil || size != 219 || crc != tc.crc || known != tc.known {
+			t.Fatalf("HEAD %q: size=%d crc=%d known=%v err=%v", tc.header, size, crc, known, err)
+		}
+	}
+}
+
+func TestAppendVerifiesChecksumOfEntireObject(t *testing.T) {
+	var object []byte
+	var heads int
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.Method {
+		case http.MethodHead:
+			if strings.HasSuffix(req.URL.Path, "/session.jsonl") {
+				heads++
+			}
+		case http.MethodPost:
+			if offset := req.URL.Query().Get("offset"); offset != strconv.Itoa(len(object)) {
+				t.Fatalf("append offset = %q, want %d", offset, len(object))
+			}
+			delta, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			object = append(object, delta...)
+		default:
+			t.Fatalf("unexpected request method %s", req.Method)
+		}
+		return makeResponse(http.StatusOK, "", map[string]string{
+			"Content-Length":           strconv.Itoa(len(object)),
+			sdk.HeaderNextAppendOffset: strconv.Itoa(len(object)),
+			sdk.HeaderHashCrc64ecma:    strconv.FormatUint(crc64.Checksum(object, sdk.DefaultCrcTable()), 10),
+		}), nil
+	})
+	const key = "session.jsonl"
+	ctx := t.Context()
+	writer := newTestStore(t, DefaultOptions(), transport)
+	var offset int64
+	appendRecord := func(store *Store, text string) {
+		t.Helper()
+		next, err := store.Append(ctx, key, offset, []byte(text), "application/x-ndjson")
+		if err != nil || next != offset+int64(len(text)) {
+			t.Fatalf("append at %d: next=%d err=%v", offset, next, err)
+		}
+		offset = next
+	}
+	appendRecord(writer, "{\"seq\":1}\n")
+	appendRecord(writer, "{\"seq\":2}\n")
+	if heads != 0 {
+		t.Fatalf("consecutive append made %d HEAD requests", heads)
+	}
+	restarted := newTestStore(t, DefaultOptions(), transport)
+	if size, err := restarted.Size(ctx, key); err != nil || size != offset {
+		t.Fatalf("restart at %d: size=%d err=%v", offset, size, err)
+	}
+	appendRecord(restarted, "{\"seq\":3}\n")
+	if heads != 1 {
+		t.Fatalf("append after offset reconciliation made %d HEAD requests, want one", heads)
+	}
+	appendRecord(newTestStore(t, DefaultOptions(), transport), "{\"seq\":4}\n")
+	if heads != 2 || string(object) != "{\"seq\":1}\n{\"seq\":2}\n{\"seq\":3}\n{\"seq\":4}\n" {
+		t.Fatalf("cold append: HEADs=%d, object=%q", heads, object)
+	}
+}
+
 func TestSafeErrorClassificationAndSanitization(t *testing.T) {
 	urlWrapped := func(inner error) error {
 		return &sdk.TosClientError{
