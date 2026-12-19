@@ -8,8 +8,11 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -32,6 +35,11 @@ class MassServerService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pollJob: Job? = null
 
+    private val lockGuard = Any()
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var lastWakeLockRenewElapsedMs: Long = 0L
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -45,6 +53,7 @@ class MassServerService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 Log.i(MASS_ANDROID_LOG_TAG, "server.stop_requested")
+                releaseExecutionLocks("stop_requested")
                 stopForegroundCompat()
                 DeviceControlServer.stop()
                 serviceScope.launch {
@@ -60,14 +69,30 @@ class MassServerService : Service() {
                 promoteToForeground("Starting local MASS server…")
                 DeviceControlServer.start(applicationContext)
                 val config = MassConfigStore.load(applicationContext)
+                if (config.mode == MassStatus.MODE_FULL) {
+                    acquireOrRenewExecutionLocks(forceRenew = true)
+                } else {
+                    releaseExecutionLocks("non_full_mode")
+                }
                 startManagedServer(config)
             }
         }
         return START_STICKY
     }
 
+    override fun onTimeout(startId: Int) {
+        Log.w(MASS_ANDROID_LOG_TAG, "server.fgs_timeout start_id=$startId")
+        releaseExecutionLocks("fgs_timeout")
+        stopForegroundCompat()
+        DeviceControlServer.stop()
+        pollJob?.cancel()
+        runCatching { _status.value = MassBridge.stop() }
+        stopSelf(startId)
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         Log.i(MASS_ANDROID_LOG_TAG, "server.task_removed")
+        releaseExecutionLocks("task_removed")
         stopForegroundCompat()
         DeviceControlServer.stop()
         pollJob?.cancel()
@@ -81,6 +106,7 @@ class MassServerService : Service() {
 
     override fun onDestroy() {
         Log.i(MASS_ANDROID_LOG_TAG, "server.service_destroyed")
+        releaseExecutionLocks("service_destroyed")
         DeviceControlServer.stop()
         pollJob?.cancel()
         if (_status.value.isRunning || _status.value.isStarting) {
@@ -88,6 +114,80 @@ class MassServerService : Service() {
         }
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun acquireOrRenewExecutionLocks(forceRenew: Boolean = false) {
+        synchronized(lockGuard) {
+            val now = SystemClock.elapsedRealtime()
+            val shouldRenewWake = forceRenew ||
+                wakeLock?.isHeld != true ||
+                (now - lastWakeLockRenewElapsedMs) >= WAKELOCK_RENEW_INTERVAL_MS
+
+            if (shouldRenewWake) {
+                runCatching {
+                    val wl = wakeLock ?: getSystemService(PowerManager::class.java)
+                        ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKELOCK_TAG)
+                        ?.apply { setReferenceCounted(false) }
+                        ?.also { wakeLock = it }
+                    if (wl != null) {
+                        val wasHeld = wl.isHeld
+                        wl.acquire(WAKELOCK_TIMEOUT_MS)
+                        lastWakeLockRenewElapsedMs = now
+                        if (!wasHeld) {
+                            Log.i(MASS_ANDROID_LOG_TAG, "server.wakelock_acquired timeout_ms=$WAKELOCK_TIMEOUT_MS")
+                        }
+                    }
+                }.onFailure { err ->
+                    Log.w(MASS_ANDROID_LOG_TAG, "server.wakelock_acquire_failed err=${err.message}")
+                }
+            }
+
+            if (wifiLock?.isHeld != true) {
+                runCatching {
+                    val wm = applicationContext.getSystemService(WifiManager::class.java)
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    val fl = wifiLock ?: wm?.createWifiLock(mode, WIFILOCK_TAG)
+                        ?.apply { setReferenceCounted(false) }
+                        ?.also { wifiLock = it }
+                    if (fl != null && !fl.isHeld) {
+                        fl.acquire()
+                        Log.i(MASS_ANDROID_LOG_TAG, "server.wifilock_acquired mode=$mode")
+                    }
+                }.onFailure { err ->
+                    Log.w(MASS_ANDROID_LOG_TAG, "server.wifilock_acquire_failed err=${err.message}")
+                }
+            }
+
+            _wakeLockHeld.value = wakeLock?.isHeld == true
+        }
+    }
+
+    private fun releaseExecutionLocks(reason: String) {
+        synchronized(lockGuard) {
+            var releasedAny = false
+            runCatching {
+                if (wakeLock?.isHeld == true) {
+                    wakeLock?.release()
+                    releasedAny = true
+                }
+            }
+            runCatching {
+                if (wifiLock?.isHeld == true) {
+                    wifiLock?.release()
+                    releasedAny = true
+                }
+            }
+            lastWakeLockRenewElapsedMs = 0L
+            _wakeLockHeld.value = false
+            if (releasedAny) {
+                Log.i(MASS_ANDROID_LOG_TAG, "server.locks_released reason=$reason")
+            }
+        }
     }
 
     private fun startManagedServer(config: MassConfig) {
@@ -115,7 +215,13 @@ class MassServerService : Service() {
                     updateNotification(merged)
                 }
                 if (merged.state == MassStatus.STATE_STOPPED || merged.state == MassStatus.STATE_ERROR) {
+                    releaseExecutionLocks("server_${merged.state}")
                     break
+                }
+                if (merged.mode == MassStatus.MODE_FULL && (merged.isRunning || merged.isStarting)) {
+                    acquireOrRenewExecutionLocks()
+                } else {
+                    releaseExecutionLocks("idle_mode_${merged.mode}")
                 }
                 delay(if (merged.isRunning) 2500L else 300L)
             }
@@ -172,11 +278,11 @@ class MassServerService : Service() {
 
     private fun promoteToForeground(text: String) {
         val notification = buildNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             )
         } else {
             startForeground(NOTIFICATION_ID, notification)
@@ -211,9 +317,16 @@ class MassServerService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val ACTION_START = "com.afinn.mass.action.START"
         private const val ACTION_STOP = "com.afinn.mass.action.STOP"
+        private const val WAKELOCK_TAG = "mass:server_runtime"
+        private const val WIFILOCK_TAG = "mass:server_wifi"
+        private const val WAKELOCK_TIMEOUT_MS = 30 * 60 * 1000L
+        private const val WAKELOCK_RENEW_INTERVAL_MS = 10 * 60 * 1000L
 
         private val _status = MutableStateFlow(MassStatus())
         val status: StateFlow<MassStatus> = _status.asStateFlow()
+
+        private val _wakeLockHeld = MutableStateFlow(false)
+        val wakeLockHeld: StateFlow<Boolean> = _wakeLockHeld.asStateFlow()
 
         fun refreshStatus() {
             _status.value = MassBridge.status()

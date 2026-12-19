@@ -110,6 +110,7 @@ class MainActivity : ComponentActivity() {
             initialConfig.hasFullBackendCredentials()
         ) {
             MassServerService.start(this, initialConfig.copy(mode = MassStatus.MODE_FULL))
+            BatteryOptimizationHelper.maybePromptOnceForLocalServer(this)
         }
 
         setContent {
@@ -364,6 +365,7 @@ private fun MassHomeApp(
                             }
                         } else if (normalized.hasFullBackendCredentials()) {
                             MassServerService.start(context, normalized)
+                            BatteryOptimizationHelper.maybePromptOnceForLocalServer(context)
                         }
                         showSettings = false
                     },
@@ -762,18 +764,91 @@ private fun ConfigScreen(
         val a11yConnected by MassAccessibilityService.isConnected.collectAsState()
         val controlServerRunning by DeviceControlServer.isRunning.collectAsState()
         val authGrantCount by DeviceControlAuthorizer.authorizedCount.collectAsState()
+        val wakeLockHeld by MassServerService.wakeLockHeld.collectAsState()
         var a11yEnabledInSystem by remember(settingsContext) {
             mutableStateOf(MassAccessibilityService.isEnabledInSettings(settingsContext))
+        }
+        var batteryOptExempt by remember(settingsContext) {
+            mutableStateOf(BatteryOptimizationHelper.isIgnoringBatteryOptimizations(settingsContext))
         }
         val lifecycleOwner = LocalLifecycleOwner.current
         DisposableEffect(lifecycleOwner, settingsContext) {
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) {
                     a11yEnabledInSystem = MassAccessibilityService.isEnabledInSettings(settingsContext)
+                    batteryOptExempt = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(settingsContext)
                 }
             }
             lifecycleOwner.lifecycle.addObserver(observer)
             onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+
+        HorizontalDivider(color = MassColors.Border)
+        Text(
+            text = "后台保活与防休眠",
+            style = MaterialTheme.typography.titleMedium,
+            color = MassColors.Text
+        )
+        Text(
+            text = "本地服务运行期间会自动持有 CPU/Wi-Fi 唤醒锁。为防止锁屏后被系统冻结导致心跳超时或任务中断，建议关闭电池优化并在应用详情中将省电策略设为“无限制”。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MassColors.Muted
+        )
+        Surface(
+            color = MassColors.Surface,
+            shape = fieldShape,
+            border = BorderStroke(1.dp, MassColors.Border),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = if (batteryOptExempt) {
+                        "电池优化：已豁免（后台运行不受 Doze 限制）"
+                    } else {
+                        "电池优化：未豁免（锁屏后可能被系统冻结）"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (batteryOptExempt) MassColors.Success else MassColors.Warning
+                )
+                Text(
+                    text = "防休眠唤醒锁：${if (wakeLockHeld) "已持有（本地服务运行中）" else "未持有"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MassColors.Muted
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (!batteryOptExempt) {
+                        Button(
+                            onClick = {
+                                BatteryOptimizationHelper.markPrompted(settingsContext)
+                                BatteryOptimizationHelper.requestIgnoreBatteryOptimizations(settingsContext)
+                            },
+                            shape = fieldShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MassColors.Accent,
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Text("关闭电池优化")
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            BatteryOptimizationHelper.openAppDetailsSettings(settingsContext)
+                        },
+                        shape = fieldShape,
+                        border = BorderStroke(1.dp, MassColors.Border),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Text)
+                    ) {
+                        Text("应用详情（无限制/自启动）")
+                    }
+                }
+            }
         }
 
         HorizontalDivider(color = MassColors.Border)
