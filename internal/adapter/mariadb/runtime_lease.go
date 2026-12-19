@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +21,7 @@ import (
 
 type RuntimeLease struct {
 	store          *Store
+	logger         *slog.Logger
 	conn           *sql.Conn
 	ID, name       string
 	database       string
@@ -90,7 +92,7 @@ func (s *Store) OpenRuntime(ctx context.Context) (*RuntimeLease, error) {
 // OpenRuntimeNode registers this instance in runtime_nodes for multi-instance
 // operation without taking a database-wide exclusive lock. When nodeID is empty
 // a fresh UUID is generated.
-func (s *Store) OpenRuntimeNode(ctx context.Context, nodeID string) (*RuntimeLease, error) {
+func (s *Store) OpenRuntimeNode(ctx context.Context, nodeID string, logger *slog.Logger) (*RuntimeLease, error) {
 	var database string
 	if err := s.DB.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&database); err != nil {
 		return nil, err
@@ -100,6 +102,7 @@ func (s *Store) OpenRuntimeNode(ctx context.Context, nodeID string) (*RuntimeLea
 	}
 	l := &RuntimeLease{
 		store:     s,
+		logger:    logger.With("node_id", nodeID),
 		ID:        nodeID,
 		database:  database,
 		multiNode: true,
@@ -157,17 +160,21 @@ func (l *RuntimeLease) renewNode(ctx context.Context) error {
 	defer cancel()
 	res, err := l.store.DB.ExecContext(probe, "UPDATE runtime_nodes SET heartbeat_at=UTC_TIMESTAMP(6) WHERE node_id=?", l.ID)
 	if err != nil {
+		l.logger.Warn("runtime node heartbeat failed", "error", err)
 		return nil
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		l.alive.Store(false)
+		l.logger.Error("runtime node registration missing", "stage", "heartbeat")
 		return run.ErrUnavailable
 	}
 	l.lastVerifiedAt.Store(time.Now().UnixNano())
-	_, _ = l.store.DB.ExecContext(probe,
+	if _, err := l.store.DB.ExecContext(probe,
 		"UPDATE runs SET lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE owner_node_id=? AND status IN ('queued','running')",
 		leaseDurationSeconds, l.ID,
-	)
+	); err != nil {
+		l.logger.Warn("run lease renewal failed", "error", err)
+	}
 	_, _ = l.store.DB.ExecContext(probe,
 		"UPDATE evaluation_experiments SET lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE owner_node_id=? AND completed_at IS NULL",
 		leaseDurationSeconds, l.ID,
@@ -196,6 +203,7 @@ func (l *RuntimeLease) Check(ctx context.Context) error {
 		err := l.store.DB.QueryRowContext(probe, "SELECT 1 FROM runtime_nodes WHERE node_id=?", l.ID).Scan(&one)
 		if errors.Is(err, sql.ErrNoRows) {
 			l.alive.Store(false)
+			l.logger.Error("runtime node registration missing", "stage", "check")
 			return run.ErrUnavailable
 		}
 		if err != nil {

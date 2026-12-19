@@ -182,8 +182,13 @@ func (s *Supervisor) run(parent context.Context, v run.View) {
 		cleanup, cancel := context.WithTimeout(context.Background(), s.CleanupTimeout)
 		defer cancel()
 		plan := run.CleanupPlan{Outcome: outcome, WorkspaceReady: workspaceReady, MissingLocalFiles: missingLocalFiles}
-		if err := s.Finisher.Finish(cleanup, snapshot, plan); err != nil && s.Fault != nil {
-			s.Fault(err)
+		if err := s.Finisher.Finish(cleanup, snapshot, plan); err != nil {
+			if s.Fault != nil {
+				s.Fault(&RuntimeFault{
+					Component: "supervisor", Stage: "finalize", RunID: snapshot.ID, SessionID: snapshot.SessionID, Err: err,
+				})
+			}
+			diagnostic.Record(ctx, "error", "run.finalize_failed", "cause=%s", diagnostic.Cause(err))
 		}
 	}()
 	defer stop()
@@ -224,7 +229,13 @@ func (s *Supervisor) run(parent context.Context, v run.View) {
 		parentCause := context.Cause(parent)
 		switch {
 		case parent.Err() != nil && parentCause != nil && !errors.Is(parentCause, context.Canceled):
-			diagnostic.Record(ctx, "warn", "run.interrupted", "reason=runtime_fault detail=%s", parentCause.Error())
+			var fault *RuntimeFault
+			if errors.As(parentCause, &fault) {
+				diagnostic.Record(ctx, "warn", "run.interrupted", "reason=runtime_fault component=%s stage=%s cause=%s",
+					fault.Component, fault.Stage, diagnostic.Cause(fault.Err))
+			} else {
+				diagnostic.Record(ctx, "warn", "run.interrupted", "reason=runtime_fault cause=%s", diagnostic.Cause(parentCause))
+			}
 		case errors.Is(cause, context.Canceled) && parent.Err() != nil:
 			diagnostic.Record(ctx, "warn", "run.interrupted", "reason=service_stopping")
 		case errors.Is(cause, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded):

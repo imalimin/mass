@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.afinn.mass.control.DeviceControlServer
@@ -35,6 +36,7 @@ class MassServerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        Log.i(MASS_ANDROID_LOG_TAG, "server.service_created")
         ensureNotificationChannel()
         DeviceControlServer.start(applicationContext)
     }
@@ -42,6 +44,7 @@ class MassServerService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                Log.i(MASS_ANDROID_LOG_TAG, "server.stop_requested")
                 stopForegroundCompat()
                 DeviceControlServer.stop()
                 serviceScope.launch {
@@ -64,6 +67,7 @@ class MassServerService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        Log.i(MASS_ANDROID_LOG_TAG, "server.task_removed")
         stopForegroundCompat()
         DeviceControlServer.stop()
         pollJob?.cancel()
@@ -76,6 +80,7 @@ class MassServerService : Service() {
     }
 
     override fun onDestroy() {
+        Log.i(MASS_ANDROID_LOG_TAG, "server.service_destroyed")
         DeviceControlServer.stop()
         pollJob?.cancel()
         if (_status.value.isRunning || _status.value.isStarting) {

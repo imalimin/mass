@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -225,7 +226,8 @@ func (r *Runtime) Claim(ctx context.Context, snapshot run.Snapshot) (run.View, e
 		if state.view.StartedAt == nil {
 			state.view.StartedAt = &now
 		}
-		diagnostic.Record(diagnostic.WithRun(ctx, r.DiagnosticLog, snapshot), "info", "run.claimed", "queue_ms=%d", now.Sub(snapshot.CreatedAt).Milliseconds())
+		diagnostic.Record(diagnostic.WithRun(ctx, r.DiagnosticLog, snapshot), "info", "run.claimed",
+			"queue_ms=%d node_id=%s pid=%d", now.Sub(snapshot.CreatedAt).Milliseconds(), r.Lease.ID, os.Getpid())
 		event := journal.New(snapshot.ActorID, "run.started", snapshot.ID, journal.StartData{OwnerID: r.Lease.ID})
 		event.OccurredAt = now
 		s.append(event)

@@ -1,11 +1,13 @@
 package mariadb
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +22,8 @@ type leaseStubDB struct {
 	nodeCheckQueries int
 	nodeCheckErr     error
 	nodeCheckEmpty   bool
+	heartbeatErr     error
+	runRenewalErr    error
 }
 
 func (s *leaseStubDB) Connect(context.Context) (driver.Conn, error) { return s, nil }
@@ -51,8 +55,14 @@ func (s *leaseStubDB) QueryContext(_ context.Context, query string, _ []driver.N
 
 func (s *leaseStubDB) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.execs = append(s.execs, query)
-	s.mu.Unlock()
+	if s.heartbeatErr != nil && strings.HasPrefix(query, "UPDATE runtime_nodes SET heartbeat_at=") {
+		return nil, s.heartbeatErr
+	}
+	if s.runRenewalErr != nil && strings.HasPrefix(query, "UPDATE runs SET lease_expires_at=DATE_ADD(") {
+		return nil, s.runRenewalErr
+	}
 	return driver.RowsAffected(1), nil
 }
 
@@ -79,7 +89,7 @@ func TestRuntimeLeaseCloseReleasesQueuedRunsImmediately(t *testing.T) {
 	defer db.Close()
 
 	store := &Store{DB: db}
-	lease, err := store.OpenRuntimeNode(context.Background(), "node-scale-in")
+	lease, err := store.OpenRuntimeNode(context.Background(), "node-scale-in", slog.Default())
 	if err != nil {
 		t.Fatalf("OpenRuntimeNode failed: %v", err)
 	}
@@ -118,7 +128,7 @@ func TestRuntimeLeaseCheckDistinguishesTransientErrorsFromLeaseLoss(t *testing.T
 	defer db.Close()
 
 	store := &Store{DB: db}
-	lease, err := store.OpenRuntimeNode(context.Background(), "node-mobile")
+	lease, err := store.OpenRuntimeNode(context.Background(), "node-mobile", slog.Default())
 	if err != nil {
 		t.Fatalf("OpenRuntimeNode failed: %v", err)
 	}
@@ -162,5 +172,37 @@ func TestRuntimeLeaseCheckDistinguishesTransientErrorsFromLeaseLoss(t *testing.T
 	}
 	if lease.alive.Load() {
 		t.Fatal("expected RuntimeLease alive=false after sql.ErrNoRows")
+	}
+}
+
+func TestRuntimeLeaseLogsTransientRenewalFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stub    *leaseStubDB
+		wantLog string
+	}{
+		{"heartbeat", &leaseStubDB{heartbeatErr: errors.New("heartbeat timeout")}, "runtime node heartbeat failed"},
+		{"run lease", &leaseStubDB{runRenewalErr: errors.New("renewal timeout")}, "run lease renewal failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := sql.OpenDB(tc.stub)
+			defer db.Close()
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, nil))
+			lease, err := (&Store{DB: db}).OpenRuntimeNode(t.Context(), "node-mobile", logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Close()
+
+			if err := lease.renewNode(t.Context()); err != nil || !lease.alive.Load() {
+				t.Fatalf("transient failure stopped the lease: %v", err)
+			}
+			if log := logs.String(); !strings.Contains(log, tc.wantLog) ||
+				!strings.Contains(log, `"node_id":"node-mobile"`) ||
+				!strings.Contains(log, "timeout") {
+				t.Fatalf("unexpected renewal log: %s", log)
+			}
+		})
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -113,7 +114,7 @@ func newCoordinationTestRuntime(t *testing.T, nodeID string, stub *coordStubDB) 
 		return driver.RowsAffected(1), nil
 	}
 
-	lease, err := store.OpenRuntimeNode(context.Background(), nodeID)
+	lease, err := store.OpenRuntimeNode(context.Background(), nodeID, slog.Default())
 	if err != nil {
 		t.Fatalf("OpenRuntimeNode failed: %v", err)
 	}

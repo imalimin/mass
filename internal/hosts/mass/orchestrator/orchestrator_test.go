@@ -32,13 +32,14 @@ func (fakeWS) Ensure(context.Context, run.Snapshot) ([]string, error) { return n
 type fakeFinisher struct {
 	mu    sync.Mutex
 	plans []run.CleanupPlan
+	err   error
 }
 
 func (f *fakeFinisher) Finish(_ context.Context, _ run.Snapshot, p run.CleanupPlan) error {
 	f.mu.Lock()
 	f.plans = append(f.plans, p)
 	f.mu.Unlock()
-	return nil
+	return f.err
 }
 
 type blockingRunner struct {
@@ -117,5 +118,61 @@ func TestPanicStillFinishesOnce(t *testing.T) {
 	}
 	if len(finisher.plans) != 1 || finisher.plans[0].Outcome.Status != "failed" || finisher.plans[0].Outcome.Error != "executor_panic" {
 		t.Fatalf("expected single failed finish with executor_panic, got %+v", finisher.plans)
+	}
+}
+
+type failingClaimRepo struct {
+	snapshot run.Snapshot
+}
+
+func (r failingClaimRepo) Check(context.Context) error { return nil }
+
+func (r failingClaimRepo) Candidates(context.Context, int) ([]run.Snapshot, error) {
+	return []run.Snapshot{r.snapshot}, nil
+}
+
+func (r failingClaimRepo) Claim(context.Context, run.Snapshot) (run.View, error) {
+	return run.View{}, run.ErrUnavailable
+}
+
+func (r failingClaimRepo) RejectQueued(context.Context, run.Snapshot, string) error {
+	return errors.New("unexpected rejection")
+}
+
+func TestSchedulerFaultIdentifiesFailedClaim(t *testing.T) {
+	scheduler := &Scheduler{Repo: failingClaimRepo{snapshot: run.Snapshot{ID: "run-1", SessionID: "session-1"}}}
+	err := scheduler.Run(t.Context())
+	var fault *RuntimeFault
+	if !errors.As(err, &fault) || !errors.Is(err, run.ErrUnavailable) {
+		t.Fatalf("expected runtime fault wrapping ErrUnavailable, got %v", err)
+	}
+	if fault.Component != "scheduler" || fault.Stage != "claim" || fault.RunID != "run-1" || fault.SessionID != "session-1" {
+		t.Fatalf("unexpected claim fault %+v", fault)
+	}
+}
+
+func TestSupervisorFaultIdentifiesFailedFinalization(t *testing.T) {
+	finishErr := errors.New("could not save terminal result")
+	var err error
+	sup := &Supervisor{
+		Guard:          &fakeGuard{},
+		Coordinator:    fakeCoord{},
+		Workspaces:     fakeWS{},
+		Finisher:       &fakeFinisher{err: finishErr},
+		CleanupTimeout: time.Second,
+		NewRunner: func(context.Context, run.Snapshot, time.Time, []string) (Runner, error) {
+			return nil, errors.New("could not initialize runner")
+		},
+		Fault: func(cause error) { err = cause },
+	}
+	sup.run(t.Context(), run.View{Snapshot: run.Snapshot{
+		ID: "run-1", SessionID: "session-1", Definition: run.Definition{TimeoutSeconds: 30},
+	}})
+	var fault *RuntimeFault
+	if !errors.As(err, &fault) || !errors.Is(err, finishErr) {
+		t.Fatalf("expected runtime fault wrapping finalization error, got %v", err)
+	}
+	if fault.Component != "supervisor" || fault.Stage != "finalize" || fault.RunID != "run-1" || fault.SessionID != "session-1" {
+		t.Fatalf("unexpected finalization fault %+v", fault)
 	}
 }

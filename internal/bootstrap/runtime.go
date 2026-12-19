@@ -150,7 +150,10 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		if idErr != nil {
 			return nil, nil, idErr
 		}
-		lease, err = store.OpenRuntimeNode(parent, nodeID)
+		lease, err = store.OpenRuntimeNode(parent, nodeID, logger)
+		if err == nil {
+			logger.Info("runtime node registered", "node_id", lease.ID, "pid", os.Getpid())
+		}
 	} else {
 		lease, err = store.OpenRuntime(parent)
 	}
@@ -213,11 +216,24 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 	snapshots.DiagnosticLog = diagnosticLog
 	supervisorService := &orchestrator.Supervisor{Guard: auth, Coordinator: coordinator, Workspaces: workspaceService, Finisher: finisher, CleanupTimeout: c.Runtime.SnapshotTimeout + 5*time.Second, DiagnosticLog: diagnosticLog}
 	schedulerService := &orchestrator.Scheduler{Repo: coordinator, Launcher: supervisorService, Logger: logger}
+	runtimeLogger := logger.With("node_id", lease.ID, "pid", os.Getpid())
 	fault := func(err error) {
+		active := supervisorService.ActiveIDs()
 		schedulerService.Fault(err)
-		cancel(fmt.Errorf("runtime_fault: %w", err))
+		cause := fmt.Errorf("runtime_fault: %w", err)
+		cancel(cause)
 		supervisorService.Stop()
-		logger.Error("runtime stopped; restart required", "code", "runtime_unavailable", "error", err)
+		if context.Cause(ctx) != cause {
+			return
+		}
+		var source *orchestrator.RuntimeFault
+		if errors.As(err, &source) {
+			runtimeLogger.Error("runtime stopped; restart required", "code", "runtime_unavailable",
+				"component", source.Component, "stage", source.Stage, "run_id", source.RunID, "session_id", source.SessionID,
+				"active_run_ids", active, "error", source.Err)
+		} else {
+			runtimeLogger.Error("runtime stopped; restart required", "code", "runtime_unavailable", "active_run_ids", active, "error", err)
+		}
 	}
 	supervisorService.Fault = fault
 	policy := run.ToolPolicy{Version: "mass-tools-v1", TimeoutMS: c.Tools.Code.Timeout.Milliseconds(), MaxLogBytes: c.Tools.Code.MaxLogBytes}
@@ -401,7 +417,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 	}
 	finalizeInterrupted := func(rctx context.Context, s run.Snapshot, reason string) error {
 		plan := run.CleanupPlan{Outcome: run.Outcome{Status: "failed", Error: "interrupted"}, At: time.Now().UTC().Truncate(time.Microsecond), WorkspaceReady: false}
-		diagnostic.Record(diagnostic.WithRun(rctx, diagnosticLog, s), "warn", "run.interrupted", "reason=%s state=running", reason)
+		diagnostic.Record(diagnostic.WithRun(rctx, diagnosticLog, s), "warn", "run.interrupted", "reason=%s state=running node_id=%s", reason, lease.ID)
 		if err := scope(s).SavePlan(rctx, plan); err != nil {
 			return err
 		}
@@ -526,6 +542,8 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		defer lifecycle.wg.Done()
 		if err := schedulerService.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			fault(err)
+		} else if errors.Is(context.Cause(ctx), context.Canceled) {
+			runtimeLogger.Info("run scheduler stopped", "reason", "service_stopping")
 		}
 	}()
 	go func() {

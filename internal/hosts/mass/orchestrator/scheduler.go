@@ -106,12 +106,14 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	defer ticker.Stop()
 	defer func() { s.mu.Lock(); s.stopped = true; s.mu.Unlock() }()
 	var backoff time.Duration
-	handleErr := func(stage string, err error) (fatal error, retry bool) {
+	handleErr := func(stage string, candidate run.Snapshot, err error) (fatal error, retry bool) {
 		if ctx.Err() != nil {
 			return nil, false
 		}
 		if errors.Is(err, run.ErrUnavailable) {
-			return err, false
+			return &RuntimeFault{
+				Component: "scheduler", Stage: stage, RunID: candidate.ID, SessionID: candidate.SessionID, Err: err,
+			}, false
 		}
 		backoff = s.nextBackoff(backoff)
 		if s.Logger != nil {
@@ -130,7 +132,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		case <-s.wake:
 		}
 		if err := s.Ready(ctx); err != nil {
-			if fatal, retry := handleErr("ready", err); retry {
+			if fatal, retry := handleErr("ready", run.Snapshot{}, err); retry {
 				continue
 			} else {
 				return fatal
@@ -138,7 +140,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		}
 		candidates, err := s.Repo.Candidates(ctx, 100)
 		if err != nil {
-			if fatal, retry := handleErr("candidates", err); retry {
+			if fatal, retry := handleErr("candidates", run.Snapshot{}, err); retry {
 				continue
 			} else {
 				return fatal
@@ -158,7 +160,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				}
 				if err.Error() == "forbidden" || err.Error() == "not_found" {
 					if rejErr := s.Repo.RejectQueued(ctx, candidate, "permission_revoked"); rejErr != nil {
-						if fatal, retry := handleErr("reject_queued", rejErr); retry {
+						if fatal, retry := handleErr("reject_queued", candidate, rejErr); retry {
 							break
 						} else {
 							return fatal
@@ -166,14 +168,16 @@ func (s *Scheduler) Run(ctx context.Context) error {
 					}
 					continue
 				}
-				if fatal, retry := handleErr("claim", err); retry {
+				if fatal, retry := handleErr("claim", candidate, err); retry {
 					break
 				} else {
 					return fatal
 				}
 			}
 			if !s.Launcher.Start(ctx, view) {
-				return run.ErrUnavailable
+				return &RuntimeFault{
+					Component: "scheduler", Stage: "launch", RunID: candidate.ID, SessionID: candidate.SessionID, Err: run.ErrUnavailable,
+				}
 			}
 		}
 	}

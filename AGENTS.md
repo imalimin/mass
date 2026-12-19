@@ -55,6 +55,8 @@ jq -c '{timestamp, level, event, run_id, msg}' "$DIAG_DIR/$LOOKUP_ID.diagnostic.
 ### Android 设备排查
 
 - 用 `adb devices -l` 确认设备，并核对 APK 版本及实际后端。内嵌服务以设备启动日志中的监听地址为准。复现时记录接口、HTTP 状态、耗时和 `request_id`。用 `adb -s <serial> logcat -d -s MassGo` 查设备日志，按请求 ID 和时间关联实际后端的服务日志。
+- 排查 Run 失租或进程退出时，用 `adb -s <serial> logcat -d -v threadtime -s MassGo MassAndroid` 查看续租和服务生命周期日志。用诊断 JSONL 的 `run.claimed` 中的 `node_id` 和 `pid` 对齐执行宿主与进程。Android 11 及以上用 `adb -s <serial> shell dumpsys activity exit-info com.afinn.mass` 核对系统记录的进程退出时间、PID 和原因，应用重启后也会在 `MassAndroid` 输出最近一次系统退出记录。
+- 排查 Go Run 执行器停止时，按节点和时间找服务日志中的 `runtime stopped; restart required`，查看 `component`、`stage`、触发故障的 Run 和原始错误。有 `run.finalize_failed` 时核对该 Run 的收尾错误。正常关闭会记录 `run scheduler stopped`。
 - 按设备实际的 `runtime.workspace_temp_root` 读取该会话的原始 `session.jsonl` 和诊断 JSONL。用 `run_id` 和统一时区后的时间关联设备日志与会话记录，用 `seq` 确定记录顺序。需要核对远端时，对照同一部署的 TOS 副本。
 
 ## 定位最新 Run 和失败环节
