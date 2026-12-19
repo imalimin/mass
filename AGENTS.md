@@ -2,6 +2,10 @@
 
 - Git 提交信息使用英文。
 
+# 持久化变更
+
+- 计划修改数据库，或修改 `session.jsonl` 的格式或持久化方式时，必须先向用户说明拟议改动，取得明确确认后再实施。
+
 # MASS 会话与 Run 排查
 
 收到 `session_id` 或 `run_id` 后，先下载对应记录，按 Run 定位失败原因。会话消息、模型与工具步骤、运行终态共用一份 `session.jsonl`，通过 `run_id` 区分各轮，通过 `seq` 确定顺序。JSONL 的 `seq` 与 Trace 页面的事件序号各自独立。
@@ -47,6 +51,11 @@ jq -c '{timestamp, level, event, run_id, msg}' "$DIAG_DIR/$LOOKUP_ID.diagnostic.
 - TOS 对象键为 `<prefix>/<space_id>/sessions/<session_id>/session.jsonl`。按部署的 `tos.prefix` 和 Bucket 在 TOS 中下载这个对象。前缀为空时省去该段。
 - 诊断接口会省略请求去重信息和快照详情，用 `workspace_snapshot_committed` 表示快照是否提交。原始记录保留 `run_finished.workspace_snapshot` 及其中的 `manifest.local_files`。
 - 排查上传时对照宿主文件和诊断接口的最后一条记录。MASS 先追加宿主文件，再通过 TOS `AppendObject` 增量追加到远端（重试快照时末尾追加 `workspace_snapshot_attached` 记录，不原地改写历史行）。如果宿主已有 `run_finished` 或 `workspace_snapshot_attached`，而诊断接口仍停留在更早记录，检查 `session upload pending` 等服务日志，必要时下载原始 TOS 对象核对。
+
+### Android 设备排查
+
+- 用 `adb devices -l` 确认设备，并核对 APK 版本及实际后端。内嵌服务以设备启动日志中的监听地址为准。复现时记录接口、HTTP 状态、耗时和 `request_id`。用 `adb -s <serial> logcat -d -s MassGo` 查设备日志，按请求 ID 和时间关联实际后端的服务日志。
+- 按设备实际的 `runtime.workspace_temp_root` 读取该会话的原始 `session.jsonl` 和诊断 JSONL。用 `run_id` 和统一时区后的时间关联设备日志与会话记录，用 `seq` 确定记录顺序。需要核对远端时，对照同一部署的 TOS 副本。
 
 ## 定位最新 Run 和失败环节
 
