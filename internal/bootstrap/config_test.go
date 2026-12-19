@@ -31,6 +31,16 @@ func TestCreativityConfig(t *testing.T) {
 	}
 }
 
+func TestWebConfig(t *testing.T) {
+	config, err := ParseConfig([]byte("web:\n  icp_number: 京ICP备2026000001号-1\n"))
+	if err != nil || config.Web.ICPNumber != "京ICP备2026000001号-1" {
+		t.Fatalf("unexpected web config: %+v, %v", config.Web, err)
+	}
+	if _, err := ParseConfig([]byte("web:\n  unknown_field: x\n")); err == nil {
+		t.Fatal("expected unknown web field to be rejected")
+	}
+}
+
 func TestConfig(t *testing.T) {
 	data, err := os.ReadFile("../../configs/mass.example.yaml")
 	if err != nil {

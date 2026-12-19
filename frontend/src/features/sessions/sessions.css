@@ -1,11 +1,15 @@
 .agent-conversation-page { max-width: none; min-width: 0; height: 100dvh; overflow: hidden; margin: 0; padding: 0; }
 .creativity-home {
-  display: grid;
-  justify-items: center;
-  align-content: start;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   gap: 18px;
   min-height: 100dvh;
-  padding: clamp(100px, 21dvh, 220px) 0 40px;
+  padding: clamp(100px, 21dvh, 220px) 0 20px;
+}
+.creativity-home .icp-footer {
+  margin-top: auto;
+  padding-top: 24px;
 }
 .creativity-home h1 { margin: 0; font-size: clamp(28px, 4vw, 44px); }
 .creativity-tip-wrap {

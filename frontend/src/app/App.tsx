@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useMatch, useNavigate } from 'react-router-dom'
 import { APIError, list, request, type Schema } from '../lib/api'
 import { Icon } from '../components/Icon'
+import { IcpFooter } from '../components/IcpFooter'
 import { useSnackbar } from '../components/Snackbar'
 import { SessionWorkspace, LegacySession } from '../features/sessions/Sessions'
 import { CreativityConversation, CreativityHome } from '../features/sessions/Creativity'
@@ -124,6 +125,7 @@ export function App() {
         <Route path="/spaces/:spaceId/*" element={<SpaceWorkspace user={me.data} space={space} pending={spaces.isPending} error={spaces.error} />} />
         <Route path="*" element={<NotFound />} /></Routes>
       {!creativityHome && !workspaceList && !agentStudio && <footer>会话固定定义版本，运行记录与文件快照持续保存。</footer>}
+      {!space && !creativityHome && !workspaceList && !agentStudio && <IcpFooter />}
     </main></div>
 }
 function AccountSettings({ username, pending, onLogout }: { username: string; pending: boolean; onLogout: () => void }) {
@@ -155,7 +157,7 @@ function AccountSettings({ username, pending, onLogout }: { username: string; pe
 function Login({ onSuccess }: { onSuccess: () => void }) {
   const [username, setUsername] = useState(''), [password, setPassword] = useState('')
   const login = useMutation({ mutationFn: () => request<Schema['User']>('/auth/login', 'POST', { username, password }), onSuccess: () => { setPassword(''); onSuccess() } })
-  return <main className="login-card"><div className="eyebrow">MASS WORKSPACE</div><h1>登录 MASS</h1><p className="intro">使用管理员为你创建的账号。</p><form onSubmit={e => { e.preventDefault(); login.mutate() }}><label>用户名<input autoComplete="username" value={username} onChange={e => setUsername(e.target.value)} required /></label><label>密码<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} required maxLength={72} /></label>{login.error && <p role="alert" className="error">{login.error instanceof APIError && login.error.status === 401 ? '用户名或密码错误。' : login.error.message}</p>}<button disabled={login.isPending}>{login.isPending ? '正在登录…' : '登录'}</button></form></main>
+  return <div className="login-page"><main className="login-card"><div className="eyebrow">MASS WORKSPACE</div><h1>登录 MASS</h1><p className="intro">使用管理员为你创建的账号。</p><form onSubmit={e => { e.preventDefault(); login.mutate() }}><label>用户名<input autoComplete="username" value={username} onChange={e => setUsername(e.target.value)} required /></label><label>密码<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} required maxLength={72} /></label>{login.error && <p role="alert" className="error">{login.error instanceof APIError && login.error.status === 401 ? '用户名或密码错误。' : login.error.message}</p>}<button disabled={login.isPending}>{login.isPending ? '正在登录…' : '登录'}</button></form></main><IcpFooter /></div>
 }
 function SpacesLanding(props: { spaces?: Schema['Space'][]; pending: boolean; error: Error | null }) {
   const { search } = useLocation(), legacy = legacySpacePath(search)

@@ -3,6 +3,7 @@ import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { creativitySessionPath, spacePath } from '../../app/routes'
 import { Icon } from '../../components/Icon'
+import { IcpFooter } from '../../components/IcpFooter'
 import { newRequestKey, request, type Schema } from '../../lib/api'
 import { Conversation, type ConversationWorkspaceState } from './Conversation'
 import { CreativityPublish } from './CreativityPublish'
@@ -55,6 +56,7 @@ export function CreativityHome({ space }: { space: string }) {
     {availability.isPending && <p role="status">正在检查创作 Agent…</p>}
     {availability.data && !availability.data.available && <p role="status">创作 Agent 暂不可用，请联系空间管理员。</p>}
     {(create.error || availability.error) && <p role="alert">{(create.error || availability.error)?.message}</p>}
+    <IcpFooter />
   </section>
 }
 

@@ -28,7 +28,7 @@ generate-check: build-frontend
 	node scripts/generate.mjs --check
 
 build-frontend:
-	npm --prefix frontend run build
+	MASS_CONFIG="$(CONFIG)" npm --prefix frontend run build
 	node scripts/embed.mjs
 
 fmt:

@@ -47,6 +47,8 @@ runtime:
 creativity:
   agent_id: ""
   agent_workspace_id: ""
+web:
+  icp_number: "" # ICP filing number statically embedded into the web UI at build time.
 tools:
   code:
     timeout: "5s"

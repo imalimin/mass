@@ -86,6 +86,9 @@ type Config struct {
 		AgentID          string `yaml:"agent_id"`
 		AgentWorkspaceID string `yaml:"agent_workspace_id"`
 	} `yaml:"creativity"`
+	Web struct {
+		ICPNumber string `yaml:"icp_number"`
+	} `yaml:"web"`
 	Tools struct {
 		Code struct {
 			Timeout             time.Duration `yaml:"timeout"`
