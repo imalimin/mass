@@ -72,7 +72,8 @@ type Config struct {
 		WorkspaceTempRoot string        `yaml:"workspace_temp_root"`
 		SnapshotTimeout   time.Duration `yaml:"snapshot_timeout"`
 		Context           struct {
-			EmergencyTargetPercent int `yaml:"emergency_target_percent"`
+			EmergencyTargetPercent int    `yaml:"emergency_target_percent"`
+			ReasoningPolicy        string `yaml:"reasoning_policy"`
 		} `yaml:"context"`
 		Subagent struct {
 			MaxDepth         int `yaml:"max_depth"`
@@ -153,6 +154,7 @@ func ParseConfig(data []byte) (Config, error) {
 	c.TOS.MultipartConcurrency = tos.DefaultMultipartConcurrency
 	c.LLM.Timeout = ark.DefaultTimeout
 	c.Runtime.Context.EmergencyTargetPercent = run.DefaultEmergencyTargetPercent
+	c.Runtime.Context.ReasoningPolicy = run.DefaultReasoningPolicy
 	c.Runtime.Subagent.MaxDepth = 1
 	c.Runtime.Subagent.MaxSummaryTokens = run.DefaultSubagentMaxSummaryTokens
 	c.Tools.Output.ContextExcerptBytes = run.DefaultToolContextExcerptBytes
@@ -193,6 +195,10 @@ func ParseConfig(data []byte) (Config, error) {
 	if c.Storage.MaxWorkspaceBytes == 0 {
 		c.Storage.MaxWorkspaceBytes = 128 << 20
 	}
+	c.Runtime.Context.ReasoningPolicy = strings.ToLower(strings.TrimSpace(c.Runtime.Context.ReasoningPolicy))
+	if c.Runtime.Context.ReasoningPolicy == "" {
+		c.Runtime.Context.ReasoningPolicy = run.DefaultReasoningPolicy
+	}
 	return c, nil
 }
 
@@ -230,6 +236,9 @@ func (c Config) ValidateService(getenv func(string) string) error {
 	}
 	if c.Runtime.Context.EmergencyTargetPercent < 10 || c.Runtime.Context.EmergencyTargetPercent > 95 {
 		return errors.New("runtime.context.emergency_target_percent must be between 10 and 95")
+	}
+	if c.Runtime.Context.ReasoningPolicy != run.ReasoningPolicyCrossTurnStrip && c.Runtime.Context.ReasoningPolicy != run.ReasoningPolicyPreserveAll {
+		return errors.New("runtime.context.reasoning_policy must be cross_turn_strip or preserve_all")
 	}
 	if c.Runtime.Subagent.MaxDepth < 1 || c.Runtime.Subagent.MaxDepth > 5 {
 		return errors.New("runtime.subagent.max_depth must be between 1 and 5")

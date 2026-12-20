@@ -9,6 +9,7 @@ var (
 	ErrOverflow           = core.ErrOverflow
 	ErrUnavailable        = core.ErrUnavailable
 	ErrProtocol           = core.ErrProtocol
+	ErrOutputTruncated    = core.ErrOutputTruncated
 	ErrUnknownEffect      = core.ErrUnknownEffect
 	ErrCodeTimeout        = core.ErrCodeTimeout
 	ErrNetworkTimeout     = core.ErrNetworkTimeout

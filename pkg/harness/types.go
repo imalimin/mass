@@ -34,9 +34,12 @@ const (
 	CompactAllPrior    = core.CompactAllPrior
 	EmergencyOverflow  = core.EmergencyOverflow
 
-	SubagentModeReadOnly  = core.SubagentModeReadOnly
-	SubagentModeWorkspace = core.SubagentModeWorkspace
-	CompressionSummary    = core.CompressionSummary
+	SubagentModeReadOnly          = core.SubagentModeReadOnly
+	SubagentModeWorkspace         = core.SubagentModeWorkspace
+	CompressionSummary            = core.CompressionSummary
+	ReasoningPolicyCrossTurnStrip = core.ReasoningPolicyCrossTurnStrip
+	ReasoningPolicyPreserveAll    = core.ReasoningPolicyPreserveAll
+	DefaultReasoningPolicy        = core.DefaultReasoningPolicy
 
 	MaxImageBytes        = core.MaxImageBytes
 	MaxImageUploadBytes  = core.MaxImageUploadBytes

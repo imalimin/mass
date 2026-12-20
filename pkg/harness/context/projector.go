@@ -88,6 +88,18 @@ type Projector struct {
 	ExcerptBytes         int
 	SubagentExcerptBytes int
 	MaxToolImages        int
+	ReasoningPolicy      string
+}
+
+func (p *Projector) effectiveReasoningPolicy(req core.RunRequest) string {
+	policy := strings.ToLower(strings.TrimSpace(req.Budget.ReasoningPolicy))
+	if policy == "" && p != nil {
+		policy = strings.ToLower(strings.TrimSpace(p.ReasoningPolicy))
+	}
+	if policy == "" {
+		return core.DefaultReasoningPolicy
+	}
+	return policy
 }
 
 func (p *Projector) maxToolImages() int {
@@ -111,21 +123,23 @@ func (p *Projector) subagentExcerptLimit() int {
 	return core.SubagentResultExcerptBytes(0)
 }
 
-func configDigest(req core.RunRequest, tools []core.ToolSpec) string {
+func configDigest(req core.RunRequest, tools []core.ToolSpec, reasoningPolicy string) string {
 	return core.Digest(struct {
-		Model       core.ModelConfig
-		Prompt      string
-		Input       int
-		Output      int
-		Compression string
-		ToolsSHA    string
+		Model           core.ModelConfig
+		Prompt          string
+		Input           int
+		Output          int
+		Compression     string
+		ReasoningPolicy string
+		ToolsSHA        string
 	}{
-		Model:       req.Model,
-		Prompt:      req.PlatformPrompt + "\n" + req.SystemPrompt,
-		Input:       req.Budget.MaxInputTokens,
-		Output:      req.Model.MaxOutputTokens,
-		Compression: req.Budget.Compression,
-		ToolsSHA:    core.Digest(tools),
+		Model:           req.Model,
+		Prompt:          req.PlatformPrompt + "\n" + req.SystemPrompt,
+		Input:           req.Budget.MaxInputTokens,
+		Output:          req.Model.MaxOutputTokens,
+		Compression:     req.Budget.Compression,
+		ReasoningPolicy: reasoningPolicy,
+		ToolsSHA:        core.Digest(tools),
 	})
 }
 
@@ -142,9 +156,12 @@ func (p *Projector) Project(ctx context.Context, req core.RunRequest, records []
 		}
 	}
 
+	reasoningPolicy := p.effectiveReasoningPolicy(req)
+	stripCrossTurn := reasoningPolicy != core.ReasoningPolicyPreserveAll
+
 	modelSHA := core.Digest(req.Model)
 	toolsSHA := core.Digest(tools)
-	effSHA := configDigest(req, tools)
+	effSHA := configDigest(req, tools, reasoningPolicy)
 
 	meta := core.ProjectionMeta{
 		Purpose:            "task",
@@ -158,10 +175,12 @@ func (p *Projector) Project(ctx context.Context, req core.RunRequest, records []
 
 	// Recover previous projection epoch/summary metadata from the latest AssistantStep.
 	parentEpoch := 1
+	lastPrevRunID := ""
 	for i := len(records) - 1; i >= 0; i-- {
 		r := records[i]
 		if r.Kind == core.RecordAssistantStep && r.AssistantStep != nil && r.AssistantStep.Projection != nil {
 			prev := r.AssistantStep.Projection
+			lastPrevRunID = r.RunID
 			meta.ParentID = prev.ID
 			parentEpoch = max(1, prev.Epoch)
 			meta.Epoch = parentEpoch
@@ -246,6 +265,7 @@ func (p *Projector) Project(ctx context.Context, req core.RunRequest, records []
 	}
 
 	var synthMsgs []syntheticToolImageMsg
+	strippedPrevRun := false
 	for idx, r := range records {
 		if err := ctx.Err(); err != nil {
 			return core.PreparedContext{}, err
@@ -303,7 +323,15 @@ func (p *Projector) Project(ctx context.Context, req core.RunRequest, records []
 				continue
 			}
 			step := r.AssistantStep
-			msgs := []core.Message{step.Message}
+			msg := step.Message
+			stepStripped := false
+			if stripCrossTurn && req.RunID != "" && r.RunID != "" && r.RunID != req.RunID && len(msg.Native) > 0 {
+				if stripped, changed := stripNativeReasoning(msg.Native); changed {
+					msg.Native = stripped
+					stepStripped = true
+				}
+			}
+			msgs := []core.Message{msg}
 			ids := []string{r.EventID}
 			maxSeq := seq
 			missing := false
@@ -374,6 +402,9 @@ func (p *Projector) Project(ctx context.Context, req core.RunRequest, records []
 				}
 				continue
 			}
+			if stepStripped && lastPrevRunID != "" && r.RunID == lastPrevRunID {
+				strippedPrevRun = true
+			}
 			if len(stepImages) > 0 {
 				msgs = append(msgs, buildToolImageMessage(stepImages))
 			}
@@ -387,6 +418,11 @@ func (p *Projector) Project(ctx context.Context, req core.RunRequest, records []
 				})
 			}
 		}
+	}
+
+	if strippedPrevRun && result.Meta.PrefixChangeReason == "append" {
+		result.Meta.Epoch = parentEpoch + 1
+		result.Meta.PrefixChangeReason = "reasoning_stripped"
 	}
 
 	applyToolImageWindow(&result, synthMsgs, p.maxToolImages())
@@ -730,11 +766,90 @@ type wireToolCall struct {
 	Arguments string `json:"arguments,omitempty"`
 }
 
+// stripNativeReasoning removes reasoning fields from a provider-native assistant
+// message JSON payload while keeping role, content, tool_calls, and other fields intact.
+func stripNativeReasoning(raw json.RawMessage) (json.RawMessage, bool) {
+	if len(raw) == 0 {
+		return raw, false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return nil, true
+	}
+	changed := false
+	for _, key := range []string{"reasoning_content", "reasoning"} {
+		if _, ok := obj[key]; ok {
+			delete(obj, key)
+			changed = true
+		}
+	}
+	if extraRaw, ok := obj["extra"]; ok {
+		var extra map[string]json.RawMessage
+		if err := json.Unmarshal(extraRaw, &extra); err == nil && extra != nil {
+			extraChanged := false
+			for _, key := range []string{"ark-reasoning-content", "reasoning_content"} {
+				if _, exists := extra[key]; exists {
+					delete(extra, key)
+					extraChanged = true
+				}
+			}
+			if extraChanged {
+				changed = true
+				if len(extra) == 0 {
+					delete(obj, "extra")
+				} else if enc, err := json.Marshal(extra); err == nil {
+					obj["extra"] = enc
+				}
+			}
+		}
+	}
+	if !changed {
+		return raw, false
+	}
+	stripped, err := json.Marshal(obj)
+	if err != nil {
+		return nil, true
+	}
+	return stripped, true
+}
+
+// extractNativeReasoning extracts retained reasoning text from a provider-native
+// message payload so WireBytes accounts for intra-turn reasoning sent over the wire.
+func extractNativeReasoning(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var obj struct {
+		ReasoningContent string `json:"reasoning_content"`
+		Reasoning        string `json:"reasoning"`
+		Extra            struct {
+			ArkReasoningContent string `json:"ark-reasoning-content"`
+			ReasoningContent    string `json:"reasoning_content"`
+		} `json:"extra"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return ""
+	}
+	switch {
+	case obj.ReasoningContent != "":
+		return obj.ReasoningContent
+	case obj.Reasoning != "":
+		return obj.Reasoning
+	case obj.Extra.ArkReasoningContent != "":
+		return obj.Extra.ArkReasoningContent
+	case obj.Extra.ReasoningContent != "":
+		return obj.Extra.ReasoningContent
+	default:
+		return ""
+	}
+}
+
 type wireMessage struct {
-	Role       string         `json:"role"`
-	Content    string         `json:"content,omitempty"`
-	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string         `json:"tool_call_id,omitempty"`
+	Role             string         `json:"role"`
+	Content          string         `json:"content,omitempty"`
+	ReasoningContent string         `json:"reasoning_content,omitempty"`
+	ToolCalls        []wireToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string         `json:"tool_call_id,omitempty"`
 }
 
 type modelTool struct {
@@ -743,7 +858,7 @@ type modelTool struct {
 	Schema      json.RawMessage
 }
 
-// WireBytes measures canonical JSON wire bytes of text and tool definitions.
+// WireBytes measures canonical JSON wire bytes of text, retained reasoning, and tool definitions.
 func WireBytes(messages []core.Message, tools []core.ToolSpec) int {
 	wireTools := make([]modelTool, len(tools))
 	for i, t := range tools {
@@ -761,7 +876,12 @@ func WireBytes(messages []core.Message, tools []core.ToolSpec) int {
 			}
 			content = sb.String()
 		}
-		wm := wireMessage{Role: m.Role, Content: content, ToolCallID: m.ToolCallID}
+		wm := wireMessage{
+			Role:             m.Role,
+			Content:          content,
+			ReasoningContent: extractNativeReasoning(m.Native),
+			ToolCallID:       m.ToolCallID,
+		}
 		if len(m.ToolCalls) > 0 {
 			wm.ToolCalls = make([]wireToolCall, len(m.ToolCalls))
 			for j, c := range m.ToolCalls {

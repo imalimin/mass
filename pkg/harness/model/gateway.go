@@ -222,7 +222,9 @@ func (g *Gateway) callOnce(ctx context.Context, prepared core.PreparedContext, s
 			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 			code := "model_failed"
-			if errors.Is(err, core.ErrProtocol) {
+			if errors.Is(err, core.ErrOutputTruncated) {
+				code = "model_output_truncated"
+			} else if errors.Is(err, core.ErrProtocol) {
 				code = "model_protocol_error"
 			} else if errors.Is(err, core.ErrOverflow) {
 				code = "context_overflow"
@@ -332,6 +334,9 @@ func (g *Gateway) callOnce(ctx context.Context, prepared core.PreparedContext, s
 		return reply, err
 	}
 
+	if reply.FinishReason == "length" {
+		return reply, core.ErrOutputTruncated
+	}
 	if !utf8.ValidString(reply.Message.Content) ||
 		(reply.FinishReason != "stop" && reply.FinishReason != "tool_calls") ||
 		(len(reply.Message.ToolCalls) > 0) != (reply.FinishReason == "tool_calls") ||

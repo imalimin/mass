@@ -137,3 +137,43 @@ func TestOpenAIClientErrorClassification(t *testing.T) {
 		t.Fatalf("maxResponseBodyBytesFor(1_000_000) = %d, want cap %d", got, 256<<20)
 	}
 }
+
+func TestBuildMessagesReasoningContentForwarding(t *testing.T) {
+	msgs := []core.Message{
+		{Role: "user", Content: "hello"},
+		{
+			Role:    "assistant",
+			Content: "calling tool",
+			Native:  json.RawMessage(`{"role":"assistant","content":"calling tool","reasoning_content":"intra-turn thought","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}`),
+		},
+		{
+			Role:    "assistant",
+			Content: "prior turn stripped",
+			Native:  json.RawMessage(`{"role":"assistant","content":"prior turn stripped"}`),
+		},
+	}
+	wire, hasImages, err := buildMessages(context.Background(), msgs, nil)
+	if err != nil {
+		t.Fatalf("buildMessages failed: %v", err)
+	}
+	if hasImages {
+		t.Fatal("expected hasImages=false")
+	}
+	if len(wire) != 3 {
+		t.Fatalf("expected 3 wire messages, got %d", len(wire))
+	}
+	intra, ok := wire[1].(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected wire[1] type %T", wire[1])
+	}
+	if intra["reasoning_content"] != "intra-turn thought" {
+		t.Fatalf("expected reasoning_content forwarded, got %#v", intra)
+	}
+	stripped, ok := wire[2].(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected wire[2] type %T", wire[2])
+	}
+	if _, exists := stripped["reasoning_content"]; exists {
+		t.Fatalf("expected reasoning_content omitted when absent from Native, got %#v", stripped)
+	}
+}

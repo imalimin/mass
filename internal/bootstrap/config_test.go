@@ -327,6 +327,37 @@ func TestGatesConfigurationParsing(t *testing.T) {
 	}
 }
 
+func TestReasoningPolicyConfiguration(t *testing.T) {
+	data, err := os.ReadFile("../../configs/mass.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := ParseConfig(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Runtime.Context.ReasoningPolicy != "cross_turn_strip" {
+		t.Fatalf("default reasoning_policy = %q, want cross_turn_strip", base.Runtime.Context.ReasoningPolicy)
+	}
+	// Omitting reasoning_policy defaults to cross_turn_strip.
+	omitted, err := ParseConfig([]byte("runtime:\n  context:\n    emergency_target_percent: 80\n"))
+	if err != nil || omitted.Runtime.Context.ReasoningPolicy != "cross_turn_strip" {
+		t.Fatalf("omitted reasoning_policy = %q, err = %v", omitted.Runtime.Context.ReasoningPolicy, err)
+	}
+	// Explicit preserve_all (with case/whitespace normalization) passes validation.
+	for _, valid := range []string{"cross_turn_strip", "preserve_all", " PRESERVE_ALL "} {
+		raw := strings.Replace(string(data), `reasoning_policy: "cross_turn_strip"`, `reasoning_policy: "`+valid+`"`, 1)
+		if err := validateServiceConfig([]byte(raw), fixtureEnv); err != nil {
+			t.Fatalf("rejected valid reasoning_policy %q: %v", valid, err)
+		}
+	}
+	// Invalid policy value is rejected.
+	invalid := strings.Replace(string(data), `reasoning_policy: "cross_turn_strip"`, `reasoning_policy: "strip_all"`, 1)
+	if err := validateServiceConfig([]byte(invalid), fixtureEnv); err == nil {
+		t.Fatal("accepted invalid runtime.context.reasoning_policy")
+	}
+}
+
 func TestTOSConfiguration(t *testing.T) {
 	data, err := os.ReadFile("../../configs/mass.example.yaml")
 	if err != nil {

@@ -94,3 +94,58 @@ func TestGatewayImageCacheReusesBlobAcrossSteps(t *testing.T) {
 		t.Fatalf("second call: %v", err)
 	}
 }
+
+func TestGatewayFinishReasonLengthReturnsErrOutputTruncatedWithoutRetry(t *testing.T) {
+	ctx := context.Background()
+	store := memstore.New()
+	var attempts atomic.Int32
+	ctrl := budget.New(budget.Config{MaxSteps: 5, Timeout: time.Minute, MaxInputTokens: 1000, MaxOutput: 64000})
+
+	gw := &Gateway{
+		Client: fakeClient{fn: func(_ context.Context, _ core.ModelRequest, _ func(core.TextDelta) error) (core.ModelReply, error) {
+			attempts.Add(1)
+			in, out := int64(100), int64(32000)
+			return core.ModelReply{
+				FinishReason: "length",
+				Message: core.Message{
+					Role: "assistant",
+					ToolCalls: []core.ToolCall{{
+						ID:        "tc1",
+						Name:      "write_file",
+						Arguments: `{"path":"suite.py","content":"unterminated`,
+					}},
+				},
+				Usage: core.Usage{Input: &in, Output: &out},
+			}, nil
+		}},
+		Store:     store,
+		Budget:    ctrl,
+		SessionID: "s1",
+		RunID:     "r1",
+		Model:     core.ModelConfig{ModelID: "m1", MaxOutputTokens: 32000, MaxAttempts: 3},
+	}
+
+	reply, err := gw.Call(ctx, core.PreparedContext{
+		Meta: core.ProjectionMeta{Purpose: "task", InputTokens: 100},
+	})
+	if !errors.Is(err, core.ErrOutputTruncated) {
+		t.Fatalf("expected ErrOutputTruncated, got %v", err)
+	}
+	if errors.Is(err, core.ErrProtocol) {
+		t.Fatalf("expected ErrOutputTruncated distinct from ErrProtocol")
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("expected no blind retry on length truncation, got attempts=%d", attempts.Load())
+	}
+	if len(reply.Message.ToolCalls) != 1 {
+		t.Fatalf("expected truncated reply tool calls preserved for loop diagnostics, got %+v", reply)
+	}
+	recs, loadErr := store.LoadHistory(ctx, "s1")
+	if loadErr != nil || len(recs) != 1 || recs[0].AssistantStep == nil {
+		t.Fatalf("expected 1 failed assistant step persisted, got recs=%+v err=%v", recs, loadErr)
+	}
+	st := recs[0].AssistantStep
+	if st.Status != "failed" || st.Error != "model_output_truncated" || st.FinishReason != "length" {
+		t.Fatalf("unexpected persisted step: %+v", st)
+	}
+}

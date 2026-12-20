@@ -39,6 +39,7 @@ runtime:
   snapshot_timeout: "60s"
   context:
     emergency_target_percent: 80 # Target context utilization after overflow (10..95).
+    reasoning_policy: "cross_turn_strip" # cross_turn_strip (default: strip prior-run reasoning, keep intra-run) | preserve_all.
   subagent:
     max_depth: 1
     max_summary_tokens: 4000

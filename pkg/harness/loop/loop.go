@@ -88,11 +88,14 @@ func (e *Executor) gatesActive() bool {
 	return e.Gates != nil && e.Gates.HasGates() && e.Facts != nil
 }
 
+const maxOutputTruncateRecoveries = 2
+
 func (e *Executor) Execute(ctx context.Context, stepsCompleted int) (core.Outcome, error) {
 	maxSteps := e.MaxSteps
 	if maxSteps <= 0 {
 		maxSteps = 1
 	}
+	truncateRecoveries := 0
 	for step := stepsCompleted; step < maxSteps; step++ {
 		if e.Control != nil {
 			if err := e.Control.Check(ctx); err != nil {
@@ -155,6 +158,29 @@ func (e *Executor) Execute(ctx context.Context, stepsCompleted int) (core.Outcom
 				}
 				reply, err = e.Model.Call(ctx, compacted)
 			}
+		}
+		if errors.Is(err, core.ErrOutputTruncated) && truncateRecoveries < maxOutputTruncateRecoveries && step+1 < maxSteps {
+			truncateRecoveries++
+			hasToolCalls := len(reply.Message.ToolCalls) > 0
+			var outTokens int64
+			if reply.Usage.Output != nil {
+				outTokens = *reply.Usage.Output
+			}
+			e.obs().Emit(ctx, core.Event{
+				Kind:      core.EventDiagnostic,
+				Timestamp: time.Now().UTC(),
+				SessionID: e.SessionID,
+				RunID:     e.RunID,
+				Step:      step,
+				Level:     "warn",
+				Purpose:   "loop.output_truncated_recovery",
+				Message:   fmt.Sprintf("attempt=%d/%d output_tokens=%d has_tool_calls=%t", truncateRecoveries, maxOutputTruncateRecoveries, outTokens, hasToolCalls),
+			})
+			noticeText := buildOutputTruncatedNotice(hasToolCalls)
+			if noticeErr := e.appendGateNotice(ctx, "output_truncated", "output_limit", noticeText, ""); noticeErr != nil {
+				return core.Outcome{}, noticeErr
+			}
+			continue
 		}
 		if err != nil {
 			return core.Outcome{}, err
@@ -409,6 +435,13 @@ func (e *Executor) handleBeforeStop(ctx context.Context, step int) (bool, core.O
 	}
 
 	return false, core.Outcome{}, nil
+}
+
+func buildOutputTruncatedNotice(hasToolCalls bool) string {
+	if hasToolCalls {
+		return "Your previous response hit max_output_tokens (finish_reason=length), so the incomplete tool call was discarded with no side effects. Do not repeat an oversized single-shot write_file call. Split large code or test files into smaller modules, or write a concise skeleton with write_file first and populate sections incrementally using edit_file."
+	}
+	return "Your previous response hit max_output_tokens (finish_reason=length) and was discarded. Provide a more concise response, or break the remaining work into smaller incremental steps."
 }
 
 func (e *Executor) appendGateNotice(ctx context.Context, kind, gateName, text, attachToCallID string) error {

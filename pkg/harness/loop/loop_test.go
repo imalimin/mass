@@ -3,10 +3,12 @@ package loop
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/imalimin/mass/pkg/harness/core"
+	"github.com/imalimin/mass/pkg/harness/memstore"
 )
 
 type stubPreparer struct{}
@@ -100,5 +102,160 @@ func TestLoopReturnsBudgetExceededAtMaxSteps(t *testing.T) {
 	_, err := exec.Execute(context.Background(), 2)
 	if !errors.Is(err, core.ErrBudget) {
 		t.Fatalf("expected ErrBudget, got %v", err)
+	}
+}
+
+type seqModelWithErr struct {
+	steps []struct {
+		reply core.ModelReply
+		err   error
+	}
+	idx int
+}
+
+func (m *seqModelWithErr) Call(context.Context, core.PreparedContext) (core.ModelReply, error) {
+	s := m.steps[m.idx]
+	m.idx++
+	return s.reply, s.err
+}
+
+type captureObserver struct {
+	events []core.Event
+}
+
+func (o *captureObserver) Emit(_ context.Context, ev core.Event) {
+	o.events = append(o.events, ev)
+}
+
+func TestLoopRecoversFromOutputTruncatedWithNotice(t *testing.T) {
+	ctx := context.Background()
+	store := memstore.New()
+	obs := &captureObserver{}
+	outTokens := int64(32000)
+	model := &seqModelWithErr{
+		steps: []struct {
+			reply core.ModelReply
+			err   error
+		}{
+			{
+				reply: core.ModelReply{
+					FinishReason: "length",
+					Message: core.Message{
+						Role:      "assistant",
+						ToolCalls: []core.ToolCall{{ID: "tc1", Name: "write_file", Arguments: `{"path":"big.py"`}},
+					},
+					Usage: core.Usage{Output: &outTokens},
+				},
+				err: core.ErrOutputTruncated,
+			},
+			{
+				reply: core.ModelReply{
+					ResponseEventID: "resp2",
+					FinishReason:    "stop",
+					Message:         core.Message{Role: "assistant", Content: "split cleanly"},
+				},
+			},
+		},
+	}
+	exec := &Executor{
+		Planner:   stubPreparer{},
+		Model:     model,
+		Tools:     &recordDispatcher{},
+		Store:     store,
+		Observer:  obs,
+		SessionID: "s1",
+		RunID:     "r1",
+		MaxSteps:  5,
+	}
+
+	out, err := exec.Execute(ctx, 0)
+	if err != nil {
+		t.Fatalf("expected recovery, got err=%v", err)
+	}
+	if out.Status != "succeeded" || out.FinalText != "split cleanly" || out.StepsCompleted != 2 {
+		t.Fatalf("unexpected outcome: %+v", out)
+	}
+	recs, err := store.LoadHistory(ctx, "s1")
+	if err != nil || len(recs) != 1 || recs[0].Kind != core.RecordSystemNotice || recs[0].SystemNotice == nil {
+		t.Fatalf("expected 1 system notice record, got %+v err=%v", recs, err)
+	}
+	n := recs[0].SystemNotice
+	if n.Kind != "output_truncated" || n.AttachToCallID != "" || !strings.Contains(n.Text, "edit_file") {
+		t.Fatalf("unexpected notice: %+v", n)
+	}
+	foundDiag := false
+	for _, ev := range obs.events {
+		if ev.Kind == core.EventDiagnostic && ev.Purpose == "loop.output_truncated_recovery" {
+			foundDiag = true
+		}
+	}
+	if !foundDiag {
+		t.Fatalf("expected diagnostic event for output_truncated_recovery, got %+v", obs.events)
+	}
+}
+
+func TestLoopFailsAfterOutputTruncatedRecoveryLimit(t *testing.T) {
+	ctx := context.Background()
+	store := memstore.New()
+	trunc := struct {
+		reply core.ModelReply
+		err   error
+	}{
+		reply: core.ModelReply{FinishReason: "length", Message: core.Message{Role: "assistant", Content: "partial"}},
+		err:   core.ErrOutputTruncated,
+	}
+	model := &seqModelWithErr{
+		steps: []struct {
+			reply core.ModelReply
+			err   error
+		}{trunc, trunc, trunc, trunc},
+	}
+	exec := &Executor{
+		Planner:   stubPreparer{},
+		Model:     model,
+		Tools:     &recordDispatcher{},
+		Store:     store,
+		SessionID: "s1",
+		RunID:     "r1",
+		MaxSteps:  6,
+	}
+
+	_, err := exec.Execute(ctx, 0)
+	if !errors.Is(err, core.ErrOutputTruncated) {
+		t.Fatalf("expected ErrOutputTruncated after limit, got %v", err)
+	}
+	if model.idx != maxOutputTruncateRecoveries+1 {
+		t.Fatalf("expected %d model calls, got %d", maxOutputTruncateRecoveries+1, model.idx)
+	}
+}
+
+func TestLoopDoesNotRecoverOutputTruncatedOnLastStep(t *testing.T) {
+	ctx := context.Background()
+	store := memstore.New()
+	model := &seqModelWithErr{
+		steps: []struct {
+			reply core.ModelReply
+			err   error
+		}{{
+			reply: core.ModelReply{FinishReason: "length"},
+			err:   core.ErrOutputTruncated,
+		}},
+	}
+	exec := &Executor{
+		Planner:   stubPreparer{},
+		Model:     model,
+		Tools:     &recordDispatcher{},
+		Store:     store,
+		SessionID: "s1",
+		RunID:     "r1",
+		MaxSteps:  1,
+	}
+	_, err := exec.Execute(ctx, 0)
+	if !errors.Is(err, core.ErrOutputTruncated) {
+		t.Fatalf("expected ErrOutputTruncated on last step, got %v", err)
+	}
+	recs, _ := store.LoadHistory(ctx, "s1")
+	if len(recs) != 0 {
+		t.Fatalf("expected no recovery notice on last step, got %+v", recs)
 	}
 }

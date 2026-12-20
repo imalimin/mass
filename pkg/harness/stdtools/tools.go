@@ -270,7 +270,7 @@ func (t *writeFileTool) Spec() core.ToolSpec {
 	return core.ToolSpec{
 		Name:        core.WriteFileTool,
 		Version:     "1",
-		Description: "Create or overwrite a UTF-8 file (up to 1 MiB), creating parent directories automatically.",
+		Description: "Create or overwrite a UTF-8 file, creating parent directories automatically. Keep each write_file call concise (roughly under ~250 lines / ~12 KB) to avoid hitting model output token limits; for larger files, split into smaller modules or write a clean skeleton with write_file and populate sections incrementally with edit_file.",
 		Schema: objSchema(map[string]any{
 			"path":    pathProp(),
 			"content": map[string]any{"type": "string", "maxLength": 1048576},

@@ -834,6 +834,8 @@ func mapHarnessError(err error) error {
 		return run.ErrUnavailable
 	case errors.Is(err, harness.ErrProtocol):
 		return run.ErrProtocol
+	case errors.Is(err, harness.ErrOutputTruncated):
+		return run.ErrOutputTruncated
 	case errors.Is(err, harness.ErrUnknownEffect):
 		return run.ErrUnknownEffect
 	case errors.Is(err, harness.ErrCodeTimeout):

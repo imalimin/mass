@@ -123,6 +123,7 @@ func Code(err error) string {
 		run.ErrOverflow, harness.ErrOverflow,
 		run.ErrCancelled, harness.ErrCancelled,
 		run.ErrProtocol, harness.ErrProtocol,
+		run.ErrOutputTruncated, harness.ErrOutputTruncated,
 		run.ErrTool, harness.ErrTool,
 		run.ErrUnavailable, harness.ErrUnavailable,
 		run.ErrPermission,

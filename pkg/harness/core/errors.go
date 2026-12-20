@@ -9,6 +9,7 @@ var (
 	ErrOverflow           = errors.New("context_overflow")
 	ErrUnavailable        = errors.New("runtime_unavailable")
 	ErrProtocol           = errors.New("model_protocol_error")
+	ErrOutputTruncated    = errors.New("model_output_truncated")
 	ErrUnknownEffect      = errors.New("tool_effect_unknown")
 	ErrCodeTimeout        = errors.New("code_timeout")
 	ErrNetworkTimeout     = errors.New("network_timeout")

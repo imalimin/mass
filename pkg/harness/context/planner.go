@@ -49,6 +49,7 @@ func (p *Planner) projector() *Projector {
 		ExcerptBytes:         p.Request.Budget.ContextExcerptBytes,
 		SubagentExcerptBytes: core.SubagentResultExcerptBytes(p.Request.Budget.SubagentMaxSummary),
 		MaxToolImages:        p.Request.Budget.MaxToolImages,
+		ReasoningPolicy:      p.Request.Budget.ReasoningPolicy,
 	}
 }
 

@@ -453,6 +453,9 @@ func buildMessages(ctx context.Context, msgs []core.Message, loader core.ImageLo
 					"role":    nativeObj["role"],
 					"content": nativeObj["content"],
 				}
+				if rc, ok := nativeObj["reasoning_content"].(string); ok && rc != "" {
+					clean["reasoning_content"] = rc
+				}
 				if tc, ok := nativeObj["tool_calls"]; ok && tc != nil {
 					clean["tool_calls"] = tc
 				}

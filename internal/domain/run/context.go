@@ -21,6 +21,9 @@ const (
 	CompactAllPrior               = "all_prior"
 	EmergencyOverflow             = "emergency_overflow"
 	DefaultEmergencyTargetPercent = 80
+	ReasoningPolicyCrossTurnStrip = "cross_turn_strip"
+	ReasoningPolicyPreserveAll    = "preserve_all"
+	DefaultReasoningPolicy        = ReasoningPolicyCrossTurnStrip
 )
 
 type CompactRequest struct {

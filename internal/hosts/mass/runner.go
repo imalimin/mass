@@ -43,6 +43,7 @@ type RunnerConfig struct {
 	InlineBytes            int
 	ContextExcerptBytes    int
 	EmergencyTargetPercent int
+	ReasoningPolicy        string
 	SubagentMaxDepth       int
 	SubagentMaxSummary     int
 	GatesEnabled           *bool // nil defaults to true
@@ -276,6 +277,7 @@ func buildRunRequest(s run.Snapshot, def run.Definition, cfg RunnerConfig) harne
 			MaxInputTokens:         s.Definition.MaxInputTokens,
 			Compression:            s.Definition.Compression,
 			EmergencyTargetPercent: cfg.EmergencyTargetPercent,
+			ReasoningPolicy:        cfg.ReasoningPolicy,
 			CommandTimeout:         time.Duration(s.Definition.ToolPolicy.TimeoutMS) * time.Millisecond,
 			MaxLogBytes:            s.Definition.ToolPolicy.MaxLogBytes,
 			InlineBytes:            cfg.InlineBytes,
