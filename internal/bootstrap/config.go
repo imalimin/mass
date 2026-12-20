@@ -74,6 +74,7 @@ type Config struct {
 		Context           struct {
 			EmergencyTargetPercent int    `yaml:"emergency_target_percent"`
 			ReasoningPolicy        string `yaml:"reasoning_policy"`
+			MaxToolImages          int    `yaml:"max_tool_images"`
 		} `yaml:"context"`
 		Subagent struct {
 			MaxDepth         int `yaml:"max_depth"`
@@ -155,6 +156,7 @@ func ParseConfig(data []byte) (Config, error) {
 	c.LLM.Timeout = ark.DefaultTimeout
 	c.Runtime.Context.EmergencyTargetPercent = run.DefaultEmergencyTargetPercent
 	c.Runtime.Context.ReasoningPolicy = run.DefaultReasoningPolicy
+	c.Runtime.Context.MaxToolImages = run.DefaultMaxToolImages
 	c.Runtime.Subagent.MaxDepth = 1
 	c.Runtime.Subagent.MaxSummaryTokens = run.DefaultSubagentMaxSummaryTokens
 	c.Tools.Output.ContextExcerptBytes = run.DefaultToolContextExcerptBytes
@@ -239,6 +241,9 @@ func (c Config) ValidateService(getenv func(string) string) error {
 	}
 	if c.Runtime.Context.ReasoningPolicy != run.ReasoningPolicyCrossTurnStrip && c.Runtime.Context.ReasoningPolicy != run.ReasoningPolicyPreserveAll {
 		return errors.New("runtime.context.reasoning_policy must be cross_turn_strip or preserve_all")
+	}
+	if c.Runtime.Context.MaxToolImages < 0 {
+		return errors.New("runtime.context.max_tool_images must be >= 0")
 	}
 	if c.Runtime.Subagent.MaxDepth < 1 || c.Runtime.Subagent.MaxDepth > 5 {
 		return errors.New("runtime.subagent.max_depth must be between 1 and 5")

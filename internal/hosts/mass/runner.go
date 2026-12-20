@@ -43,6 +43,7 @@ type RunnerConfig struct {
 	ContextExcerptBytes    int
 	EmergencyTargetPercent int
 	ReasoningPolicy        string
+	MaxToolImages          int
 	SubagentMaxDepth       int
 	SubagentMaxSummary     int
 	GatesEnabled           *bool // nil defaults to true
@@ -268,6 +269,7 @@ func buildRunRequest(s run.Snapshot, def run.Definition, cfg RunnerConfig) harne
 			Compression:            s.Definition.Compression,
 			EmergencyTargetPercent: cfg.EmergencyTargetPercent,
 			ReasoningPolicy:        cfg.ReasoningPolicy,
+			MaxToolImages:          cfg.MaxToolImages,
 			CommandTimeout:         time.Duration(s.Definition.ToolPolicy.TimeoutMS) * time.Millisecond,
 			MaxLogBytes:            s.Definition.ToolPolicy.MaxLogBytes,
 			InlineBytes:            cfg.InlineBytes,

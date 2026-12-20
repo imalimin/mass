@@ -358,6 +358,38 @@ func TestReasoningPolicyConfiguration(t *testing.T) {
 	}
 }
 
+func TestMaxToolImagesConfiguration(t *testing.T) {
+	data, err := os.ReadFile("../../configs/mass.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := ParseConfig(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Runtime.Context.MaxToolImages != 0 {
+		t.Fatalf("default max_tool_images = %d, want 0 (disabled)", base.Runtime.Context.MaxToolImages)
+	}
+
+	// Omitting max_tool_images defaults to 0 (disabled).
+	omitted, err := ParseConfig([]byte("runtime:\n  context:\n    emergency_target_percent: 80\n"))
+	if err != nil || omitted.Runtime.Context.MaxToolImages != 0 {
+		t.Fatalf("omitted max_tool_images = %d, err = %v", omitted.Runtime.Context.MaxToolImages, err)
+	}
+
+	// Positive max_tool_images passes validation.
+	enabled := strings.Replace(string(data), "max_tool_images: 0", "max_tool_images: 10", 1)
+	if err := validateServiceConfig([]byte(enabled), fixtureEnv); err != nil {
+		t.Fatalf("rejected valid max_tool_images=10: %v", err)
+	}
+
+	// Negative max_tool_images is rejected.
+	invalid := strings.Replace(string(data), "max_tool_images: 0", "max_tool_images: -1", 1)
+	if err := validateServiceConfig([]byte(invalid), fixtureEnv); err == nil {
+		t.Fatal("accepted negative runtime.context.max_tool_images")
+	}
+}
+
 func TestTOSConfiguration(t *testing.T) {
 	data, err := os.ReadFile("../../configs/mass.example.yaml")
 	if err != nil {

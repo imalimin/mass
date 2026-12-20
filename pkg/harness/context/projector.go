@@ -102,7 +102,10 @@ func (p *Projector) effectiveReasoningPolicy(req core.RunRequest) string {
 	return policy
 }
 
-func (p *Projector) maxToolImages() int {
+func (p *Projector) maxToolImages(req core.RunRequest) int {
+	if req.Budget.MaxToolImages > 0 {
+		return req.Budget.MaxToolImages
+	}
 	if p != nil && p.MaxToolImages > 0 {
 		return p.MaxToolImages
 	}
@@ -123,7 +126,7 @@ func (p *Projector) subagentExcerptLimit() int {
 	return core.SubagentResultExcerptBytes(0)
 }
 
-func configDigest(req core.RunRequest, tools []core.ToolSpec, reasoningPolicy string) string {
+func configDigest(req core.RunRequest, tools []core.ToolSpec, reasoningPolicy string, maxToolImages int) string {
 	return core.Digest(struct {
 		Model           core.ModelConfig
 		Prompt          string
@@ -131,6 +134,7 @@ func configDigest(req core.RunRequest, tools []core.ToolSpec, reasoningPolicy st
 		Output          int
 		Compression     string
 		ReasoningPolicy string
+		MaxToolImages   int `json:",omitempty"`
 		ToolsSHA        string
 	}{
 		Model:           req.Model,
@@ -139,6 +143,7 @@ func configDigest(req core.RunRequest, tools []core.ToolSpec, reasoningPolicy st
 		Output:          req.Model.MaxOutputTokens,
 		Compression:     req.Budget.Compression,
 		ReasoningPolicy: reasoningPolicy,
+		MaxToolImages:   maxToolImages,
 		ToolsSHA:        core.Digest(tools),
 	})
 }
@@ -158,10 +163,11 @@ func (p *Projector) Project(ctx context.Context, req core.RunRequest, records []
 
 	reasoningPolicy := p.effectiveReasoningPolicy(req)
 	stripCrossTurn := reasoningPolicy != core.ReasoningPolicyPreserveAll
+	maxToolImages := p.maxToolImages(req)
 
 	modelSHA := core.Digest(req.Model)
 	toolsSHA := core.Digest(tools)
-	effSHA := configDigest(req, tools, reasoningPolicy)
+	effSHA := configDigest(req, tools, reasoningPolicy, maxToolImages)
 
 	meta := core.ProjectionMeta{
 		Purpose:            "task",
@@ -425,7 +431,10 @@ func (p *Projector) Project(ctx context.Context, req core.RunRequest, records []
 		result.Meta.PrefixChangeReason = "reasoning_stripped"
 	}
 
-	applyToolImageWindow(&result, synthMsgs, p.maxToolImages())
+	if applyToolImageWindow(&result, synthMsgs, maxToolImages) && result.Meta.PrefixChangeReason == "append" {
+		result.Meta.Epoch = parentEpoch + 1
+		result.Meta.PrefixChangeReason = "tool_images_evicted"
+	}
 	cal := Calibrate(records, modelSHA)
 	FinalizeWithCalibration(&result, cal)
 	if result.Meta.InputTokens > BudgetTokens(req) {
@@ -668,16 +677,16 @@ func buildToolImageMessage(entries []toolImageEntry) core.Message {
 	return core.Message{Role: "user", Content: text, Parts: parts}
 }
 
-func applyToolImageWindow(result *core.PreparedContext, synthMsgs []syntheticToolImageMsg, limit int) {
+func applyToolImageWindow(result *core.PreparedContext, synthMsgs []syntheticToolImageMsg, limit int) bool {
 	if len(synthMsgs) == 0 || limit <= 0 {
-		return
+		return false
 	}
 	total := 0
 	for _, sm := range synthMsgs {
 		total += len(sm.entries)
 	}
 	if total <= limit {
-		return
+		return false
 	}
 	drop := total - limit
 	removed := map[int]bool{}
@@ -701,7 +710,7 @@ func applyToolImageWindow(result *core.PreparedContext, synthMsgs []syntheticToo
 			b := &result.Meta.Blocks[bi]
 			b.Digest = core.Digest(result.Messages[b.Start:b.End])
 		}
-		return
+		return true
 	}
 	newMsgs := make([]core.Message, 0, len(result.Messages)-len(removed))
 	for bi := range result.Meta.Blocks {
@@ -722,6 +731,7 @@ func applyToolImageWindow(result *core.PreparedContext, synthMsgs []syntheticToo
 		}
 	}
 	result.Messages = newMsgs
+	return true
 }
 
 // EstimateImagePartTokens estimates visual input tokens using 28x28 dynamic patch scaling.

@@ -533,3 +533,167 @@ func mustJSONString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestProjectorToolImagesDefaultDisabledAndOptInEviction(t *testing.T) {
+	ctx := context.Background()
+	model := core.ModelConfig{ModelID: "m1", ContextWindow: 128000, MaxOutputTokens: 4096}
+	req := core.RunRequest{
+		SessionID:    "s-img",
+		RunID:        "run-1",
+		SystemPrompt: "Inspect screenshots.",
+		Model:        model,
+		Budget:       core.BudgetConfig{MaxInputTokens: 100000},
+	}
+
+	countToolImages := func(msgs []core.Message) int {
+		n := 0
+		for _, m := range msgs {
+			for _, part := range m.Parts {
+				if part.Type == "image" && part.Image != nil {
+					n++
+				}
+			}
+		}
+		return n
+	}
+
+	recs := []core.Record{
+		{Sequence: 1, EventID: "u1", RunID: "run-1", Kind: core.RecordUserTurn, UserTurn: &core.UserTurnRecord{Text: "check app"}},
+	}
+
+	proj := &Projector{}
+	prev, err := proj.Project(ctx, req, recs, nil)
+	if err != nil {
+		t.Fatalf("initial project: %v", err)
+	}
+	prev.Meta.ID = "proj-0"
+
+	// Default (MaxToolImages=0): appending 6 screenshot steps keeps all 6 images intact,
+	// preserves every historical block digest, keeps Epoch=1 and PrefixChangeReason="append".
+	seq := int64(2)
+	for step := 1; step <= 6; step++ {
+		aid := "a" + string(rune('0'+step))
+		cid := "c" + string(rune('0'+step))
+		tid := "t" + string(rune('0'+step))
+		prevMeta := prev.Meta
+		inTok := int64(prevMeta.InputTokens)
+		recs = append(recs,
+			core.Record{
+				Sequence: seq,
+				EventID:  aid,
+				RunID:    "run-1",
+				Kind:     core.RecordAssistantStep,
+				AssistantStep: &core.AssistantStepRecord{
+					Step:         step,
+					Status:       "succeeded",
+					FinishReason: "tool_calls",
+					Message: core.Message{
+						Role:      "assistant",
+						ToolCalls: []core.ToolCall{{ID: cid, NativeID: cid, Name: "read_file", Arguments: `{"path":"screen.jpg"}`, ResponseEventID: aid}},
+					},
+					Usage:      core.Usage{Input: &inTok},
+					Projection: &prevMeta,
+				},
+			},
+			core.Record{
+				Sequence: seq + 1,
+				EventID:  tid,
+				RunID:    "run-1",
+				Kind:     core.RecordToolOutcome,
+				ToolOutcome: &core.ToolOutcomeRecord{
+					CallID:          cid,
+					NativeCallID:    cid,
+					ResponseEventID: aid,
+					ToolName:        "read_file",
+					Status:          "completed",
+					SideEffect:      "none",
+					Complete:        true,
+					Data:            json.RawMessage(`{"ok":true}`),
+					Images: []core.ImagePart{{
+						Name:      "screen-" + string(rune('0'+step)) + ".jpg",
+						MediaType: "image/jpeg",
+						Width:     720,
+						Height:    1600,
+						Path:      "images/screen_" + string(rune('0'+step)) + ".jpg",
+						Ref:       core.BlobRef{ID: "blob-" + string(rune('0'+step)), SHA256: strings.Repeat("a", 64)},
+					}},
+				},
+			},
+		)
+		seq += 2
+
+		next, err := proj.Project(ctx, req, recs, nil)
+		if err != nil {
+			t.Fatalf("step %d project: %v", step, err)
+		}
+		next.Meta.ID = "proj-" + string(rune('0'+step))
+		if got := countToolImages(next.Messages); got != step {
+			t.Fatalf("step %d tool image count = %d, want %d (default eviction must be disabled)", step, got, step)
+		}
+		if next.Meta.Epoch != 1 || next.Meta.PrefixChangeReason != "append" {
+			t.Fatalf("step %d expected epoch=1 reason=append, got epoch=%d reason=%q", step, next.Meta.Epoch, next.Meta.PrefixChangeReason)
+		}
+		for bi := range prev.Meta.Blocks {
+			if next.Meta.Blocks[bi].Digest != prev.Meta.Blocks[bi].Digest {
+				t.Fatalf("step %d mutated historical block %d digest", step, bi)
+			}
+		}
+		prev = next
+	}
+
+	// Compaction (compact_context) removes all historical tool images through SummaryThrough.
+	compactedRecs := append(slices.Clone(recs), core.Record{
+		Sequence: seq,
+		EventID:  "sum-img",
+		RunID:    "run-1",
+		Kind:     core.RecordContextSummary,
+		ContextSummary: &core.ContextSummaryRecord{
+			Summary: core.ContextSummary{
+				Scope:   core.CompactRecentSteps,
+				Text:    "Summarized earlier screenshots.",
+				Through: seq - 3, // keeps only step 6 (seq-2, seq-1)
+			},
+		},
+	})
+	compacted, err := proj.Project(ctx, req, compactedRecs, nil)
+	if err != nil {
+		t.Fatalf("compacted project: %v", err)
+	}
+	if got := countToolImages(compacted.Messages); got != 1 {
+		t.Fatalf("post-compaction tool image count = %d, want 1", got)
+	}
+	if compacted.Meta.Epoch != 2 || compacted.Meta.PrefixChangeReason != "history_compressed" {
+		t.Fatalf("post-compaction meta = (epoch=%d, reason=%q), want (2, history_compressed)", compacted.Meta.Epoch, compacted.Meta.PrefixChangeReason)
+	}
+
+	// Opt-in MaxToolImages > 0: when exceeding limit, evicts oldest images, bumps Epoch,
+	// and reports PrefixChangeReason = "tool_images_evicted".
+	reqLimited := req
+	reqLimited.Budget.MaxToolImages = 3
+	// Seed a baseline projection under MaxToolImages=3 with 3 images so configDigest matches.
+	base3Recs := slices.Clone(recs[:7]) // u1 + 3 steps (6 records)
+	p3, err := proj.Project(ctx, reqLimited, base3Recs, nil)
+	if err != nil {
+		t.Fatalf("limited 3-image project: %v", err)
+	}
+	p3.Meta.ID = "proj-lim-3"
+	step4Recs := append(base3Recs, recs[7], recs[8])
+	step4Recs[7].AssistantStep = &core.AssistantStepRecord{
+		Step:         step4Recs[7].AssistantStep.Step,
+		Status:       step4Recs[7].AssistantStep.Status,
+		FinishReason: step4Recs[7].AssistantStep.FinishReason,
+		Message:      step4Recs[7].AssistantStep.Message,
+		Usage:        step4Recs[7].AssistantStep.Usage,
+		Projection:   &p3.Meta,
+	}
+	p4, err := proj.Project(ctx, reqLimited, step4Recs, nil)
+	if err != nil {
+		t.Fatalf("limited 4-image project: %v", err)
+	}
+	if got := countToolImages(p4.Messages); got != 3 {
+		t.Fatalf("limited tool image count = %d, want 3", got)
+	}
+	if p4.Meta.Epoch != p3.Meta.Epoch+1 || p4.Meta.PrefixChangeReason != "tool_images_evicted" {
+		t.Fatalf("eviction meta = (epoch=%d, reason=%q), want (epoch=%d, tool_images_evicted)", p4.Meta.Epoch, p4.Meta.PrefixChangeReason, p3.Meta.Epoch+1)
+	}
+}

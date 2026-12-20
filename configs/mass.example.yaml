@@ -40,6 +40,7 @@ runtime:
   context:
     emergency_target_percent: 80 # Target context utilization after overflow (10..95).
     reasoning_policy: "cross_turn_strip" # cross_turn_strip (default: strip prior-run reasoning, keep intra-run) | preserve_all.
+    max_tool_images: 0 # 0 disables mid-context tool image eviction (default: keep all tool images and let compact_context handle history cleanup); >0 keeps only the N most recent tool images.
   subagent:
     max_depth: 1
     max_summary_tokens: 4000

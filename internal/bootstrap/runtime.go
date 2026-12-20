@@ -439,6 +439,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			ContextExcerptBytes:    c.Tools.Output.ContextExcerptBytes,
 			EmergencyTargetPercent: c.Runtime.Context.EmergencyTargetPercent,
 			ReasoningPolicy:        c.Runtime.Context.ReasoningPolicy,
+			MaxToolImages:          c.Runtime.Context.MaxToolImages,
 			SubagentMaxDepth:       max(1, c.Runtime.Subagent.MaxDepth),
 			SubagentMaxSummary:     c.Runtime.Subagent.MaxSummaryTokens,
 			GatesEnabled:           c.Runtime.Gates.Enabled,

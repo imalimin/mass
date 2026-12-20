@@ -298,6 +298,8 @@ function phaseLabel(reason: string): string {
     append: '正常追加',
     history_compressed: '压缩切换',
     configuration_changed: '配置切换',
+    reasoning_stripped: '思考裁剪',
+    tool_images_evicted: '图片裁剪',
     legacy: '历史记录',
   }
   return map[reason] ?? reason

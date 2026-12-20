@@ -18,7 +18,7 @@ const (
 	MaxImageUploadBytes  = 20 << 20
 	MaxImageDecodePixels = 16_000_000
 	MaxImagesPerTurn     = 8
-	DefaultMaxToolImages = 3
+	DefaultMaxToolImages = 0
 	MaxImageDimension    = 16384
 	ImageDirName         = "images"
 )
