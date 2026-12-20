@@ -17,6 +17,18 @@ import (
 	"github.com/imalimin/mass/internal/resource/trace"
 )
 
+func (r *Runtime) findSessionRequest(ctx context.Context, actor, space, key, digest string) (string, bool, error) {
+	var session, previous string
+	err := r.DB.DB.QueryRowContext(ctx, "SELECT id,request_digest FROM sessions WHERE space_id=? AND actor_id=? AND request_key=?", space, actor, key).Scan(&session, &previous)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err == nil && digest != previous {
+		err = storage.ErrConflict
+	}
+	return session, err == nil, err
+}
+
 func (r *Runtime) FindRuntimeRequest(ctx context.Context, actor, space, operation, key, digest string) (string, string, bool, error) {
 	if operation == "run" {
 		// The accepting path checks the request key in the target session while locked.
@@ -25,15 +37,8 @@ func (r *Runtime) FindRuntimeRequest(ctx context.Context, actor, space, operatio
 	if err := r.access(ctx, actor, space); err != nil {
 		return "", "", false, err
 	}
-	var session, previous string
-	err := r.DB.DB.QueryRowContext(ctx, "SELECT id,request_digest FROM sessions WHERE space_id=? AND actor_id=? AND request_key=?", space, actor, key).Scan(&session, &previous)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", false, nil
-	}
-	if err == nil && digest != previous {
-		err = storage.ErrConflict
-	}
-	return session, "", err == nil, err
+	session, found, err := r.findSessionRequest(ctx, actor, space, key, digest)
+	return session, "", found, err
 }
 
 func (r *Runtime) FindRunRequest(ctx context.Context, actor, space, session, key, digest string) (string, bool, error) {
@@ -65,7 +70,174 @@ func (r *Runtime) inlineBytes(space, id string) ([]byte, error) {
 	return v.(inline).raw, nil
 }
 
+func (r *Runtime) loadStartedSessionRun(ctx context.Context, space, sessionID string) (run.Session, run.View, error) {
+	s, err := r.lock(ctx, space, sessionID)
+	if err != nil {
+		return run.Session{}, run.View{}, err
+	}
+	var runID string
+	var earliest time.Time
+	for _, st := range s.runs {
+		if runID == "" || st.view.CreatedAt.Before(earliest) || (st.view.CreatedAt.Equal(earliest) && st.view.ID < runID) {
+			runID, earliest = st.view.ID, st.view.CreatedAt
+		}
+	}
+	if runID == "" {
+		s.Unlock()
+		return run.Session{}, run.View{}, identity.ErrNotFound
+	}
+	if err := r.ensureRun(ctx, s, runID); err != nil {
+		s.Unlock()
+		return run.Session{}, run.View{}, err
+	}
+	sess := s.session
+	v, err := view(s, runID)
+	s.Unlock()
+	if err != nil {
+		return run.Session{}, run.View{}, err
+	}
+	r.enrichRunView(ctx, &v)
+	return sess, v, nil
+}
+
+// AcceptSessionRun atomically commits session_created (seq=1) and run_accepted (seq=2)
+// in a single session.jsonl upload followed by a single MariaDB transaction for
+// the sessions and runs index rows.
+func (r *Runtime) AcceptSessionRun(ctx context.Context, actor, space, key, digest string, batch journal.Batch) (run.Session, run.View, error) {
+	if err := r.access(ctx, actor, space); err != nil {
+		return run.Session{}, run.View{}, err
+	}
+	if batch.SpaceID != space || len(batch.Events) != 3 ||
+		batch.Events[0].Type != "session.created" ||
+		batch.Events[1].Type != "user.message.accepted" ||
+		batch.Events[2].Type != "run.created" {
+		return run.Session{}, run.View{}, storage.ErrInvalid
+	}
+	r.create.Lock()
+	defer r.create.Unlock()
+	if existingID, ok, err := r.findSessionRequest(ctx, actor, space, key, digest); err != nil {
+		return run.Session{}, run.View{}, err
+	} else if ok {
+		return r.loadStartedSessionRun(ctx, space, existingID)
+	}
+	sessionEvent, msgEvent, runEvent := batch.Events[0], batch.Events[1], batch.Events[2]
+	sd := fromJSON[journal.SessionData](sessionEvent.Data)
+	if sd.DefinitionRef == nil {
+		return run.Session{}, run.View{}, storage.ErrInvalid
+	}
+	message := fromJSON[journal.UserMessageData](msgEvent.Data)
+	rd := fromJSON[journal.RunData](runEvent.Data)
+	if rd.Snapshot == nil || !storage.ValidShortID(rd.Snapshot.ID) {
+		return run.Session{}, run.View{}, storage.ErrInvalid
+	}
+	defRaw, err := r.inlineBytes(space, sd.DefinitionRef.ObjectID)
+	if err != nil {
+		return run.Session{}, run.View{}, err
+	}
+	defer r.inline.Delete(space + "/" + sd.DefinitionRef.ObjectID)
+	body, err := r.inlineBytes(space, message.ContentID)
+	if err != nil {
+		return run.Session{}, run.View{}, err
+	}
+	defer r.inline.Delete(space + "/" + message.ContentID)
+	if message.Attachments == nil {
+		message.Attachments = []run.Attachment{}
+	}
+	v := rd.Snapshot
+	created := sessionlog.Created{
+		Header:                    sessionlog.Header{Seq: 1, Type: sessionlog.SessionCreated, Role: "system"},
+		DraftRevision:             sd.DraftRevision,
+		DraftSkillPackages:        sd.DraftSkillPackages,
+		AgentSourceSpaceID:        sd.AgentSourceSpaceID,
+		AgentName:                 sd.AgentName,
+		Creativity:                sd.Creativity,
+		Interactive:               sd.Interactive,
+		InteractionTimeoutSeconds: sd.InteractionTimeoutSeconds,
+		SchemaVersion:             1,
+		SessionID:                 batch.SessionID,
+		SpaceID:                   space,
+		AgentID:                   sd.DefinitionID,
+		VersionID:                 sd.VersionID,
+		VersionLabel:              sd.VersionLabel,
+		CreatedAt:                 sessionEvent.OccurredAt,
+		ActorID:                   actor,
+		Title:                     sd.Title,
+		EventID:                   sessionEvent.EventID,
+		Definition:                sessionlog.FixedDefinition(fromJSON[run.Definition](defRaw)),
+	}
+	accepted := sessionlog.Accepted{
+		Header:                    sessionlog.Header{Seq: 2, Type: sessionlog.RunAccepted, Role: "user", RunID: v.ID},
+		ActorID:                   actor,
+		EventID:                   runEvent.EventID,
+		MessageID:                 message.ID,
+		UserEventID:               msgEvent.EventID,
+		AcceptedAt:                v.CreatedAt,
+		RequestKey:                key,
+		RequestDigest:             digest,
+		BaseSnapshotID:            orNil(v.BaseSnapshotID),
+		Interactive:               v.Interactive,
+		InteractionTimeoutSeconds: v.InteractionTimeoutSeconds,
+		WorkspaceCleanup:          v.WorkspaceCleanup,
+		Message:                   sessionlog.Message{Text: string(body), Attachments: message.Attachments},
+		Execution:                 sessionlog.Execution{Build: v.Build, Model: v.Definition.Model, Tools: v.Definition.Tools, ToolPolicy: v.Definition.ToolPolicy, ModelAttempts: v.Definition.ModelAttempts},
+	}
+	s := newConversation()
+	s.loaded = true
+	r.restoreCreated(s, created)
+	r.restoreAccepted(s, accepted)
+	s.session.Hide = sd.Hide
+	if v.CreatedAt.After(s.session.UpdatedAt) {
+		s.session.UpdatedAt = v.CreatedAt
+	}
+	if err := r.commit(ctx, s, v.ID, created, accepted); err != nil {
+		return run.Session{}, run.View{}, err
+	}
+	tx, err := r.DB.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return run.Session{}, run.View{}, err
+	}
+	_, err = tx.ExecContext(ctx,
+		"INSERT INTO sessions(id,space_id,agent_id,actor_id,created_at,updated_at,request_key,request_digest,hide,title,log_seq) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+		batch.SessionID, space, sd.DefinitionID, actor, sessionEvent.OccurredAt, s.session.UpdatedAt, key, digest, sd.Hide, nullableTitle(s.session.Title), int64(len(s.records)),
+	)
+	if err == nil {
+		err = r.insertRunExec(ctx, tx, batch.SessionID, v.ID)
+	}
+	if err == nil {
+		err = tx.Commit()
+	} else {
+		_ = tx.Rollback()
+	}
+	if err != nil {
+		var me *mysql.MySQLError
+		if errors.As(err, &me) && me.Number == 1062 {
+			existingID, ok, findErr := r.findSessionRequest(ctx, actor, space, key, digest)
+			if findErr != nil {
+				return run.Session{}, run.View{}, findErr
+			}
+			if ok {
+				return r.loadStartedSessionRun(ctx, space, existingID)
+			}
+		}
+		return run.Session{}, run.View{}, err
+	}
+	s.persisted = true
+	s.syncedSeq = int64(len(s.records))
+	s.lastAccess = time.Now()
+	state := s.runs[v.ID]
+	state.view.OwnedLocally = true
+	r.sessions.Store(space+"/"+batch.SessionID, s)
+	return s.session, state.view, nil
+}
+
 func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operation, key, digest string, batch journal.Batch) (string, string, error) {
+	if operation == "session_run" {
+		sess, view, err := r.AcceptSessionRun(ctx, actor, space, key, digest, batch)
+		if err != nil {
+			return "", "", err
+		}
+		return sess.ID, view.ID, nil
+	}
 	if err := r.access(ctx, actor, space); err != nil {
 		return "", "", err
 	}
@@ -75,7 +247,7 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 	if operation == "session" {
 		r.create.Lock()
 		defer r.create.Unlock()
-		id, _, ok, err := r.FindRuntimeRequest(ctx, actor, space, operation, key, digest)
+		id, ok, err := r.findSessionRequest(ctx, actor, space, key, digest)
 		if ok || err != nil {
 			return id, "", err
 		}
@@ -107,7 +279,7 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 		if err != nil {
 			var me *mysql.MySQLError
 			if errors.As(err, &me) && me.Number == 1062 {
-				existingID, _, ok, findErr := r.FindRuntimeRequest(ctx, actor, space, operation, key, digest)
+				existingID, ok, findErr := r.findSessionRequest(ctx, actor, space, key, digest)
 				if ok || findErr != nil {
 					return existingID, "", findErr
 				}
@@ -233,16 +405,24 @@ func (r *Runtime) uploadLocal(ctx context.Context, s *conversation) error {
 	return nil
 }
 
+type sqlExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
 func (r *Runtime) insertRun(ctx context.Context, session, id string) error {
+	return r.insertRunExec(ctx, r.DB.DB, session, id)
+}
+
+func (r *Runtime) insertRunExec(ctx context.Context, exec sqlExecer, session, id string) error {
 	if r.Lease != nil && r.Lease.ID != "" {
 		leaseSec := max(1, int(r.Lease.LeaseDuration()/time.Second))
-		_, err := r.DB.DB.ExecContext(ctx,
+		_, err := exec.ExecContext(ctx,
 			"INSERT INTO runs(id,session_id,status,error_code,owner_node_id,lease_expires_at) VALUES(?,?,'queued','',?,DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND))",
 			id, session, r.Lease.ID, leaseSec,
 		)
 		return err
 	}
-	_, err := r.DB.DB.ExecContext(ctx, "INSERT INTO runs(id,session_id,status,error_code) VALUES(?,?,'queued','')", id, session)
+	_, err := exec.ExecContext(ctx, "INSERT INTO runs(id,session_id,status,error_code) VALUES(?,?,'queued','')", id, session)
 	return err
 }
 
@@ -311,16 +491,20 @@ func batchPersistsSessionLog(batch journal.Batch) bool {
 }
 
 func (r *Runtime) appendEvents(ctx context.Context, batch journal.Batch) ([]journal.Event, error) {
+	return r.appendEventsWithLocker(ctx, batch, r.lock)
+}
+
+func (r *Runtime) appendEventsWithLocker(ctx context.Context, batch journal.Batch, locker func(context.Context, string, string) (*conversation, error)) ([]journal.Event, error) {
 	var items []journal.Event
 	var err error
 	if batchPersistsSessionLog(batch) {
 		err = r.withSessionLock(ctx, batch.SessionID, func(ctx context.Context) error {
 			var e error
-			items, e = r.appendEventsLocked(ctx, batch)
+			items, e = r.appendEventsLocked(ctx, batch, r.lock)
 			return e
 		})
 	} else {
-		items, err = r.appendEventsLocked(ctx, batch)
+		items, err = r.appendEventsLocked(ctx, batch, locker)
 	}
 	if err != nil {
 		return nil, err
@@ -341,13 +525,13 @@ func (r *Runtime) appendEvents(ctx context.Context, batch journal.Batch) ([]jour
 		}
 	}
 	if !terminalOrWaiting && syncRunID != "" {
-		r.syncStepProgress(ctx, syncActor, batch.SpaceID, syncRunID)
+		r.ScheduleStepProgress(syncActor, batch.SpaceID, batch.SessionID, syncRunID)
 	}
 	return items, nil
 }
 
-func (r *Runtime) appendEventsLocked(ctx context.Context, batch journal.Batch) ([]journal.Event, error) {
-	s, err := r.lock(ctx, batch.SpaceID, batch.SessionID)
+func (r *Runtime) appendEventsLocked(ctx context.Context, batch journal.Batch, locker func(context.Context, string, string) (*conversation, error)) ([]journal.Event, error) {
+	s, err := locker(ctx, batch.SpaceID, batch.SessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -720,6 +904,7 @@ func (r *Runtime) pause(ctx context.Context, s *conversation, state *runState, e
 		r.persistFailed(s, waitRecord.RunID, "waiting_index", waitRecord.Seq, err)
 		return err
 	}
+	r.ForgetPrefetchedModel(waitRecord.RunID)
 	r.deleteRunProgress(ctx, waitRecord.RunID)
 	interaction := waitRecord.Interaction
 	state.view.Status = "waiting_input"
@@ -817,6 +1002,7 @@ func (r *Runtime) updateSummary(ctx context.Context, s *conversation, state *run
 		}
 		return err
 	}
+	r.ForgetPrefetchedModel(end.RunID)
 	r.deleteRunProgress(ctx, end.RunID)
 	state.summaryFailure = false
 	state.view.Status, state.view.Error, state.view.FinishedAt, state.view.SnapshotError, state.view.PendingInteraction = end.Status, code, ptr(end.FinishedAt), end.SnapshotError, nil

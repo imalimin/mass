@@ -109,7 +109,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
   const [showJump, setShowJump] = useState(false)
   const olderScroll = useRef<{ top: number; height: number; pageCount: number } | null>(null)
   const composer = useRef<HTMLTextAreaElement>(null), fileInput = useRef<HTMLInputElement>(null)
-  const requestKey = useRef<{ text: string; files: File[]; key: string } | null>(null)
+  const requestKey = useRef<{ text: string; files: File[]; version?: string; key: string } | null>(null)
   const initialAttempted = useRef(false)
   const cleanupKey = useRef<string | null>(null)
   const createKey = useRef<{ version: string; key: string } | null>(null)
@@ -242,6 +242,17 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
         return { run, attachments: [] }
       }
       let target = session.data ?? createdSession
+      if (!target && draft.files.length === 0) {
+        const started = await request<Schema['SessionStartResponse']>(`${base}/sessions/start`, 'POST', {
+          agent_id: agent.id,
+          ...(versionID ? { version_id: versionID } : {}),
+          idempotency_key: draft.key,
+          text: draft.text,
+        })
+        setCreatedSession(started.session)
+        void client.invalidateQueries({ queryKey: ['private', space, 'sessions', agent.id] })
+        return { target: started.session, run: started.run, attachments: [] }
+      }
       if (!target) {
         if (createKey.current?.version !== versionID) createKey.current = { version: versionID, key: newRequestKey() }
         target = await request<Schema['RuntimeSession']>(`${base}/sessions`, 'POST', {
@@ -372,7 +383,9 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
       submitAnswer({ note: text.trim(), clearComposer: true })
       return
     }
-    if (requestKey.current?.text !== text || requestKey.current.files !== files) requestKey.current = { text, files, key: newRequestKey() }
+    if (requestKey.current?.text !== text || requestKey.current.files !== files || requestKey.current.version !== versionID) {
+      requestKey.current = { text, files, version: versionID, key: newRequestKey() }
+    }
     jumpToLatest()
     submit.mutate(requestKey.current, {
       onSuccess: ({ target }) => {

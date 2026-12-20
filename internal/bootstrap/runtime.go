@@ -33,6 +33,28 @@ import (
 	"github.com/imalimin/mass/pkg/harness"
 )
 
+type prefetchedRunCredentials struct {
+	inner    mass.Credentials
+	auth     *identity.Service
+	sessions *storearchive.Runtime
+	run      run.Snapshot
+}
+
+func (c *prefetchedRunCredentials) ResolveRunSecret(ctx context.Context, actor, space string, m run.ModelConfig) ([]byte, string, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", 0, err
+	}
+	if model, ok := c.sessions.TakePrefetchedModel(c.run.ID); ok &&
+		actor == c.run.ActorID && space == c.run.SpaceID && model.ID == m.ID {
+		secretSpace := space
+		if c.run.AgentSourceSpaceID != "" {
+			secretSpace = c.run.AgentSourceSpaceID
+		}
+		return c.auth.OpenRunSecret(secretSpace, model)
+	}
+	return c.inner.ResolveRunSecret(ctx, actor, space, m)
+}
+
 type runtimeLifecycle struct {
 	lease         *mariadb.RuntimeLease
 	supervisor    *orchestrator.Supervisor
@@ -205,6 +227,12 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		Limits: storage.Limits{MaxArchiveFileBytes: c.Storage.MaxObjectBytes, MaxTotalBytes: c.Storage.MaxWorkspaceBytes}}
 	if sessions != nil {
 		workspaceService.Iteration = func(ctx context.Context, actor, space, id string, write func(string, []byte) error) (bool, error) {
+			if creativity, latestSnapshot, loaded := sessions.LoadedSessionCreativity(space, id); loaded {
+				if creativity == nil || creativity.TargetAgentID == "" || latestSnapshot != "" {
+					return false, nil
+				}
+				return true, catalogue.RestoreIteration(ctx, actor, space, *creativity, write)
+			}
 			session, err := sessions.RuntimeSession(ctx, actor, space, id)
 			if err != nil || session.Creativity == nil || session.Creativity.TargetAgentID == "" || session.LatestSnapshotID != "" {
 				return false, err
@@ -299,6 +327,14 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		var credentials mass.Credentials = auth
 		if s.AgentSourceSpaceID != "" {
 			credentials = identity.SharedRunCredentials{Identity: auth, Run: s}
+		}
+		if sessions != nil {
+			credentials = &prefetchedRunCredentials{
+				inner:    credentials,
+				auth:     auth,
+				sessions: sessions,
+				run:      s,
+			}
 		}
 		checkCtx := func(ctx context.Context, _ run.Snapshot) error {
 			if err := ctx.Err(); err != nil {
@@ -411,7 +447,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 					live.Subagent(s.SpaceID, s.ID, p)
 				}
 				if sessions != nil {
-					sessions.SyncStepProgress(ctx, s.ActorID, s.SpaceID, s.ID)
+					sessions.ScheduleStepProgress(s.ActorID, s.SpaceID, s.SessionID, s.ID)
 				}
 			},
 		}), nil

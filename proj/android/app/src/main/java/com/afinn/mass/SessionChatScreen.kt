@@ -2,6 +2,7 @@ package com.afinn.mass
 
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.view.ViewTreeObserver
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,10 +19,12 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -58,11 +61,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -70,6 +78,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.afinn.mass.control.ControlOverlayController
@@ -243,6 +253,75 @@ private fun buildOverlayRunStatus(
     }
 }
 
+internal enum class ResumeKeyboardAction {
+    NONE,
+    RESTORE_KEYBOARD,
+    KEEP_HIDDEN
+}
+
+internal class SessionKeyboardStateTracker {
+    var imeVisibleWhileActive: Boolean = false
+        private set
+    var restoreKeyboardOnResume: Boolean = false
+        private set
+    var composerFocusedOnPause: Boolean = false
+        private set
+    var pendingResumeSync: Boolean = false
+        private set
+    var awaitingKeyboardRestore: Boolean = false
+        private set
+
+    fun onImeVisibilityChanged(isImeVisible: Boolean, isResumed: Boolean, hasWindowFocus: Boolean): Boolean {
+        if (!isResumed || !hasWindowFocus || pendingResumeSync) {
+            return false
+        }
+        if (awaitingKeyboardRestore) {
+            if (isImeVisible) {
+                awaitingKeyboardRestore = false
+                imeVisibleWhileActive = true
+            }
+            return false
+        }
+        val wasVisible = imeVisibleWhileActive
+        imeVisibleWhileActive = isImeVisible
+        return wasVisible && !isImeVisible
+    }
+
+    fun onPause(currentImeVisible: Boolean, isComposerFocused: Boolean): Boolean {
+        val shouldRestore = imeVisibleWhileActive || currentImeVisible
+        restoreKeyboardOnResume = shouldRestore
+        composerFocusedOnPause = shouldRestore && isComposerFocused
+        pendingResumeSync = true
+        awaitingKeyboardRestore = false
+        return !shouldRestore
+    }
+
+    fun consumeResumeAction(isResumed: Boolean, hasWindowFocus: Boolean): ResumeKeyboardAction {
+        if (!isResumed || !hasWindowFocus || !pendingResumeSync) {
+            return ResumeKeyboardAction.NONE
+        }
+        pendingResumeSync = false
+        return if (restoreKeyboardOnResume) {
+            restoreKeyboardOnResume = false
+            awaitingKeyboardRestore = true
+            ResumeKeyboardAction.RESTORE_KEYBOARD
+        } else {
+            composerFocusedOnPause = false
+            awaitingKeyboardRestore = false
+            imeVisibleWhileActive = false
+            ResumeKeyboardAction.KEEP_HIDDEN
+        }
+    }
+
+    fun onRestoreTimeout(currentImeVisible: Boolean) {
+        if (awaitingKeyboardRestore) {
+            awaitingKeyboardRestore = false
+            imeVisibleWhileActive = currentImeVisible
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SessionChatScreen(
     navKey: String,
@@ -259,6 +338,12 @@ fun SessionChatScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val composerFocusRequester = remember(navKey) { FocusRequester() }
+    val keyboardTracker = remember(navKey) { SessionKeyboardStateTracker() }
+    val isImeVisible = WindowInsets.isImeVisible
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
@@ -661,20 +746,43 @@ fun SessionChatScreen(
         onLatestRunChanged(reportedRunId)
     }
 
-    // Track foreground state so background ask_user pauses trigger a high-priority local notification.
+    // Track foreground & window focus state so background ask_user pauses trigger a high-priority
+    // local notification and returning from background preserves the previous keyboard state.
     val lifecycleOwner = LocalLifecycleOwner.current
     var isActivityResumed by remember {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
     }
-    DisposableEffect(lifecycleOwner, context) {
+    var hasWindowFocus by remember(view) { mutableStateOf(view.hasWindowFocus()) }
+    var resumeSyncTick by remember(navKey) { mutableStateOf(0) }
+
+    DisposableEffect(view) {
+        val listener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+            hasWindowFocus = focused
+        }
+        view.viewTreeObserver.addOnWindowFocusChangeListener(listener)
+        onDispose {
+            view.viewTreeObserver.removeOnWindowFocusChangeListener(listener)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, context, view, navKey) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     isActivityResumed = true
                     MassInteractionNotifier.cancel(context)
+                    if (keyboardTracker.pendingResumeSync) {
+                        resumeSyncTick++
+                    }
                 }
                 Lifecycle.Event.ON_PAUSE -> {
                     isActivityResumed = false
+                    val rootImeVisible = ViewCompat.getRootWindowInsets(view)
+                        ?.isVisible(WindowInsetsCompat.Type.ime()) == true
+                    if (keyboardTracker.onPause(rootImeVisible, inputFocused)) {
+                        focusManager.clearFocus(force = true)
+                        keyboardController?.hide()
+                    }
                 }
                 else -> Unit
             }
@@ -682,6 +790,38 @@ fun SessionChatScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(isImeVisible, isActivityResumed, hasWindowFocus) {
+        if (keyboardTracker.onImeVisibilityChanged(isImeVisible, isActivityResumed, hasWindowFocus)) {
+            focusManager.clearFocus()
+        }
+    }
+
+    LaunchedEffect(isActivityResumed, hasWindowFocus, resumeSyncTick) {
+        when (keyboardTracker.consumeResumeAction(isActivityResumed, hasWindowFocus)) {
+            ResumeKeyboardAction.RESTORE_KEYBOARD -> {
+                if (keyboardTracker.composerFocusedOnPause && !inputFocused) {
+                    runCatching { composerFocusRequester.requestFocus() }
+                }
+                keyboardController?.show()
+                delay(600)
+                val currentIme = ViewCompat.getRootWindowInsets(view)
+                    ?.isVisible(WindowInsetsCompat.Type.ime()) == true
+                keyboardTracker.onRestoreTimeout(currentIme)
+            }
+            ResumeKeyboardAction.KEEP_HIDDEN -> {
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
+                view.post {
+                    if (!keyboardTracker.imeVisibleWhileActive && !keyboardTracker.awaitingKeyboardRestore) {
+                        focusManager.clearFocus(force = true)
+                        keyboardController?.hide()
+                    }
+                }
+            }
+            ResumeKeyboardAction.NONE -> Unit
         }
     }
 
@@ -1349,6 +1489,7 @@ fun SessionChatScreen(
                     maxLines = 5,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .focusRequester(composerFocusRequester)
                         .onFocusChanged { inputFocused = it.isFocused }
                 )
             }
@@ -1416,73 +1557,103 @@ fun SessionChatScreen(
                             scope.launch {
                                 val updatedImages = imagesToSend.toMutableList()
                                 try {
-                                    val ensuredSession = ensureSessionCreated()
+                                    var ensuredSession: SessionSummary? = session
                                     val uploadedAttachments = mutableListOf<AttachmentInfo>()
-                                    val newUriMapping = mutableMapOf<String, Uri>()
-                                    withContext(Dispatchers.IO) {
-                                        val cr = context.contentResolver
-                                        for (i in updatedImages.indices) {
-                                            val item = updatedImages[i]
-                                            val existingAtt = item.uploadedAttachment
-                                            val att = if (existingAtt != null) {
-                                                existingAtt
-                                            } else {
-                                                val rawBytes = cr.openInputStream(item.uri)?.use { it.readBytes() }
-                                                    ?: throw IllegalStateException("无法读取所选图片：${item.name}")
-                                                if (rawBytes.isEmpty() || rawBytes.size.toLong() > MAX_IMAGE_UPLOAD_BYTES) {
-                                                    throw IllegalStateException("单张图片不能超过 20 MB")
-                                                }
-                                                val prepared = prepareImageForUpload(
-                                                    rawBytes = rawBytes,
-                                                    mediaType = item.mediaType,
-                                                    fileName = item.name
-                                                )
-                                                MassOpenApiClient.uploadAttachment(
+                                    var startedRun: RunSummary? = null
+
+                                    if (ensuredSession == null && updatedImages.isEmpty()) {
+                                        val started = try {
+                                            withContext(Dispatchers.IO) {
+                                                MassOpenApiClient.startSession(
                                                     baseUrl = baseUrl,
                                                     token = token,
                                                     spaceId = spaceId,
-                                                    sessionId = ensuredSession.id,
-                                                    name = prepared.name,
-                                                    mediaType = prepared.mediaType,
-                                                    bytes = prepared.bytes
-                                                ).also { uploaded ->
-                                                    updatedImages[i] = item.copy(uploadedAttachment = uploaded)
-                                                }
+                                                    agentId = agentId,
+                                                    text = textToSend
+                                                )
                                             }
-                                            if (att.objectId.isNotBlank()) {
-                                                newUriMapping[att.objectId] = item.uri
+                                        } catch (e: OpenApiException) {
+                                            if (e.statusCode == 404 || e.statusCode == 405) {
+                                                null
+                                            } else {
+                                                throw e
                                             }
-                                            uploadedAttachments.add(att)
+                                        }
+                                        if (started != null) {
+                                            ensuredSession = started.session
+                                            session = started.session
+                                            startedRun = started.run
                                         }
                                     }
-                                    if (newUriMapping.isNotEmpty()) {
-                                        localUriByObjectId = localUriByObjectId + newUriMapping
-                                    }
-                                    val run = withContext(Dispatchers.IO) {
-                                        MassOpenApiClient.submitRun(
-                                            baseUrl = baseUrl,
-                                            token = token,
-                                            spaceId = spaceId,
-                                            sessionId = ensuredSession.id,
-                                            text = textToSend,
-                                            attachmentIds = uploadedAttachments.map { it.id }
-                                        )
+
+                                    val activeSession = ensuredSession ?: ensureSessionCreated()
+                                    val submittedRun = startedRun ?: run {
+                                        val newUriMapping = mutableMapOf<String, Uri>()
+                                        withContext(Dispatchers.IO) {
+                                            val cr = context.contentResolver
+                                            for (i in updatedImages.indices) {
+                                                val item = updatedImages[i]
+                                                val existingAtt = item.uploadedAttachment
+                                                val att = if (existingAtt != null) {
+                                                    existingAtt
+                                                } else {
+                                                    val rawBytes = cr.openInputStream(item.uri)?.use { it.readBytes() }
+                                                        ?: throw IllegalStateException("无法读取所选图片：${item.name}")
+                                                    if (rawBytes.isEmpty() || rawBytes.size.toLong() > MAX_IMAGE_UPLOAD_BYTES) {
+                                                        throw IllegalStateException("单张图片不能超过 20 MB")
+                                                    }
+                                                    val prepared = prepareImageForUpload(
+                                                        rawBytes = rawBytes,
+                                                        mediaType = item.mediaType,
+                                                        fileName = item.name
+                                                    )
+                                                    MassOpenApiClient.uploadAttachment(
+                                                        baseUrl = baseUrl,
+                                                        token = token,
+                                                        spaceId = spaceId,
+                                                        sessionId = activeSession.id,
+                                                        name = prepared.name,
+                                                        mediaType = prepared.mediaType,
+                                                        bytes = prepared.bytes
+                                                    ).also { uploaded ->
+                                                        updatedImages[i] = item.copy(uploadedAttachment = uploaded)
+                                                    }
+                                                }
+                                                if (att.objectId.isNotBlank()) {
+                                                    newUriMapping[att.objectId] = item.uri
+                                                }
+                                                uploadedAttachments.add(att)
+                                            }
+                                        }
+                                        if (newUriMapping.isNotEmpty()) {
+                                            localUriByObjectId = localUriByObjectId + newUriMapping
+                                        }
+                                        withContext(Dispatchers.IO) {
+                                            MassOpenApiClient.submitRun(
+                                                baseUrl = baseUrl,
+                                                token = token,
+                                                spaceId = spaceId,
+                                                sessionId = activeSession.id,
+                                                text = textToSend,
+                                                attachmentIds = uploadedAttachments.map { it.id }
+                                            )
+                                        }
                                     }
                                     pendingDraft = null
-                                    acceptedDraft = SubmittedDraft(run, textToSend, uploadedAttachments)
-                                    runs = listOf(run) + runs.filterNot { it.id == run.id }
-                                    val currentSession = session ?: ensuredSession
+                                    acceptedDraft = SubmittedDraft(submittedRun, textToSend, uploadedAttachments)
+                                    runs = listOf(submittedRun) + runs.filterNot { it.id == submittedRun.id }
+                                    val currentSession = session ?: activeSession
                                     val refreshedTitle = if (currentSession.title.isBlank()) {
                                         runCatching {
                                             withContext(Dispatchers.IO) {
-                                                MassOpenApiClient.getSession(baseUrl, token, spaceId, ensuredSession.id)
+                                                MassOpenApiClient.getSession(baseUrl, token, spaceId, activeSession.id)
                                             }
                                         }.getOrNull()?.title.orEmpty()
                                     } else {
                                         ""
                                     }
                                     val touched = currentSession.let { current ->
-                                        val nextUpdated = run.createdAt.ifBlank { current.effectiveUpdatedAt }
+                                        val nextUpdated = submittedRun.createdAt.ifBlank { current.effectiveUpdatedAt }
                                         current.copy(
                                             title = current.title.ifBlank { refreshedTitle },
                                             updatedAt = nextUpdated
@@ -1491,7 +1662,7 @@ fun SessionChatScreen(
                                     session = touched
                                     onTitleUpdated(touched.displayTitle)
                                     onSessionUpserted(touched)
-                                    startWatchingRun(ensuredSession.id, run)
+                                    startWatchingRun(activeSession.id, submittedRun)
                                 } catch (t: Throwable) {
                                     pendingDraft = null
                                     inputText = textToSend

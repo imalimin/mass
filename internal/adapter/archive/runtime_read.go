@@ -430,7 +430,45 @@ func (r *Runtime) Snapshot(ctx context.Context, actor, space, id string) (storag
 	return r.lookupSnapshot(ctx, space, id)
 }
 
+// LoadedSessionCreativity returns cached creativity metadata when the session is
+// already resident in memory, avoiding redundant DB round-trips during workspace
+// initialization on the hot path.
+func (r *Runtime) LoadedSessionCreativity(space, id string) (*run.Creativity, string, bool) {
+	value, ok := r.sessions.Load(space + "/" + id)
+	if !ok {
+		return nil, "", false
+	}
+	s := value.(*conversation)
+	s.Lock()
+	defer s.Unlock()
+	if !s.loaded {
+		return nil, "", false
+	}
+	return s.session.Creativity, s.session.LatestSnapshotID, true
+}
+
 func (r *Runtime) RunBaseSnapshot(ctx context.Context, run run.Snapshot) (storage.Snapshot, error) {
+	if value, ok := r.sessions.Load(run.SpaceID + "/" + run.SessionID); ok {
+		s := value.(*conversation)
+		s.Lock()
+		if s.loaded {
+			baseID := run.BaseSnapshotID
+			if state := s.runs[run.ID]; state != nil && state.view.WorkspaceSnapshotID != "" {
+				baseID = state.view.WorkspaceSnapshotID
+			}
+			if baseID == "" {
+				s.Unlock()
+				return storage.Snapshot{}, nil
+			}
+			snapshot, found := s.snapshots[baseID]
+			s.Unlock()
+			if found {
+				return snapshot, nil
+			}
+			return r.lookupSnapshot(ctx, run.SpaceID, baseID)
+		}
+		s.Unlock()
+	}
 	session, err := r.memberSession(ctx, run.ActorID, run.SpaceID, run.SessionID)
 	if err != nil {
 		return storage.Snapshot{}, err

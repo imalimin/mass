@@ -29,18 +29,21 @@ import (
 )
 
 type Runtime struct {
-	DB            *mariadb.Store
-	Lease         *mariadb.RuntimeLease
-	Objects       *Objects
-	Log           *sessionlog.Store
-	DiagnosticLog *diagnostic.Store
-	Recorder      *trace.Recorder
-	Live          *agui.Live
-	CatalogObject ObjectLookup
-	sessions      sync.Map
-	inline        sync.Map
-	tools         sync.Map
-	create        sync.Mutex
+	DB               *mariadb.Store
+	Lease            *mariadb.RuntimeLease
+	Objects          *Objects
+	Log              *sessionlog.Store
+	DiagnosticLog    *diagnostic.Store
+	Recorder         *trace.Recorder
+	Live             *agui.Live
+	CatalogObject    ObjectLookup
+	sessions         sync.Map
+	inline           sync.Map
+	tools            sync.Map
+	prefetchedModels sync.Map
+	create           sync.Mutex
+	progressMu       sync.Mutex
+	progress         map[string]*progressTask
 }
 
 type conversation struct {
@@ -80,6 +83,7 @@ type runState struct {
 	key                  string
 	digest               string
 	finished             bool
+	claimedAt            time.Time
 	plan                 *run.CleanupPlan
 	final                *sessionlog.Finished
 	pendingSnapshotEvent *journal.Proposed
@@ -361,7 +365,12 @@ func (r *Runtime) commit(ctx context.Context, s *conversation, runID string, rec
 		raw, _ := json.Marshal(value)
 		s.records = append(s.records, raw)
 	}
-	err := r.Log.Upload(ctx, space, session)
+	var err error
+	if !s.persisted {
+		err = r.Log.UploadNew(ctx, space, session)
+	} else {
+		err = r.Log.Upload(ctx, space, session)
+	}
 	if err != nil {
 		r.persistFailed(s, runID, "upload", int64(len(s.records)), err)
 		return err

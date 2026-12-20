@@ -3,7 +3,9 @@ package resource
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
+	"os"
 	"path"
 	"sync"
 	"syscall"
@@ -53,6 +55,22 @@ func (w *RunWorkspaces) Mark(space, session string) {
 	}
 	w.ready[w.key(space, session)] = true
 }
+func workspaceDirEmpty(root *os.Root) (bool, error) {
+	f, err := root.Open(".")
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(1)
+	if errors.Is(err, io.EOF) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return len(entries) == 0, nil
+}
+
 func (w *RunWorkspaces) Ensure(ctx context.Context, s run.Snapshot) ([]string, error) {
 	var ready bool
 	if s.WorkspaceCleanup {
@@ -64,9 +82,13 @@ func (w *RunWorkspaces) Ensure(ctx context.Context, s run.Snapshot) ([]string, e
 	} else {
 		ready = w.Available(s.SpaceID, s.SessionID)
 	}
-	snapshot, err := w.Repo.RunBaseSnapshot(ctx, s)
-	if err != nil {
-		return nil, err
+	var snapshot storage.Snapshot
+	if s.BaseSnapshotID != "" || s.StepsCompleted > 0 {
+		var err error
+		snapshot, err = w.Repo.RunBaseSnapshot(ctx, s)
+		if err != nil {
+			return nil, err
+		}
 	}
 	manifest, err := readWorkspaceManifest(ctx, w.Content, s.ActorID, s.SpaceID, snapshot)
 	if err != nil {
@@ -86,6 +108,9 @@ func (w *RunWorkspaces) Ensure(ctx context.Context, s run.Snapshot) ([]string, e
 			}
 			if seeded, err := w.seedIteration(ctx, s.ActorID, s.SpaceID, s.SessionID, dir); seeded || err != nil {
 				return err
+			}
+			if empty, emptyErr := workspaceDirEmpty(dir.Root()); emptyErr == nil && empty {
+				return nil
 			}
 		}
 		if !ready {

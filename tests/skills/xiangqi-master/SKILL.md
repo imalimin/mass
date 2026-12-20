@@ -90,10 +90,22 @@ Verify any proposed puzzle solution by running `scripts/xiangqi-cli analyze --fe
 - **Ranks (rows)**: `0` through `9` (Red bottom rank is `0`, river sits between `4` and `5`, Black back rank is `9`).
 - **FEN piece letters**: Uppercase = Red (`R` 车, `N` 马, `B` 相, `A` 仕, `K` 帅, `C` 炮, `P` 兵); lowercase = Black (`r n b a k c p`). Always prefer canonical `N`/`n` (马) and `B`/`b` (相/象); `H`/`h` and `E`/`e` aliases are also supported on input, and `analyze` always outputs canonical `N`/`B` FEN.
 
+## Live App & Timed Match Guidelines (e.g., 天天象棋)
+
+When playing a live timed game in an app via UI automation, clock management and visual accuracy matter more than deep search:
+
+- **Depth & clock budget**: Use `book` in the opening and cap `analyze` at `--depth 6` (or `--depth 7` for sharp tactics, ~1.1–1.5s with the C binary). Avoid `--depth 8+` in timed games, run at most **1 engine call per turn**, and target **15–20s total per move** (watch the 30s opening step clock `步时`).
+- **FEN cross-check every move**: Validate every visually read opponent move against your tracked UCI/FEN state immediately to catch off-by-one file/rank misreads (`b1↔d1`, `f4↔g4`, `d2↔e2`) before calculating.
+- **One clean capture, no guesswork loops**: When a low-res (e.g., 800px) screenshot is ambiguous, capture one high-resolution board crop (or diff consecutive frames) to resolve it in one step—do not burn clock with repeated `read_file`/`glob` re-checks.
+- **Board-only taps**: Only tap your own piece's origin and destination grid intersections; never tap peripheral buttons (`认输`, `求和`, `退出`, `推演`, `邀请旁观`) unless explicitly asked.
+
+Read `references/live_app_playbook.md` before starting a live timed app match for the full turn loop and recovery checklist.
+
 ## Supplementary References
 
 - Read `references/master_openings_stats.md` for statistical breakdowns of the 40,711 master games, main opening systems, and Hu Ronghua / Liu Dahua repertoires.
 - Read `references/tactical_motifs_and_eval.md` for classic Xiangqi checkmate patterns (重炮, 马后炮, 卧槽马, 铁门栓, 白脸将) and Wukong's material/positional evaluation weights.
+- Read `references/live_app_playbook.md` for timed live-app match practices (clock/depth budgeting, FEN-verified board reading, minimal-round loops, and safe UI tap boundaries).
 
 ## Gotchas
 
@@ -102,3 +114,4 @@ Verify any proposed puzzle solution by running `scripts/xiangqi-cli analyze --fe
 - **Perpetual check / chase (长将 / 长捉)**: In Xiangqi, repeating checks or chasing an unprotected piece is generally a loss for the attacker, not a draw. Check `is_repetition` in `analyze` output and avoid repeating when better alternatives exist.
 - **Cannon captures**: Cannons move like chariots when not capturing, but require exactly one intervening screen piece (`炮架`) to capture.
 - **Crossed-river pawns**: Pawns only gain sideways movement after crossing the river (rank `5+` for Red, rank `4-` for Black) and can never move backward.
+- **Visual off-by-one misreads in live apps**: Adjacent files/ranks are easily misread on scaled screenshots; always cross-check the inferred opponent move against the engine's legal move list before moving, and resync if a step clock (`步时`) triggers a system auto-move.

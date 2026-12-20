@@ -44,6 +44,7 @@
 | `GET` | `/agents/{agent_id}/sessions` | 分页读取指定 Agent 的会话列表 | `200` |
 | `GET` | `/sessions/{session_id}` | 读取指定会话详情 | `200` |
 | `POST` | `/sessions` | 创建会话 | `201` |
+| `POST` | `/sessions/start` | 一步创建会话并提交首轮纯文本消息（推荐无附件首轮） | `202` |
 | `POST` | `/sessions/{session_id}/attachments` | 上传会话附件 | `201` |
 | `GET` | `/sessions/{session_id}/runs` | 分页读取会话 Runs 列表 | `200` |
 | `POST` | `/sessions/{session_id}/runs` | 提交消息并启动 Run | `202` |
@@ -115,6 +116,46 @@ curl -fsS -X POST "$MASS_URL/api/v1/spaces/$SPACE_ID/sessions" \
 ```
 
 返回 `201 Created`，从响应 JSON 中取出 `id` 作为后续调用的 `SESSION_ID`。
+
+---
+
+### 3.1.1 一步创建会话并发送首条消息（推荐无附件首轮）
+
+`POST /api/v1/spaces/{space_id}/sessions/start`
+
+当首条消息不含附件时，推荐使用该合并接口替代「`POST /sessions` + `POST /sessions/{session_id}/runs`」两步调用：服务端在单次请求内完成会话创建、首轮提交与单次持久化上传，并直接返回包含自动标题的 `session` 与首轮 `run`，显著降低首 Token 延迟。
+
+> 若首轮需要上传图片或文件附件，仍请先调用 `POST /sessions` 获取 `session_id`，再依次调用 `POST /sessions/{session_id}/attachments` 与 `POST /sessions/{session_id}/runs`。已有会话的后续多轮对话请继续使用 `POST /sessions/{session_id}/runs`。
+
+**请求体字段：**
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `idempotency_key` | string | 是 | 幂等键，匹配 `^[A-Za-z0-9._:-]{1,128}$` |
+| `agent_id` | string | 是 | 目标 Agent ID |
+| `text` | string | 是 | 首条用户输入文本（非空白，上限 256 KiB） |
+| `agent_source_space_id` | string | 否 | 跨空间公开 Agent 所在源空间 ID；与当前空间不同时省略 `version_id` |
+| `version_id` | string | 否 | 省略时使用 Agent 默认正式版本；传 `"latest"` 使用最新草稿；也可指定具体发布版本 UUID |
+| `expected_draft_revision` | integer | 否 | 配合 `version_id: "latest"` 使用，校验预期草稿修订号 |
+| `title` | string | 否 | 会话标题，最长 200 字符；省略时自动取 `text` 的前 16 个字符并直接随响应返回 |
+| `hide` | boolean | 否 | 是否在空间会话列表中隐藏该会话 |
+| `interactive` | boolean | 否 | 是否允许 `ask_user` 暂停等待人工回复；Bearer Token 调用默认 `false` |
+| `interaction_timeout_seconds` | integer | 否 | `ask_user` 等待超时秒数（`1–604800`，默认 `7200`） |
+
+**示例：**
+
+```sh
+curl -fsS -X POST "$MASS_URL/api/v1/spaces/$SPACE_ID/sessions/start" \
+  -H "Authorization: Bearer $BEARER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "idempotency_key": "start-20261220-001",
+    "agent_id": "'"$AGENT_ID"'",
+    "text": "帮我总结本周的服务变更"
+  }'
+```
+
+返回 `202 Accepted`，响应结构为 `{ "session": { ... }, "run": { ... } }`，可直接从中取出 `session.id`（`SESSION_ID`）与 `run.id`（`RUN_ID`），随后立即订阅 `GET /runs/{run_id}/events` 接收流式回复。
 
 ---
 

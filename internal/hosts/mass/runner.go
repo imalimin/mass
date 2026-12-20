@@ -3,7 +3,6 @@ package mass
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -172,21 +171,12 @@ func (c *checkedModelClient) Stream(ctx context.Context, req harness.ModelReques
 }
 
 func loadDefinition(ctx context.Context, content *resource.ContentStore, s run.Snapshot) (run.Definition, error) {
-	obj, err := content.Object(ctx, s.ActorID, s.SpaceID, s.DefinitionRef.ObjectID)
+	obj, raw, err := content.ReadObjectBytes(ctx, s.ActorID, s.SpaceID, s.DefinitionRef.ObjectID, 16<<20)
 	if err != nil {
 		return run.Definition{}, err
 	}
 	if obj.SHA256 != s.DefinitionRef.SHA256 {
 		return run.Definition{}, storage.ErrIntegrity
-	}
-	_, file, err := content.Read(ctx, s.ActorID, s.SpaceID, s.DefinitionRef.ObjectID)
-	if err != nil {
-		return run.Definition{}, err
-	}
-	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(storage.ContextReader{Context: ctx, Reader: file}, obj.Size+1))
-	if err != nil {
-		return run.Definition{}, err
 	}
 	var def run.Definition
 	if json.Unmarshal(raw, &def) != nil {

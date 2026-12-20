@@ -3390,6 +3390,38 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/v1/spaces/{space_id}/sessions/start:
+    post:
+      operationId: startSession
+      summary: Create a session and submit its first run atomically
+      security:
+        - SessionCookie: []
+        - BearerAuth: []
+      parameters:
+        - name: space_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SessionStartInput'
+      responses:
+        '202':
+          description: Session created and first run accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionStartResponse'
+        default:
+          description: Request rejected or dependency unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/v1/spaces/{space_id}/agents/{agent_id}/sessions:
     get:
       operationId: listAgentSessions
@@ -6758,6 +6790,58 @@ components:
           minimum: 1
           maximum: 604800
           description: Max seconds to wait for ask_user input before auto-resuming with timed_out (default 7200).
+    SessionStartInput:
+      type: object
+      additionalProperties: false
+      required:
+        - idempotency_key
+        - agent_id
+        - text
+      properties:
+        hide:
+          type: boolean
+          default: false
+        idempotency_key:
+          type: string
+          pattern: ^[A-Za-z0-9._:-]{1,128}$
+        agent_id:
+          $ref: '#/components/schemas/ShortResourceID'
+        agent_source_space_id:
+          description: Optional source of a public Agent. When different from the session space, omit version_id to use its published default.
+          $ref: '#/components/schemas/ShortResourceID'
+        version_id:
+          description: Agent version UUID. For a same-space runtime session, latest selects the current draft or the latest available formal version when the Agent has no draft.
+          type: string
+        expected_draft_revision:
+          description: With latest, require this Agent draft revision before opening the session.
+          type: integer
+          format: int64
+          minimum: 1
+        title:
+          type: string
+          maxLength: 200
+        interactive:
+          type: boolean
+          description: Enable ask_user interactive pauses. Defaults to true for Web console (Cookie) and false for OpenAPI (Bearer).
+        interaction_timeout_seconds:
+          type: integer
+          minimum: 1
+          maximum: 604800
+          description: Max seconds to wait for ask_user input before auto-resuming with timed_out (default 7200).
+        text:
+          type: string
+          maxLength: 262144
+    SessionStartResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - session
+        - run
+      properties:
+        session:
+          $ref: '#/components/schemas/RuntimeSession'
+        run:
+          $ref: '#/components/schemas/RuntimeRun'
     RunSubmitInput:
       type: object
       additionalProperties: false

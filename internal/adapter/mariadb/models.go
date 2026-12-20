@@ -83,6 +83,38 @@ func (s *Store) ResolveModelSecret(ctx context.Context, actor, space, model stri
 	return
 }
 
+// ModelWithSecret returns full model metadata plus encrypted secret fields in
+// a single authorized scoped transaction.
+func (s *Store) ModelWithSecret(ctx context.Context, actor, space, model string) (m identity.Model, err error) {
+	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, "SELECT "+modelColumns+",m.secret_binding_id,m.key_id,m.ciphertext FROM model_configs m WHERE m.space_id=? AND m.id=?", space, model).Scan(
+			&m.ID, &m.Name, &m.Provider, &m.ModelID, &m.BaseURL, &m.ContextWindow, &m.MaxOutputTokens, &m.Temperature, &m.Enabled, &m.Revision,
+			&m.SecretBindingID, &m.KeyID, &m.Ciphertext)
+	})
+	return
+}
+
+// CheckModelSecret authorizes space membership and returns model enabled status
+// together with encrypted secret metadata in a single scoped transaction.
+func (s *Store) CheckModelSecret(ctx context.Context, actor, space, model string) (m identity.Model, err error) {
+	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, "SELECT id,base_url,secret_binding_id,key_id,ciphertext,revision,enabled FROM model_configs WHERE space_id=? AND id=?", space, model).Scan(
+			&m.ID, &m.BaseURL, &m.SecretBindingID, &m.KeyID, &m.Ciphertext, &m.Revision, &m.Enabled)
+	})
+	return
+}
+
+// CheckSharedRunModel authorizes space membership and returns the shared model's
+// enabled status and encrypted secret metadata in a single scoped transaction.
+func (s *Store) CheckSharedRunModel(ctx context.Context, actor, space, source, model string) (m identity.Model, err error) {
+	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, "SELECT "+modelColumns+",m.secret_binding_id,m.key_id,m.ciphertext FROM model_configs m WHERE m.space_id=? AND m.id=?", source, model).Scan(
+			&m.ID, &m.Name, &m.Provider, &m.ModelID, &m.BaseURL, &m.ContextWindow, &m.MaxOutputTokens, &m.Temperature, &m.Enabled, &m.Revision,
+			&m.SecretBindingID, &m.KeyID, &m.Ciphertext)
+	})
+	return
+}
+
 func (s *Store) SharedRunModel(ctx context.Context, actor, space, source, model string) (m identity.Model, err error) {
 	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
 		return tx.QueryRowContext(ctx, "SELECT "+modelColumns+",m.secret_binding_id,m.key_id,m.ciphertext FROM model_configs m WHERE m.space_id=? AND m.id=? AND m.enabled=TRUE", source, model).Scan(

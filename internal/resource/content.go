@@ -315,6 +315,48 @@ func (c *ContentStore) Read(ctx context.Context, actor, space, id string) (stora
 	return o, f, err
 }
 
+// ReadObjectBytes reads an object's bytes directly from memory when served by
+// InlineContent (avoiding temporary file creation/hashing/deletion), falling
+// back to Read for external blob objects.
+func (c *ContentStore) ReadObjectBytes(ctx context.Context, actor, space, id string, maxBytes int64) (storage.Object, []byte, error) {
+	if c.Inline != nil {
+		o, reader, err := c.Inline.OpenInline(ctx, actor, space, id)
+		if err != nil && !errors.Is(err, storage.ErrBlobNotFound) {
+			return o, nil, err
+		}
+		if reader != nil {
+			defer reader.Close()
+			if o.Size < 0 || (maxBytes > 0 && o.Size > maxBytes) {
+				return o, nil, storage.ErrIntegrity
+			}
+			raw, err := io.ReadAll(io.LimitReader(storage.ContextReader{Context: ctx, Reader: reader}, o.Size+1))
+			if err != nil {
+				return o, nil, err
+			}
+			if int64(len(raw)) != o.Size {
+				return o, nil, storage.ErrIntegrity
+			}
+			return o, raw, nil
+		}
+	}
+	o, file, err := c.Read(ctx, actor, space, id)
+	if err != nil {
+		return o, nil, err
+	}
+	defer file.Close()
+	if o.Size < 0 || (maxBytes > 0 && o.Size > maxBytes) {
+		return o, nil, storage.ErrIntegrity
+	}
+	raw, err := io.ReadAll(io.LimitReader(storage.ContextReader{Context: ctx, Reader: file}, o.Size+1))
+	if err != nil {
+		return o, nil, err
+	}
+	if int64(len(raw)) != o.Size {
+		return o, nil, storage.ErrIntegrity
+	}
+	return o, raw, nil
+}
+
 func (c *ContentStore) ReadVerified(ctx context.Context, object storage.Object) (*File, error) {
 	return c.verify(ctx, object)
 }

@@ -313,3 +313,58 @@ func TestStoreSaveMaterializesStaleLocalOnTakeoverAndWriteRemoteIsIdempotent(t *
 		t.Fatalf("WriteRemote overwrites=%d appends=%d, want 0/1", targetBlobs.overwriteCalls, len(targetBlobs.appends))
 	}
 }
+
+func TestUploadNewSkipsHeadAndRecoversFrom409(t *testing.T) {
+	ctx := context.Background()
+	space := storage.NewShortID()
+	session := storage.NewShortID()
+	runID := storage.NewShortID()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	blobs := newTrackingAppendBlobs()
+	store := &Store{Root: t.TempDir(), Prefix: "mass", Blobs: blobs}
+
+	created := Created{
+		Header:        Header{Seq: 1, Type: SessionCreated, Role: "system"},
+		SchemaVersion: 1, SessionID: session, SpaceID: space, CreatedAt: now, ActorID: "actor-1", EventID: uuid.NewString(),
+	}
+	accepted := Accepted{
+		Header:     Header{Seq: 2, Type: RunAccepted, Role: "user", RunID: runID},
+		AcceptedAt: now, ActorID: "actor-1", EventID: uuid.NewString(), Message: Message{Text: "hello"},
+	}
+	if err := store.Save(ctx, space, session, nil, created, accepted); err != nil {
+		t.Fatalf("Save seq 1+2: %v", err)
+	}
+	if err := store.UploadNew(ctx, space, session); err != nil {
+		t.Fatalf("UploadNew: %v", err)
+	}
+	if blobs.sizeCalls != 0 {
+		t.Fatalf("UploadNew should skip speculative HeadObject, got sizeCalls=%d", blobs.sizeCalls)
+	}
+	if len(blobs.appends) != 1 || blobs.appends[0].offset != 0 {
+		t.Fatalf("expected 1 append at offset 0, got %+v", blobs.appends)
+	}
+
+	// Simulate another node already uploaded seq 1 while this fresh store tries UploadNew with seq 1+2.
+	session2 := storage.NewShortID()
+	created2 := created
+	created2.SessionID = session2
+	raw1, _ := json.Marshal(created2)
+	key2 := Key("mass", space, session2)
+	blobs.data[key2] = append(append([]byte(nil), raw1...), '\n')
+
+	store2 := &Store{Root: t.TempDir(), Prefix: "mass", Blobs: blobs}
+	if err := store2.Save(ctx, space, session2, nil, created2, accepted); err != nil {
+		t.Fatalf("Save session2: %v", err)
+	}
+	if err := store2.UploadNew(ctx, space, session2); err != nil {
+		t.Fatalf("UploadNew 409 recovery failed: %v", err)
+	}
+	if blobs.sizeCalls != 1 {
+		t.Fatalf("expected 1 Size call on 409 fallback, got %d", blobs.sizeCalls)
+	}
+	remoteRecs, err := store2.ReadRemote(ctx, space, session2)
+	if err != nil || len(remoteRecs) != 2 {
+		t.Fatalf("remote records len=%d err=%v, want 2", len(remoteRecs), err)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -167,21 +168,215 @@ func trimStepState(st agui.State) agui.State {
 	return out
 }
 
-// SyncStepProgress pushes live step/subagent state into run_progress for remote observers.
-func (r *Runtime) SyncStepProgress(ctx context.Context, actor, space, runID string) {
-	r.syncStepProgress(ctx, actor, space, runID)
+type progressTask struct {
+	actor   string
+	space   string
+	session string
+	running bool
+	dirty   bool
+	closed  bool
+	cancel  context.CancelFunc
 }
 
-// syncStepProgress projects the latest discrete step state and persists it to
-// run_progress. Best-effort: failures never abort the running task.
-func (r *Runtime) syncStepProgress(ctx context.Context, actor, space, runID string) {
+type localProgressRepo struct {
+	runtime   *Runtime
+	spaceID   string
+	sessionID string
+	runID     string
+}
+
+func (l *localProgressRepo) LoadStream(_ context.Context, _, space, id string) (agui.Checkpoint, error) {
+	cp := l.runtime.Live.Checkpoint(space + "/" + id)
+	if cp.SessionID == "" {
+		cp.SessionID, cp.Profile, cp.Mapper, cp.Parser = l.sessionID, agui.Profile, 1, 1
+	}
+	return cp, nil
+}
+
+func (l *localProgressRepo) CommitStream(_ context.Context, _, space, id string, old, next agui.Checkpoint, frames []agui.Frame) error {
+	if !l.runtime.Live.Commit(space+"/"+id, old, next, frames) {
+		return run.ErrState
+	}
+	return nil
+}
+
+func (l *localProgressRepo) ReadEvents(_ context.Context, _, space, session string, after int64, through *int64, limit int) (journal.Page, error) {
+	return l.readLocal(space, session, "", after, through, limit)
+}
+
+func (l *localProgressRepo) ReadRunEvents(_ context.Context, _, space, session, id string, after int64, through *int64, limit int) (journal.Page, error) {
+	return l.readLocal(space, session, id, after, through, limit)
+}
+
+func (l *localProgressRepo) readLocal(space, session, runID string, after int64, through *int64, limit int) (journal.Page, error) {
+	value, ok := l.runtime.sessions.Load(space + "/" + session)
+	if !ok {
+		return journal.Page{}, run.ErrState
+	}
+	s := value.(*conversation)
+	s.Lock()
+	defer s.Unlock()
+	if !s.loaded {
+		return journal.Page{}, run.ErrState
+	}
+	if runID != "" {
+		state := s.runs[runID]
+		if state == nil || run.Terminal(state.view.Status) || state.view.Status == "waiting_input" {
+			return journal.Page{}, run.ErrState
+		}
+	}
+	return sequencePage(s.events, runID, after, through, limit)
+}
+
+func (l *localProgressRepo) ReadFrames(context.Context, string, string, string, int64, int) ([]agui.Frame, bool, error) {
+	return nil, false, run.ErrState
+}
+
+func (r *Runtime) localResponseText(_ context.Context, _, space, id string) (string, error) {
+	raw, err := r.inlineBytes(space, id)
+	if err != nil {
+		return "", err
+	}
+	return fromJSON[run.Reply](raw).Message.Content, nil
+}
+
+func (r *Runtime) findLoadedSessionForRun(space, runID string) string {
+	var found string
+	prefix := space + "/"
+	r.sessions.Range(func(key, value any) bool {
+		k, _ := key.(string)
+		if !strings.HasPrefix(k, prefix) {
+			return true
+		}
+		s := value.(*conversation)
+		s.Lock()
+		if s.loaded && s.runs[runID] != nil {
+			found = s.session.ID
+		}
+		s.Unlock()
+		return found == ""
+	})
+	return found
+}
+
+// SyncStepProgress pushes live step/subagent state into run_progress asynchronously
+// for remote observers without blocking the executing run's critical path.
+func (r *Runtime) SyncStepProgress(_ context.Context, actor, space, runID string) {
+	r.ScheduleStepProgress(actor, space, "", runID)
+}
+
+// ScheduleStepProgress enqueues a coalesced, non-blocking step progress sync for runID.
+func (r *Runtime) ScheduleStepProgress(actor, space, sessionID, runID string) {
 	if r.DB == nil || r.DB.DB == nil || r.Live == nil || runID == "" || space == "" || actor == "" {
 		return
 	}
-	syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer cancel()
-	p := &agui.Projector{Repo: r, Live: r.Live, ResponseText: r.ResponseText, ToolState: r.ToolState}
-	cp, err := p.CatchUp(syncCtx, actor, space, runID)
+	r.progressMu.Lock()
+	if r.progress == nil {
+		r.progress = make(map[string]*progressTask)
+	}
+	task := r.progress[runID]
+	if task == nil {
+		task = &progressTask{
+			actor:   actor,
+			space:   space,
+			session: sessionID,
+			running: true,
+		}
+		r.progress[runID] = task
+		r.progressMu.Unlock()
+		go r.runStepProgress(runID, task)
+		return
+	}
+	if task.closed {
+		r.progressMu.Unlock()
+		return
+	}
+	task.actor = actor
+	task.space = space
+	if sessionID != "" {
+		task.session = sessionID
+	}
+	task.dirty = true
+	if !task.running {
+		task.running = true
+		r.progressMu.Unlock()
+		go r.runStepProgress(runID, task)
+		return
+	}
+	r.progressMu.Unlock()
+}
+
+func (r *Runtime) stopStepProgress(runID string) {
+	if runID == "" {
+		return
+	}
+	r.progressMu.Lock()
+	if task := r.progress[runID]; task != nil {
+		task.closed = true
+		task.dirty = false
+		if task.cancel != nil {
+			task.cancel()
+		}
+		delete(r.progress, runID)
+	}
+	r.progressMu.Unlock()
+}
+
+func (r *Runtime) runStepProgress(runID string, task *progressTask) {
+	for {
+		r.progressMu.Lock()
+		if task.closed {
+			task.running = false
+			if r.progress[runID] == task {
+				delete(r.progress, runID)
+			}
+			r.progressMu.Unlock()
+			return
+		}
+		actor, space, sessionID := task.actor, task.space, task.session
+		task.dirty = false
+		syncCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		task.cancel = cancel
+		r.progressMu.Unlock()
+
+		r.syncStepProgressLocal(syncCtx, actor, space, sessionID, runID, task)
+		cancel()
+
+		r.progressMu.Lock()
+		task.cancel = nil
+		if task.closed || !task.dirty {
+			task.running = false
+			if r.progress[runID] == task {
+				delete(r.progress, runID)
+			}
+			r.progressMu.Unlock()
+			return
+		}
+		r.progressMu.Unlock()
+	}
+}
+
+// syncStepProgressLocal projects the latest discrete step state directly from
+// local in-memory session state (0 DB read RTTs) and persists it to run_progress
+// (1 DB write RTT). Best-effort: failures never abort the running task.
+func (r *Runtime) syncStepProgressLocal(ctx context.Context, actor, space, sessionID, runID string, task *progressTask) {
+	if r.DB == nil || r.DB.DB == nil || r.Live == nil || runID == "" || space == "" || actor == "" {
+		return
+	}
+	if sessionID == "" {
+		sessionID = r.findLoadedSessionForRun(space, runID)
+		if sessionID == "" {
+			if actual, sess, err := r.locateRun(ctx, runID); err == nil && actual == space {
+				sessionID = sess
+			}
+		}
+		if sessionID == "" {
+			return
+		}
+	}
+	localRepo := &localProgressRepo{runtime: r, spaceID: space, sessionID: sessionID, runID: runID}
+	p := &agui.Projector{Repo: localRepo, Live: r.Live, ResponseText: r.localResponseText, ToolState: r.ToolState}
+	cp, err := p.CatchUp(ctx, actor, space, runID)
 	if err != nil {
 		return
 	}
@@ -192,10 +387,19 @@ func (r *Runtime) syncStepProgress(ctx context.Context, actor, space, runID stri
 	if err != nil {
 		return
 	}
-	_ = r.DB.UpsertRunProgress(syncCtx, runID, raw)
+	if task != nil {
+		r.progressMu.Lock()
+		closed := task.closed
+		r.progressMu.Unlock()
+		if closed {
+			return
+		}
+	}
+	_ = r.DB.UpsertRunProgress(ctx, runID, raw)
 }
 
 func (r *Runtime) deleteRunProgress(ctx context.Context, runID string) {
+	r.stopStepProgress(runID)
 	if r.DB == nil || r.DB.DB == nil || runID == "" {
 		return
 	}
@@ -312,5 +516,5 @@ func (r *Runtime) MarkLocalCancelRequested(ctx context.Context, runID, actor str
 	s.append(journal.New(actor, "run.cancel.requested", runID, struct{}{}))
 	runActor := state.view.ActorID
 	s.Unlock()
-	r.syncStepProgress(ctx, runActor, space, runID)
+	r.ScheduleStepProgress(runActor, space, session, runID)
 }

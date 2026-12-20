@@ -227,6 +227,17 @@ func write(ctx context.Context, w *bufio.Writer, raw json.RawMessage) error {
 // session.jsonl to TOS using AppendObjectV2, reconciling remote offset on cold
 // start, takeover, or after a lost append response.
 func (s *Store) Upload(ctx context.Context, space, session string) error {
+	return s.upload(ctx, space, session, false)
+}
+
+// UploadNew uploads a freshly created session.jsonl directly at offset 0
+// without a speculative HeadObjectV2 probe, falling back to reconcileRemote on
+// HTTP 409 conflict.
+func (s *Store) UploadNew(ctx context.Context, space, session string) error {
+	return s.upload(ctx, space, session, true)
+}
+
+func (s *Store) upload(ctx context.Context, space, session string, expectNew bool) error {
 	local, remote, err := s.paths(space, session)
 	if err != nil {
 		return err
@@ -241,15 +252,19 @@ func (s *Store) Upload(ctx context.Context, space, session string) error {
 		return err
 	}
 	if appender, ok := s.Blobs.(appendableBlobStore); ok {
-		return s.uploadAppend(ctx, appender, remote, f, info.Size())
+		return s.uploadAppend(ctx, appender, remote, f, info.Size(), expectNew)
 	}
 	_, err = s.Blobs.Overwrite(ctx, remote, f, info.Size(), MediaType)
 	return err
 }
 
-func (s *Store) uploadAppend(ctx context.Context, appender appendableBlobStore, remote string, f *os.File, localSize int64) error {
+func (s *Store) uploadAppend(ctx context.Context, appender appendableBlobStore, remote string, f *os.File, localSize int64, expectNew bool) error {
 	offset, usedCache := s.loadOffset(remote)
-	if !usedCache || offset > localSize {
+	optimistic := false
+	if !usedCache && expectNew {
+		offset = 0
+		optimistic = true
+	} else if !usedCache || offset > localSize {
 		var err error
 		offset, err = s.reconcileRemote(ctx, appender, remote, f, localSize)
 		if err != nil {
@@ -270,13 +285,14 @@ func (s *Store) uploadAppend(ctx context.Context, appender appendableBlobStore, 
 		next, err := appender.Append(ctx, remote, offset, chunk, MediaType)
 		if err != nil {
 			s.offsets.Delete(remote)
-			if usedCache && httpStatusOf(err) == 409 {
+			if (usedCache || optimistic) && httpStatusOf(err) == 409 {
 				var recErr error
 				offset, recErr = s.reconcileRemote(ctx, appender, remote, f, localSize)
 				if recErr != nil {
 					return recErr
 				}
 				usedCache = false
+				optimistic = false
 				continue
 			}
 			return err
@@ -289,6 +305,7 @@ func (s *Store) uploadAppend(ctx context.Context, appender appendableBlobStore, 
 		s.offsets.Store(remote, offset)
 		s.pending.Delete(remote)
 		usedCache = false
+		optimistic = false
 	}
 	return nil
 }

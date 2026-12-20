@@ -14,6 +14,11 @@ func (s *Service) ResolveRunSecret(ctx context.Context, actor, space string, m r
 	return s.openRunSecret(space, c)
 }
 
+// OpenRunSecret decrypts an already-authorized encrypted Model secret record.
+func (s *Service) OpenRunSecret(space string, c Model) ([]byte, string, int64, error) {
+	return s.openRunSecret(space, c)
+}
+
 func (s *Service) openRunSecret(space string, c Model) ([]byte, string, int64, error) {
 	baseURL, err := NormalizeBaseURL(c.BaseURL)
 	if err != nil {

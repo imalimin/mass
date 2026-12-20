@@ -847,6 +847,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/spaces/{space_id}/sessions/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create a session and submit its first run atomically */
+        post: operations["startSession"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/spaces/{space_id}/agents/{agent_id}/sessions": {
         parameters: {
             query?: never;
@@ -2197,6 +2214,31 @@ export interface components {
             interactive?: boolean;
             /** @description Max seconds to wait for ask_user input before auto-resuming with timed_out (default 7200). */
             interaction_timeout_seconds?: number;
+        };
+        SessionStartInput: {
+            /** @default false */
+            hide: boolean;
+            idempotency_key: string;
+            agent_id: components["schemas"]["ShortResourceID"];
+            /** @description Optional source of a public Agent. When different from the session space, omit version_id to use its published default. */
+            agent_source_space_id?: components["schemas"]["ShortResourceID"];
+            /** @description Agent version UUID. For a same-space runtime session, latest selects the current draft or the latest available formal version when the Agent has no draft. */
+            version_id?: string;
+            /**
+             * Format: int64
+             * @description With latest, require this Agent draft revision before opening the session.
+             */
+            expected_draft_revision?: number;
+            title?: string;
+            /** @description Enable ask_user interactive pauses. Defaults to true for Web console (Cookie) and false for OpenAPI (Bearer). */
+            interactive?: boolean;
+            /** @description Max seconds to wait for ask_user input before auto-resuming with timed_out (default 7200). */
+            interaction_timeout_seconds?: number;
+            text: string;
+        };
+        SessionStartResponse: {
+            session: components["schemas"]["RuntimeSession"];
+            run: components["schemas"]["RuntimeRun"];
         };
         RunSubmitInput: {
             idempotency_key: string;
@@ -6351,6 +6393,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RuntimeSession"];
+                };
+            };
+            /** @description Request rejected or dependency unavailable. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    startSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: components["schemas"]["ShortResourceID"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionStartInput"];
+            };
+        };
+        responses: {
+            /** @description Session created and first run accepted. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionStartResponse"];
                 };
             };
             /** @description Request rejected or dependency unavailable. */

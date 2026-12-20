@@ -63,6 +63,11 @@ data class SessionPage(
     val nextCursor: String
 )
 
+data class SessionStartResult(
+    val session: SessionSummary,
+    val run: RunSummary
+)
+
 data class InteractionOption(
     val label: String,
     val description: String = ""
@@ -335,6 +340,42 @@ object MassOpenApiClient {
             body = body
         )
         return parseSession(json)
+    }
+
+    fun startSession(
+        baseUrl: String,
+        token: String,
+        spaceId: String,
+        agentId: String,
+        text: String,
+        title: String = "",
+        interactive: Boolean = true,
+        idempotencyKey: String = "android-start-${UUID.randomUUID()}"
+    ): SessionStartResult {
+        val body = JSONObject().apply {
+            put("idempotency_key", idempotencyKey)
+            put("agent_id", agentId)
+            put("interactive", interactive)
+            put("text", text)
+            if (title.isNotBlank()) {
+                put("title", title.trim())
+            }
+        }
+        val json = requestJson(
+            baseUrl = baseUrl,
+            token = token,
+            method = "POST",
+            path = "/api/v1/spaces/${enc(spaceId)}/sessions/start",
+            body = body
+        )
+        val sessionObj = json.optJSONObject("session")
+            ?: throw OpenApiException(500, "invalid_response", "Missing session in start response")
+        val runObj = json.optJSONObject("run")
+            ?: throw OpenApiException(500, "invalid_response", "Missing run in start response")
+        return SessionStartResult(
+            session = parseSession(sessionObj),
+            run = parseRun(runObj)
+        )
     }
 
     fun listRuns(

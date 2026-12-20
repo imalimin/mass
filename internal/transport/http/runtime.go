@@ -181,6 +181,26 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		writeJSON(w, 201, runtime.sessionResponse(v))
 		return nil
 	})
+	registerBearer("POST "+base+"/sessions/start", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		var b sessionapp.StartInput
+		if err := decodeCatalog(w, r, &b, 1<<20); err != nil {
+			return err
+		}
+		if b.Interactive == nil {
+			_, hasBearer, _ := parseBearerHeader(r)
+			interactive := !hasBearer
+			b.Interactive = &interactive
+		}
+		res, err := svc.CreateAndSubmit(r.Context(), u.ID, r.PathValue("space_id"), b)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 202, map[string]any{
+			"session": runtime.sessionResponse(res.Session),
+			"run":     runtime.runResponse(res.Run),
+		})
+		return nil
+	})
 	listSessions := func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		agent := r.PathValue("agent_id")
 		if agent != "" && !storage.ValidShortID(agent) {

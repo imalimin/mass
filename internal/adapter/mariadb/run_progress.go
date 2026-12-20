@@ -56,19 +56,23 @@ func (r RunProgressRecord) PendingCommands() []RunControlCommand {
 }
 
 // UpsertRunProgress writes the latest step-level UI state snapshot without
-// touching the control_* columns.
+// touching the control_* columns. It only writes while the run is still active
+// ('queued' or 'running') so an in-flight async sync can never resurrect a row
+// after the run transitions to waiting_input or a terminal state.
 func (s *Store) UpsertRunProgress(ctx context.Context, runID string, stateJSON []byte) error {
 	if s == nil || s.DB == nil || runID == "" {
 		return nil
 	}
 	_, err := s.DB.ExecContext(ctx, `
 		INSERT INTO run_progress (run_id, revision, state_json, updated_at)
-		VALUES (?, 1, ?, UTC_TIMESTAMP(6))
+		SELECT r.id, 1, ?, UTC_TIMESTAMP(6)
+		FROM runs r
+		WHERE r.id = ? AND r.status IN ('queued', 'running')
 		ON DUPLICATE KEY UPDATE
 			revision = revision + 1,
 			state_json = VALUES(state_json),
 			updated_at = VALUES(updated_at)`,
-		runID, string(stateJSON),
+		string(stateJSON), runID,
 	)
 	return err
 }

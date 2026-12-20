@@ -6,8 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -71,6 +71,34 @@ type SubmitInput struct {
 	InteractionTimeoutSeconds int      `json:"interaction_timeout_seconds,omitempty"`
 }
 
+type StartInput struct {
+	CreateInput
+	Text string `json:"text"`
+}
+
+type StartResult struct {
+	Session run.Session `json:"session"`
+	Run     run.View    `json:"run"`
+}
+
+type sessionRunAcceptor interface {
+	AcceptSessionRun(context.Context, string, string, string, string, journal.Batch) (run.Session, run.View, error)
+}
+
+type modelWithSecretReader interface {
+	ModelWithSecret(context.Context, string, string, string) (identity.Model, error)
+}
+
+type resolvedCreate struct {
+	definition    run.Definition
+	refs          []storage.Ref
+	agentName     string
+	versionLabel  string
+	draftRevision int64
+	draftPackages []run.DraftSkillPackage
+	shared        bool
+}
+
 var keyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
 func ValidRequestKey(key string) bool { return keyPattern.MatchString(key) }
@@ -84,54 +112,42 @@ func (s *Service) ready(ctx context.Context) error {
 	}
 	return nil
 }
-func (s *Service) Create(ctx context.Context, actor, space string, in CreateInput) (run.Session, error) {
+func (s *Service) validateCreateInput(space string, in *CreateInput) (shared, draftRequested bool, err error) {
 	if in.AgentSourceSpaceID == space {
 		in.AgentSourceSpaceID = ""
 	}
-	shared := in.AgentSourceSpaceID != ""
-	draftRequested := in.VersionID == catalog.Latest
+	shared = in.AgentSourceSpaceID != ""
+	draftRequested = in.VersionID == catalog.Latest
 	if (draftRequested && (shared || s.Content.Inline == nil || in.Creativity != nil)) || in.ExpectedDraftRevision < 0 || (in.ExpectedDraftRevision != 0 && !draftRequested) {
-		return run.Session{}, identity.ErrInvalid
+		return false, false, identity.ErrInvalid
 	}
 	if shared && (!storage.ValidShortID(in.AgentSourceSpaceID) || in.VersionID != "" || in.SourceSnapshotID != "") {
-		return run.Session{}, identity.ErrInvalid
+		return false, false, identity.ErrInvalid
 	}
 	if shared && s.Content.Inline == nil {
-		return run.Session{}, catalog.ErrAgentNotPublic
+		return false, false, catalog.ErrAgentNotPublic
 	}
 	if s.Content.Inline != nil && in.SourceSnapshotID != "" {
-		return run.Session{}, identity.ErrInvalid
+		return false, false, identity.ErrInvalid
 	}
 	if !ValidRequestKey(in.Key) || !storage.ValidShortID(in.AgentID) || len(in.Title) > 200 || !utf8.ValidString(in.Title) || (in.VersionID != "" && !draftRequested && !storage.ValidID(in.VersionID)) || (in.SourceSnapshotID != "" && !storage.ValidID(in.SourceSnapshotID)) {
-		return run.Session{}, identity.ErrInvalid
+		return false, false, identity.ErrInvalid
 	}
 	if in.InteractionTimeoutSeconds < 0 || in.InteractionTimeoutSeconds > run.MaxInteractionTimeoutSeconds {
-		return run.Session{}, identity.ErrInvalid
+		return false, false, identity.ErrInvalid
 	}
-	digest := journal.Digest(in)
-	if in.Creativity != nil {
-		digest = journal.Digest(struct {
-			CreateInput
-			Creativity *run.Creativity `json:"creativity"`
-		}{in, in.Creativity})
-	}
-	id, _, found, err := s.Repo.FindRuntimeRequest(ctx, actor, space, "session", in.Key, digest)
-	if err != nil {
-		return run.Session{}, err
-	}
-	if found {
-		return s.Repo.RuntimeSession(ctx, actor, space, id)
-	}
-	if err = s.ready(ctx); err != nil {
-		return run.Session{}, err
-	}
+	return shared, draftRequested, nil
+}
+
+func (s *Service) resolveCreateDefinition(ctx context.Context, actor, space string, in *CreateInput, shared, draftRequested bool) (resolvedCreate, error) {
+	var err error
 	if in.Creativity != nil && in.Creativity.TargetAgentID != "" {
 		if s.Content.Inline == nil || !storage.ValidShortID(in.Creativity.TargetAgentID) {
-			return run.Session{}, identity.ErrInvalid
+			return resolvedCreate{}, identity.ErrInvalid
 		}
 		in.Creativity, err = s.Catalog.ResolveIteration(ctx, actor, space, in.Creativity.TargetAgentID)
 		if err != nil {
-			return run.Session{}, err
+			return resolvedCreate{}, err
 		}
 	}
 	var agentName string
@@ -143,27 +159,27 @@ func (s *Service) Create(ctx context.Context, actor, space string, in CreateInpu
 	if shared {
 		publicAgent, loadErr := s.Catalog.LoadPublicAgent(ctx, in.AgentSourceSpaceID, in.AgentID)
 		if loadErr != nil {
-			return run.Session{}, loadErr
+			return resolvedCreate{}, loadErr
 		}
 		agentName, version, boundSkills, boundPublicSubagents = publicAgent.Name, publicAgent.Version, publicAgent.Skills, publicAgent.Subagents
 	} else if draftRequested {
 		var selection catalog.DraftAgentSelection
 		selection, boundSkills, draftPackages, err = s.Catalog.LoadDraftAgent(ctx, actor, space, in.AgentID, in.ExpectedDraftRevision, in.ExpectedSkillDrafts)
 		if err != nil {
-			return run.Session{}, err
+			return resolvedCreate{}, err
 		}
 		version, draftRevision = selection.Version, selection.Revision
 		if draftRevision > 0 {
 			agentName = version.Bundle.Name
 		}
 	} else {
-		version, err = s.localAgentVersion(ctx, actor, space, in)
+		version, err = s.localAgentVersion(ctx, actor, space, *in)
 		if err != nil {
-			return run.Session{}, err
+			return resolvedCreate{}, err
 		}
 	}
 	if version.Archived || in.Creativity != nil && version.Debug || version.Bundle.Config == nil || version.Bundle.Model == nil {
-		return run.Session{}, catalog.ErrConfig
+		return resolvedCreate{}, catalog.ErrConfig
 	}
 	b := version.Bundle
 	c := b.Config
@@ -180,10 +196,10 @@ func (s *Service) Create(ctx context.Context, actor, space string, in CreateInpu
 		} else {
 			skill, err := s.Catalog.Version(ctx, actor, space, "skill", binding.SkillID, binding.VersionID)
 			if err != nil {
-				return run.Session{}, err
+				return resolvedCreate{}, err
 			}
 			if skill.SHA256 != binding.SHA256 {
-				return run.Session{}, storage.ErrIntegrity
+				return resolvedCreate{}, storage.ErrIntegrity
 			}
 			skillBundle = skill.Bundle
 			refs = append(refs, storage.Ref{Role: "skill_version", Ordinal: i, ObjectID: skill.ContentID, SHA256: skill.SHA256})
@@ -219,10 +235,10 @@ func (s *Service) Create(ctx context.Context, actor, space string, in CreateInpu
 			} else {
 				loaded, loadErr := s.Catalog.Version(ctx, actor, space, "agent", sub.AgentID, sub.VersionID)
 				if loadErr != nil {
-					return run.Session{}, loadErr
+					return resolvedCreate{}, loadErr
 				}
 				if loaded.SHA256 != sub.SHA256 || loaded.Bundle.Config == nil {
-					return run.Session{}, storage.ErrIntegrity
+					return resolvedCreate{}, storage.ErrIntegrity
 				}
 				subVer = loaded
 			}
@@ -234,10 +250,10 @@ func (s *Service) Create(ctx context.Context, actor, space string, in CreateInpu
 				} else {
 					sk, skErr := s.Catalog.Version(ctx, actor, space, "skill", sb.SkillID, sb.VersionID)
 					if skErr != nil {
-						return run.Session{}, skErr
+						return resolvedCreate{}, skErr
 					}
 					if sk.SHA256 != sb.SHA256 {
-						return run.Session{}, storage.ErrIntegrity
+						return resolvedCreate{}, storage.ErrIntegrity
 					}
 					skillBundle = sk.Bundle
 				}
@@ -278,13 +294,50 @@ func (s *Service) Create(ctx context.Context, actor, space string, in CreateInpu
 	if shared {
 		d.Model.Endpoint = ""
 	}
+	return resolvedCreate{
+		definition:    d,
+		refs:          refs,
+		agentName:     agentName,
+		versionLabel:  version.Label,
+		draftRevision: draftRevision,
+		draftPackages: draftPackages,
+		shared:        shared,
+	}, nil
+}
+
+func (s *Service) Create(ctx context.Context, actor, space string, in CreateInput) (run.Session, error) {
+	shared, draftRequested, err := s.validateCreateInput(space, &in)
+	if err != nil {
+		return run.Session{}, err
+	}
+	digest := journal.Digest(in)
+	if in.Creativity != nil {
+		digest = journal.Digest(struct {
+			CreateInput
+			Creativity *run.Creativity `json:"creativity"`
+		}{in, in.Creativity})
+	}
+	id, _, found, err := s.Repo.FindRuntimeRequest(ctx, actor, space, "session", in.Key, digest)
+	if err != nil {
+		return run.Session{}, err
+	}
+	if found {
+		return s.Repo.RuntimeSession(ctx, actor, space, id)
+	}
+	if err = s.ready(ctx); err != nil {
+		return run.Session{}, err
+	}
+	resolved, err := s.resolveCreateDefinition(ctx, actor, space, &in, shared, draftRequested)
+	if err != nil {
+		return run.Session{}, err
+	}
 	accept := func() error {
 		var acceptErr error
-		id, acceptErr = s.acceptSession(ctx, actor, space, in, d, refs, agentName, version.Label, digest, draftRevision, draftPackages)
+		id, acceptErr = s.acceptSession(ctx, actor, space, in, resolved.definition, resolved.refs, resolved.agentName, resolved.versionLabel, digest, resolved.draftRevision, resolved.draftPackages)
 		return acceptErr
 	}
 	if shared {
-		err = s.Catalog.WithPublicAgent(ctx, in.AgentSourceSpaceID, in.AgentID, version.ID, accept)
+		err = s.Catalog.WithPublicAgent(ctx, in.AgentSourceSpaceID, in.AgentID, resolved.definition.VersionID, accept)
 	} else {
 		err = accept()
 	}
@@ -292,6 +345,193 @@ func (s *Service) Create(ctx context.Context, actor, space string, in CreateInpu
 		return run.Session{}, err
 	}
 	return s.Repo.RuntimeSession(ctx, actor, space, id)
+}
+
+func (s *Service) CreateAndSubmit(ctx context.Context, actor, space string, in StartInput) (StartResult, error) {
+	shared, draftRequested, err := s.validateCreateInput(space, &in.CreateInput)
+	if err != nil {
+		return StartResult{}, err
+	}
+	if len(in.Text) > 256<<10 || !utf8.ValidString(in.Text) || strings.TrimSpace(in.Text) == "" {
+		return StartResult{}, identity.ErrInvalid
+	}
+	digest := journal.Digest(in)
+	if in.Creativity != nil {
+		digest = journal.Digest(struct {
+			StartInput
+			Creativity *run.Creativity `json:"creativity"`
+		}{in, in.Creativity})
+	}
+	sessionID, runID, found, err := s.Repo.FindRuntimeRequest(ctx, actor, space, "session_run", in.Key, digest)
+	if err != nil {
+		return StartResult{}, err
+	}
+	if found {
+		return s.loadStartedResult(ctx, actor, space, sessionID, runID)
+	}
+	if err = s.ready(ctx); err != nil {
+		return StartResult{}, err
+	}
+	resolved, err := s.resolveCreateDefinition(ctx, actor, space, &in.CreateInput, shared, draftRequested)
+	if err != nil {
+		return StartResult{}, err
+	}
+	runDef := cloneRunDefinition(resolved.definition)
+	if err := s.validateRunModelAndTools(ctx, actor, space, in.AgentSourceSpaceID, &runDef); err != nil {
+		return StartResult{}, err
+	}
+	var result StartResult
+	accept := func() error {
+		var acceptErr error
+		result, acceptErr = s.acceptSessionAndRun(ctx, actor, space, in, resolved, runDef, digest)
+		return acceptErr
+	}
+	if shared {
+		err = s.Catalog.WithPublicAgent(ctx, in.AgentSourceSpaceID, in.AgentID, resolved.definition.VersionID, accept)
+	} else {
+		err = accept()
+	}
+	if err != nil {
+		return StartResult{}, err
+	}
+	if err := s.PrepareIteration(ctx, actor, result.Session); err != nil {
+		return StartResult{}, err
+	}
+	if s.Notify != nil {
+		s.Notify()
+	}
+	return result, nil
+}
+
+func (s *Service) loadStartedResult(ctx context.Context, actor, space, sessionID, runID string) (StartResult, error) {
+	sess, err := s.Repo.RuntimeSession(ctx, actor, space, sessionID)
+	if err != nil {
+		return StartResult{}, err
+	}
+	var view run.View
+	if runID != "" {
+		view, err = s.Repo.RuntimeRun(ctx, actor, space, runID)
+	} else if lastReader, ok := s.Repo.(interface {
+		RuntimeLastRun(context.Context, string, string, string) (run.View, error)
+	}); ok {
+		view, err = lastReader.RuntimeLastRun(ctx, actor, space, sessionID)
+	} else {
+		return StartResult{}, identity.ErrNotFound
+	}
+	if err != nil {
+		return StartResult{}, err
+	}
+	return StartResult{Session: sess, Run: view}, nil
+}
+
+func cloneRunDefinition(d run.Definition) run.Definition {
+	out := d
+	out.Tools = slices.Clone(d.Tools)
+	out.Skills = slices.Clone(d.Skills)
+	if len(d.Subagents) > 0 {
+		out.Subagents = make([]run.SubagentDefinition, len(d.Subagents))
+		for i, sub := range d.Subagents {
+			sub.Skills = slices.Clone(sub.Skills)
+			sub.Tools = slices.Clone(sub.Tools)
+			out.Subagents[i] = sub
+		}
+	}
+	return out
+}
+
+func stripRunDefinition(d *run.Definition) {
+	d.Instructions = ""
+	d.Platform = ""
+	for i := range d.Skills {
+		d.Skills[i].Markdown = ""
+		// The fixed version inventory is retained in the immutable definition and
+		// session.created references, rather than duplicated in the bounded event.
+		d.Skills[i].Resources = nil
+	}
+	for i := range d.Subagents {
+		d.Subagents[i].Instructions = ""
+		for j := range d.Subagents[i].Skills {
+			d.Subagents[i].Skills[j].Markdown = ""
+			d.Subagents[i].Skills[j].Resources = nil
+		}
+	}
+}
+
+func (s *Service) acceptSessionAndRun(ctx context.Context, actor, space string, in StartInput, resolved resolvedCreate, runDef run.Definition, digest string) (StartResult, error) {
+	defRaw, _ := json.Marshal(resolved.definition)
+	defObj, err := s.Content.Put(ctx, actor, space, uuid.NewString(), "session.definition", "application/json", bytes.NewReader(defRaw))
+	if err != nil {
+		return StartResult{}, err
+	}
+	defRef := Ref(defObj, "definition")
+	refs := append(slices.Clone(resolved.refs), defRef)
+
+	msgObj, err := s.Content.Put(ctx, actor, space, uuid.NewString(), "user.message", "text/plain; charset=utf-8", strings.NewReader(in.Text))
+	if err != nil {
+		return StartResult{}, err
+	}
+	msgRefs := []storage.Ref{Ref(msgObj, "content")}
+
+	sessionID := storage.NewShortID()
+	interactive := true
+	if in.Interactive != nil {
+		interactive = *in.Interactive
+	}
+	timeoutSec := in.InteractionTimeoutSeconds
+	if timeoutSec == 0 {
+		timeoutSec = run.DefaultInteractionTimeoutSeconds
+	}
+	sessionEvent := journal.New(actor, "session.created", "", journal.SessionData{
+		Hide: in.Hide, Interactive: interactive, InteractionTimeoutSeconds: timeoutSec,
+		Creativity: in.Creativity, SourceSnapshotID: in.SourceSnapshotID,
+		DefinitionRef: &defRef, DefinitionID: in.AgentID, VersionID: resolved.definition.VersionID,
+		VersionLabel: resolved.versionLabel, Title: in.Title,
+		AgentSourceSpaceID: in.AgentSourceSpaceID, AgentName: resolved.agentName,
+		DraftRevision: resolved.draftRevision, DraftSkillPackages: resolved.draftPackages,
+	}, refs...)
+
+	messageEvent := journal.New(actor, "user.message.accepted", "", journal.UserMessageData{
+		ID: uuid.NewString(), ContentID: msgObj.ID, Attachments: []run.Attachment{},
+	}, msgRefs...)
+
+	runDef.ToolPolicy = s.ToolPolicy
+	runDef.ModelAttempts = max(1, s.ModelAttempts)
+	stripRunDefinition(&runDef)
+	runID := uuid.NewString()
+	if s.Content.Inline != nil {
+		runID = storage.NewShortID()
+	}
+	snapshot := run.Snapshot{
+		ID: runID, SpaceID: space, SessionID: sessionID, ActorID: actor,
+		AgentSourceSpaceID: in.AgentSourceSpaceID,
+		DefinitionRef:      defRef, UserEventID: messageEvent.EventID,
+		BaseSnapshotID: in.SourceSnapshotID, Definition: runDef, Build: s.Build,
+		Profile: "mass-agui-v1", MapperVersion: 1, ParserVersion: 1,
+		Interactive: interactive, InteractionTimeoutSeconds: timeoutSec,
+		CreatedAt: time.Now().UTC().Truncate(time.Microsecond),
+	}
+	runEvent := journal.New(actor, "run.created", runID, journal.RunData{Snapshot: &snapshot})
+	runEvent.CausationID = messageEvent.EventID
+
+	batch, err := journal.Prepare(actor, journal.Request{
+		SpaceID: space, SessionID: sessionID, AppendKey: uuid.NewString(),
+		Events: []journal.Proposed{sessionEvent, messageEvent, runEvent},
+	})
+	if err != nil {
+		return StartResult{}, err
+	}
+	if acceptor, ok := s.Repo.(sessionRunAcceptor); ok {
+		sess, view, err := acceptor.AcceptSessionRun(ctx, actor, space, in.Key, digest, batch)
+		if err != nil {
+			return StartResult{}, err
+		}
+		return StartResult{Session: sess, Run: view}, nil
+	}
+	committedSession, committedRun, err := s.Repo.AcceptRuntimeRequest(ctx, actor, space, "session_run", in.Key, digest, batch)
+	if err != nil {
+		return StartResult{}, err
+	}
+	return s.loadStartedResult(ctx, actor, space, committedSession, committedRun)
 }
 
 func (s *Service) localAgentVersion(ctx context.Context, actor, space string, in CreateInput) (catalog.Version, error) {
@@ -347,16 +587,11 @@ func Model(m identity.Model) run.ModelConfig {
 }
 func (s *Service) Definition(ctx context.Context, actor, space string, ref storage.Ref) (run.Definition, error) {
 	var d run.Definition
-	o, f, err := s.Content.Read(ctx, actor, space, ref.ObjectID)
+	o, raw, err := s.Content.ReadObjectBytes(ctx, actor, space, ref.ObjectID, 16<<20)
 	if err != nil {
 		return d, err
 	}
-	defer f.Close()
 	if o.SHA256 != ref.SHA256 {
-		return d, storage.ErrIntegrity
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, 16<<20+1))
-	if err != nil || len(raw) > 16<<20 {
 		return d, storage.ErrIntegrity
 	}
 	if err = journal.Decode(raw, &d); err != nil {
@@ -441,38 +676,48 @@ func (s *Service) submit(ctx context.Context, actor, space, sessionID string, in
 	return view, err
 }
 
-func (s *Service) submitNewRun(ctx context.Context, actor string, session run.Session, in SubmitInput, digest string, workspaceCleanup bool) (run.View, error) {
-	space, sessionID := session.SpaceID, session.ID
-	if workspaceCleanup && !s.Workspaces.LocalExists(space, sessionID) {
-		return run.View{}, storage.ErrWorkspace
-	}
-	definition, err := s.Definition(ctx, actor, space, session.DefinitionRef)
-	if err != nil {
-		return run.View{}, err
-	}
+func (s *Service) validateRunModelAndTools(ctx context.Context, actor, space, agentSourceSpaceID string, definition *run.Definition) error {
+	var err error
 	definition.Tools = run.ContextTools(definition.Tools, definition.Compression)
 	if s.ResolveTools != nil {
 		definition.Tools, err = s.ResolveTools(definition.Tools)
 		if err != nil {
-			return run.View{}, err
+			return err
 		}
 	}
 	var model identity.Model
-	if session.AgentSourceSpaceID == "" {
-		model, err = s.Identity.Repo.Model(ctx, actor, space, definition.Model.ID)
+	checkedSecret := false
+	if agentSourceSpaceID == "" {
+		if reader, ok := s.Identity.Repo.(modelWithSecretReader); ok {
+			model, err = reader.ModelWithSecret(ctx, actor, space, definition.Model.ID)
+			checkedSecret = true
+		} else {
+			model, err = s.Identity.Repo.Model(ctx, actor, space, definition.Model.ID)
+		}
 	} else {
-		model, err = s.Identity.CheckSharedRunModel(ctx, actor, space, session.AgentSourceSpaceID, definition.Model.ID)
+		model, err = s.Identity.CheckSharedRunModel(ctx, actor, space, agentSourceSpaceID, definition.Model.ID)
+		checkedSecret = true
 	}
 	if err != nil {
-		return run.View{}, err
+		return err
 	}
 	definition.Model = Model(model)
 	if !model.Enabled || definition.MaxInputTokens+definition.OutputTokens > model.ContextWindow || definition.OutputTokens > model.MaxOutputTokens {
-		return run.View{}, identity.ErrCapability
+		return identity.ErrCapability
 	}
-	if session.AgentSourceSpaceID == "" {
-		if _, err = s.Identity.ModelSecret(ctx, actor, space, model.ID); err != nil {
-			return run.View{}, err
+	if agentSourceSpaceID == "" {
+		if checkedSecret {
+			key, _, _, secretErr := s.Identity.OpenRunSecret(space, model)
+			if secretErr != nil {
+				return secretErr
+			}
+			clear(key)
+		} else {
+			key, secretErr := s.Identity.ModelSecret(ctx, actor, space, model.ID)
+			if secretErr != nil {
+				return secretErr
+			}
+			clear(key)
 		}
 	}
 	hasWebTool := false
@@ -483,23 +728,38 @@ func (s *Service) submitNewRun(ctx context.Context, actor string, session run.Se
 		}
 	}
 	if hasWebTool {
-		if session.AgentSourceSpaceID == "" {
+		if agentSourceSpaceID == "" {
 			key, keyErr := s.Identity.ResolveAgentWebAPIKey(ctx, actor, space, definition.AgentID)
 			if keyErr != nil {
 				if errors.Is(keyErr, identity.ErrNotFound) {
-					return run.View{}, catalog.ErrToolCredentialRequired
+					return catalog.ErrToolCredentialRequired
 				}
-				return run.View{}, keyErr
+				return keyErr
 			}
 			clear(key)
 		} else {
-			if keyErr := s.Identity.CheckSharedAgentWebAPIKey(ctx, actor, space, session.AgentSourceSpaceID, definition.AgentID); keyErr != nil {
+			if keyErr := s.Identity.CheckSharedAgentWebAPIKey(ctx, actor, space, agentSourceSpaceID, definition.AgentID); keyErr != nil {
 				if errors.Is(keyErr, identity.ErrNotFound) {
-					return run.View{}, catalog.ErrToolCredentialRequired
+					return catalog.ErrToolCredentialRequired
 				}
-				return run.View{}, keyErr
+				return keyErr
 			}
 		}
+	}
+	return nil
+}
+
+func (s *Service) submitNewRun(ctx context.Context, actor string, session run.Session, in SubmitInput, digest string, workspaceCleanup bool) (run.View, error) {
+	space, sessionID := session.SpaceID, session.ID
+	if workspaceCleanup && !s.Workspaces.LocalExists(space, sessionID) {
+		return run.View{}, storage.ErrWorkspace
+	}
+	definition, err := s.Definition(ctx, actor, space, session.DefinitionRef)
+	if err != nil {
+		return run.View{}, err
+	}
+	if err := s.validateRunModelAndTools(ctx, actor, space, session.AgentSourceSpaceID, &definition); err != nil {
+		return run.View{}, err
 	}
 	o, err := s.Content.Put(ctx, actor, space, uuid.NewString(), "user.message", "text/plain; charset=utf-8", strings.NewReader(in.Text))
 	if err != nil {
@@ -531,21 +791,7 @@ func (s *Service) submitNewRun(ctx context.Context, actor string, session run.Se
 	if s.Content.Inline != nil {
 		id = storage.NewShortID()
 	}
-	definition.Instructions = ""
-	definition.Platform = ""
-	for i := range definition.Skills {
-		definition.Skills[i].Markdown = ""
-		// The fixed version inventory is retained in the immutable definition and
-		// session.created references, rather than duplicated in the bounded event.
-		definition.Skills[i].Resources = nil
-	}
-	for i := range definition.Subagents {
-		definition.Subagents[i].Instructions = ""
-		for j := range definition.Subagents[i].Skills {
-			definition.Subagents[i].Skills[j].Markdown = ""
-			definition.Subagents[i].Skills[j].Resources = nil
-		}
-	}
+	stripRunDefinition(&definition)
 	interactive := session.Interactive
 	if in.Interactive != nil {
 		interactive = *in.Interactive

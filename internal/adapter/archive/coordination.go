@@ -50,6 +50,18 @@ func (r *Runtime) candidates(ctx context.Context, where string, limit int, where
 	}
 	items := []run.Snapshot{}
 	for _, v := range locations {
+		if value, ok := r.sessions.Load(v.space + "/" + v.session); ok {
+			s := value.(*conversation)
+			s.Lock()
+			if s.loaded {
+				if state := s.runs[v.id]; state != nil && state.view.Status == "queued" {
+					items = append(items, state.view.Snapshot)
+					s.Unlock()
+					continue
+				}
+			}
+			s.Unlock()
+		}
 		s, err := r.lock(ctx, v.space, v.session)
 		if err != nil {
 			return nil, err
@@ -223,6 +235,7 @@ func (r *Runtime) Claim(ctx context.Context, snapshot run.Snapshot) (run.View, e
 		}
 		state.view.Status, state.view.OwnerID = "running", r.Lease.ID
 		state.view.OwnedLocally, state.view.OwnerStale = true, false
+		state.claimedAt = time.Now()
 		if state.view.StartedAt == nil {
 			state.view.StartedAt = &now
 		}
@@ -237,45 +250,103 @@ func (r *Runtime) Claim(ctx context.Context, snapshot run.Snapshot) (run.View, e
 	if err != nil {
 		return run.View{}, err
 	}
-	r.syncStepProgress(ctx, snapshot.ActorID, snapshot.SpaceID, snapshot.ID)
+	r.ScheduleStepProgress(snapshot.ActorID, snapshot.SpaceID, snapshot.SessionID, snapshot.ID)
 	return out, nil
+}
+
+func (r *Runtime) claimFreshWindow() time.Duration {
+	if r.Lease != nil {
+		if d := r.Lease.LeaseDuration() / 2; d > 0 {
+			return d
+		}
+	}
+	return 15 * time.Second
+}
+
+// TakePrefetchedModel consumes the one-shot encrypted model secret prefetched
+// during CheckRun so the run's first model attempt avoids a duplicate scoped
+// DB transaction.
+func (r *Runtime) TakePrefetchedModel(runID string) (identity.Model, bool) {
+	if runID == "" {
+		return identity.Model{}, false
+	}
+	v, ok := r.prefetchedModels.LoadAndDelete(runID)
+	if !ok {
+		return identity.Model{}, false
+	}
+	m, ok := v.(identity.Model)
+	return m, ok
+}
+
+// ForgetPrefetchedModel removes any unused prefetched model entry for runID.
+func (r *Runtime) ForgetPrefetchedModel(runID string) {
+	if runID != "" {
+		r.prefetchedModels.Delete(runID)
+	}
 }
 
 func (r *Runtime) CheckRun(ctx context.Context, snapshot run.Snapshot) error {
 	if err := r.Check(ctx); err != nil {
 		return err
 	}
-	s, err := r.lock(ctx, snapshot.SpaceID, snapshot.SessionID)
-	if err != nil {
-		return err
+	var v run.View
+	var freshClaim bool
+	loadedLocally := false
+	if value, ok := r.sessions.Load(snapshot.SpaceID + "/" + snapshot.SessionID); ok {
+		s := value.(*conversation)
+		s.Lock()
+		if s.loaded {
+			if state := s.runs[snapshot.ID]; state != nil {
+				v = state.view
+				freshClaim = v.OwnedLocally && !state.claimedAt.IsZero() && time.Since(state.claimedAt) < r.claimFreshWindow()
+				loadedLocally = true
+			}
+		}
+		s.Unlock()
 	}
-	state := s.runs[snapshot.ID]
-	v := state.view
-	s.Unlock()
+	if !loadedLocally {
+		s, err := r.lock(ctx, snapshot.SpaceID, snapshot.SessionID)
+		if err != nil {
+			return err
+		}
+		state := s.runs[snapshot.ID]
+		if state == nil {
+			s.Unlock()
+			return run.ErrState
+		}
+		v = state.view
+		s.Unlock()
+	}
 	if v.Status != "running" || v.OwnerID != r.Lease.ID {
 		return run.ErrState
 	}
 	if v.CancelRequested {
 		return run.ErrCancelled
 	}
-	var dbStatus, dbOwner string
-	if err := r.DB.DB.QueryRowContext(ctx, "SELECT status,COALESCE(owner_node_id,'') FROM runs WHERE id=?", snapshot.ID).Scan(&dbStatus, &dbOwner); err != nil {
-		return err
-	}
-	if dbStatus != "running" || dbOwner != r.Lease.ID {
-		return run.ErrState
+	if !freshClaim {
+		var dbStatus, dbOwner string
+		if err := r.DB.DB.QueryRowContext(ctx, "SELECT status,COALESCE(owner_node_id,'') FROM runs WHERE id=?", snapshot.ID).Scan(&dbStatus, &dbOwner); err != nil {
+			return err
+		}
+		if dbStatus != "running" || dbOwner != r.Lease.ID {
+			return run.ErrState
+		}
 	}
 	var model identity.Model
+	var err error
 	if v.AgentSourceSpaceID == "" {
-		model, err = r.DB.Model(ctx, v.ActorID, v.SpaceID, v.Definition.Model.ID)
+		model, err = r.DB.CheckModelSecret(ctx, v.ActorID, v.SpaceID, v.Definition.Model.ID)
 	} else {
-		model, err = r.DB.SharedRunModel(ctx, v.ActorID, v.SpaceID, v.AgentSourceSpaceID, v.Definition.Model.ID)
+		model, err = r.DB.CheckSharedRunModel(ctx, v.ActorID, v.SpaceID, v.AgentSourceSpaceID, v.Definition.Model.ID)
 	}
 	if err != nil {
 		return err
 	}
 	if !model.Enabled {
 		return identity.ErrCapability
+	}
+	if len(model.Ciphertext) > 0 {
+		r.prefetchedModels.Store(snapshot.ID, model)
 	}
 	return nil
 }
@@ -398,7 +469,7 @@ func (r *Runtime) CancelRuntimeRunWithOptions(ctx context.Context, actor, space,
 	if err == nil {
 		r.enrichRunView(ctx, &out)
 		if out.Status == "running" && out.OwnedLocally {
-			r.syncStepProgress(ctx, out.ActorID, space, id)
+			r.ScheduleStepProgress(out.ActorID, space, session, id)
 		}
 	}
 	return out, err

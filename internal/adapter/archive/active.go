@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"time"
 
 	"github.com/imalimin/mass/internal/app/identity"
 	"github.com/imalimin/mass/internal/domain/run"
@@ -33,6 +34,19 @@ func (a *activeRun) within(ctx context.Context, space string) error {
 	return ctx.Err()
 }
 
+func (a *activeRun) lockLoaded(ctx context.Context, space, session string) (*conversation, error) {
+	if value, ok := a.sessions.Load(space + "/" + session); ok {
+		s := value.(*conversation)
+		s.Lock()
+		if s.loaded && s.active == a.snapshot.ID {
+			s.lastAccess = time.Now()
+			return s, nil
+		}
+		s.Unlock()
+	}
+	return a.lock(ctx, space, session)
+}
+
 func (a *activeRun) AppendEvents(ctx context.Context, _ string, batch journal.Batch) ([]journal.Event, error) {
 	if err := a.within(ctx, batch.SpaceID); err != nil {
 		return nil, err
@@ -45,7 +59,7 @@ func (a *activeRun) AppendEvents(ctx context.Context, _ string, batch journal.Ba
 			return nil, storage.ErrInvalid
 		}
 	}
-	return a.appendEvents(ctx, batch)
+	return a.appendEventsWithLocker(ctx, batch, a.lockLoaded)
 }
 
 func (a *activeRun) ReadEvents(ctx context.Context, _, space, session string, after int64, through *int64, limit int) (journal.Page, error) {
@@ -63,7 +77,7 @@ func (a *activeRun) read(ctx context.Context, space, session, runID string, afte
 	if session != a.snapshot.SessionID {
 		return journal.Page{}, storage.ErrInvalid
 	}
-	s, err := a.lock(ctx, space, session)
+	s, err := a.lockLoaded(ctx, space, session)
 	if err != nil {
 		return journal.Page{}, err
 	}
@@ -89,7 +103,7 @@ func (a *activeRun) ReadyObject(ctx context.Context, actor string, o storage.Obj
 	// read by read_file) must be immediately readable via ContentStore.Read on
 	// subsequent steps of the same Run before collectStepRecords commits them.
 	if o.Kind == "attachment" {
-		s, err := a.lock(ctx, o.SpaceID, a.snapshot.SessionID)
+		s, err := a.lockLoaded(ctx, o.SpaceID, a.snapshot.SessionID)
 		if err != nil {
 			return err
 		}
@@ -110,7 +124,7 @@ func (a *activeRun) Object(ctx context.Context, _, space, id string, committed b
 			return o, nil
 		}
 	}
-	s, err := a.lock(ctx, space, a.snapshot.SessionID)
+	s, err := a.lockLoaded(ctx, space, a.snapshot.SessionID)
 	if err != nil {
 		return storage.Object{}, err
 	}

@@ -175,20 +175,9 @@ func (s *Store) readContent(ctx context.Context, objectID string, maxBytes int64
 	}
 	s.cacheMu.Unlock()
 
-	obj, file, err := s.Content.Read(ctx, s.Snapshot.ActorID, s.Snapshot.SpaceID, objectID)
+	_, raw, err := s.Content.ReadObjectBytes(ctx, s.Snapshot.ActorID, s.Snapshot.SpaceID, objectID, maxBytes)
 	if err != nil {
 		return nil, mapDomainError(err)
-	}
-	defer file.Close()
-	if obj.Size < 0 || (maxBytes > 0 && obj.Size > maxBytes) {
-		return nil, harness.ErrIntegrity
-	}
-	raw, err := io.ReadAll(io.LimitReader(storage.ContextReader{Context: ctx, Reader: file}, obj.Size+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(raw)) != obj.Size {
-		return nil, harness.ErrIntegrity
 	}
 
 	s.cacheMu.Lock()

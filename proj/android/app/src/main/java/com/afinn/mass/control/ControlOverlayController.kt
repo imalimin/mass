@@ -57,8 +57,6 @@ object ControlOverlayController {
 
     // Pure alpha translucency (35% = 0x59) without backdrop blur.
     private const val COLOR_SHIELD_FILL = "#080A0E17"
-    private const val COLOR_SHIELD_STROKE = "#599333EA"
-    private const val COLOR_SHIELD_STROKE_TAKEOVER = "#6638BDF8"
     private const val COLOR_CAPSULE_FILL = "#5912141C"
     private const val COLOR_CAPSULE_STROKE = "#4DFFFFFF"
     private const val COLOR_CAPSULE_STROKE_LOCKED = "#99FBBF24"
@@ -81,7 +79,7 @@ object ControlOverlayController {
     @Volatile
     private var visualRootView: View? = null
     @Volatile
-    private var shieldBackground: GradientDrawable? = null
+    private var shieldBackground: ScreenEdgeHighlightDrawable? = null
     @Volatile
     private var capsuleView: View? = null
     @Volatile
@@ -130,7 +128,6 @@ object ControlOverlayController {
     private var downInStopPill: Boolean = false
     private var stopTriggeredForActiveOverlay: Boolean = false
     private var cachedNavBottomInset: Int = 0
-    private var shieldStrokeWidthPx: Int = 2
     private var capsuleStrokeWidthPx: Int = 2
 
     private val idleHideRunnable = Runnable {
@@ -341,6 +338,11 @@ object ControlOverlayController {
         if (visual.visibility != desiredVisibility) {
             visual.visibility = desiredVisibility
         }
+        if (shouldHideVisual) {
+            shieldBackground?.stop()
+        } else {
+            shieldBackground?.start()
+        }
 
         val shouldBlockFullScreen = ManualTakeoverPolicy.shouldBlockFullScreen(
             shouldHideVisual = shouldHideVisual,
@@ -413,7 +415,7 @@ object ControlOverlayController {
 
     private fun refreshLabelsOnMain() {
         if (manualTakeoverActive) {
-            shieldBackground?.setStroke(shieldStrokeWidthPx, Color.parseColor(COLOR_SHIELD_STROKE_TAKEOVER))
+            shieldBackground?.setPalette(ScreenEdgeHighlightPalette.TAKEOVER)
             capsuleBackground?.setStroke(capsuleStrokeWidthPx, Color.parseColor(COLOR_CAPSULE_STROKE_TAKEOVER))
             liveDotDrawable?.setColor(Color.parseColor(COLOR_DOT_TAKEOVER))
             appLabelView?.apply {
@@ -431,7 +433,7 @@ object ControlOverlayController {
             return
         }
 
-        shieldBackground?.setStroke(shieldStrokeWidthPx, Color.parseColor(COLOR_SHIELD_STROKE))
+        shieldBackground?.setPalette(ScreenEdgeHighlightPalette.ACTIVE)
 
         if (lockHintActive) {
             capsuleBackground?.setStroke(capsuleStrokeWidthPx, Color.parseColor(COLOR_CAPSULE_STROKE_LOCKED))
@@ -492,15 +494,21 @@ object ControlOverlayController {
 
         val navBottomInset = resolveNavigationBarBottomInset(service, wm)
         cachedNavBottomInset = navBottomInset
-        shieldStrokeWidthPx = dp(1.5f).coerceAtLeast(1)
+        val shieldBorderWidthPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 2.5f, dm).coerceAtLeast(2f)
+        val shieldGlowWidthPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 9f, dm)
         capsuleStrokeWidthPx = dp(1f).coerceAtLeast(1)
+        val baseCapsuleHorizontalMargin = dp(16)
+        val baseCapsuleBottomMargin = dp(10)
 
         // Visual-only full-screen edge indicator (ALWAYS FLAG_NOT_TOUCHABLE, no blur, no bottom scrim).
-        val shieldBg = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            setColor(Color.parseColor(COLOR_SHIELD_FILL))
-            setStroke(shieldStrokeWidthPx, Color.parseColor(COLOR_SHIELD_STROKE))
-        }
+        // Follows the physical display's per-corner rounded radii with a flowing marquee glow.
+        val shieldBg = ScreenEdgeHighlightDrawable(
+            fillColor = Color.parseColor(COLOR_SHIELD_FILL),
+            initialPalette = ScreenEdgeHighlightPalette.ACTIVE,
+            borderWidthPx = shieldBorderWidthPx,
+            glowWidthPx = shieldGlowWidthPx,
+            initialCornerRadii = ScreenCornerRadiiResolver.resolve(service, wm)
+        )
         val shield = FrameLayout(service).apply {
             background = shieldBg
         }
@@ -523,9 +531,9 @@ object ControlOverlayController {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             ).apply {
-                marginStart = dp(16)
-                marginEnd = dp(16)
-                bottomMargin = navBottomInset + dp(10)
+                leftMargin = baseCapsuleHorizontalMargin
+                rightMargin = baseCapsuleHorizontalMargin
+                bottomMargin = navBottomInset + baseCapsuleBottomMargin
             }
         }
 
@@ -636,6 +644,80 @@ object ControlOverlayController {
 
         shield.addView(capsule)
 
+        fun updateInsetsAndCorners(view: View, insets: WindowInsets?) {
+            val resolvedRadii = ScreenCornerRadiiResolver.resolve(
+                context = service,
+                windowManager = wm,
+                windowInsets = insets,
+                view = view
+            )
+            shieldBg.setCornerRadii(resolvedRadii)
+
+            if (insets != null) {
+                var safeLeft = 0
+                var safeRight = 0
+                var safeBottom = navBottomInset
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val barAndCutout = insets.getInsetsIgnoringVisibility(
+                        WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout()
+                    )
+                    safeLeft = barAndCutout.left
+                    safeRight = barAndCutout.right
+                    safeBottom = barAndCutout.bottom
+                } else {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val cutout = insets.displayCutout
+                        if (cutout != null) {
+                            safeLeft = maxOf(safeLeft, cutout.safeInsetLeft)
+                            safeRight = maxOf(safeRight, cutout.safeInsetRight)
+                            safeBottom = maxOf(safeBottom, cutout.safeInsetBottom)
+                        }
+                    }
+                    @Suppress("DEPRECATION")
+                    val stableBottom = insets.stableInsetBottom
+                    if (stableBottom > 0) {
+                        safeBottom = maxOf(safeBottom, stableBottom)
+                    }
+                }
+                cachedNavBottomInset = safeBottom
+                val lp = capsule.layoutParams as? FrameLayout.LayoutParams
+                if (lp != null) {
+                    val nextLeft = baseCapsuleHorizontalMargin + safeLeft
+                    val nextRight = baseCapsuleHorizontalMargin + safeRight
+                    val nextBottom = safeBottom + baseCapsuleBottomMargin
+                    if (lp.leftMargin != nextLeft || lp.rightMargin != nextRight || lp.bottomMargin != nextBottom) {
+                        lp.leftMargin = nextLeft
+                        lp.rightMargin = nextRight
+                        lp.bottomMargin = nextBottom
+                        capsule.requestLayout()
+                    }
+                }
+            }
+        }
+
+        shield.setOnApplyWindowInsetsListener { view, insets ->
+            updateInsetsAndCorners(view, insets)
+            insets
+        }
+        shield.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                v.requestApplyInsets()
+                updateInsetsAndCorners(v, v.rootWindowInsets)
+                if (v.visibility == View.VISIBLE) {
+                    shieldBg.start()
+                }
+            }
+
+            override fun onViewDetachedFromWindow(v: View) {
+                shieldBg.stop()
+            }
+        })
+        shield.addOnLayoutChangeListener { view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
+                updateInsetsAndCorners(view, view.rootWindowInsets)
+            }
+        }
+
         val shouldHide = hiddenForScreenshotDepth > 0 || suspendedForDialogDepth > 0
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -644,11 +726,16 @@ object ControlOverlayController {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                 WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
@@ -972,6 +1059,7 @@ object ControlOverlayController {
         removeStopPillTouchOnMain()
         val v = visualRootView
         val svc = boundService
+        shieldBackground?.stop()
         visualRootView = null
         shieldBackground = null
         capsuleView = null

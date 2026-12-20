@@ -370,4 +370,5 @@ Agent 草稿和版本 JSON、Skill 草稿和版本 ZIP 及目录索引存放在�
 [x] 大模型上下文自压缩
 [x] 门禁系统
 [x] Terminal-Bench 4.1
+[ ] Wechat auth
 [ ] Agent verifer模块
