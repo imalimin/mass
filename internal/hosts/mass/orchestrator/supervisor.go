@@ -148,17 +148,20 @@ func Code(err error) string {
 	return "execution_failed"
 }
 
-func failureDetail(source string, err, probeErr error, started, failedAt time.Time, timeout time.Duration) *run.FailureDetail {
+func failureDetail(source, defaultStage string, err, probeErr error, started, failedAt time.Time, timeout time.Duration) *run.FailureDetail {
 	detail := &run.FailureDetail{
-		Source: source, Reason: Code(err), FailedAt: failedAt.UTC(),
-		DurationMS: failedAt.Sub(started).Milliseconds(), TimeoutMS: timeout.Milliseconds(),
+		Source: source, Stage: defaultStage, Reason: Code(err), FailedAt: failedAt.UTC(),
+		DurationMS: max(0, failedAt.Sub(started).Milliseconds()), TimeoutMS: max(0, timeout.Milliseconds()),
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(probeErr, context.DeadlineExceeded) {
 		detail.Reason = "deadline_exceeded"
 	}
 	var check *run.CheckError
 	if errors.As(err, &check) {
-		detail.Stage, detail.MySQLCode = check.Stage, check.MySQLCode
+		if check.Stage != "" {
+			detail.Stage = check.Stage
+		}
+		detail.MySQLCode = check.MySQLCode
 	}
 	return detail
 }
@@ -178,11 +181,16 @@ func (s *Supervisor) run(parent context.Context, v run.View) {
 		}
 		if outcome.FailureDetail == nil && outcome.Status == "failed" && outcome.Error == "run_timeout" && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			deadline, _ := ctx.Deadline()
-			outcome.FailureDetail = failureDetail("run_deadline", ctx.Err(), nil, runStarted, deadline, runTimeout)
+			outcome.FailureDetail = failureDetail("run_deadline", "executing", ctx.Err(), nil, runStarted, deadline, runTimeout)
 		}
 		cleanup, cancel := context.WithTimeout(context.Background(), s.CleanupTimeout)
 		defer cancel()
-		plan := run.CleanupPlan{Outcome: outcome, WorkspaceReady: workspaceReady, MissingLocalFiles: missingLocalFiles}
+		plan := run.CleanupPlan{
+			Outcome:           outcome,
+			WorkspaceReady:    workspaceReady,
+			WorkspaceDirty:    snapshot.WorkspaceCleanup,
+			MissingLocalFiles: missingLocalFiles,
+		}
 		if err := s.Finisher.Finish(cleanup, snapshot, plan); err != nil {
 			if s.Fault != nil {
 				s.Fault(&RuntimeFault{
@@ -195,33 +203,38 @@ func (s *Supervisor) run(parent context.Context, v run.View) {
 	defer stop()
 	authorized, unwatch := s.Guard.SubscribeAccess(ctx, snapshot.ActorID, snapshot.SpaceID)
 	defer unwatch()
-	started := time.Now()
+	checkStarted := time.Now()
 	probe, cancel := context.WithTimeout(authorized, checkTimeout)
 	err := s.Coordinator.CheckRun(probe, snapshot)
 	failedAt, probeErr := time.Now(), probe.Err()
 	cancel()
 	var detail *run.FailureDetail
-	if err != nil && authorized.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(probeErr, context.DeadlineExceeded)) {
-		detail = failureDetail("start_check", err, probeErr, started, failedAt, checkTimeout)
-	}
 	if err != nil && authorized.Err() == nil {
+		detail = failureDetail("start_check", "start_check", err, probeErr, checkStarted, failedAt, checkTimeout)
 		err = diagnostic.Failure(ctx, "run.start_failed", err, "stage=start_check timeout_ms=%d", checkTimeout.Milliseconds())
 	}
 	if err == nil && authorized.Err() == nil {
+		restoreStarted := time.Now()
 		missingLocalFiles, err = s.Workspaces.Ensure(authorized, snapshot)
 		if err != nil && authorized.Err() == nil {
+			detail = failureDetail("workspace_restore", "restore", err, nil, restoreStarted, time.Now(), 0)
 			err = diagnostic.Failure(ctx, "workspace.operation_failed", err, "stage=restore")
 		}
 		if err == nil {
-			workspaceReady = true
-			started = time.Now()
+			if snapshot.WorkspaceCleanup {
+				workspaceReady = true
+			}
+			started := time.Now()
 			if v.StartedAt != nil && snapshot.StepsCompleted == 0 {
 				started = *v.StartedAt
 			}
+			initStarted := time.Now()
 			var runner Runner
 			if runner, err = s.NewRunner(authorized, snapshot, started, missingLocalFiles); err == nil {
+				workspaceReady = true
 				outcome, err = runner.Execute(authorized, snapshot)
 			} else if authorized.Err() == nil {
+				detail = failureDetail("runner_init", "runner_init", err, nil, initStarted, time.Now(), 0)
 				err = diagnostic.Failure(ctx, "run.start_failed", err, "stage=runner_init")
 			}
 		}
@@ -245,6 +258,7 @@ func (s *Supervisor) run(parent context.Context, v run.View) {
 			diagnostic.Record(ctx, "warn", "run.interrupted", "reason=%s", diagnostic.Cause(cause))
 		}
 		err = cause
+		detail = nil
 	}
 	if err != nil {
 		outcome = run.Outcome{Status: "failed", Error: Code(err), FailureDetail: detail}

@@ -39,6 +39,7 @@ type RunnerConfig struct {
 	OnDelta                func(spaceID, runID, attemptID, text string)
 	OnSubagentProgress     func(run.SubagentProgress)
 	OnSpill                func(run.SpilledOutput)
+	OnWorkspaceMutate      func(context.Context) error
 	InlineBytes            int
 	ContextExcerptBytes    int
 	EmergencyTargetPercent int
@@ -96,11 +97,12 @@ func (r *runnerAdapter) Execute(ctx context.Context, s run.Snapshot) (run.Outcom
 	}
 
 	env := &Env{
-		Snapshot:    s,
-		Files:       cfg.Files,
-		Command:     cfg.Command,
-		ToolOutputs: cfg.ToolOutputs,
-		OnSpill:     cfg.OnSpill,
+		Snapshot:          s,
+		Files:             cfg.Files,
+		Command:           cfg.Command,
+		ToolOutputs:       cfg.ToolOutputs,
+		OnSpill:           cfg.OnSpill,
+		OnWorkspaceMutate: cfg.OnWorkspaceMutate,
 	}
 
 	obs := &Observer{

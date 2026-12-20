@@ -3,6 +3,7 @@ package mass
 import (
 	"context"
 	"encoding/json"
+	"sync"
 
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/resource"
@@ -13,11 +14,33 @@ import (
 // resource.CommandService (including dynamic MASS_RUN_TOKEN issuance), and
 // resource.ToolOutputStore (local cache + async TOS upload / on-demand hydration).
 type Env struct {
-	Snapshot    run.Snapshot
-	Files       *resource.FileService
-	Command     *resource.CommandService
-	ToolOutputs *resource.ToolOutputStore
-	OnSpill     func(run.SpilledOutput)
+	Snapshot          run.Snapshot
+	Files             *resource.FileService
+	Command           *resource.CommandService
+	ToolOutputs       *resource.ToolOutputStore
+	OnSpill           func(run.SpilledOutput)
+	OnWorkspaceMutate func(context.Context) error
+
+	dirtyMu     sync.Mutex
+	dirtyMarked bool
+}
+
+func (e *Env) markWorkspaceDirty(ctx context.Context) error {
+	e.dirtyMu.Lock()
+	if e.dirtyMarked {
+		e.dirtyMu.Unlock()
+		return nil
+	}
+	e.dirtyMu.Unlock()
+	if e.OnWorkspaceMutate != nil {
+		if err := e.OnWorkspaceMutate(ctx); err != nil {
+			return mapDomainError(err)
+		}
+	}
+	e.dirtyMu.Lock()
+	e.dirtyMarked = true
+	e.dirtyMu.Unlock()
+	return nil
 }
 
 func (e *Env) ReadFile(ctx context.Context, req harness.ReadFileReq) (harness.ReadFileResp, error) {
@@ -57,6 +80,9 @@ func (e *Env) WriteFile(ctx context.Context, req harness.WriteFileReq) (harness.
 	if e.Files == nil {
 		return harness.WriteFileResp{}, harness.ErrUnavailable
 	}
+	if err := e.markWorkspaceDirty(ctx); err != nil {
+		return harness.WriteFileResp{}, err
+	}
 	res, err := e.Files.Write(ctx, e.Snapshot, resource.WriteFileInput{
 		Path:      req.Path,
 		Content:   req.Content,
@@ -77,6 +103,9 @@ func (e *Env) WriteFile(ctx context.Context, req harness.WriteFileReq) (harness.
 func (e *Env) EditFile(ctx context.Context, req harness.EditFileReq) (harness.EditFileResp, error) {
 	if e.Files == nil {
 		return harness.EditFileResp{}, harness.ErrUnavailable
+	}
+	if err := e.markWorkspaceDirty(ctx); err != nil {
+		return harness.EditFileResp{}, err
 	}
 	edits := make([]resource.Edit, len(req.Edits))
 	for i, ed := range req.Edits {
@@ -181,6 +210,9 @@ func (e *Env) Grep(ctx context.Context, req harness.GrepReq) (harness.GrepResp, 
 func (e *Env) Exec(ctx context.Context, req harness.ExecReq) (harness.ExecResp, error) {
 	if e.Command == nil {
 		return harness.ExecResp{}, harness.ErrUnavailable
+	}
+	if err := e.markWorkspaceDirty(ctx); err != nil {
+		return harness.ExecResp{}, err
 	}
 	var res run.ToolResult
 	var err error

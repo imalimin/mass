@@ -315,6 +315,7 @@ type View struct {
 	Error                string              `json:"error"`
 	SnapshotError        string              `json:"snapshot_error"`
 	WorkspaceSnapshotID  string              `json:"workspace_snapshot_id"`
+	WorkspaceDirty       bool                `json:"workspace_dirty,omitempty"`
 	PendingInteraction   *PendingInteraction `json:"pending_interaction,omitempty"`
 	OwnedLocally         bool                `json:"owned_locally"`
 	OwnerStale           bool                `json:"owner_stale"`
@@ -499,5 +500,6 @@ type CleanupPlan struct {
 	Outcome           Outcome   `json:"outcome"`
 	At                time.Time `json:"at"`
 	WorkspaceReady    bool      `json:"workspace_ready"`
+	WorkspaceDirty    bool      `json:"workspace_dirty,omitempty"`
 	MissingLocalFiles []string  `json:"missing_local_files,omitempty"`
 }

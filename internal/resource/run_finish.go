@@ -61,6 +61,7 @@ func (f *Finisher) Finish(ctx context.Context, s run.Snapshot, plan run.CleanupP
 	if oldPlan != nil {
 		plan = *oldPlan
 	}
+	plan.WorkspaceDirty = plan.WorkspaceDirty || current.WorkspaceDirty || s.WorkspaceCleanup
 	if plan.At.IsZero() {
 		plan.At = time.Now().UTC().Truncate(time.Microsecond)
 	}
@@ -83,9 +84,9 @@ func (f *Finisher) Finish(ctx context.Context, s run.Snapshot, plan run.CleanupP
 	}
 	logCtx := diagnostic.WithRun(ctx, f.DiagnosticLog, s)
 	if plan.Outcome.Error != "" {
-		diagnostic.Record(logCtx, "info", "run.finalizing", "status=%s workspace_ready=%t error=%s", plan.Outcome.Status, plan.WorkspaceReady, plan.Outcome.Error)
+		diagnostic.Record(logCtx, "info", "run.finalizing", "status=%s workspace_ready=%t workspace_dirty=%t error=%s", plan.Outcome.Status, plan.WorkspaceReady, plan.WorkspaceDirty, plan.Outcome.Error)
 	} else {
-		diagnostic.Record(logCtx, "info", "run.finalizing", "status=%s workspace_ready=%t", plan.Outcome.Status, plan.WorkspaceReady)
+		diagnostic.Record(logCtx, "info", "run.finalizing", "status=%s workspace_ready=%t workspace_dirty=%t", plan.Outcome.Status, plan.WorkspaceReady, plan.WorkspaceDirty)
 	}
 	if err = repo.SavePlan(ctx, plan); err != nil {
 		return err
@@ -181,7 +182,18 @@ func (f *Finisher) Finish(ctx context.Context, s run.Snapshot, plan run.CleanupP
 	finish.Actor.Kind = "system"
 	request := SaveForRun(s, plan.At, &finish)
 	request.MissingLocalFiles = plan.MissingLocalFiles
-	if plan.WorkspaceReady && plan.Outcome.Error != "workspace_snapshot_failed" {
+
+	preDecision := run.ResolveWorkspaceFinish(run.WorkspaceFinishInput{
+		Status:           plan.Outcome.Status,
+		Error:            plan.Outcome.Error,
+		CancelRequested:  current.CancelRequested,
+		WorkspaceReady:   plan.WorkspaceReady,
+		WorkspaceDirty:   plan.WorkspaceDirty,
+		WorkspaceCleanup: s.WorkspaceCleanup,
+	})
+	snapshotAttempted := false
+	if preDecision.SaveSnapshot {
+		snapshotAttempted = true
 		_, err = snapshots.Save(ctx, s.ActorID, request)
 		if errors.Is(err, run.ErrCancelled) {
 			plan.Outcome = run.Outcome{Status: "cancelled", Error: "run_cancelled"}
@@ -201,7 +213,6 @@ func (f *Finisher) Finish(ctx context.Context, s run.Snapshot, plan run.CleanupP
 			return nil
 		}
 	}
-	// A failed snapshot changes a successful outcome to failed and blocks the next run.
 	current, _, stateErr := repo.State(ctx)
 	if stateErr != nil {
 		return errors.Join(err, stateErr)
@@ -209,19 +220,31 @@ func (f *Finisher) Finish(ctx context.Context, s run.Snapshot, plan run.CleanupP
 	if run.Terminal(current.Status) {
 		return nil
 	}
-	status, code := plan.Outcome.Status, plan.Outcome.Error
-	detail := plan.Outcome.FailureDetail
-	if status == "succeeded" {
-		status = "failed"
-		code = "workspace_snapshot_failed"
+	decision := run.ResolveWorkspaceFinish(run.WorkspaceFinishInput{
+		Status:            plan.Outcome.Status,
+		Error:             plan.Outcome.Error,
+		CancelRequested:   current.CancelRequested,
+		WorkspaceReady:    plan.WorkspaceReady,
+		WorkspaceDirty:    plan.WorkspaceDirty || current.WorkspaceDirty,
+		WorkspaceCleanup:  s.WorkspaceCleanup,
+		SnapshotAttempted: snapshotAttempted,
+		SnapshotSucceeded: false,
+	})
+	var detail *run.FailureDetail
+	if decision.PreserveDetail {
+		detail = plan.Outcome.FailureDetail
 	}
-	if current.CancelRequested {
-		status = "cancelled"
-		code = "run_cancelled"
-		detail = nil
+	finish.Data, _ = json.Marshal(journal.FinishData{
+		Status:        decision.FinalStatus,
+		Error:         decision.FinalError,
+		SnapshotError: decision.SnapshotError,
+		FailureDetail: detail,
+	})
+	if !decision.EmitSnapshotFailure {
+		_, saveErr := AppendRun(ctx, j, s, finish)
+		return saveErr
 	}
-	finish.Data, _ = json.Marshal(journal.FinishData{Status: status, Error: code, SnapshotError: "workspace_snapshot_failed", FailureDetail: detail})
-	failure := journal.New(s.ActorID, "workspace.snapshot.failed", s.ID, journal.FailureData{Reason: "workspace_snapshot_failed"})
+	failure := journal.New(s.ActorID, "workspace.snapshot.failed", s.ID, journal.FailureData{Reason: decision.SnapshotError})
 	failure.EventID = stableID(s.ID, "snapshot.failed")
 	failure.OccurredAt = plan.At
 	failure.Actor.Kind = "system"

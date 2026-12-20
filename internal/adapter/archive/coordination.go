@@ -181,7 +181,8 @@ func (r *Runtime) recoverRun(ctx context.Context, snapshot run.Snapshot, include
 			return r.publishSummary(ctx, s, state)
 		}
 		var start sql.NullTime
-		if err := r.DB.DB.QueryRowContext(ctx, "SELECT started_at FROM runs WHERE id=?", snapshot.ID).Scan(&start); err != nil {
+		var dirty bool
+		if err := r.DB.DB.QueryRowContext(ctx, "SELECT started_at, workspace_dirty FROM runs WHERE id=?", snapshot.ID).Scan(&start, &dirty); err != nil {
 			return err
 		}
 		if !start.Valid {
@@ -198,6 +199,7 @@ func (r *Runtime) recoverRun(ctx context.Context, snapshot run.Snapshot, include
 		state.view.OwnedLocally = true
 		state.view.OwnerStale = false
 		state.view.StartedAt = &start.Time
+		state.view.WorkspaceDirty = dirty || snapshot.WorkspaceCleanup
 		return nil
 	})
 	return done, err
@@ -223,9 +225,13 @@ func (r *Runtime) Claim(ctx context.Context, snapshot run.Snapshot) (run.View, e
 		if r.Lease != nil {
 			leaseSec = max(1, int(r.Lease.LeaseDuration()/time.Second))
 		}
+		dirty := 0
+		if snapshot.WorkspaceCleanup {
+			dirty = 1
+		}
 		result, err := r.DB.DB.ExecContext(ctx,
-			"UPDATE runs SET status='running',started_at=COALESCE(started_at,?),owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='queued' AND (owner_node_id=? OR owner_node_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at < UTC_TIMESTAMP(6))",
-			now, r.Lease.ID, leaseSec, snapshot.ID, r.Lease.ID,
+			"UPDATE runs SET status='running',started_at=COALESCE(started_at,?),workspace_dirty=CASE WHEN ?=1 THEN 1 ELSE workspace_dirty END,owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='queued' AND (owner_node_id=? OR owner_node_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at < UTC_TIMESTAMP(6))",
+			now, dirty, r.Lease.ID, leaseSec, snapshot.ID, r.Lease.ID,
 		)
 		if err != nil {
 			return err
@@ -235,6 +241,7 @@ func (r *Runtime) Claim(ctx context.Context, snapshot run.Snapshot) (run.View, e
 		}
 		state.view.Status, state.view.OwnerID = "running", r.Lease.ID
 		state.view.OwnedLocally, state.view.OwnerStale = true, false
+		state.view.WorkspaceDirty = state.view.WorkspaceDirty || snapshot.WorkspaceCleanup
 		state.claimedAt = time.Now()
 		if state.view.StartedAt == nil {
 			state.view.StartedAt = &now
@@ -252,6 +259,29 @@ func (r *Runtime) Claim(ctx context.Context, snapshot run.Snapshot) (run.View, e
 	}
 	r.ScheduleStepProgress(snapshot.ActorID, snapshot.SpaceID, snapshot.SessionID, snapshot.ID)
 	return out, nil
+}
+
+// MarkRunWorkspaceDirty durably records that a running run is about to mutate
+// the local session workspace, so both local finalization and cross-node crash
+// recovery know whether a missing snapshot must block subsequent submissions.
+func (r *Runtime) MarkRunWorkspaceDirty(ctx context.Context, snapshot run.Snapshot) error {
+	if r.DB != nil && r.DB.DB != nil {
+		if _, err := r.DB.DB.ExecContext(ctx,
+			"UPDATE runs SET workspace_dirty=1 WHERE id=? AND status='running'",
+			snapshot.ID,
+		); err != nil {
+			return err
+		}
+	}
+	if value, ok := r.sessions.Load(snapshot.SpaceID + "/" + snapshot.SessionID); ok {
+		s := value.(*conversation)
+		s.Lock()
+		if state := s.runs[snapshot.ID]; state != nil {
+			state.view.WorkspaceDirty = true
+		}
+		s.Unlock()
+	}
+	return nil
 }
 
 func (r *Runtime) claimFreshWindow() time.Duration {
@@ -441,11 +471,15 @@ func (r *Runtime) CancelRuntimeRunWithOptions(ctx context.Context, actor, space,
 				t := info.startedAt.Time
 				state.view.StartedAt = &t
 			}
-			diagnostic.Record(diagnostic.WithRun(ctx, r.DiagnosticLog, state.view.Snapshot), "warn", "run.interrupted", "reason=force_stale_cancel owner=%s", info.ownerNodeID)
+			diagnostic.Record(diagnostic.WithRun(ctx, r.DiagnosticLog, state.view.Snapshot), "warn", "run.interrupted", "reason=force_stale_cancel owner=%s workspace_dirty=%t", info.ownerNodeID, info.workspaceDirty || state.view.WorkspaceCleanup)
+			snapshotErr := ""
+			if info.workspaceDirty || state.view.WorkspaceCleanup {
+				snapshotErr = run.WorkspaceSnapshotFailedError
+			}
 			event := journal.New(actor, "run.finished", id, journal.FinishData{
 				Status:        "failed",
 				Error:         "interrupted",
-				SnapshotError: "workspace_snapshot_failed",
+				SnapshotError: snapshotErr,
 			})
 			if err := r.finish(ctx, s, state, event); err != nil {
 				return err

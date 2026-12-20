@@ -897,7 +897,7 @@ func (r *Runtime) pause(ctx context.Context, s *conversation, state *runState, e
 		return err
 	}
 	_, err = r.DB.DB.ExecContext(ctx,
-		"UPDATE runs SET status='waiting_input',owner_node_id=NULL,lease_expires_at=NULL,wait_expires_at=? WHERE id=? AND session_id=?",
+		"UPDATE runs SET status='waiting_input',owner_node_id=NULL,lease_expires_at=NULL,wait_expires_at=?,workspace_dirty=0 WHERE id=? AND session_id=?",
 		waitRecord.Interaction.ExpiresAt, waitRecord.RunID, s.session.ID,
 	)
 	if err != nil {
@@ -909,6 +909,7 @@ func (r *Runtime) pause(ctx context.Context, s *conversation, state *runState, e
 	interaction := waitRecord.Interaction
 	state.view.Status = "waiting_input"
 	state.view.OwnerID = ""
+	state.view.WorkspaceDirty = false
 	state.view.PendingInteraction = &interaction
 	if waitRecord.StepsCompleted > state.view.StepsCompleted {
 		state.view.StepsCompleted = waitRecord.StepsCompleted
@@ -1006,10 +1007,11 @@ func (r *Runtime) updateSummary(ctx context.Context, s *conversation, state *run
 	r.deleteRunProgress(ctx, end.RunID)
 	state.summaryFailure = false
 	state.view.Status, state.view.Error, state.view.FinishedAt, state.view.SnapshotError, state.view.PendingInteraction = end.Status, code, ptr(end.FinishedAt), end.SnapshotError, nil
+	state.view.WorkspaceDirty = false
 	if end.FinalModelSeq != nil {
 		state.view.FinalResponseEventID = fromJSON[sessionlog.Step](s.records[*end.FinalModelSeq-1]).EventID
 	}
-	s.session.WorkspaceError = end.SnapshotError
+	s.session.WorkspaceError = run.NextSessionWorkspaceError(s.session.WorkspaceError, "run.finished", end.SnapshotError, end.WorkspaceSnapshot != nil, state.view.WorkspaceCleanup)
 	if end.WorkspaceSnapshot != nil {
 		s.session.LatestSnapshotID = end.WorkspaceSnapshot.ID
 		state.view.WorkspaceSnapshotID = end.WorkspaceSnapshot.ID

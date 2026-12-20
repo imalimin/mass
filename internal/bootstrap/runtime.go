@@ -417,24 +417,30 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			}
 		}
 		return mass.NewRunner(mass.RunnerConfig{
-			Snapshot:               s,
-			StartedAt:              started,
-			MissingLocalFiles:      missingLocalFiles,
-			Journal:                runJournal,
-			Content:                runContent,
-			Recorder:               recorder,
-			Files:                  fileService,
-			Command:                commands,
-			ToolOutputs:            toolOutputs,
-			Web:                    webService,
-			SubagentHistory:        historyLoader,
-			ToolResultLookup:       toolResult,
-			Credentials:            credentials,
-			ModelClient:            transport,
-			ModelSource:            modelSource,
-			ModelTimeout:           c.LLM.Timeout,
-			OnDelta:                store.LiveUI.Delta,
-			OnSpill:                onArchive,
+			Snapshot:          s,
+			StartedAt:         started,
+			MissingLocalFiles: missingLocalFiles,
+			Journal:           runJournal,
+			Content:           runContent,
+			Recorder:          recorder,
+			Files:             fileService,
+			Command:           commands,
+			ToolOutputs:       toolOutputs,
+			Web:               webService,
+			SubagentHistory:   historyLoader,
+			ToolResultLookup:  toolResult,
+			Credentials:       credentials,
+			ModelClient:       transport,
+			ModelSource:       modelSource,
+			ModelTimeout:      c.LLM.Timeout,
+			OnDelta:           store.LiveUI.Delta,
+			OnSpill:           onArchive,
+			OnWorkspaceMutate: func(mctx context.Context) error {
+				if sessions != nil {
+					return sessions.MarkRunWorkspaceDirty(mctx, s)
+				}
+				return nil
+			},
 			InlineBytes:            c.Tools.Output.InlineBytes,
 			ContextExcerptBytes:    c.Tools.Output.ContextExcerptBytes,
 			EmergencyTargetPercent: c.Runtime.Context.EmergencyTargetPercent,
@@ -454,7 +460,14 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		}), nil
 	}
 	finalizeInterrupted := func(rctx context.Context, s run.Snapshot, reason string) error {
-		plan := run.CleanupPlan{Outcome: run.Outcome{Status: "failed", Error: "interrupted"}, At: time.Now().UTC().Truncate(time.Microsecond), WorkspaceReady: false}
+		// In archive mode, Recover/RecoverStale hydrates WorkspaceDirty from runs.workspace_dirty.
+		// In legacy MariaDB mode (sessions == nil), fail closed and assume workspace may be dirty.
+		plan := run.CleanupPlan{
+			Outcome:        run.Outcome{Status: "failed", Error: "interrupted"},
+			At:             time.Now().UTC().Truncate(time.Microsecond),
+			WorkspaceReady: false,
+			WorkspaceDirty: sessions == nil || s.WorkspaceCleanup,
+		}
 		diagnostic.Record(diagnostic.WithRun(rctx, diagnosticLog, s), "warn", "run.interrupted", "reason=%s state=running node_id=%s", reason, lease.ID)
 		if err := scope(s).SavePlan(rctx, plan); err != nil {
 			return err

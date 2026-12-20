@@ -28,11 +28,12 @@ func remoteStreamID(runID string) string {
 }
 
 type runOwnership struct {
-	status       string
-	startedAt    sql.NullTime
-	ownerNodeID  string
-	ownedLocally bool
-	ownerStale   bool
+	status         string
+	startedAt      sql.NullTime
+	ownerNodeID    string
+	ownedLocally   bool
+	ownerStale     bool
+	workspaceDirty bool
 }
 
 func (r *Runtime) staleGraceSeconds() int {
@@ -50,11 +51,12 @@ func (r *Runtime) queryRunOwnership(ctx context.Context, runID string) (runOwner
 	var stale int
 	err := r.DB.DB.QueryRowContext(ctx, `
 		SELECT status, started_at, COALESCE(owner_node_id,''),
-		       CASE WHEN lease_expires_at IS NULL OR lease_expires_at < DATE_SUB(UTC_TIMESTAMP(6), INTERVAL ? SECOND) THEN 1 ELSE 0 END
+		       CASE WHEN lease_expires_at IS NULL OR lease_expires_at < DATE_SUB(UTC_TIMESTAMP(6), INTERVAL ? SECOND) THEN 1 ELSE 0 END,
+		       workspace_dirty
 		FROM runs
 		WHERE id = ?`,
 		r.staleGraceSeconds(), runID,
-	).Scan(&out.status, &out.startedAt, &out.ownerNodeID, &stale)
+	).Scan(&out.status, &out.startedAt, &out.ownerNodeID, &stale, &out.workspaceDirty)
 	if errors.Is(err, sql.ErrNoRows) {
 		return runOwnership{}, false, nil
 	}

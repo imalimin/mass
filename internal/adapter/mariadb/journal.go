@@ -198,8 +198,20 @@ func reduce(ctx context.Context, tx *sql.Tx, space, session string, e journal.Pr
 				return storage.ErrInvalid
 			}
 		}
-		if status == "running" && !snapshot.Valid {
-			if _, err := tx.ExecContext(ctx, "UPDATE sessions SET workspace_error='workspace_snapshot_failed' WHERE space_id=? AND id=?", space, session); err != nil {
+		var currentWorkspaceErr string
+		if err := tx.QueryRowContext(ctx, "SELECT workspace_error FROM sessions WHERE space_id=? AND id=?", space, session).Scan(&currentWorkspaceErr); err != nil {
+			return err
+		}
+		var isCleanup bool
+		if runtime.Valid {
+			var snap run.Snapshot
+			if json.Unmarshal([]byte(runtime.String), &snap) == nil {
+				isCleanup = snap.WorkspaceCleanup
+			}
+		}
+		nextWorkspaceErr := run.NextSessionWorkspaceError(currentWorkspaceErr, "run.finished", d.SnapshotError, snapshot.Valid, isCleanup)
+		if nextWorkspaceErr != currentWorkspaceErr {
+			if _, err := tx.ExecContext(ctx, "UPDATE sessions SET workspace_error=? WHERE space_id=? AND id=?", nextWorkspaceErr, space, session); err != nil {
 				return err
 			}
 		}

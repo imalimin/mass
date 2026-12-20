@@ -858,7 +858,7 @@ func (r *Runtime) restoreFinished(s *conversation, records []json.RawMessage, d 
 		r.registerRestoredSnapshot(s, state, *d.WorkspaceSnapshot, stable(d.RunID, "snapshot.event"), d.FinishedAt)
 	}
 	s.append(finishedEvent(*v, d))
-	s.session.WorkspaceError = d.SnapshotError
+	s.session.WorkspaceError = run.NextSessionWorkspaceError(s.session.WorkspaceError, "run.finished", d.SnapshotError, d.WorkspaceSnapshot != nil, v.WorkspaceCleanup)
 	state.finished, state.final = true, &d
 	if s.active == d.RunID {
 		s.active = ""

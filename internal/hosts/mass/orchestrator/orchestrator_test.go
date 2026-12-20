@@ -176,3 +176,111 @@ func TestSupervisorFaultIdentifiesFailedFinalization(t *testing.T) {
 		t.Fatalf("unexpected finalization fault %+v", fault)
 	}
 }
+
+type errCoord struct{ err error }
+
+func (c errCoord) CheckRun(context.Context, run.Snapshot) error { return c.err }
+
+type errWS struct{ err error }
+
+func (w errWS) Ensure(context.Context, run.Snapshot) ([]string, error) { return nil, w.err }
+
+func TestSupervisorStartupFailuresPopulateFailureDetailAndKeepWorkspaceClean(t *testing.T) {
+	baseSnap := run.Snapshot{
+		ID:         "run-start",
+		SessionID:  "session-1",
+		Definition: run.Definition{TimeoutSeconds: 30},
+	}
+
+	t.Run("start_check_non_timeout_failure", func(t *testing.T) {
+		finisher := &fakeFinisher{}
+		sup := &Supervisor{
+			Guard:          &fakeGuard{},
+			Coordinator:    errCoord{err: &run.CheckError{Stage: "lease_query", MySQLCode: 1205, Err: errors.New("lock wait")}},
+			Workspaces:     fakeWS{},
+			Finisher:       finisher,
+			CleanupTimeout: time.Second,
+			NewRunner:      func(context.Context, run.Snapshot, time.Time, []string) (Runner, error) { return nil, nil },
+		}
+		sup.run(t.Context(), run.View{Snapshot: baseSnap})
+		if len(finisher.plans) != 1 {
+			t.Fatalf("expected 1 cleanup plan, got %d", len(finisher.plans))
+		}
+		p := finisher.plans[0]
+		if p.WorkspaceReady || p.WorkspaceDirty {
+			t.Fatalf("expected clean unready workspace on CheckRun failure, got %+v", p)
+		}
+		d := p.Outcome.FailureDetail
+		if d == nil || d.Source != "start_check" || d.Stage != "lease_query" || d.MySQLCode != 1205 || d.Reason != "execution_failed" {
+			t.Fatalf("unexpected FailureDetail: %+v", d)
+		}
+	})
+
+	t.Run("workspace_restore_failure", func(t *testing.T) {
+		finisher := &fakeFinisher{}
+		sup := &Supervisor{
+			Guard:          &fakeGuard{},
+			Coordinator:    fakeCoord{},
+			Workspaces:     errWS{err: errors.New("tos read timeout")},
+			Finisher:       finisher,
+			CleanupTimeout: time.Second,
+			NewRunner:      func(context.Context, run.Snapshot, time.Time, []string) (Runner, error) { return nil, nil },
+		}
+		sup.run(t.Context(), run.View{Snapshot: baseSnap})
+		if len(finisher.plans) != 1 {
+			t.Fatalf("expected 1 cleanup plan, got %d", len(finisher.plans))
+		}
+		p := finisher.plans[0]
+		if p.WorkspaceReady || p.WorkspaceDirty {
+			t.Fatalf("expected clean unready workspace on Ensure failure, got %+v", p)
+		}
+		d := p.Outcome.FailureDetail
+		if d == nil || d.Source != "workspace_restore" || d.Stage != "restore" || d.Reason != "execution_failed" {
+			t.Fatalf("unexpected FailureDetail: %+v", d)
+		}
+	})
+
+	t.Run("runner_init_failure_keeps_workspace_clean", func(t *testing.T) {
+		finisher := &fakeFinisher{}
+		sup := &Supervisor{
+			Guard:          &fakeGuard{},
+			Coordinator:    fakeCoord{},
+			Workspaces:     fakeWS{},
+			Finisher:       finisher,
+			CleanupTimeout: time.Second,
+			NewRunner: func(context.Context, run.Snapshot, time.Time, []string) (Runner, error) {
+				return nil, errors.New("bad runner config")
+			},
+		}
+		sup.run(t.Context(), run.View{Snapshot: baseSnap})
+		if len(finisher.plans) != 1 {
+			t.Fatalf("expected 1 cleanup plan, got %d", len(finisher.plans))
+		}
+		p := finisher.plans[0]
+		if p.WorkspaceReady || p.WorkspaceDirty {
+			t.Fatalf("expected clean unready workspace on NewRunner failure, got %+v", p)
+		}
+		d := p.Outcome.FailureDetail
+		if d == nil || d.Source != "runner_init" || d.Stage != "runner_init" || d.Reason != "execution_failed" {
+			t.Fatalf("unexpected FailureDetail: %+v", d)
+		}
+	})
+
+	t.Run("workspace_cleanup_failure_remains_dirty", func(t *testing.T) {
+		finisher := &fakeFinisher{}
+		sup := &Supervisor{
+			Guard:          &fakeGuard{},
+			Coordinator:    fakeCoord{},
+			Workspaces:     errWS{err: errors.New("missing local dir")},
+			Finisher:       finisher,
+			CleanupTimeout: time.Second,
+			NewRunner:      func(context.Context, run.Snapshot, time.Time, []string) (Runner, error) { return nil, nil },
+		}
+		cleanupSnap := baseSnap
+		cleanupSnap.WorkspaceCleanup = true
+		sup.run(t.Context(), run.View{Snapshot: cleanupSnap})
+		if len(finisher.plans) != 1 || !finisher.plans[0].WorkspaceDirty {
+			t.Fatalf("expected WorkspaceDirty=true for cleanup run failure, got %+v", finisher.plans)
+		}
+	})
+}

@@ -18,7 +18,9 @@ import (
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/journal"
+	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
+	"github.com/imalimin/mass/internal/resource/trace"
 	"github.com/imalimin/mass/tests/fakes"
 )
 
@@ -321,10 +323,10 @@ func TestRecoverStaleClaimsOnlyRemoteExpiredRunningRun(t *testing.T) {
 					cols: []string{"log_seq", "title", "updated_at"},
 					data: [][]driver.Value{{int64(2), nil, nil}},
 				}, nil
-			case strings.Contains(query, "SELECT started_at FROM runs"):
+			case strings.Contains(query, "SELECT started_at, workspace_dirty FROM runs"):
 				return &coordRows{
-					cols: []string{"started_at"},
-					data: [][]driver.Value{{startedAt}},
+					cols: []string{"started_at", "workspace_dirty"},
+					data: [][]driver.Value{{startedAt, int64(1)}},
 				}, nil
 			default:
 				return &coordRows{}, nil
@@ -559,5 +561,247 @@ func TestAttachSnapshotFailureRecoveredByRetryUploads(t *testing.T) {
 	}
 	if coldRun == nil || coldRun.view.WorkspaceSnapshotID != snapID || coldRun.view.SnapshotError != "" {
 		t.Fatalf("cold run mismatch: %+v", coldRun)
+	}
+}
+
+type failingWorkspaces struct{ err error }
+
+func (f failingWorkspaces) With(context.Context, string, string, func(resource.WorkspaceDir) error) error {
+	return f.err
+}
+func (f failingWorkspaces) Delete(context.Context, string, string) error { return nil }
+
+func setupFinisherTestRuntime(t *testing.T, nodeID string, stub *coordStubDB) (*Runtime, string, string, string, *conversation) {
+	t.Helper()
+	rt, spaceID, sessionID, runID, conv := newCoordinationTestRuntime(t, nodeID, stub)
+	actorID := uuid.NewString()
+	conv.session.ActorID = actorID
+	conv.runs[runID].view.ActorID = actorID
+	blobs := fakes.NewBlobs()
+	rt.Log = &sessionlog.Store{Root: t.TempDir(), Prefix: "prod", Blobs: blobs}
+	rt.Recorder = &trace.Recorder{}
+	rt.Objects = &Objects{Authorize: func(context.Context, string, string, bool) error { return nil }}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	created := sessionlog.Created{
+		Header:    sessionlog.Header{Seq: 1, Type: sessionlog.SessionCreated, Role: "system"},
+		SessionID: sessionID, SpaceID: spaceID, ActorID: actorID, AgentID: storage.NewShortID(), VersionID: storage.NewShortID(),
+		EventID: uuid.NewString(), CreatedAt: now,
+		Definition: sessionlog.Definition{Platform: "MASS", PlatformVersion: run.PlatformVersion},
+	}
+	accepted := sessionlog.Accepted{
+		Header:     sessionlog.Header{Seq: 2, Type: sessionlog.RunAccepted, Role: "user", RunID: runID},
+		AcceptedAt: now, ActorID: actorID, MessageID: uuid.NewString(), UserEventID: uuid.NewString(), EventID: uuid.NewString(),
+		Message:   sessionlog.Message{Text: "check status"},
+		Execution: sessionlog.Execution{Build: "test", ModelAttempts: 1},
+	}
+	if err := rt.Log.Save(context.Background(), spaceID, sessionID, nil, created, accepted); err != nil {
+		t.Fatalf("save initial session log: %v", err)
+	}
+	if err := rt.Log.Upload(context.Background(), spaceID, sessionID); err != nil {
+		t.Fatalf("upload initial session log: %v", err)
+	}
+	recs, err := rt.Log.ReadRemote(context.Background(), spaceID, sessionID)
+	if err != nil {
+		t.Fatalf("read session log: %v", err)
+	}
+	conv.records = recs
+	conv.syncedSeq = int64(len(recs))
+	return rt, spaceID, sessionID, runID, conv
+}
+
+func TestFinisherCleanStartupFailureDoesNotLockSession(t *testing.T) {
+	ctx := context.Background()
+	stub := &coordStubDB{
+		queryHandler: func(query string, _ []driver.NamedValue) (driver.Rows, error) {
+			if strings.Contains(query, "SELECT log_seq,title,updated_at FROM sessions") {
+				return &coordRows{
+					cols: []string{"log_seq", "title", "updated_at"},
+					data: [][]driver.Value{{int64(2), nil, nil}},
+				}, nil
+			}
+			return &coordRows{}, nil
+		},
+		execHandler: func(string, []driver.NamedValue) (driver.Result, error) {
+			return driver.RowsAffected(1), nil
+		},
+	}
+
+	rt, spaceID, sessionID, runID, conv := setupFinisherTestRuntime(t, "node-a", stub)
+	conv.runs[runID].view.Status = "running"
+	conv.runs[runID].view.OwnerID = "node-a"
+	conv.runs[runID].view.OwnedLocally = true
+	snap := conv.runs[runID].view.Snapshot
+
+	finisher := &resource.Finisher{
+		Scope:      rt.Cleanup,
+		Content:    &resource.ContentStore{Repo: rt.Objects, Blobs: rt.Log.Blobs, Prefix: "prod", Inline: rt},
+		Workspaces: failingWorkspaces{err: errors.New("should not be called for clean startup failure")},
+		Timeout:    5 * time.Second,
+	}
+
+	// Simulate startup failure (CheckRun / Workspaces.Ensure / NewRunner failed: WorkspaceReady=false, WorkspaceDirty=false).
+	detail := &run.FailureDetail{Source: "workspace_restore", Stage: "restore", Reason: "execution_failed", FailedAt: time.Now().UTC(), DurationMS: 1200}
+	if err := finisher.Finish(ctx, snap, run.CleanupPlan{
+		Outcome:        run.Outcome{Status: "failed", Error: "execution_failed", FailureDetail: detail},
+		WorkspaceReady: false,
+		WorkspaceDirty: false,
+	}); err != nil {
+		t.Fatalf("Finish failed: %v", err)
+	}
+
+	if conv.session.WorkspaceError != "" {
+		t.Fatalf("clean startup failure must not lock session, got WorkspaceError=%q", conv.session.WorkspaceError)
+	}
+	if conv.runs[runID].view.SnapshotError != "" {
+		t.Fatalf("clean startup failure must not set SnapshotError, got %q", conv.runs[runID].view.SnapshotError)
+	}
+	for _, ev := range conv.events {
+		if ev.Type == "workspace.snapshot.failed" {
+			t.Fatalf("unexpected workspace.snapshot.failed event for clean startup failure")
+		}
+	}
+
+	// Verify next ordinary submission passes CheckWorkspaceSubmission without HTTP 409 (storage.ErrWorkspace).
+	if err := run.CheckWorkspaceSubmission(conv.session.WorkspaceError, false); err != nil {
+		t.Fatalf("expected subsequent normal submit allowed, got %v", err)
+	}
+
+	// Verify cold rehydration from session.jsonl preserves unlocked session and FailureDetail.
+	remoteRecords, err := rt.Log.ReadRemote(ctx, spaceID, sessionID)
+	if err != nil {
+		t.Fatalf("ReadRemote failed: %v", err)
+	}
+	coldConv := newConversation()
+	if err := rt.rehydrate(coldConv, remoteRecords); err != nil {
+		t.Fatalf("cold rehydrate failed: %v", err)
+	}
+	if coldConv.session.WorkspaceError != "" {
+		t.Fatalf("cold session unexpectedly locked: %q", coldConv.session.WorkspaceError)
+	}
+	var finishedRec sessionlog.Finished
+	if err := json.Unmarshal(remoteRecords[len(remoteRecords)-1], &finishedRec); err != nil {
+		t.Fatalf("unmarshal run_finished: %v", err)
+	}
+	if finishedRec.SnapshotError != "" || finishedRec.Failure == nil || finishedRec.Failure.Source != "workspace_restore" {
+		t.Fatalf("unexpected run_finished record: %+v", finishedRec)
+	}
+}
+
+func TestFinisherDirtyWorkspaceSnapshotFailureStillLocksSession(t *testing.T) {
+	ctx := context.Background()
+	stub := &coordStubDB{
+		queryHandler: func(query string, _ []driver.NamedValue) (driver.Rows, error) {
+			if strings.Contains(query, "SELECT log_seq,title,updated_at FROM sessions") {
+				return &coordRows{
+					cols: []string{"log_seq", "title", "updated_at"},
+					data: [][]driver.Value{{int64(2), nil, nil}},
+				}, nil
+			}
+			return &coordRows{}, nil
+		},
+		execHandler: func(string, []driver.NamedValue) (driver.Result, error) {
+			return driver.RowsAffected(1), nil
+		},
+	}
+
+	rt, _, _, runID, conv := setupFinisherTestRuntime(t, "node-a", stub)
+	conv.runs[runID].view.Status = "running"
+	conv.runs[runID].view.OwnerID = "node-a"
+	conv.runs[runID].view.OwnedLocally = true
+	snap := conv.runs[runID].view.Snapshot
+
+	// Mark run workspace dirty as Env does before a mutating tool executes.
+	if err := rt.MarkRunWorkspaceDirty(ctx, snap); err != nil {
+		t.Fatalf("MarkRunWorkspaceDirty failed: %v", err)
+	}
+	if !conv.runs[runID].view.WorkspaceDirty {
+		t.Fatal("expected in-memory view.WorkspaceDirty=true after MarkRunWorkspaceDirty")
+	}
+
+	finisher := &resource.Finisher{
+		Scope:      rt.Cleanup,
+		Content:    &resource.ContentStore{Repo: rt.Objects, Blobs: rt.Log.Blobs, Prefix: "prod", Inline: rt},
+		Workspaces: failingWorkspaces{err: errors.New("disk full during tar")},
+		Timeout:    5 * time.Second,
+	}
+
+	if err := finisher.Finish(ctx, snap, run.CleanupPlan{
+		Outcome:        run.Outcome{Status: "failed", Error: "execution_failed"},
+		WorkspaceReady: true,
+	}); err != nil {
+		t.Fatalf("Finish failed: %v", err)
+	}
+
+	if conv.session.WorkspaceError != run.WorkspaceSnapshotFailedError {
+		t.Fatalf("dirty workspace save failure must lock session, got WorkspaceError=%q", conv.session.WorkspaceError)
+	}
+	if conv.runs[runID].view.SnapshotError != run.WorkspaceSnapshotFailedError {
+		t.Fatalf("expected SnapshotError=%q, got %q", run.WorkspaceSnapshotFailedError, conv.runs[runID].view.SnapshotError)
+	}
+	if err := run.CheckWorkspaceSubmission(conv.session.WorkspaceError, false); !errors.Is(err, storage.ErrWorkspace) {
+		t.Fatalf("expected subsequent normal submit blocked with ErrWorkspace (409), got %v", err)
+	}
+}
+
+func TestRecoverStaleRespectsWorkspaceDirtyFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		dirtyVal  int64
+		wantError string
+	}{
+		{name: "clean_remote_crash_does_not_lock", dirtyVal: 0, wantError: ""},
+		{name: "dirty_remote_crash_locks_session", dirtyVal: 1, wantError: run.WorkspaceSnapshotFailedError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			startedAt := time.Now().UTC().Add(-2 * time.Minute)
+			stub := &coordStubDB{
+				queryHandler: func(query string, _ []driver.NamedValue) (driver.Rows, error) {
+					switch {
+					case strings.Contains(query, "SELECT log_seq,title,updated_at FROM sessions"):
+						return &coordRows{
+							cols: []string{"log_seq", "title", "updated_at"},
+							data: [][]driver.Value{{int64(2), nil, nil}},
+						}, nil
+					case strings.Contains(query, "SELECT started_at, workspace_dirty FROM runs"):
+						return &coordRows{
+							cols: []string{"started_at", "workspace_dirty"},
+							data: [][]driver.Value{{startedAt, tc.dirtyVal}},
+						}, nil
+					default:
+						return &coordRows{}, nil
+					}
+				},
+				execHandler: func(string, []driver.NamedValue) (driver.Result, error) {
+					return driver.RowsAffected(1), nil
+				},
+			}
+
+			rt, _, _, runID, conv := setupFinisherTestRuntime(t, "node-b", stub)
+			conv.runs[runID].view.Status = "running"
+			conv.runs[runID].view.OwnerID = "node-a"
+			snap := conv.runs[runID].view.Snapshot
+
+			done, err := rt.RecoverStale(ctx, snap)
+			if err != nil || done {
+				t.Fatalf("RecoverStale got done=%v err=%v", done, err)
+			}
+			finisher := &resource.Finisher{
+				Scope:      rt.Cleanup,
+				Content:    &resource.ContentStore{Repo: rt.Objects, Blobs: rt.Log.Blobs, Prefix: "prod", Inline: rt},
+				Workspaces: failingWorkspaces{err: errors.New("no local workspace on recovery node")},
+				Timeout:    5 * time.Second,
+			}
+			if err := finisher.Finish(ctx, snap, run.CleanupPlan{
+				Outcome:        run.Outcome{Status: "failed", Error: "interrupted"},
+				WorkspaceReady: false,
+				WorkspaceDirty: false,
+			}); err != nil {
+				t.Fatalf("Finish failed: %v", err)
+			}
+			if conv.session.WorkspaceError != tc.wantError {
+				t.Fatalf("WorkspaceError = %q, want %q", conv.session.WorkspaceError, tc.wantError)
+			}
+		})
 	}
 }
