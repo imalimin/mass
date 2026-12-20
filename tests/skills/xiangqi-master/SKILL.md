@@ -96,7 +96,8 @@ When playing a live timed game in an app via UI automation, clock management and
 
 - **Depth & clock budget**: Use `book` in the opening and cap `analyze` at `--depth 6` (or `--depth 7` for sharp tactics, ~1.1–1.5s with the C binary). Avoid `--depth 8+` in timed games, run at most **1 engine call per turn**, and target **15–20s total per move** (watch the 30s opening step clock `步时`).
 - **FEN cross-check every move**: Validate every visually read opponent move against your tracked UCI/FEN state immediately to catch off-by-one file/rank misreads (`b1↔d1`, `f4↔g4`, `d2↔e2`) before calculating.
-- **One clean capture, no guesswork loops**: When a low-res (e.g., 800px) screenshot is ambiguous, capture one high-resolution board crop (or diff consecutive frames) to resolve it in one step—do not burn clock with repeated `read_file`/`glob` re-checks.
+- **One clean capture, no guesswork loops**: When a low-res (e.g., 800px) screenshot is ambiguous, capture one higher-resolution screenshot to resolve it in one step—do not burn clock with repeated `read_file`/`glob` re-checks.
+- **No mid-game package installs or ad-hoc CV scripting**: While a timed match clock is running, **never** install packages (`pip install`, `apt`, etc.) or write/debug custom image-processing, board-recognition, or auto-play scripts (e.g., Python/PIL scripts). Read the screenshot directly and validate against `scripts/xiangqi-cli` FEN so you never time out while debugging code.
 - **Board-only taps**: Only tap your own piece's origin and destination grid intersections; never tap peripheral buttons (`认输`, `求和`, `退出`, `推演`, `邀请旁观`) unless explicitly asked.
 
 Read `references/live_app_playbook.md` before starting a live timed app match for the full turn loop and recovery checklist.
