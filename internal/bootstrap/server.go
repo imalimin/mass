@@ -88,7 +88,12 @@ func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) e
 		}
 		return blobs.Check(ctx)
 	})}
-	catalogue := &catalog.Service{Repo: catalogStore, Content: content, ToolCredentials: service}
+	catalogue := &catalog.Service{
+		Repo:            catalogStore,
+		Content:         content,
+		ToolCredentials: service,
+		BundleCache:     catalog.NewBundleCache(catalog.DefaultBundleCacheMaxEntries, catalog.DefaultBundleCacheMaxBytes),
+	}
 	runtimeOptions, lifecycle, err := StartRuntime(ctx, c, store, service, catalogue, content, workspaces, snapshots, version, logger, nil, sessions)
 	if err != nil {
 		return err

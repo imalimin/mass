@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/imalimin/mass/internal/app/identity"
+	"github.com/imalimin/mass/internal/domain/storage"
 )
 
 var (
@@ -170,16 +171,25 @@ type Bundle struct {
 	SubagentBindings []SubagentBinding `json:"subagent_bindings,omitempty"`
 	PackageObjectID  string            `json:"-"`
 }
+
+func (b Bundle) IsZero() bool { return b.FormatVersion == 0 }
+
 type Version struct {
-	ID           string    `json:"id"`
-	DefinitionID string    `json:"definition_id"`
-	Label        string    `json:"label"`
-	Debug        bool      `json:"debug"`
-	Archived     bool      `json:"archived"`
-	ContentID    string    `json:"content_id"`
-	SHA256       string    `json:"sha256"`
-	CreatedAt    time.Time `json:"created_at"`
-	Bundle       Bundle    `json:"bundle"`
+	ID           string          `json:"id"`
+	DefinitionID string          `json:"definition_id"`
+	Label        string          `json:"label"`
+	Debug        bool            `json:"debug"`
+	Archived     bool            `json:"archived"`
+	ContentID    string          `json:"content_id"`
+	SHA256       string          `json:"sha256"`
+	CreatedAt    time.Time       `json:"created_at"`
+	Bundle       Bundle          `json:"bundle,omitzero"`
+	Object       *storage.Object `json:"-"`
+}
+
+type VersionListOptions struct {
+	IncludeBundle bool
+	Archived      *bool
 }
 type Reference struct {
 	ID           string `json:"id"`

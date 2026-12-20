@@ -361,6 +361,32 @@ func (c *ContentStore) ReadVerified(ctx context.Context, object storage.Object) 
 	return c.verify(ctx, object)
 }
 
+// ReadVerifiedBytes reads a remote blob directly into memory while verifying
+// its declared size and SHA-256 digest without creating a temporary file.
+func (c *ContentStore) ReadVerifiedBytes(ctx context.Context, o storage.Object, maxBytes int64) ([]byte, error) {
+	if o.Size < 0 || (storage.UsesContentObjectLimit(o.Kind) && o.Size > c.MaxBytes) {
+		return nil, storage.ErrIntegrity
+	}
+	if maxBytes > 0 && o.Size > maxBytes {
+		return nil, storage.ErrIntegrity
+	}
+	reader, err := c.Blobs.Open(ctx, o.Key, o.VersionID)
+	if err != nil {
+		return nil, errors.Join(storage.ErrIntegrity, err)
+	}
+	defer reader.Close()
+	hash := sha256.New()
+	limit := o.Size + 1
+	if maxBytes > 0 && maxBytes+1 < limit {
+		limit = maxBytes + 1
+	}
+	raw, err := io.ReadAll(io.TeeReader(io.LimitReader(storage.ContextReader{Context: ctx, Reader: reader}, limit), hash))
+	if err != nil || int64(len(raw)) != o.Size || hex.EncodeToString(hash.Sum(nil)) != o.SHA256 {
+		return nil, errors.Join(storage.ErrIntegrity, err)
+	}
+	return raw, nil
+}
+
 func (c *ContentStore) Object(ctx context.Context, actor, space, id string) (storage.Object, error) {
 	if c.Inline != nil {
 		object, reader, err := c.Inline.OpenInline(ctx, actor, space, id)

@@ -90,12 +90,7 @@ func (s *Service) LoadPublicAgent(ctx context.Context, space, agent string) (Pub
 	if err != nil {
 		return PublicAgent{}, err
 	}
-	file, err := s.Content.ReadVerified(ctx, object)
-	if err != nil {
-		return PublicAgent{}, err
-	}
-	defer file.Close()
-	if err := decodeAgentVersion(file, &version); err != nil {
+	if err := s.loadAgentFromObject(ctx, space, object, &version); err != nil {
 		return PublicAgent{}, err
 	}
 	if version.Bundle.DefinitionID != agent || version.Bundle.Kind != "agent" || version.Bundle.Model == nil || version.Bundle.Config == nil || version.Bundle.Model.ID != version.Bundle.Config.Model {
@@ -127,15 +122,9 @@ func (s *Service) LoadPublicAgent(ctx context.Context, space, agent string) (Pub
 		if subObj.SHA256 != sub.SHA256 {
 			return PublicAgent{}, storage.ErrIntegrity
 		}
-		subFile, err := s.Content.ReadVerified(ctx, subObj)
-		if err != nil {
-			return PublicAgent{}, err
-		}
 		subVer := Version{ID: sub.VersionID, DefinitionID: sub.AgentID, Label: sub.Version, ContentID: subObj.ID, SHA256: subObj.SHA256}
-		decErr := decodeAgentVersion(subFile, &subVer)
-		subFile.Close()
-		if decErr != nil {
-			return PublicAgent{}, decErr
+		if err := s.loadAgentFromObject(ctx, space, subObj, &subVer); err != nil {
+			return PublicAgent{}, err
 		}
 		if subVer.Bundle.DefinitionID != sub.AgentID || subVer.Bundle.Kind != "agent" || subVer.Bundle.Config == nil {
 			return PublicAgent{}, storage.ErrIntegrity
@@ -160,13 +149,39 @@ func (s *Service) LoadPublicAgent(ctx context.Context, space, agent string) (Pub
 	return result, nil
 }
 
+func (s *Service) loadAgentFromObject(ctx context.Context, space string, object storage.Object, v *Version) error {
+	if raw, ok := s.cache().getAgent(space, object.ID, object.SHA256); ok {
+		return decodeAgentBundleBytes(raw, v)
+	}
+	if v.SHA256 != "" && object.SHA256 != v.SHA256 {
+		return storage.ErrIntegrity
+	}
+	raw, err := s.Content.ReadVerifiedBytes(ctx, object, 1<<20)
+	if err != nil {
+		return err
+	}
+	if err := decodeAgentBundleBytes(raw, v); err != nil {
+		return err
+	}
+	s.cache().putAgent(space, object.ID, object.SHA256, raw)
+	return nil
+}
+
 func (s *Service) readPublishedSkill(ctx context.Context, object storage.Object) (Bundle, error) {
+	if manifest, markdown, objectID, ok := s.cache().getSkill(object.SpaceID, object.ID, object.SHA256); ok {
+		return decodeSkillBundleParts(manifest, markdown, objectID)
+	}
 	file, err := s.Content.ReadVerified(ctx, object)
 	if err != nil {
 		return Bundle{}, err
 	}
 	defer file.Close()
-	return decodeSkillBundle(object, file, object.SHA256)
+	b, manifest, markdown, err := decodeSkillBundleWithParts(object, file, object.SHA256)
+	if err != nil {
+		return Bundle{}, err
+	}
+	s.cache().putSkill(object.SpaceID, object.ID, object.SHA256, manifest, markdown, object.ID)
+	return b, nil
 }
 
 func (s *Service) WithPublicAgent(ctx context.Context, space, agent, version string, fn func() error) error {

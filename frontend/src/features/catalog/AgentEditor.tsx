@@ -230,7 +230,7 @@ function AgentEditorStudio({
           .map(async d => ({
             ...d,
             versions: sortVersionsDesc(
-              (await list<Version>(`/spaces/${space.id}/skills/${d.id}/versions`, signal)).filter(v => !v.archived),
+              (await list<Version>(`/spaces/${space.id}/skills/${d.id}/versions?include_bundle=false&archived=false`, signal)).filter(v => !v.archived),
             ),
           })),
       )
@@ -246,7 +246,7 @@ function AgentEditorStudio({
           .map(async d => ({
             ...d,
             versions: sortVersionsDesc(
-              (await list<Version>(`/spaces/${space.id}/agents/${d.id}/versions`, signal)).filter(v => !v.archived),
+              (await list<Version>(`/spaces/${space.id}/agents/${d.id}/versions?include_bundle=false&archived=false`, signal)).filter(v => !v.archived),
             ),
           })),
       )
@@ -254,11 +254,11 @@ function AgentEditorStudio({
   })
   const versions = useQuery({
     queryKey: ['private', space.id, 'agent', id, 'versions'],
-    queryFn: ({ signal }) => list<Version>(`${base}/versions`, signal),
+    queryFn: ({ signal }) => list<Version>(`${base}/versions?include_bundle=false`, signal),
   })
   const snapshots = useQuery({
     queryKey: ['private', space.id, 'agent', id, 'snapshots'],
-    queryFn: ({ signal }) => list<Version>(`${base}/debug-snapshots`, signal),
+    queryFn: ({ signal }) => list<Version>(`${base}/debug-snapshots?include_bundle=false`, signal),
   })
 
   const allVersions = useMemo(
@@ -1392,7 +1392,7 @@ function AgentEditorStudio({
                 <div className="agent-version-detail-body">
                   {detail.isPending && <p className="muted" role="status">正在读取版本快照…</p>}
 
-                  {detail.data && (detail.data.bundle.bindings.length > 0 || (detail.data.bundle.subagent_bindings?.length ?? 0) > 0) && (
+                  {detail.data?.bundle && (detail.data.bundle.bindings.length > 0 || (detail.data.bundle.subagent_bindings?.length ?? 0) > 0) && (
                     <div className="agent-version-bindings">
                       {detail.data.bundle.bindings.map(b => (
                         <span className="agent-binding-pill" key={`skill-${b.skill_id}`}>
@@ -1417,14 +1417,14 @@ function AgentEditorStudio({
                           key={`${fromID}-${effectiveVersionID}`}
                           label="版本差异"
                           language="yaml"
-                          original={JSON.stringify(diff.data.from.bundle, null, 2)}
-                          value={JSON.stringify(diff.data.to.bundle, null, 2)}
+                          original={JSON.stringify(diff.data.from.bundle ?? {}, null, 2)}
+                          value={JSON.stringify(diff.data.to.bundle ?? {}, null, 2)}
                         />
                       </Suspense>
                     </div>
                   )}
 
-                  {!fromID && detail.data && (
+                  {!fromID && detail.data?.bundle && (
                     <>
                       <div className="agent-version-code-block">
                         <header>AGENTS.md</header>

@@ -28,30 +28,81 @@ func (s *Service) readSkillBundle(ctx context.Context, actor, space, id, expecte
 	return decodeSkillBundle(o, f, expectedSHA)
 }
 
+func (s *Service) readSkillBundleVersion(ctx context.Context, actor, space string, v *Version) (Bundle, bool, error) {
+	if manifest, markdown, objectID, ok := s.cache().getSkill(space, v.ContentID, v.SHA256); ok {
+		b, err := decodeSkillBundleParts(manifest, markdown, objectID)
+		if err != nil {
+			return Bundle{}, false, err
+		}
+		return b, true, nil
+	}
+	var (
+		o   storage.Object
+		f   *resource.File
+		err error
+	)
+	if v.Object != nil && v.Object.Key != "" {
+		if v.SHA256 != "" && v.Object.SHA256 != v.SHA256 {
+			return Bundle{}, false, storage.ErrIntegrity
+		}
+		o = *v.Object
+		f, err = s.Content.ReadVerified(ctx, o)
+	} else {
+		o, f, err = s.Content.Read(ctx, actor, space, v.ContentID)
+	}
+	if err != nil {
+		return Bundle{}, false, err
+	}
+	defer f.Close()
+	b, manifest, markdown, err := decodeSkillBundleWithParts(o, f, v.SHA256)
+	if err != nil {
+		return Bundle{}, false, err
+	}
+	if b.DefinitionID != v.DefinitionID {
+		return Bundle{}, false, storage.ErrIntegrity
+	}
+	s.cache().putSkill(space, v.ContentID, v.SHA256, manifest, markdown, o.ID)
+	return b, false, nil
+}
+
 func decodeSkillBundle(o storage.Object, f *resource.File, expectedSHA string) (Bundle, error) {
+	b, _, _, err := decodeSkillBundleWithParts(o, f, expectedSHA)
+	return b, err
+}
+
+func decodeSkillBundleWithParts(o storage.Object, f *resource.File, expectedSHA string) (Bundle, []byte, []byte, error) {
 	var b Bundle
 	if expectedSHA != "" && o.SHA256 != expectedSHA {
-		return b, storage.ErrIntegrity
+		return b, nil, nil, storage.ErrIntegrity
 	}
 	z, err := resource.OpenSkillPackage(f, o)
 	if err != nil {
-		return b, err
+		return b, nil, nil, err
 	}
-	raw, err := resource.ReadSkillEntry(z, resource.SkillManifestPath, 4<<20)
+	manifestRaw, err := resource.ReadSkillEntry(z, resource.SkillManifestPath, 4<<20)
 	if err != nil {
-		return b, err
+		return b, nil, nil, err
 	}
-	if json.Unmarshal(raw, &b) != nil || b.Kind != "skill" || b.FormatVersion != 1 {
+	markdownRaw, err := resource.ReadSkillEntry(z, resource.SkillDocumentPath, MaxDocument)
+	if err != nil {
+		return b, nil, nil, err
+	}
+	b, err = decodeSkillBundleParts(manifestRaw, markdownRaw, o.ID)
+	if err != nil {
+		return Bundle{}, nil, nil, err
+	}
+	return b, manifestRaw, markdownRaw, nil
+}
+
+func decodeSkillBundleParts(manifestRaw, markdownRaw []byte, objectID string) (Bundle, error) {
+	var b Bundle
+	if json.Unmarshal(manifestRaw, &b) != nil || b.Kind != "skill" || b.FormatVersion != 1 {
 		return b, storage.ErrIntegrity
 	}
-	raw, err = resource.ReadSkillEntry(z, resource.SkillDocumentPath, MaxDocument)
-	if err != nil {
-		return b, err
-	}
-	b.Document.Markdown = string(raw)
-	b.PackageObjectID = o.ID
+	b.Document.Markdown = string(markdownRaw)
+	b.PackageObjectID = objectID
 	for i := range b.Document.Assets {
-		b.Document.Assets[i].ObjectID = o.ID
+		b.Document.Assets[i].ObjectID = objectID
 		b.Document.Assets[i].Package = true
 	}
 	return b, nil
@@ -208,7 +259,16 @@ func (s *Service) ExportSkillVersionPackage(ctx context.Context, actor, space, i
 	if version.Debug {
 		return nil, identity.ErrNotFound
 	}
-	object, file, err := s.Content.Read(ctx, actor, space, version.ContentID)
+	var (
+		object storage.Object
+		file   *resource.File
+	)
+	if version.Object != nil && version.Object.Key != "" {
+		object = *version.Object
+		file, err = s.Content.ReadVerified(ctx, object)
+	} else {
+		object, file, err = s.Content.Read(ctx, actor, space, version.ContentID)
+	}
 	if err != nil {
 		return nil, err
 	}

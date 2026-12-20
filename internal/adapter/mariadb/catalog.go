@@ -306,6 +306,7 @@ func publishError(err error) error {
 }
 
 const agentVersionSelect = "SELECT v.id,v.definition_id,COALESCE(v.label,''),v.debug,v.archived,v.content_id,v.sha256,v.created_at,v.bundle FROM definition_versions v"
+const agentVersionMetadataSelect = "SELECT v.id,v.definition_id,COALESCE(v.label,''),v.debug,v.archived,v.content_id,v.sha256,v.created_at,NULL FROM definition_versions v"
 const skillVersionSelect = "SELECT v.id,v.definition_id,v.label,FALSE,v.archived,v.content_id,o.sha256,v.created_at,NULL FROM skill_versions v JOIN content_objects o ON o.space_id=v.space_id AND o.id=v.content_id"
 
 func versionTable(kind string) string {
@@ -323,7 +324,11 @@ func scanVersion(scan func(...any) error) (v catalog.Version, err error) {
 	}
 	return
 }
-func (s *Store) CatalogVersions(ctx context.Context, actor, space, kind, id string, debug bool, q identity.Query) (items []catalog.Version, err error) {
+func (s *Store) CatalogVersions(ctx context.Context, actor, space, kind, id string, debug bool, q identity.Query) ([]catalog.Version, error) {
+	return s.CatalogVersionsWithOptions(ctx, actor, space, kind, id, debug, q, catalog.VersionListOptions{IncludeBundle: true})
+}
+
+func (s *Store) CatalogVersionsWithOptions(ctx context.Context, actor, space, kind, id string, debug bool, q identity.Query, opt catalog.VersionListOptions) (items []catalog.Version, err error) {
 	items = []catalog.Version{}
 	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
 		if _, e := catalogDefinition(ctx, tx, space, kind, id); e != nil {
@@ -335,9 +340,29 @@ func (s *Store) CatalogVersions(ctx context.Context, actor, space, kind, id stri
 			if debug {
 				return nil
 			}
-			rows, e = tx.QueryContext(ctx, skillVersionSelect+" WHERE v.space_id=? AND v.definition_id=? AND v.id>? ORDER BY v.id LIMIT ?", space, id, q.After, q.Limit)
+			query := skillVersionSelect + " WHERE v.space_id=? AND v.definition_id=?"
+			args := []any{space, id}
+			if opt.Archived != nil {
+				query += " AND v.archived=?"
+				args = append(args, *opt.Archived)
+			}
+			query += " AND v.id>? ORDER BY v.id LIMIT ?"
+			args = append(args, q.After, q.Limit)
+			rows, e = tx.QueryContext(ctx, query, args...)
 		} else {
-			rows, e = tx.QueryContext(ctx, agentVersionSelect+" WHERE v.space_id=? AND v.definition_id=? AND v.debug=? AND v.id>? ORDER BY v.id LIMIT ?", space, id, debug, q.After, q.Limit)
+			selectClause := agentVersionSelect
+			if !opt.IncludeBundle {
+				selectClause = agentVersionMetadataSelect
+			}
+			query := selectClause + " WHERE v.space_id=? AND v.definition_id=? AND v.debug=?"
+			args := []any{space, id, debug}
+			if opt.Archived != nil {
+				query += " AND v.archived=?"
+				args = append(args, *opt.Archived)
+			}
+			query += " AND v.id>? ORDER BY v.id LIMIT ?"
+			args = append(args, q.After, q.Limit)
+			rows, e = tx.QueryContext(ctx, query, args...)
 		}
 		if e != nil {
 			return e

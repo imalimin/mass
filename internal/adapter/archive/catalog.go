@@ -46,8 +46,13 @@ type version struct {
 }
 
 func (v *version) metadata(definition string) catalog.Version {
+	var obj *storage.Object
+	if v.Object.Key != "" {
+		o := v.Object.Metadata()
+		obj = &o
+	}
 	return catalog.Version{ID: v.ID, DefinitionID: definition, Label: v.Label, Debug: v.Debug, Archived: v.Archived,
-		ContentID: v.Object.ID, SHA256: v.Object.SHA256, CreatedAt: v.CreatedAt}
+		ContentID: v.Object.ID, SHA256: v.Object.SHA256, CreatedAt: v.CreatedAt, Object: obj}
 }
 
 func (c *Catalog) lock(space string) func() {
@@ -475,6 +480,10 @@ func (c *Catalog) CatalogVersion(ctx context.Context, actor, space, kind, id, ve
 }
 
 func (c *Catalog) CatalogVersions(ctx context.Context, actor, space, kind, id string, debug bool, q identity.Query) ([]catalog.Version, error) {
+	return c.CatalogVersionsWithOptions(ctx, actor, space, kind, id, debug, q, catalog.VersionListOptions{IncludeBundle: true})
+}
+
+func (c *Catalog) CatalogVersionsWithOptions(ctx context.Context, actor, space, kind, id string, debug bool, q identity.Query, opt catalog.VersionListOptions) ([]catalog.Version, error) {
 	index, err := c.authorized(ctx, actor, space)
 	if err != nil {
 		return nil, err
@@ -485,9 +494,13 @@ func (c *Catalog) CatalogVersions(ctx context.Context, actor, space, kind, id st
 	}
 	items := []catalog.Version{}
 	for _, v := range d.Versions {
-		if v.Debug == debug && v.ID > q.After {
-			items = append(items, v.metadata(d.ID))
+		if v.Debug != debug || v.ID <= q.After {
+			continue
 		}
+		if opt.Archived != nil && v.Archived != *opt.Archived {
+			continue
+		}
+		items = append(items, v.metadata(d.ID))
 	}
 	return catalogPage(items, q.Limit, func(v catalog.Version) string { return v.ID }), nil
 }

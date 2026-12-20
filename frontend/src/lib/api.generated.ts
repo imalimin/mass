@@ -1566,7 +1566,8 @@ export interface components {
             sha256: string;
             /** Format: date-time */
             created_at: string;
-            bundle: components["schemas"]["DefinitionBundle"];
+            /** @description Present on single-version reads and when include_bundle is true; omitted when include_bundle=false. */
+            bundle?: components["schemas"]["DefinitionBundle"];
         };
         DefinitionReference: {
             /** Format: uuid */
@@ -3820,6 +3821,10 @@ export interface operations {
             query?: {
                 cursor?: string;
                 limit?: number;
+                /** @description When false, returns version metadata only and omits the bundle payload. */
+                include_bundle?: boolean;
+                /** @description Optional filter by archived state. Omit to return both active and archived versions. */
+                archived?: boolean;
             };
             header?: never;
             path: {
@@ -4128,6 +4133,10 @@ export interface operations {
             query?: {
                 cursor?: string;
                 limit?: number;
+                /** @description When false, returns snapshot metadata only and omits the bundle payload. */
+                include_bundle?: boolean;
+                /** @description Optional filter by archived state. Omit to return both active and archived snapshots. */
+                archived?: boolean;
             };
             header?: never;
             path: {
@@ -5393,6 +5402,10 @@ export interface operations {
             query?: {
                 cursor?: string;
                 limit?: number;
+                /** @description When false, returns version metadata only and omits the bundle payload. */
+                include_bundle?: boolean;
+                /** @description Optional filter by archived state. Omit to return both active and archived versions. */
+                archived?: boolean;
             };
             header?: never;
             path: {

@@ -156,7 +156,7 @@ function SkillEditorStudio({
 
   const versions = useQuery({
     queryKey: ['private', space.id, 'skill', id, 'versions'],
-    queryFn: ({ signal }) => list<Version>(`${base}/versions`, signal),
+    queryFn: ({ signal }) => list<Version>(`${base}/versions?include_bundle=false`, signal),
   })
 
   const { root, folders } = useMemo(() => {

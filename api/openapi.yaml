@@ -1194,6 +1194,17 @@ paths:
             type: integer
             minimum: 1
             maximum: 100
+        - name: include_bundle
+          in: query
+          schema:
+            type: boolean
+            default: true
+          description: When false, returns version metadata only and omits the bundle payload.
+        - name: archived
+          in: query
+          schema:
+            type: boolean
+          description: Optional filter by archived state. Omit to return both active and archived versions.
       responses:
         '200':
           description: Successful definition operation.
@@ -1450,6 +1461,17 @@ paths:
             type: integer
             minimum: 1
             maximum: 100
+        - name: include_bundle
+          in: query
+          schema:
+            type: boolean
+            default: true
+          description: When false, returns snapshot metadata only and omits the bundle payload.
+        - name: archived
+          in: query
+          schema:
+            type: boolean
+          description: Optional filter by archived state. Omit to return both active and archived snapshots.
       responses:
         '200':
           description: Successful definition operation.
@@ -2504,6 +2526,17 @@ paths:
             type: integer
             minimum: 1
             maximum: 100
+        - name: include_bundle
+          in: query
+          schema:
+            type: boolean
+            default: true
+          description: When false, returns version metadata only and omits the bundle payload.
+        - name: archived
+          in: query
+          schema:
+            type: boolean
+          description: Optional filter by archived state. Omit to return both active and archived versions.
       responses:
         '200':
           description: Successful definition operation.
@@ -5047,7 +5080,6 @@ components:
         - content_id
         - sha256
         - created_at
-        - bundle
       properties:
         id:
           type: string
@@ -5070,6 +5102,7 @@ components:
           format: date-time
         bundle:
           $ref: '#/components/schemas/DefinitionBundle'
+          description: Present on single-version reads and when include_bundle is true; omitted when include_bundle=false.
     DefinitionReference:
       type: object
       additionalProperties: false

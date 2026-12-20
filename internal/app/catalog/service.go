@@ -10,6 +10,7 @@ import (
 	"mime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,6 +24,26 @@ type Service struct {
 	Repo            Repository
 	Content         *resource.ContentStore
 	ToolCredentials ToolCredentialStore
+	BundleCache     *BundleCache
+
+	cacheOnce    sync.Once
+	defaultCache *BundleCache
+}
+
+const versionHydrationConcurrency = 8
+
+type versionQueryRepository interface {
+	CatalogVersionsWithOptions(context.Context, string, string, string, string, bool, identity.Query, VersionListOptions) ([]Version, error)
+}
+
+func (s *Service) cache() *BundleCache {
+	if s.BundleCache != nil {
+		return s.BundleCache
+	}
+	s.cacheOnce.Do(func() {
+		s.defaultCache = NewBundleCache(DefaultBundleCacheMaxEntries, DefaultBundleCacheMaxBytes)
+	})
+	return s.defaultCache
 }
 
 func configHasTool(cfg *Config, name string) bool {
@@ -309,6 +330,9 @@ func (s *Service) publish(ctx context.Context, actor, space, kind, id, label str
 	}
 	v := Version{ID: versionID, DefinitionID: id, Label: label, Debug: debug, ContentID: o.ID, SHA256: o.SHA256, CreatedAt: time.Now().UTC().Truncate(time.Microsecond), Bundle: b}
 	err = commit(&v)
+	if err == nil {
+		s.cache().putAgent(space, v.ContentID, v.SHA256, raw)
+	}
 	return v, err
 }
 func (s *Service) Version(ctx context.Context, actor, space, kind, id, version string) (Version, error) {
@@ -316,8 +340,12 @@ func (s *Service) Version(ctx context.Context, actor, space, kind, id, version s
 	if err != nil {
 		return v, err
 	}
-	if err = s.loadVersion(ctx, actor, space, kind, &v); err != nil {
+	fromCache, err := s.loadVersionCached(ctx, actor, space, kind, &v)
+	if err != nil {
 		return v, err
+	}
+	if fromCache {
+		return v, nil
 	}
 	// Recheck current membership after remote reads and refresh mutable archive state.
 	current, err := s.Repo.CatalogVersion(ctx, actor, space, kind, id, version)
@@ -329,56 +357,178 @@ func (s *Service) Version(ctx context.Context, actor, space, kind, id, version s
 }
 
 func (s *Service) Versions(ctx context.Context, actor, space, kind, id string, debug bool, q identity.Query) ([]Version, error) {
-	items, err := s.Repo.CatalogVersions(ctx, actor, space, kind, id, debug, q)
+	return s.VersionsWithOptions(ctx, actor, space, kind, id, debug, q, VersionListOptions{IncludeBundle: true})
+}
+
+func (s *Service) VersionsWithOptions(ctx context.Context, actor, space, kind, id string, debug bool, q identity.Query, opt VersionListOptions) ([]Version, error) {
+	var items []Version
+	var err error
+	if repo, ok := s.Repo.(versionQueryRepository); ok {
+		items, err = repo.CatalogVersionsWithOptions(ctx, actor, space, kind, id, debug, q, opt)
+	} else {
+		items, err = s.Repo.CatalogVersions(ctx, actor, space, kind, id, debug, q)
+		if err == nil && opt.Archived != nil {
+			filtered := make([]Version, 0, len(items))
+			for _, item := range items {
+				if item.Archived == *opt.Archived {
+					filtered = append(filtered, item)
+				}
+			}
+			items = filtered
+		}
+	}
 	if err != nil {
 		return items, err
 	}
-	for i := range items {
-		if items[i].Bundle.FormatVersion != 0 {
-			continue
+	if !opt.IncludeBundle {
+		for i := range items {
+			items[i].Bundle = Bundle{}
 		}
-		if err := s.loadVersion(ctx, actor, space, kind, &items[i]); err != nil {
+		return items, nil
+	}
+	return s.hydrateVersions(ctx, actor, space, kind, items)
+}
+
+func (s *Service) hydrateVersions(ctx context.Context, actor, space, kind string, items []Version) ([]Version, error) {
+	pending := make([]int, 0, len(items))
+	for i := range items {
+		if items[i].Bundle.FormatVersion == 0 {
+			pending = append(pending, i)
+		}
+	}
+	if len(pending) == 0 {
+		return items, nil
+	}
+	if len(pending) == 1 {
+		if err := s.loadVersion(ctx, actor, space, kind, &items[pending[0]]); err != nil {
 			return nil, err
 		}
+		return items, nil
+	}
+	hydrateCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	workers := min(versionHydrationConcurrency, len(pending))
+	jobs := make(chan int, len(pending))
+	for _, idx := range pending {
+		jobs <- idx
+	}
+	close(jobs)
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if hydrateCtx.Err() != nil {
+					return
+				}
+				if err := s.loadVersion(hydrateCtx, actor, space, kind, &items[idx]); err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	return items, nil
 }
 
 func (s *Service) loadVersion(ctx context.Context, actor, space, kind string, v *Version) error {
+	_, err := s.loadVersionCached(ctx, actor, space, kind, v)
+	return err
+}
+
+func (s *Service) loadVersionCached(ctx context.Context, actor, space, kind string, v *Version) (bool, error) {
 	if kind == "skill" {
-		b, err := s.readSkillBundle(ctx, actor, space, v.ContentID, v.SHA256)
+		b, fromCache, err := s.readSkillBundleVersion(ctx, actor, space, v)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if b.DefinitionID != v.DefinitionID {
-			return storage.ErrIntegrity
+			return false, storage.ErrIntegrity
 		}
 		v.Bundle = b
-		return nil
+		return fromCache, nil
+	}
+	if raw, ok := s.cache().getAgent(space, v.ContentID, v.SHA256); ok {
+		if err := decodeAgentBundleBytes(raw, v); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if v.Object != nil && v.Object.Key != "" {
+		if v.SHA256 != "" && v.Object.SHA256 != v.SHA256 {
+			return false, storage.ErrIntegrity
+		}
+		raw, err := s.Content.ReadVerifiedBytes(ctx, *v.Object, 1<<20)
+		if err != nil {
+			return false, err
+		}
+		if v.SHA256 == "" {
+			sum := sha256.Sum256(raw)
+			if hex.EncodeToString(sum[:]) != v.SHA256 {
+				return false, storage.ErrIntegrity
+			}
+		}
+		if err := decodeAgentBundleBytes(raw, v); err != nil {
+			return false, err
+		}
+		s.cache().putAgent(space, v.ContentID, v.SHA256, raw)
+		return false, nil
 	}
 	_, f, err := s.Content.Read(ctx, actor, space, v.ContentID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer f.Close()
-	return decodeAgentVersion(f, v)
+	raw, err := readAndVerifyAgentBundle(f, v)
+	if err != nil {
+		return false, err
+	}
+	if err := decodeAgentBundleBytes(raw, v); err != nil {
+		return false, err
+	}
+	s.cache().putAgent(space, v.ContentID, v.SHA256, raw)
+	return false, nil
 }
 
-func decodeAgentVersion(f io.Reader, v *Version) error {
+func readAndVerifyAgentBundle(f io.Reader, v *Version) ([]byte, error) {
 	raw, err := io.ReadAll(io.LimitReader(f, 1<<20))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	sum := sha256.Sum256(raw)
 	if hex.EncodeToString(sum[:]) != v.SHA256 {
-		return storage.ErrIntegrity
+		return nil, storage.ErrIntegrity
 	}
+	return raw, nil
+}
+
+func decodeAgentBundleBytes(raw []byte, v *Version) error {
 	if json.Unmarshal(raw, &v.Bundle) != nil {
 		return storage.ErrIntegrity
 	}
 	// Historical Agent bundles keep their original bytes and digest in TOS.
 	v.Bundle.Document.Assets = nil
 	return nil
+}
+
+func decodeAgentVersion(f io.Reader, v *Version) error {
+	raw, err := readAndVerifyAgentBundle(f, v)
+	if err != nil {
+		return err
+	}
+	return decodeAgentBundleBytes(raw, v)
 }
 func (s *Service) Copy(ctx context.Context, actor, space, kind, id, name string) (Draft, error) {
 	d, err := s.Draft(ctx, actor, space, kind, id)

@@ -188,11 +188,29 @@ func registerCatalog(register func(string, bool, endpoint), registerMedia func(s
 				path = base + "/{id}/debug-snapshots"
 			}
 			listVersions := func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+				includeBundle := true
+				if raw := r.URL.Query().Get("include_bundle"); raw != "" {
+					if raw != "true" && raw != "false" {
+						return identity.ErrInvalid
+					}
+					includeBundle = raw == "true"
+				}
+				var archived *bool
+				if raw := r.URL.Query().Get("archived"); raw != "" {
+					if raw != "true" && raw != "false" {
+						return identity.ErrInvalid
+					}
+					v := raw == "true"
+					archived = &v
+				}
 				q, n, scope, e := query(r, u)
 				if e != nil {
 					return e
 				}
-				items, e := svc.Versions(r.Context(), u.ID, r.PathValue("space_id"), kind, r.PathValue("id"), debug, q)
+				items, e := svc.VersionsWithOptions(r.Context(), u.ID, r.PathValue("space_id"), kind, r.PathValue("id"), debug, q, catalog.VersionListOptions{
+					IncludeBundle: includeBundle,
+					Archived:      archived,
+				})
 				if e != nil {
 					return e
 				}

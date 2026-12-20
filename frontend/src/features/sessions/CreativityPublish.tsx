@@ -52,6 +52,8 @@ export function CreativityPublish({ space, sessionID, busy, snapshot, mutationKe
       if (!session && !publishResult(error)) return
       void client.invalidateQueries({ queryKey: ['private', space, 'agent', 'list'] })
       void client.invalidateQueries({ queryKey: ['private', space, 'skill', 'list'] })
+      void client.invalidateQueries({ queryKey: ['private', space, 'run-agent-versions'] })
+      void client.invalidateQueries({ queryKey: ['private', space, 'evaluation', 'versions'] })
       void client.invalidateQueries({ queryKey: ['private', space, sessionID, 'publish'] })
     },
   })
@@ -173,6 +175,8 @@ function PublishDialog({ space, sessionID, selected, available, close, mutationK
       if (!data && !publishResult(error)) return
       void client.invalidateQueries({ queryKey: ['private', space, 'agent', 'list'] })
       void client.invalidateQueries({ queryKey: ['private', space, 'skill', 'list'] })
+      void client.invalidateQueries({ queryKey: ['private', space, 'run-agent-versions'] })
+      void client.invalidateQueries({ queryKey: ['private', space, 'evaluation', 'versions'] })
     },
   })
   useEffect(() => { dialog.current?.showModal() }, [])

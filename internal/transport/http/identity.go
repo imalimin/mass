@@ -360,6 +360,12 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 		if inc := r.URL.Query().Get("include_description"); inc != "" {
 			scope += ":include_description=" + inc
 		}
+		if inc := r.URL.Query().Get("include_bundle"); inc != "" {
+			scope += ":include_bundle=" + inc
+		}
+		if arch := r.URL.Query().Get("archived"); arch != "" {
+			scope += ":archived=" + arch
+		}
 		q, err := svc.Query(scope, r.URL.Query().Get("cursor"), limit)
 		return q, limit, scope, err
 	}

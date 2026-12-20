@@ -122,21 +122,37 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
   })
   const readOnly = !!session.data?.hide
   const ownsSession = session.data?.definition_id === agent.id
-  const versions = useQuery({
-    queryKey: ['private', space, 'run-agent-versions', agent.id],
+  const versionQueryEnabled = !sessionID && !agent.archived
+  const publishedVersions = useQuery({
+    queryKey: ['private', space, 'run-agent-versions', agent.id, 'published'],
     queryFn: async ({ signal }) => {
-      const path = `${base}/agents/${agent.id}`
-      const [published, debug] = await Promise.all([
-        list<Schema['DefinitionVersion']>(`${path}/versions`, signal),
-        list<Schema['DefinitionVersion']>(`${path}/debug-snapshots`, signal),
-      ])
-      published.sort(compareVersionsDesc)
-      debug.sort(compareVersionsDesc)
-      return [...published, ...debug].filter(version => !version.archived)
+      const items = await list<Schema['DefinitionVersion']>(
+        `${base}/agents/${agent.id}/versions?include_bundle=false&archived=false`,
+        signal,
+      )
+      return items.filter(version => !version.archived).sort(compareVersionsDesc)
     },
-    enabled: !sessionID && !agent.archived,
+    enabled: versionQueryEnabled,
+    staleTime: 30_000,
   })
-  const latestPublished = versions.data?.find(version => !version.debug)
+  const debugSnapshots = useQuery({
+    queryKey: ['private', space, 'run-agent-versions', agent.id, 'debug'],
+    queryFn: async ({ signal }) => {
+      const items = await list<Schema['DefinitionVersion']>(
+        `${base}/agents/${agent.id}/debug-snapshots?include_bundle=false&archived=false`,
+        signal,
+      )
+      return items.filter(version => !version.archived).sort(compareVersionsDesc)
+    },
+    enabled: versionQueryEnabled,
+    staleTime: 30_000,
+  })
+  const availableVersions = useMemo(
+    () => [...(publishedVersions.data ?? []), ...(debugSnapshots.data ?? [])],
+    [publishedVersions.data, debugSnapshots.data],
+  )
+  const versionsLoaded = publishedVersions.isSuccess && debugSnapshots.isSuccess
+  const latestPublished = publishedVersions.data?.[0]
   const versionID = createdSession?.version_id ?? selectedVersion ?? params.get('version') ?? latestPublished?.id ?? ''
   const runs = useQuery({
     queryKey: runsKey,
@@ -364,7 +380,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     onWorkspaceStateChange?.({ sessionID, busy: workspaceBusy, committedSnapshotID })
   }, [onWorkspaceStateChange, sessionID, workspaceBusy, committedSnapshotID])
 
-  const validVersion = !!createdSession || versions.data?.some(version => version.id === versionID)
+  const validVersion = !!createdSession || availableVersions.some(version => version.id === versionID)
   const canSend = waiting && !!latest
     ? !submitBlocked && !answer.isPending && !!text.trim()
     : (sessionID ? ownsSession && runs.isSuccess && !session.data?.workspace_error : !agent.archived && validVersion)
@@ -455,7 +471,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
   }
   const pending = submit.isPending ? submit.variables : undefined
   const liveMessage = liveState?.messages.some(m => m.text && !m.closed)
-  const errors = [runs.error, current.error, remoteActive ? remoteSnapshot.error : null, messages.error, versions.error, submit.error, cancel.error, workspaceAction.error].filter(Boolean)
+  const errors = [runs.error, current.error, remoteActive ? remoteSnapshot.error : null, messages.error, publishedVersions.error, debugSnapshots.error, submit.error, cancel.error, workspaceAction.error].filter(Boolean)
   const openRun = (id: string) => { setParams({ run: id }); setShowDetails(true) }
   const closeDetails = () => {
     setShowDetails(false)
@@ -507,7 +523,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
         {sessionID && messages.isPending && <p className="muted" role="status">正在读取消息…</p>}
         {(!sessionID || messages.isSuccess) && !history.length && !pending && !showAccepted && !busy && !liveState?.messages.length &&
           <div className="empty-conversation"><Icon name="bot" size={42} /><h2>开始对话</h2>{!sessionID && agent.archived ? <p>此 Agent 已归档。</p>
-            : !sessionID && versions.data?.length === 0 ? <p>请先发布 Agent 版本。</p> : null}</div>}
+            : !sessionID && versionsLoaded && availableVersions.length === 0 ? <p>请先发布 Agent 版本。</p> : null}</div>}
         {turns.map(({ key, runID, user, assistant }) => {
           const isLatest = !!runID && runID === latest?.id
           const run = runID ? (isLatest ? currentRun : runsByID.get(runID)) : undefined
@@ -641,10 +657,10 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
               : fixedVersion ? <select className="composer-version" aria-label="当前版本" disabled value={fixedVersion} title={fixedVersion}>
                 <option value={fixedVersion}>{fixedVersionText}</option>
               </select>
-              : <select className="composer-version" aria-label="Agent 版本" disabled={submit.isPending || !versions.data?.length}
+              : <select className="composer-version" aria-label="Agent 版本" disabled={submit.isPending || !availableVersions.length}
                 value={validVersion ? versionID : ''} onChange={event => setSelectedVersion(event.target.value)}>
                 <option value="" disabled>选择 Agent 版本</option>
-                {versions.data?.map(version => <option key={version.id} value={version.id}>
+                {availableVersions.map(version => <option key={version.id} value={version.id}>
                   {version.debug ? `调试快照 ${version.id.slice(0, 8)}` : version.label}
                 </option>)}
               </select>}
