@@ -392,9 +392,9 @@ trap 'rm -f "$NEW_BIN"' EXIT
 install -m 0755 -o root -g root "$STAGED_BIN" "$NEW_BIN"
 
 ENV_DESC="${ENV_FILE:-/etc/environment, /etc/default/mass}"
-log "Validating $TARGET_CONFIG with system environment ($ENV_DESC)..."
+log "Validating $TARGET_CONFIG..."
 if ! run_as_service_user "$NEW_BIN" check-config --config "$TARGET_CONFIG"; then
-  die "Config validation failed. Ensure all *_env variables referenced by $TARGET_CONFIG are defined as KEY=VALUE (without 'export') in $ENV_DESC, or pass --env-file <path>."
+  die "Config validation failed. Check $TARGET_CONFIG fields and values."
 fi
 
 # 5. Stop running service (if active), apply DB migrations, and atomically swap binary.
@@ -408,7 +408,7 @@ fi
 if [[ "$SKIP_MIGRATE" -eq 0 ]]; then
   log "Running automatic database migration..."
   if ! run_as_service_user "$NEW_BIN" migrate --config "$TARGET_CONFIG"; then
-    die "Database migration failed! Service was NOT restarted. Check database.migration_dsn_env in $ENV_DESC and database logs."
+    die "Database migration failed! Service was NOT restarted. Check database.migration_dsn in $TARGET_CONFIG and database logs."
   fi
 else
   log "Skipping database migration (--skip-migrate)."

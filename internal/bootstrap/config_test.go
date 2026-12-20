@@ -10,18 +10,34 @@ import (
 	"time"
 )
 
-func fixtureEnv(name string) string {
-	if name == "MASS_MASTER_KEY" {
-		return base64.StdEncoding.EncodeToString(make([]byte, 32))
-	}
-	return "offline-fixture"
+func fixtureMasterKey() string {
+	return base64.StdEncoding.EncodeToString(make([]byte, 32))
 }
-func validateServiceConfig(data []byte, getenv func(string) string) error {
+
+func fixtureConfigYAML(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile("../../configs/mass.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []byte(strings.Replace(string(data), "REPLACE_WITH_32_BYTE_BASE64_KEY", fixtureMasterKey(), 1))
+}
+
+func fixtureConfig(t *testing.T) Config {
+	t.Helper()
+	c, err := ParseConfig(fixtureConfigYAML(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func validateServiceConfig(data []byte) error {
 	c, err := ParseConfig(data)
 	if err != nil {
 		return err
 	}
-	return c.ValidateService(getenv)
+	return c.ValidateService()
 }
 
 func TestCreativityConfig(t *testing.T) {
@@ -42,35 +58,35 @@ func TestWebConfig(t *testing.T) {
 }
 
 func TestConfig(t *testing.T) {
-	data, err := os.ReadFile("../../configs/mass.example.yaml")
-	if err != nil {
+	data := fixtureConfigYAML(t)
+	if err := validateServiceConfig(data); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateServiceConfig(data, fixtureEnv); err != nil {
-		t.Fatal(err)
-	}
+	masterKey := fixtureMasterKey()
 	for _, tc := range []struct {
 		name string
 		data string
-		env  func(string) string
 	}{
-		{"low_target", strings.Replace(string(data), "emergency_target_percent: 80", "emergency_target_percent: 9", 1), fixtureEnv},
-		{"high_target", strings.Replace(string(data), "emergency_target_percent: 80", "emergency_target_percent: 96", 1), fixtureEnv},
-		{"missing_secret", string(data), func(string) string { return "" }},
-		{"unknown", string(data) + "unexpected: true\n", fixtureEnv},
-		{"global_model_url_removed", strings.Replace(string(data), "  framework: \"eino\"", "  base_url_env: MODEL_URL\n  framework: \"eino\"", 1), fixtureEnv},
-		{"multiple_documents", string(data) + "---\nhttp: {}\n", fixtureEnv},
-		{"duplicate", string(data) + "http: {}\n", fixtureEnv},
-		{"run_concurrency_removed", strings.Replace(string(data), "runtime:\n", "runtime:\n  max_concurrent_runs: 4\n", 1), fixtureEnv},
-		{"nonpositive_model_timeout", strings.Replace(string(data), `timeout: "30m"`, `timeout: "0s"`, 1), fixtureEnv},
-		{"insecure_remote_cookie", strings.Replace(string(data), "http://127.0.0.1:8080", "http://example.com", 1), fixtureEnv},
-		{"relative_workspace", strings.Replace(string(data), "/tmp/mass-workspaces", "relative", 1), fixtureEnv},
-		{"alias", string(data) + "unexpected: &a {x: *a}\n", fixtureEnv},
-		{"invalid_key", string(data), func(string) string { return "not-base64" }},
-		{"oversize", strings.Repeat("#", (1<<20)+1), fixtureEnv},
+		{"low_target", strings.Replace(string(data), "emergency_target_percent: 80", "emergency_target_percent: 9", 1)},
+		{"high_target", strings.Replace(string(data), "emergency_target_percent: 80", "emergency_target_percent: 96", 1)},
+		{"missing_secret", strings.Replace(string(data), masterKey, "", 1)},
+		{"unknown", string(data) + "unexpected: true\n"},
+		{"dsn_env_removed", strings.Replace(string(data), "  dsn:", "  dsn_env:", 1)},
+		{"model_env_removed", strings.Replace(string(data), "  framework: \"eino\"", "  model_env: MASS_MODEL\n  framework: \"eino\"", 1)},
+		{"api_key_env_removed", strings.Replace(string(data), "  framework: \"eino\"", "  api_key_env: MASS_API_KEY\n  framework: \"eino\"", 1)},
+		{"global_model_url_removed", strings.Replace(string(data), "  framework: \"eino\"", "  base_url_env: MODEL_URL\n  framework: \"eino\"", 1)},
+		{"multiple_documents", string(data) + "---\nhttp: {}\n"},
+		{"duplicate", string(data) + "http: {}\n"},
+		{"run_concurrency_removed", strings.Replace(string(data), "runtime:\n", "runtime:\n  max_concurrent_runs: 4\n", 1)},
+		{"nonpositive_model_timeout", strings.Replace(string(data), `timeout: "30m"`, `timeout: "0s"`, 1)},
+		{"insecure_remote_cookie", strings.Replace(string(data), "http://127.0.0.1:8080", "http://example.com", 1)},
+		{"relative_workspace", strings.Replace(string(data), "/tmp/mass-workspaces", "relative", 1)},
+		{"alias", string(data) + "unexpected: &a {x: *a}\n"},
+		{"invalid_key", strings.Replace(string(data), masterKey, "not-base64", 1)},
+		{"oversize", strings.Repeat("#", (1<<20)+1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := validateServiceConfig([]byte(tc.data), tc.env); err == nil {
+			if err := validateServiceConfig([]byte(tc.data)); err == nil {
 				t.Fatal("accepted invalid configuration")
 			} else if strings.Contains(err.Error(), "not-base64") {
 				t.Fatal("secret disclosed in error")
@@ -95,10 +111,7 @@ func TestModelTimeoutConfiguration(t *testing.T) {
 }
 
 func TestStorageConfigurationDefaults(t *testing.T) {
-	data, err := os.ReadFile("../../configs/mass.example.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := fixtureConfigYAML(t)
 	source := string(data)
 	start := strings.Index(source, "storage:")
 	end := strings.Index(source[start:], "auth:") + start
@@ -110,23 +123,16 @@ func TestStorageConfigurationDefaults(t *testing.T) {
 	if config.Storage.MaxObjectBytes != 2<<20 || config.Storage.MaxWorkspaceBytes != 128<<20 {
 		t.Fatal("unexpected snapshot limits")
 	}
-	if err = validateServiceConfig([]byte(strings.Replace(string(data), "max_object_bytes: 2097152", "max_object_bytes: -1", 1)), fixtureEnv); err == nil {
+	if err = validateServiceConfig([]byte(strings.Replace(string(data), "max_object_bytes: 2097152", "max_object_bytes: -1", 1))); err == nil {
 		t.Fatal("negative storage limit accepted")
 	}
-	if err = validateServiceConfig([]byte(strings.Replace(string(data), "max_workspace_bytes: 134217728", "max_workspace_bytes: 536870912", 1)), fixtureEnv); err != nil {
+	if err = validateServiceConfig([]byte(strings.Replace(string(data), "max_workspace_bytes: 134217728", "max_workspace_bytes: 536870912", 1))); err != nil {
 		t.Fatal("workspace budget was capped by the content object limit:", err)
 	}
 }
 
 func TestLANConfiguration(t *testing.T) {
-	data, err := os.ReadFile("../../configs/mass.example.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, err := ParseConfig(data)
-	if err != nil {
-		t.Fatal(err)
-	}
+	base := fixtureConfig(t)
 	v6 := netip.MustParseAddr("fd00::12")
 	v4 := netip.MustParseAddr("192.168.1.20")
 	for _, entry := range []struct {
@@ -149,14 +155,14 @@ func TestLANConfiguration(t *testing.T) {
 			if c.HTTP.Listen != entry.listen || c.HTTP.PublicURL != entry.publicURL || c.Auth.CookieSecure {
 				t.Fatalf("wrong LAN settings: %q, %q, secure=%v", c.HTTP.Listen, c.HTTP.PublicURL, c.Auth.CookieSecure)
 			}
-			if err := c.ValidateService(fixtureEnv); err != nil {
+			if err := c.ValidateService(); err != nil {
 				t.Fatal(err)
 			}
 			if c.lanLoopback != "127.0.0.1:"+strconv.Itoa(int(entry.port)) {
 				t.Fatalf("wrong local listener: %q", c.lanLoopback)
 			}
 			c.lanLoopback = ""
-			if err := c.ValidateService(fixtureEnv); err == nil {
+			if err := c.ValidateService(); err == nil {
 				t.Fatal("plain HTTP on a private address was accepted without LAN mode")
 			}
 		})
@@ -180,33 +186,23 @@ func TestLANConfiguration(t *testing.T) {
 }
 
 func TestLinuxSandboxConfigValidation(t *testing.T) {
-	data, err := os.ReadFile("../../configs/mass.example.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, err := ParseConfig(data)
-	if err != nil {
-		t.Fatal(err)
-	}
+	base := fixtureConfig(t)
 	for _, valid := range []string{"", "auto", "bwrap", "none"} {
 		c := base
 		c.Tools.Command.LinuxSandbox = valid
-		if err := c.ValidateService(fixtureEnv); err != nil {
+		if err := c.ValidateService(); err != nil {
 			t.Fatalf("rejected valid linux_sandbox %q: %v", valid, err)
 		}
 	}
 	c := base
 	c.Tools.Command.LinuxSandbox = "invalid"
-	if err := c.ValidateService(fixtureEnv); err == nil {
+	if err := c.ValidateService(); err == nil {
 		t.Fatal("accepted invalid linux_sandbox mode")
 	}
 }
 
 func TestSubagentConfigValidation(t *testing.T) {
-	data, err := os.ReadFile("../../configs/mass.example.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := fixtureConfigYAML(t)
 	base, err := ParseConfig(data)
 	if err != nil {
 		t.Fatal(err)
@@ -225,38 +221,35 @@ func TestSubagentConfigValidation(t *testing.T) {
 	for _, valid := range []int{1, 2, 5} {
 		c := base
 		c.Runtime.Subagent.MaxDepth = valid
-		if err := c.ValidateService(fixtureEnv); err != nil {
+		if err := c.ValidateService(); err != nil {
 			t.Fatalf("rejected valid max_depth %d: %v", valid, err)
 		}
 	}
 	for _, invalid := range []int{-1, 0, 6} {
 		c := base
 		c.Runtime.Subagent.MaxDepth = invalid
-		if err := c.ValidateService(fixtureEnv); err == nil {
+		if err := c.ValidateService(); err == nil {
 			t.Fatalf("accepted invalid max_depth %d", invalid)
 		}
 	}
 	for _, valid := range []int{256, 4000, 16000, 65536} {
 		c := base
 		c.Runtime.Subagent.MaxSummaryTokens = valid
-		if err := c.ValidateService(fixtureEnv); err != nil {
+		if err := c.ValidateService(); err != nil {
 			t.Fatalf("rejected valid max_summary_tokens %d: %v", valid, err)
 		}
 	}
 	for _, invalid := range []int{-1, 0, 255, 65537} {
 		c := base
 		c.Runtime.Subagent.MaxSummaryTokens = invalid
-		if err := c.ValidateService(fixtureEnv); err == nil {
+		if err := c.ValidateService(); err == nil {
 			t.Fatalf("accepted invalid max_summary_tokens %d", invalid)
 		}
 	}
 }
 
 func TestToolOutputConfiguration(t *testing.T) {
-	data, err := os.ReadFile("../../configs/mass.example.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := fixtureConfigYAML(t)
 	base, err := ParseConfig(data)
 	if err != nil {
 		t.Fatal(err)
@@ -295,7 +288,7 @@ func TestToolOutputConfiguration(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := base
 			tc.mut(&c)
-			if err := c.ValidateService(fixtureEnv); err == nil {
+			if err := c.ValidateService(); err == nil {
 				t.Fatalf("expected validation error for %s", tc.name)
 			}
 		})
@@ -328,10 +321,7 @@ func TestGatesConfigurationParsing(t *testing.T) {
 }
 
 func TestReasoningPolicyConfiguration(t *testing.T) {
-	data, err := os.ReadFile("../../configs/mass.example.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := fixtureConfigYAML(t)
 	base, err := ParseConfig(data)
 	if err != nil {
 		t.Fatal(err)
@@ -347,22 +337,19 @@ func TestReasoningPolicyConfiguration(t *testing.T) {
 	// Explicit preserve_all (with case/whitespace normalization) passes validation.
 	for _, valid := range []string{"cross_turn_strip", "preserve_all", " PRESERVE_ALL "} {
 		raw := strings.Replace(string(data), `reasoning_policy: "cross_turn_strip"`, `reasoning_policy: "`+valid+`"`, 1)
-		if err := validateServiceConfig([]byte(raw), fixtureEnv); err != nil {
+		if err := validateServiceConfig([]byte(raw)); err != nil {
 			t.Fatalf("rejected valid reasoning_policy %q: %v", valid, err)
 		}
 	}
 	// Invalid policy value is rejected.
 	invalid := strings.Replace(string(data), `reasoning_policy: "cross_turn_strip"`, `reasoning_policy: "strip_all"`, 1)
-	if err := validateServiceConfig([]byte(invalid), fixtureEnv); err == nil {
+	if err := validateServiceConfig([]byte(invalid)); err == nil {
 		t.Fatal("accepted invalid runtime.context.reasoning_policy")
 	}
 }
 
 func TestMaxToolImagesConfiguration(t *testing.T) {
-	data, err := os.ReadFile("../../configs/mass.example.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := fixtureConfigYAML(t)
 	base, err := ParseConfig(data)
 	if err != nil {
 		t.Fatal(err)
@@ -379,26 +366,19 @@ func TestMaxToolImagesConfiguration(t *testing.T) {
 
 	// Positive max_tool_images passes validation.
 	enabled := strings.Replace(string(data), "max_tool_images: 0", "max_tool_images: 10", 1)
-	if err := validateServiceConfig([]byte(enabled), fixtureEnv); err != nil {
+	if err := validateServiceConfig([]byte(enabled)); err != nil {
 		t.Fatalf("rejected valid max_tool_images=10: %v", err)
 	}
 
 	// Negative max_tool_images is rejected.
 	invalid := strings.Replace(string(data), "max_tool_images: 0", "max_tool_images: -1", 1)
-	if err := validateServiceConfig([]byte(invalid), fixtureEnv); err == nil {
+	if err := validateServiceConfig([]byte(invalid)); err == nil {
 		t.Fatal("accepted negative runtime.context.max_tool_images")
 	}
 }
 
 func TestTOSConfiguration(t *testing.T) {
-	data, err := os.ReadFile("../../configs/mass.example.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, err := ParseConfig(data)
-	if err != nil {
-		t.Fatal(err)
-	}
+	base := fixtureConfig(t)
 	if base.TOS.MaxRetries != 2 ||
 		base.TOS.SocketTimeout != 30*time.Second ||
 		base.TOS.UploadTimeout != 2*time.Minute ||
@@ -446,7 +426,7 @@ func TestTOSConfiguration(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := base
 			tc.mut(&c)
-			if err := c.ValidateService(fixtureEnv); err == nil {
+			if err := c.ValidateService(); err == nil {
 				t.Fatalf("expected validation error for %s", tc.name)
 			}
 		})

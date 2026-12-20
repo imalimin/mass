@@ -172,7 +172,7 @@ func (m *serverManager) Start(rawJSON string) string {
 		return m.statusJSON(false)
 	}
 	if req.Mode == modeFull {
-		if err := cfg.ValidateService(os.Getenv); err != nil {
+		if err := cfg.ValidateService(); err != nil {
 			m.setError(req.Mode, cfg.HTTP.PublicURL, err)
 			return m.statusJSON(false)
 		}
@@ -444,6 +444,21 @@ func buildConfig(req startRequest) (bootstrap.Config, error) {
 	if req.VMIdleTimeoutSec > 0 {
 		cfg.Tools.Command.AndroidVM.IdleTimeout = time.Duration(req.VMIdleTimeoutSec) * time.Second
 	}
+	applyFromReqEnv := func(target *string, key string) {
+		if strings.TrimSpace(*target) == "" {
+			if v := strings.TrimSpace(req.Env[key]); v != "" {
+				*target = v
+			}
+		}
+	}
+	applyFromReqEnv(&cfg.Database.DSN, "MASS_MARIADB_DSN")
+	applyFromReqEnv(&cfg.Database.MigrationDSN, "MASS_MARIADB_MIGRATION_DSN")
+	applyFromReqEnv(&cfg.TOS.Endpoint, "MASS_TOS_ENDPOINT")
+	applyFromReqEnv(&cfg.TOS.Region, "MASS_TOS_REGION")
+	applyFromReqEnv(&cfg.TOS.Bucket, "MASS_TOS_BUCKET")
+	applyFromReqEnv(&cfg.TOS.AccessKey, "MASS_TOS_ACCESS_KEY")
+	applyFromReqEnv(&cfg.TOS.SecretKey, "MASS_TOS_SECRET_KEY")
+	applyFromReqEnv(&cfg.Secrets.MasterKey, "MASS_MASTER_KEY")
 	return cfg, nil
 }
 
@@ -461,15 +476,15 @@ func defaultAndroidConfigYAML(req startRequest) string {
   public_url: %q
   shutdown_timeout: "10s"
 database:
-  dsn_env: "MASS_MARIADB_DSN"
-  migration_dsn_env: "MASS_MARIADB_MIGRATION_DSN"
+  dsn: ""
+  migration_dsn: ""
 tos:
-  endpoint_env: "MASS_TOS_ENDPOINT"
-  region_env: "MASS_TOS_REGION"
-  bucket_env: "MASS_TOS_BUCKET"
+  endpoint: ""
+  region: ""
+  bucket: ""
   prefix: %q
-  access_key_env: "MASS_TOS_ACCESS_KEY"
-  secret_key_env: "MASS_TOS_SECRET_KEY"
+  access_key: ""
+  secret_key: ""
 storage:
   max_object_bytes: 2097152
   max_workspace_bytes: 134217728
@@ -482,7 +497,7 @@ llm:
   framework: "eino"
   provider: "ark"
 secrets:
-  master_key_env: "MASS_MASTER_KEY"
+  master_key: ""
 runtime:
   workspace_temp_root: %q
   snapshot_timeout: "60s"

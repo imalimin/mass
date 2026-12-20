@@ -692,7 +692,7 @@ AguiRunClient 对快照运行时校验，帧经 Schema/reducer 后才推进 UI �
    mariadb --defaults-file=/secure/restore-admin.cnf mass_restore < /secure/mass.sql
    ```
 
-5. 准备 `restored.yaml`：dsn_env 指向 MASS_RESTORE_DSN；TOS endpoint/bucket 可指向独立恢复目标，prefix 设为新的互不包含前缀，例如原 `mass/`、恢复 `restore-20261024/`；源配置 `original.yaml` 保留原库 DSN 环境名，TOS 可指向原 Bucket 或按原 key 留存的独立备份 Bucket；跨 Bucket 不沿用原版本 ID，而是读取留存字节并校验哈希。源和目标库名必须不同，即使在不同服务器也采取此保守限制。主密钥必须能解密备份中所有凭证；目标使用新的受限临时目录，演练时绑定隔离地址。仅注入已授权目标的凭证，保持恢复服务停止：
+5. 准备 `restored.yaml`：`database.dsn` 指向目标恢复库；TOS endpoint/bucket 可指向独立恢复目标，prefix 设为新的互不包含前缀，例如原 `mass/`、恢复 `restore-20261024/`；源配置 `original.yaml` 保留原库 `database.dsn`，TOS 可指向原 Bucket 或按原 key 留存的独立备份 Bucket；跨 Bucket 不沿用原版本 ID，而是读取留存字节并校验哈希。源和目标库名必须不同，即使在不同服务器也采取此保守限制。主密钥（`secrets.master_key`）必须能解密备份中所有凭证；目标使用新的受限临时目录，演练时绑定隔离地址。仅配置已授权目标的凭证，保持恢复服务停止：
 
    ```sh
    bin/mass check-config --config restored.yaml

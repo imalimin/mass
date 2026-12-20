@@ -47,22 +47,12 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON mass.*
 
 `mass migrate` 会建立业务表，但不会创建数据库或数据库账号；也不需要先启动 MASS 服务。
 
-### 3. 准备配置和环境变量
+### 3. 准备配置文件
 
 首次复制配置模板，已有 `mass.yaml` 时保留原文件：
 
 ```sh
 test -f mass.yaml || cp configs/mass.example.yaml mass.yaml
-```
-
-`mass.yaml` 中的 `*_env` 字段填写**环境变量名**，实际连接信息和密钥通过环境变量提供：
-
-```yaml
-database:
-  dsn_env: "MASS_MARIADB_DSN"
-  migration_dsn_env: "MASS_MARIADB_MIGRATION_DSN"
-secrets:
-  master_key_env: "MASS_MASTER_KEY"
 ```
 
 仅首次初始化时运行下面的命令生成主密钥，并保存输出：
@@ -71,36 +61,24 @@ secrets:
 openssl rand -base64 32
 ```
 
-将输出的完整字符串作为 `MASS_MASTER_KEY` 的实际值。它用于加密模型凭证，后续启动与升级必须持续使用同一个值，不能每次重新生成；已有部署直接使用原主密钥。
+将数据库、TOS 和主密钥的真实值直接填入 `mass.yaml`（`mass.yaml` 已被 Git 忽略，主密钥用于加密模型凭证，后续启动与升级必须持续使用同一个值）：
 
-在仓库根目录创建 `.env`，填入真实值。以下内容是示例，所有 `REPLACE_*` 都需要替换；TOS endpoint、region 与 Bucket 应属于同一区域：
-
-```sh
-MASS_MARIADB_DSN='mass_app:REPLACE_APP_PASSWORD@tcp(127.0.0.1:3306)/mass'
-MASS_MARIADB_MIGRATION_DSN='mass_migrator:REPLACE_MIGRATION_PASSWORD@tcp(127.0.0.1:3306)/mass'
-
-MASS_TOS_ENDPOINT='https://tos-cn-guangzhou.volces.com'
-MASS_TOS_REGION='cn-guangzhou'
-MASS_TOS_BUCKET='REPLACE_BUCKET'
-MASS_TOS_ACCESS_KEY='REPLACE_ACCESS_KEY'
-MASS_TOS_SECRET_KEY='REPLACE_SECRET_KEY'
-
-MASS_MASTER_KEY='REPLACE_WITH_GENERATED_MASTER_KEY'
-
-# 服务端批准的模型兼容地址；使用 Ark 时保持此值。
+```yaml
+database:
+  dsn: "mass_app:REPLACE_APP_PASSWORD@tcp(127.0.0.1:3306)/mass"
+  migration_dsn: "mass_migrator:REPLACE_MIGRATION_PASSWORD@tcp(127.0.0.1:3306)/mass"
+tos:
+  endpoint: "https://tos-cn-guangzhou.volces.com"
+  region: "cn-guangzhou"
+  bucket: "REPLACE_BUCKET"
+  prefix: "mass/"
+  access_key: "REPLACE_ACCESS_KEY"
+  secret_key: "REPLACE_SECRET_KEY"
+secrets:
+  master_key: "REPLACE_WITH_GENERATED_MASTER_KEY"
 ```
 
-`.env` 和 `mass.yaml` 已被 Git 忽略。程序**不会自动读取 `.env`**，在执行后续命令的终端中手动加载：
-
-```sh
-set -a
-. ./.env
-set +a
-```
-
-也可以通过部署平台直接注入同名环境变量。若现有 TOS 变量名是 `TOS_ACCESS_KEY` / `TOS_SECRET_KEY`，可修改 `mass.yaml` 中对应的 `access_key_env` / `secret_key_env` 来复用。
-
-`check-config` 校验完整服务配置。`migrate` 只要求迁移 DSN，`user create` 与成员管理命令使用应用 DSN。模型服务的 `base_url` 与 `api_key` 在每条模型配置中填写，运行时从对应模型读取，不使用 YAML 全局地址或密钥。Base URL 须使用 HTTPS，本机测试允许回环 HTTP 地址。模型 ID 与 API key 在每个空间的页面中配置并加密保存，运行不会自动导入环境凭证。`MASS_LLM_MODEL_ID` / `MASS_LLM_MODEL_KEY` 仅供显式真实模型冒烟使用。
+`check-config` 校验完整服务配置。`migrate` 只要求 `database.migration_dsn`，`user create` 与成员管理命令使用 `database.dsn`。模型服务的 `base_url` 与 `api_key` 在每条模型配置中填写，运行时从对应模型读取，不使用 YAML 全局地址或密钥。Base URL 须使用 HTTPS，本机测试允许回环 HTTP 地址。模型 ID 与 API key 在每个空间的页面中配置并加密保存。`MASS_LLM_MODEL_ID` / `MASS_LLM_MODEL_KEY` 仅供显式真实模型冒烟使用。
 
 ### 4. 初始化表结构
 

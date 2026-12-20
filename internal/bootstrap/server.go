@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -31,7 +30,7 @@ import (
 )
 
 func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) error {
-	store, err := mariadb.Open(ctx, os.Getenv(c.Database.DSNEnv))
+	store, err := mariadb.Open(ctx, strings.TrimSpace(c.Database.DSN))
 	if err != nil {
 		return err
 	}
@@ -39,7 +38,7 @@ func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) e
 	if err = store.CheckSchema(ctx); err != nil {
 		return err
 	}
-	key, _ := base64.StdEncoding.DecodeString(os.Getenv(c.Secrets.MasterKeyEnv))
+	key, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(c.Secrets.MasterKey))
 	cipher, err := secrets.New(key)
 	if err != nil {
 		return err
@@ -49,11 +48,11 @@ func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) e
 		return err
 	}
 	blobs, err := tos.NewWithOptions(
-		os.Getenv(c.TOS.EndpointEnv),
-		os.Getenv(c.TOS.RegionEnv),
-		os.Getenv(c.TOS.BucketEnv),
-		os.Getenv(c.TOS.AccessKeyEnv),
-		os.Getenv(c.TOS.SecretKeyEnv),
+		strings.TrimSpace(c.TOS.Endpoint),
+		strings.TrimSpace(c.TOS.Region),
+		strings.TrimSpace(c.TOS.Bucket),
+		strings.TrimSpace(c.TOS.AccessKey),
+		strings.TrimSpace(c.TOS.SecretKey),
 		tos.Options{
 			MaxRetries:           c.TOS.MaxRetries,
 			SocketTimeout:        c.TOS.SocketTimeout,

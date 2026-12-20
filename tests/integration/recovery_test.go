@@ -164,12 +164,20 @@ func TestTOSRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := map[string]string{"PATH": "", "MASS_MARIADB_DSN": source.DSN, "MASS_MARIADB_MIGRATION_DSN": source.MigrationDSN, "MASS_TOS_ENDPOINT": endpoint, "MASS_TOS_REGION": region, "MASS_TOS_BUCKET": bucket, "MASS_TOS_ACCESS_KEY": access, "MASS_TOS_SECRET_KEY": secret, "MASS_MASTER_KEY": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{4}, 32))}
+	env := map[string]string{"PATH": ""}
 	cfg, err := bootstrap.ParseConfig(template)
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg.Database.DSN = source.DSN
+	cfg.Database.MigrationDSN = source.MigrationDSN
+	cfg.TOS.Endpoint = endpoint
+	cfg.TOS.Region = region
+	cfg.TOS.Bucket = bucket
+	cfg.TOS.AccessKey = access
+	cfg.TOS.SecretKey = secret
 	cfg.TOS.Prefix = sourcePrefix
+	cfg.Secrets.MasterKey = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{4}, 32))
 	cfg.Runtime.WorkspaceTempRoot = filepath.Join(t.TempDir(), "source-workspaces")
 	cfg.Runtime.SnapshotTimeout = 30 * time.Second
 	sourcePath := filepath.Join(t.TempDir(), "source.yaml")
@@ -186,7 +194,8 @@ func TestTOSRecovery(t *testing.T) {
 	if out, e := cli(sourcePath, "migrate"); e != nil {
 		t.Fatalf("repeated migration failed: %s", out)
 	}
-	delete(env, cfg.Database.MigrationDSNEnv)
+	cfg.Database.MigrationDSN = ""
+	recoveryConfig(t, sourcePath, cfg)
 	cipher, _ := secrets.New(bytes.Repeat([]byte{4}, 32))
 	auth, _ := identity.New(source.Store, cipher, time.Hour, []byte("recovery"))
 	actor, err := auth.CreateUser(ctx, "alice", "correct-password-alice")
@@ -323,9 +332,8 @@ func TestTOSRecovery(t *testing.T) {
 	}
 	backup := recoverySQLBackup(t, ctx, source, target)
 	report["database_dump_sha256"] = recoveryHash(backup)
-	env["MASS_RECOVERY_DSN"] = target.DSN
 	targetConfig := cfg
-	targetConfig.Database.DSNEnv = "MASS_RECOVERY_DSN"
+	targetConfig.Database.DSN = target.DSN
 	targetConfig.TOS.Prefix = targetPrefix
 	targetConfig.Runtime.WorkspaceTempRoot = filepath.Join(t.TempDir(), "restored-workspaces")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

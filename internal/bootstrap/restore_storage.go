@@ -26,11 +26,11 @@ import (
 // RestoreStorage copies retained TOS bytes into a distinct namespace.
 // Session and catalog keys are resolved using the target configuration.
 func RestoreStorage(ctx context.Context, source, target Config, expectedDatabase string) (result storage.RestoreResult, err error) {
-	fromDB, err := mysql.ParseDSN(os.Getenv(source.Database.DSNEnv))
+	fromDB, err := mysql.ParseDSN(strings.TrimSpace(source.Database.DSN))
 	if err != nil {
 		return result, errors.New("invalid source database configuration")
 	}
-	toDB, err := mysql.ParseDSN(os.Getenv(target.Database.DSNEnv))
+	toDB, err := mysql.ParseDSN(strings.TrimSpace(target.Database.DSN))
 	if err != nil {
 		return result, errors.New("invalid target database configuration")
 	}
@@ -42,7 +42,7 @@ func RestoreStorage(ctx context.Context, source, target Config, expectedDatabase
 		return result, errors.New("restore requires disjoint source and target object prefixes")
 	}
 	open := func(c Config) (*tos.Store, error) {
-		return tos.New(os.Getenv(c.TOS.EndpointEnv), os.Getenv(c.TOS.RegionEnv), os.Getenv(c.TOS.BucketEnv), os.Getenv(c.TOS.AccessKeyEnv), os.Getenv(c.TOS.SecretKeyEnv))
+		return tos.New(strings.TrimSpace(c.TOS.Endpoint), strings.TrimSpace(c.TOS.Region), strings.TrimSpace(c.TOS.Bucket), strings.TrimSpace(c.TOS.AccessKey), strings.TrimSpace(c.TOS.SecretKey))
 	}
 	from, err := open(source)
 	if err != nil {
@@ -54,12 +54,12 @@ func RestoreStorage(ctx context.Context, source, target Config, expectedDatabase
 		return result, err
 	}
 	defer to.Client.Close()
-	key, _ := base64.StdEncoding.DecodeString(os.Getenv(target.Secrets.MasterKeyEnv))
+	key, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(target.Secrets.MasterKey))
 	cipher, err := secrets.New(key)
 	if err != nil {
 		return result, err
 	}
-	store, err := mariadb.Open(ctx, os.Getenv(target.Database.DSNEnv))
+	store, err := mariadb.Open(ctx, strings.TrimSpace(target.Database.DSN))
 	if err != nil {
 		return result, err
 	}

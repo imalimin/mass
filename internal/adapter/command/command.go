@@ -25,7 +25,6 @@ const (
 	LinuxSandboxAuto  = "auto"
 	LinuxSandboxBwrap = "bwrap"
 	LinuxSandboxNone  = "none"
-	LinuxSandboxEnv   = "MASS_LINUX_SANDBOX"
 )
 
 // Config configures the platform command runner.
@@ -91,12 +90,9 @@ func (r *Runner) logger() *slog.Logger {
 }
 
 // ResolveLinuxSandboxMode resolves the Linux sandbox mode from explicit config,
-// environment variable MASS_LINUX_SANDBOX, or default ("bwrap", fail-closed).
+// or default ("bwrap", fail-closed).
 func ResolveLinuxSandboxMode(configured string) (string, error) {
 	mode := strings.ToLower(strings.TrimSpace(configured))
-	if mode == "" {
-		mode = strings.ToLower(strings.TrimSpace(os.Getenv(LinuxSandboxEnv)))
-	}
 	if mode == "" {
 		return LinuxSandboxBwrap, nil
 	}

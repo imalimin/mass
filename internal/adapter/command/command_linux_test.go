@@ -63,7 +63,6 @@ func TestCommandLinuxDefaultFailsClosedWhenBwrapUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Setenv(LinuxSandboxEnv, "")
 	runner := NewRunner(Config{})
 	defer runner.Close()
 	runner.platform.detectEnvFn = func() LinuxRuntimeEnv { return LinuxEnvKubernetes }

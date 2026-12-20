@@ -122,7 +122,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	}
 	databaseCommand := args[0] == "migrate" || args[0] == "user-create" || member
 	if !databaseCommand {
-		if err := c.ValidateService(os.Getenv); err != nil {
+		if err := c.ValidateService(); err != nil {
 			return err
 		}
 	}
@@ -138,7 +138,7 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if err := source.ValidateService(os.Getenv); err != nil {
+		if err := source.ValidateService(); err != nil {
 			return err
 		}
 		result, err := bootstrap.RestoreStorage(ctx, source, c, *expectedDatabase)
@@ -149,13 +149,12 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 		return err
 	}
 	if databaseCommand {
-		field, env := "database.dsn_env", c.Database.DSNEnv
+		field, dsn := "database.dsn", strings.TrimSpace(c.Database.DSN)
 		if args[0] == "migrate" {
-			field, env = "database.migration_dsn_env", c.Database.MigrationDSNEnv
+			field, dsn = "database.migration_dsn", strings.TrimSpace(c.Database.MigrationDSN)
 		}
-		dsn := os.Getenv(env)
-		if strings.TrimSpace(dsn) == "" {
-			return fmt.Errorf("%s requires a nonempty environment value", field)
+		if dsn == "" {
+			return fmt.Errorf("%s requires a nonempty value", field)
 		}
 		store, err := mariadb.Open(ctx, dsn)
 		if err != nil {

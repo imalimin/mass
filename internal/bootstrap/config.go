@@ -20,8 +20,7 @@ import (
 	"go.yaml.in/yaml/v4"
 )
 
-// Config is the single deployment configuration tree. Secrets are resolved only
-// from named environment variables and must never be serialized to clients.
+// Config is the single deployment configuration tree. It must never be serialized to clients.
 type Config struct {
 	lanLoopback string
 
@@ -31,16 +30,16 @@ type Config struct {
 		ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
 	} `yaml:"http"`
 	Database struct {
-		DSNEnv          string `yaml:"dsn_env"`
-		MigrationDSNEnv string `yaml:"migration_dsn_env"`
+		DSN          string `yaml:"dsn"`
+		MigrationDSN string `yaml:"migration_dsn"`
 	} `yaml:"database"`
 	TOS struct {
-		EndpointEnv          string        `yaml:"endpoint_env"`
-		RegionEnv            string        `yaml:"region_env"`
-		BucketEnv            string        `yaml:"bucket_env"`
+		Endpoint             string        `yaml:"endpoint"`
+		Region               string        `yaml:"region"`
+		Bucket               string        `yaml:"bucket"`
 		Prefix               string        `yaml:"prefix"`
-		AccessKeyEnv         string        `yaml:"access_key_env"`
-		SecretKeyEnv         string        `yaml:"secret_key_env"`
+		AccessKey            string        `yaml:"access_key"`
+		SecretKey            string        `yaml:"secret_key"`
 		MaxRetries           int           `yaml:"max_retries"`
 		SocketTimeout        time.Duration `yaml:"socket_timeout"`
 		UploadTimeout        time.Duration `yaml:"upload_timeout"`
@@ -61,12 +60,9 @@ type Config struct {
 		Timeout     time.Duration `yaml:"timeout"`
 		Framework   string        `yaml:"framework"`
 		Provider    string        `yaml:"provider"`
-		// Accepted for older configuration files. Model settings now live in the database.
-		ModelEnv  string `yaml:"model_env"`
-		APIKeyEnv string `yaml:"api_key_env"`
 	} `yaml:"llm"`
 	Secrets struct {
-		MasterKeyEnv string `yaml:"master_key_env"`
+		MasterKey string `yaml:"master_key"`
 	} `yaml:"secrets"`
 	Runtime struct {
 		WorkspaceTempRoot string        `yaml:"workspace_temp_root"`
@@ -216,7 +212,7 @@ func validateNode(n *yaml.Node, depth int) error {
 	return nil
 }
 
-func (c Config) ValidateService(getenv func(string) string) error {
+func (c Config) ValidateService() error {
 	if _, _, err := net.SplitHostPort(c.HTTP.Listen); err != nil {
 		return errors.New("http.listen must be host:port")
 	}
@@ -320,17 +316,23 @@ func (c Config) ValidateService(getenv func(string) string) error {
 	if webCfg.MaxResponseBytes < 4096 || webCfg.MaxResponseBytes > storage.MaxContentObjectBytes {
 		return errors.New("tools.web.max_response_bytes must be between 4096 and 268435456")
 	}
-	refs := []struct{ field, name string }{
-		{"database.dsn_env", c.Database.DSNEnv}, {"tos.endpoint_env", c.TOS.EndpointEnv}, {"tos.region_env", c.TOS.RegionEnv}, {"tos.bucket_env", c.TOS.BucketEnv}, {"tos.access_key_env", c.TOS.AccessKeyEnv}, {"tos.secret_key_env", c.TOS.SecretKeyEnv}, {"secrets.master_key_env", c.Secrets.MasterKeyEnv},
+	required := []struct{ field, value string }{
+		{"database.dsn", c.Database.DSN},
+		{"tos.endpoint", c.TOS.Endpoint},
+		{"tos.region", c.TOS.Region},
+		{"tos.bucket", c.TOS.Bucket},
+		{"tos.access_key", c.TOS.AccessKey},
+		{"tos.secret_key", c.TOS.SecretKey},
+		{"secrets.master_key", c.Secrets.MasterKey},
 	}
-	for _, ref := range refs {
-		if ref.name == "" || getenv == nil || strings.TrimSpace(getenv(ref.name)) == "" {
-			return fmt.Errorf("%s requires a nonempty environment value", ref.field)
+	for _, item := range required {
+		if strings.TrimSpace(item.value) == "" {
+			return fmt.Errorf("%s requires a nonempty value", item.field)
 		}
 	}
-	key, err := base64.StdEncoding.DecodeString(getenv(c.Secrets.MasterKeyEnv))
+	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(c.Secrets.MasterKey))
 	if err != nil || len(key) != 32 {
-		return errors.New("secrets.master_key_env must resolve to a base64 encoded 32-byte key")
+		return errors.New("secrets.master_key must be a base64 encoded 32-byte key")
 	}
 	return nil
 }

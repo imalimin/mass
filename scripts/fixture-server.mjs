@@ -43,22 +43,30 @@ export async function startFixtureServer({ storage = false, model = false, binar
     const probe = createServer(); probe.listen(0, '127.0.0.1'); await once(probe, 'listening')
     const port = probe.address().port; await new Promise(resolveClose => probe.close(resolveClose))
     const url = `http://127.0.0.1:${port}`
-    const config = (await readFile(template, 'utf8')).replaceAll('127.0.0.1:8080', `127.0.0.1:${port}`).replace('/tmp/mass-workspaces', join(directory, 'workspaces'))
-    const configPath = join(directory, 'mass.yaml'); await writeFile(configPath, config)
     if (storage) tos = await startTOSFixture()
     if (model) provider = await startModelFixture()
-    const env = {
-      PATH: commandPath, MASS_MARIADB_DSN: connection.dsn, MASS_MARIADB_MIGRATION_DSN: connection.migration_dsn,
-      MASS_TOS_ENDPOINT: tos?.endpoint ?? 'offline-fixture', MASS_TOS_REGION: 'offline-fixture', MASS_TOS_BUCKET: 'offline-fixture',
-      MASS_TOS_ACCESS_KEY: 'offline-fixture', MASS_TOS_SECRET_KEY: 'offline-fixture', MASS_MASTER_KEY: Buffer.alloc(32, 5).toString('base64'),
-    }
+    const masterKey = Buffer.alloc(32, 5).toString('base64')
+    const config = (await readFile(template, 'utf8'))
+      .replaceAll('127.0.0.1:8080', `127.0.0.1:${port}`)
+      .replace('/tmp/mass-workspaces', join(directory, 'workspaces'))
+      .replace('mass_app:REPLACE_APP_PASSWORD@tcp(127.0.0.1:3306)/mass', connection.dsn)
+      .replace('mass_migrator:REPLACE_MIGRATION_PASSWORD@tcp(127.0.0.1:3306)/mass', connection.migration_dsn)
+      .replace('https://tos-cn-guangzhou.volces.com', tos?.endpoint ?? 'offline-fixture')
+      .replace('region: "cn-guangzhou"', 'region: "offline-fixture"')
+      .replace('REPLACE_BUCKET', 'offline-fixture')
+      .replace('REPLACE_ACCESS_KEY', 'offline-fixture')
+      .replace('REPLACE_SECRET_KEY', 'offline-fixture')
+      .replace('REPLACE_WITH_32_BYTE_BASE64_KEY', masterKey)
+    const configPath = join(directory, 'mass.yaml'); await writeFile(configPath, config)
+    const env = { PATH: commandPath }
     const cli = args => { const result = spawnSync(binary, [...args, '--config', configPath], { cwd: directory, env, encoding: 'utf8' }); if (result.status !== 0) throw new Error(`Fixture CLI failed: ${result.stderr}`); return result.stdout }
     cli(['migrate'])
     for (const username of ['alice', 'bob']) {
       env.MASS_TEST_PASSWORD = `correct-password-${username}`
       cli(['user', 'create', '--username', username, '--password-env', 'MASS_TEST_PASSWORD'])
     }
-    delete env.MASS_TEST_PASSWORD; delete env.MASS_MARIADB_MIGRATION_DSN
+    delete env.MASS_TEST_PASSWORD
+    await writeFile(configPath, config.replace(connection.migration_dsn, ''))
     const startApplication = async () => {
       child = spawn(binary, ['serve', '--config', configPath], { cwd: directory, env, stdio: ['ignore', 'pipe', 'pipe'] })
     exited = once(child, 'exit'); child.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk })

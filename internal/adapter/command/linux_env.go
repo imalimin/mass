@@ -59,21 +59,21 @@ func detectLinuxEnvFrom(
 func formatBwrapMissingError(env LinuxRuntimeEnv) error {
 	switch env {
 	case LinuxEnvKubernetes:
-		return fmt.Errorf("Linux run_command sandbox requires bubblewrap in Kubernetes Pod (bwrap not found in PATH): install bubblewrap in the container image, or explicitly opt out with tools.command.linux_sandbox=%s (%s=%s) if Pod-level isolation is acceptable", LinuxSandboxNone, LinuxSandboxEnv, LinuxSandboxNone)
+		return fmt.Errorf("Linux run_command sandbox requires bubblewrap in Kubernetes Pod (bwrap not found in PATH): install bubblewrap in the container image, or explicitly opt out with tools.command.linux_sandbox=%s if Pod-level isolation is acceptable", LinuxSandboxNone)
 	case LinuxEnvContainer:
-		return fmt.Errorf("Linux run_command sandbox requires bubblewrap in container (bwrap not found in PATH): install bubblewrap in the container image, or explicitly opt out with tools.command.linux_sandbox=%s (%s=%s)", LinuxSandboxNone, LinuxSandboxEnv, LinuxSandboxNone)
+		return fmt.Errorf("Linux run_command sandbox requires bubblewrap in container (bwrap not found in PATH): install bubblewrap in the container image, or explicitly opt out with tools.command.linux_sandbox=%s", LinuxSandboxNone)
 	default:
-		return fmt.Errorf("Linux run_command sandbox requires bubblewrap on host (bwrap not found in PATH): install bubblewrap (e.g. apt-get install -y bubblewrap) or explicitly disable with tools.command.linux_sandbox=%s (%s=%s)", LinuxSandboxNone, LinuxSandboxEnv, LinuxSandboxNone)
+		return fmt.Errorf("Linux run_command sandbox requires bubblewrap on host (bwrap not found in PATH): install bubblewrap (e.g. apt-get install -y bubblewrap) or explicitly disable with tools.command.linux_sandbox=%s", LinuxSandboxNone)
 	}
 }
 
 func formatBwrapUnavailableError(env LinuxRuntimeEnv, detail string) error {
 	switch env {
 	case LinuxEnvKubernetes:
-		return fmt.Errorf("bubblewrap (bwrap) cannot start sandbox namespaces in Kubernetes Pod (%s): allow unprivileged user namespaces (e.g. securityContext.procMount=Unmasked or unrestricted userns/AppArmor profile), or explicitly set tools.command.linux_sandbox=%s/%s (%s=%s) if Pod boundary alone is intended", detail, LinuxSandboxAuto, LinuxSandboxNone, LinuxSandboxEnv, LinuxSandboxNone)
+		return fmt.Errorf("bubblewrap (bwrap) cannot start sandbox namespaces in Kubernetes Pod (%s): allow unprivileged user namespaces (e.g. securityContext.procMount=Unmasked or unrestricted userns/AppArmor profile), or explicitly set tools.command.linux_sandbox=%s/%s if Pod boundary alone is intended", detail, LinuxSandboxAuto, LinuxSandboxNone)
 	case LinuxEnvContainer:
-		return fmt.Errorf("bubblewrap (bwrap) cannot start sandbox namespaces in container (%s): enable unprivileged user namespaces (and proc mounting if needed), or explicitly set tools.command.linux_sandbox=%s/%s (%s=%s)", detail, LinuxSandboxAuto, LinuxSandboxNone, LinuxSandboxEnv, LinuxSandboxNone)
+		return fmt.Errorf("bubblewrap (bwrap) cannot start sandbox namespaces in container (%s): enable unprivileged user namespaces (and proc mounting if needed), or explicitly set tools.command.linux_sandbox=%s/%s", detail, LinuxSandboxAuto, LinuxSandboxNone)
 	default:
-		return fmt.Errorf("bubblewrap (bwrap) cannot start sandbox namespaces on Linux host (%s): enable unprivileged user namespaces (e.g. kernel.unprivileged_userns_clone=1 or Ubuntu AppArmor bwrap profile) or explicitly set tools.command.linux_sandbox=%s (%s=%s)", detail, LinuxSandboxNone, LinuxSandboxEnv, LinuxSandboxNone)
+		return fmt.Errorf("bubblewrap (bwrap) cannot start sandbox namespaces on Linux host (%s): enable unprivileged user namespaces (e.g. kernel.unprivileged_userns_clone=1 or Ubuntu AppArmor bwrap profile) or explicitly set tools.command.linux_sandbox=%s", detail, LinuxSandboxNone)
 	}
 }

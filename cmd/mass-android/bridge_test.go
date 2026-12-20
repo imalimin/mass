@@ -97,7 +97,7 @@ func TestServerManagerFullModeValidation(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.OK || resp.State != stateError || !strings.Contains(resp.Error, "database.dsn_env") {
+	if resp.OK || resp.State != stateError || !strings.Contains(resp.Error, "database.dsn") {
 		t.Fatalf("expected validation error for missing DSN, got %+v", resp)
 	}
 }
@@ -118,6 +118,15 @@ func TestServerManagerVMImageStatusAndConfigPropagation(t *testing.T) {
 		VMDir:             vmDir,
 		VMMemoryMB:        512,
 		VMIdleTimeoutSec:  600,
+		Env: map[string]string{
+			"MASS_MARIADB_DSN":    "user:pass@tcp(127.0.0.1:3306)/mass",
+			"MASS_TOS_ENDPOINT":   "https://tos.example.com",
+			"MASS_TOS_REGION":     "cn-guangzhou",
+			"MASS_TOS_BUCKET":     "mass-bucket",
+			"MASS_TOS_ACCESS_KEY": "ak",
+			"MASS_TOS_SECRET_KEY": "sk",
+			"MASS_MASTER_KEY":     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -134,27 +143,7 @@ func TestServerManagerVMImageStatusAndConfigPropagation(t *testing.T) {
 	if cfg.Tools.Output.ContextExcerptBytes <= 0 || cfg.Tools.Output.InlineBytes <= 0 || cfg.Tools.Output.MaxSpillBytes <= 0 || cfg.Tools.Output.CacheTTL <= 0 {
 		t.Fatalf("unexpected Tools.Output defaults: %+v", cfg.Tools.Output)
 	}
-	getenv := func(key string) string {
-		switch key {
-		case "MASS_MARIADB_DSN":
-			return "user:pass@tcp(127.0.0.1:3306)/mass"
-		case "MASS_TOS_ENDPOINT":
-			return "https://tos.example.com"
-		case "MASS_TOS_REGION":
-			return "cn-guangzhou"
-		case "MASS_TOS_BUCKET":
-			return "mass-bucket"
-		case "MASS_TOS_ACCESS_KEY":
-			return "ak"
-		case "MASS_TOS_SECRET_KEY":
-			return "sk"
-		case "MASS_MASTER_KEY":
-			return "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-		default:
-			return ""
-		}
-	}
-	if err := cfg.ValidateService(getenv); err != nil {
+	if err := cfg.ValidateService(); err != nil {
 		t.Fatalf("default Android config failed ValidateService: %v", err)
 	}
 }

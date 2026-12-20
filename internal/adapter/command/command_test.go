@@ -11,23 +11,18 @@ import (
 )
 
 func TestResolveLinuxSandboxMode(t *testing.T) {
-	t.Setenv(LinuxSandboxEnv, "")
+	t.Setenv("MASS_LINUX_SANDBOX", "none")
 	if got, err := ResolveLinuxSandboxMode(""); err != nil || got != LinuxSandboxBwrap {
-		t.Fatalf("default mode = %q, %v; want %q", got, err, LinuxSandboxBwrap)
+		t.Fatalf("default mode (ignoring MASS_LINUX_SANDBOX) = %q, %v; want %q", got, err, LinuxSandboxBwrap)
 	}
-	t.Setenv(LinuxSandboxEnv, "none")
-	if got, err := ResolveLinuxSandboxMode(""); err != nil || got != LinuxSandboxNone {
-		t.Fatalf("env mode = %q, %v; want %q", got, err, LinuxSandboxNone)
-	}
-	t.Setenv(LinuxSandboxEnv, "auto")
-	if got, err := ResolveLinuxSandboxMode(""); err != nil || got != LinuxSandboxAuto {
-		t.Fatalf("env mode = %q, %v; want %q", got, err, LinuxSandboxAuto)
+	if got, err := ResolveLinuxSandboxMode("none"); err != nil || got != LinuxSandboxNone {
+		t.Fatalf("explicit none = %q, %v; want %q", got, err, LinuxSandboxNone)
 	}
 	if got, err := ResolveLinuxSandboxMode("bwrap"); err != nil || got != LinuxSandboxBwrap {
-		t.Fatalf("explicit config should override env: got %q, %v", got, err)
+		t.Fatalf("explicit bwrap = %q, %v; want %q", got, err, LinuxSandboxBwrap)
 	}
 	if got, err := ResolveLinuxSandboxMode("auto"); err != nil || got != LinuxSandboxAuto {
-		t.Fatalf("explicit config should override env: got %q, %v", got, err)
+		t.Fatalf("explicit auto = %q, %v; want %q", got, err, LinuxSandboxAuto)
 	}
 	if _, err := ResolveLinuxSandboxMode("invalid"); err == nil {
 		t.Fatal("expected error for invalid linux sandbox mode")
