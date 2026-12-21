@@ -32,6 +32,10 @@ type ContentRepository interface {
 	BeginObject(context.Context, string, storage.Object) (storage.Object, error)
 	ReadyObject(context.Context, string, storage.Object) error
 }
+
+type sessionContentRepository interface {
+	SessionObject(context.Context, string, string, string, string) (storage.Object, error)
+}
 type ContentStore struct {
 	Repo     ContentRepository
 	Blobs    storage.BlobStore
@@ -313,6 +317,50 @@ func (c *ContentStore) Read(ctx context.Context, actor, space, id string) (stora
 	}
 	f, err := c.verify(ctx, o)
 	return o, f, err
+}
+
+type sessionInlineContent interface {
+	OpenInlineInSession(context.Context, string, string, string, string) (storage.Object, io.ReadCloser, error)
+}
+
+// ReadInSession reads a committed session-scoped object using the known session ID,
+// bypassing catalog and global lookups when the repository supports direct lookup.
+func (c *ContentStore) ReadInSession(ctx context.Context, actor, space, sessionID, id string) (storage.Object, *File, error) {
+	if c.Inline != nil {
+		var (
+			o      storage.Object
+			reader io.ReadCloser
+			err    error
+		)
+		if sessionID != "" {
+			if inline, ok := c.Inline.(sessionInlineContent); ok {
+				o, reader, err = inline.OpenInlineInSession(ctx, actor, space, sessionID, id)
+			} else {
+				o, reader, err = c.Inline.OpenInline(ctx, actor, space, id)
+			}
+		} else {
+			o, reader, err = c.Inline.OpenInline(ctx, actor, space, id)
+		}
+		if err != nil && !errors.Is(err, storage.ErrBlobNotFound) {
+			return o, nil, err
+		}
+		if reader != nil {
+			defer reader.Close()
+			f, err := c.verifiedFile(ctx, o, reader)
+			return o, f, err
+		}
+	}
+	if sessionID != "" {
+		if repo, ok := c.Repo.(sessionContentRepository); ok {
+			o, err := repo.SessionObject(ctx, actor, space, sessionID, id)
+			if err != nil {
+				return o, nil, err
+			}
+			f, err := c.verify(ctx, o)
+			return o, f, err
+		}
+	}
+	return c.Read(ctx, actor, space, id)
 }
 
 // ReadObjectBytes reads an object's bytes directly from memory when served by

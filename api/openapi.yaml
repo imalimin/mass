@@ -757,6 +757,11 @@ paths:
           description: Resource path relative to the Skill root.
           schema:
             type: string
+        - name: session_id
+          in: query
+          description: Optional owning session ID for direct O(1) lookup of session-scoped payloads.
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
       responses:
         '200':
           description: >-
@@ -4194,6 +4199,11 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: session_id
+          in: query
+          description: Optional owning session ID for direct O(1) lookup of session-scoped artifacts.
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
       responses:
         '200':
           description: Verified immutable artifact bytes.

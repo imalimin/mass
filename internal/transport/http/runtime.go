@@ -573,11 +573,29 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 	})
 	register("GET "+base+"/artifacts/{id}/download", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		space := r.PathValue("space_id")
-		artifact, err := svc.Repo.RuntimeArtifact(r.Context(), u.ID, space, r.PathValue("id"))
+		sessionID := r.URL.Query().Get("session_id")
+		if sessionID != "" && !storage.ValidShortID(sessionID) {
+			return identity.ErrInvalid
+		}
+		var (
+			artifact run.Artifact
+			err      error
+		)
+		if sessionID != "" {
+			if scoped, ok := svc.Repo.(interface {
+				SessionArtifact(context.Context, string, string, string, string) (run.Artifact, error)
+			}); ok {
+				artifact, err = scoped.SessionArtifact(r.Context(), u.ID, space, sessionID, r.PathValue("id"))
+			} else {
+				artifact, err = svc.Repo.RuntimeArtifact(r.Context(), u.ID, space, r.PathValue("id"))
+			}
+		} else {
+			artifact, err = svc.Repo.RuntimeArtifact(r.Context(), u.ID, space, r.PathValue("id"))
+		}
 		if err != nil {
 			return err
 		}
-		_, file, err := svc.Content.Read(r.Context(), u.ID, space, artifact.ObjectID)
+		_, file, err := svc.Content.ReadInSession(r.Context(), u.ID, space, artifact.SessionID, artifact.ObjectID)
 		if err != nil {
 			return err
 		}

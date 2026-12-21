@@ -319,6 +319,7 @@ func TestEvaluationHTTPMultiTurn(t *testing.T) {
 	content := &resource.ContentStore{Repo: objects, Blobs: blobs, Prefix: "evaluation", MaxBytes: storage.MaxContentObjectBytes, Inline: sessions}
 	catalogStore := &archiveadapter.Catalog{Blobs: blobs, Prefix: "evaluation", Objects: objects, Content: content, Model: db.Store.Model, Audit: db.Store.Audit}
 	objects.Lookups = []archiveadapter.ObjectLookup{catalogStore.Lookup, sessions.Lookup}
+	objects.SessionLookup = sessions.LookupInSession
 	sessions.CatalogObject = catalogStore.Lookup
 	catalogue := &catalog.Service{Repo: catalogStore, Content: content}
 	model, err := auth.SaveModel(ctx, actor.ID, space.ID, "", identity.Model{Name: "model", Provider: "ark", ModelID: "fixture", BaseURL: identity.ArkEndpoint, APIKey: "fixture", ContextWindow: 32768, MaxOutputTokens: 4096, Temperature: 1, Enabled: true})

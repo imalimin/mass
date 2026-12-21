@@ -49,7 +49,7 @@ func (s *SnapshotStore) ReadProjectFiles(ctx context.Context, actor, space strin
 			expected[entry.Path] = entry
 		}
 	}
-	object, archive, err := s.Content.Read(ctx, actor, space, snapshot.ObjectID)
+	object, archive, err := s.Content.ReadInSession(ctx, actor, space, snapshot.SessionID, snapshot.ObjectID)
 	if err != nil {
 		return result, err
 	}

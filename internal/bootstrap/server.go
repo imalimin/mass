@@ -80,6 +80,7 @@ func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) e
 		Model: store.Model, Audit: store.Audit, UpdateTimes: store.DefinitionUpdateTimes}
 	sessions.CatalogObject = catalogStore.Lookup
 	objects.Lookups = []archive.ObjectLookup{catalogStore.Lookup, sessions.Lookup}
+	objects.SessionLookup = sessions.LookupInSession
 	journalService := &journal.Journal{Repo: sessions}
 	snapshots := &resource.SnapshotStore{Repo: sessions, Content: content, Journal: journalService, Workspaces: workspaces, Timeout: c.Runtime.SnapshotTimeout}
 	storageOptions := &httptransport.StorageOptions{Content: content, Journal: journalService, Snapshots: snapshots, Check: httptransport.CachedReadiness(func(ctx context.Context) error {

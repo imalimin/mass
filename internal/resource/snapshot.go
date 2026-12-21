@@ -31,6 +31,19 @@ type SnapshotRepository interface {
 	SnapshotBase(context.Context, string, string, string, string) (string, error)
 	SnapshotEvent(context.Context, string, string, string, string) (storage.Snapshot, bool, error)
 }
+
+type sessionSnapshotRepository interface {
+	SessionSnapshot(context.Context, string, string, string, string) (storage.Snapshot, error)
+}
+
+func LoadSessionSnapshot(ctx context.Context, repo SnapshotRepository, actor, space, sessionID, snapshotID string) (storage.Snapshot, error) {
+	if sessionID != "" {
+		if scoped, ok := repo.(sessionSnapshotRepository); ok {
+			return scoped.SessionSnapshot(ctx, actor, space, sessionID, snapshotID)
+		}
+	}
+	return repo.Snapshot(ctx, actor, space, snapshotID)
+}
 type SnapshotStore struct {
 	DiagnosticLog *diagnostic.Store
 	Repo          SnapshotRepository
@@ -203,7 +216,7 @@ func (s *SnapshotStore) restore(ctx context.Context, actor, space, session strin
 		}
 		var snapshot storage.Snapshot
 		if id != "" {
-			snapshot, err = s.Repo.Snapshot(ctx, actor, space, id)
+			snapshot, err = LoadSessionSnapshot(ctx, s.Repo, actor, space, session, id)
 			if err != nil {
 				return err
 			}
@@ -251,7 +264,7 @@ func restoreWorkspace(ctx context.Context, content *ContentStore, actor, space s
 	if snapshot.ID == "" {
 		return dir.Restore(ctx, nil, manifest)
 	}
-	object, archive, err := content.Read(ctx, actor, space, snapshot.ObjectID)
+	object, archive, err := content.ReadInSession(ctx, actor, space, snapshot.SessionID, snapshot.ObjectID)
 	if err != nil {
 		return err
 	}

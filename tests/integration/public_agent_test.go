@@ -129,6 +129,7 @@ func TestPublicAgentCrossSpace(t *testing.T) {
 	catalogStore := &archiveadapter.Catalog{Blobs: blobs, Prefix: "shared", Objects: objects, Content: content,
 		Model: db.Store.Model, Audit: db.Store.Audit, UpdateTimes: db.Store.DefinitionUpdateTimes}
 	objects.Lookups = []archiveadapter.ObjectLookup{catalogStore.Lookup, sessions.Lookup}
+	objects.SessionLookup = sessions.LookupInSession
 	sessions.CatalogObject = catalogStore.Lookup
 	catalogue := &catalog.Service{Repo: catalogStore, Content: content}
 	const providerKey = "source-provider-key"
@@ -863,6 +864,7 @@ func TestPublicAgentCrossSpace(t *testing.T) {
 	sessions = &archiveadapter.Runtime{DB: db.Store, Objects: objects, CatalogObject: catalogStore.Lookup,
 		Log: &sessionlog.Store{Root: t.TempDir(), Prefix: "shared", Blobs: blobs}}
 	objects.Lookups = []archiveadapter.ObjectLookup{catalogStore.Lookup, sessions.Lookup}
+	objects.SessionLookup = sessions.LookupInSession
 	content.Inline = sessions
 	snapshots.Repo, snapshots.Journal.Repo = sessions, sessions
 	options, lifecycle, err = bootstrap.StartRuntime(ctx, config, db.Store, auth, catalogue, content, manager, snapshots, "public-test", logger, modelTransport, sessions)

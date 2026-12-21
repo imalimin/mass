@@ -68,6 +68,7 @@ func TestContextStages(t *testing.T) {
 	content := &resource.ContentStore{Repo: objects, Blobs: blobs, Prefix: "context", MaxBytes: storage.MaxContentObjectBytes, Inline: sessions}
 	catalogStore := &archiveadapter.Catalog{Blobs: blobs, Prefix: "context", Objects: objects, Content: content, Model: db.Store.Model, Audit: db.Store.Audit, UpdateTimes: db.Store.DefinitionUpdateTimes}
 	objects.Lookups = []archiveadapter.ObjectLookup{catalogStore.Lookup, sessions.Lookup}
+	objects.SessionLookup = sessions.LookupInSession
 	sessions.CatalogObject = catalogStore.Lookup
 	catalogue := &catalog.Service{Repo: catalogStore, Content: content}
 	agent, err := catalogue.Create(ctx, actor.ID, space.ID, "agent", "context-agent")

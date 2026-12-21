@@ -3297,6 +3297,8 @@ export interface operations {
             query?: {
                 /** @description Resource path relative to the Skill root. */
                 path?: string;
+                /** @description Optional owning session ID for direct O(1) lookup of session-scoped payloads. */
+                session_id?: components["schemas"]["ShortResourceID"];
             };
             header?: never;
             path: {
@@ -7171,7 +7173,10 @@ export interface operations {
     };
     downloadArtifact: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional owning session ID for direct O(1) lookup of session-scoped artifacts. */
+                session_id?: components["schemas"]["ShortResourceID"];
+            };
             header?: never;
             path: {
                 space_id: components["schemas"]["ShortResourceID"];

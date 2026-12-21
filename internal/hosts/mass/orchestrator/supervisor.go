@@ -163,6 +163,11 @@ func failureDetail(source, defaultStage string, err, probeErr error, started, fa
 		}
 		detail.MySQLCode = check.MySQLCode
 	}
+	if detail.Reason == "execution_failed" && detail.MySQLCode == 0 {
+		if cause := diagnostic.Cause(err); cause != "" && cause != "unknown" {
+			detail.Reason = cause
+		}
+	}
 	return detail
 }
 

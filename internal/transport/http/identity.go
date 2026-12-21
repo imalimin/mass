@@ -659,7 +659,19 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 				}
 				reader, size, filename = bytes.NewReader(raw), int64(len(raw)), path.Base(entry)
 			} else {
-				object, file, err := storageOptions.Content.Read(ctx, u.ID, space, id)
+				sessionID := r.URL.Query().Get("session_id")
+				if sessionID != "" && !storage.ValidShortID(sessionID) {
+					return identity.ErrInvalid
+				}
+				var (
+					object storage.Object
+					file   *resource.File
+				)
+				if sessionID != "" {
+					object, file, err = storageOptions.Content.ReadInSession(ctx, u.ID, space, sessionID, id)
+				} else {
+					object, file, err = storageOptions.Content.Read(ctx, u.ID, space, id)
+				}
 				if err != nil {
 					return err
 				}

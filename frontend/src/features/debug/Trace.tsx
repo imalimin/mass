@@ -163,9 +163,10 @@ export default function Trace({
     },
   })
 
+  const sessionQuery = sessionID ? `?session_id=${encodeURIComponent(sessionID)}` : ''
   const payload = useQuery({
     queryKey: ['private', space, sessionID, 'payload', objectID],
-    queryFn: ({ signal }) => payloadText(`/spaces/${space}/payloads/${objectID}`, signal),
+    queryFn: ({ signal }) => payloadText(`/spaces/${space}/payloads/${objectID}${sessionQuery}`, signal),
     enabled: !!objectID,
   })
 
@@ -303,6 +304,7 @@ export default function Trace({
           {objectID ? (
             <PayloadDetailView
               space={space}
+              sessionID={sessionID}
               objectID={objectID}
               pending={payload.isPending}
               data={payload.data}
@@ -319,6 +321,7 @@ export default function Trace({
               key={selectedNode.id}
               node={selectedNode}
               space={space}
+              sessionID={sessionID}
               inspecting={inspect.isPending}
               onInspectContext={(runID, id) => inspect.mutate({ runID, id })}
               onLoadPayload={setObjectID}
@@ -466,16 +469,19 @@ function TraceCompactBranch({
 function TraceNodeDetail({
   node,
   space,
+  sessionID,
   inspecting,
   onInspectContext,
   onLoadPayload,
 }: {
   node: TraceNode
   space: string
+  sessionID?: string
   inspecting: boolean
   onInspectContext: (runID: string, id: string) => void
   onLoadPayload: (objectID: string) => void
 }) {
+  const sessionQuery = sessionID ? `?session_id=${encodeURIComponent(sessionID)}` : ''
   const [viewMode, setViewMode] = useState<DataViewMode>('rendered')
   const isRun = node.eventType === 'run.trace'
   const isModel = node.kind === 'model'
@@ -522,7 +528,7 @@ function TraceNodeDetail({
                 <button type="button" className="trace-tool-btn" onClick={() => onLoadPayload(ref.object_id)}>
                   <Icon name="eye" size={13} />查看 {ref.role}
                 </button>
-                <a className="trace-tool-link" href={`/api/v1/spaces/${space}/payloads/${ref.object_id}`} download>
+                <a className="trace-tool-link" href={`/api/v1/spaces/${space}/payloads/${ref.object_id}${sessionQuery}`} download>
                   <Icon name="download" size={13} />下载
                 </a>
               </span>
@@ -988,17 +994,20 @@ function ModelOutputView({ title, output }: { title: string; output: TraceModelO
 
 function PayloadDetailView({
   space,
+  sessionID,
   objectID,
   pending,
   data,
   onBack,
 }: {
   space: string
+  sessionID?: string
   objectID: string
   pending: boolean
   data?: string
   onBack: () => void
 }) {
+  const sessionQuery = sessionID ? `?session_id=${encodeURIComponent(sessionID)}` : ''
   return (
     <>
       <header className="trace-detail-header">
@@ -1011,7 +1020,7 @@ function PayloadDetailView({
             <span className="trace-detail-seq">{objectID.slice(0, 12)}</span>
           </div>
           <div className="trace-detail-controls">
-            <a className="trace-tool-link" href={`/api/v1/spaces/${space}/payloads/${objectID}`} download>
+            <a className="trace-tool-link" href={`/api/v1/spaces/${space}/payloads/${objectID}${sessionQuery}`} download>
               <Icon name="download" size={13} />下载完整载荷
             </a>
           </div>

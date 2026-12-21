@@ -530,10 +530,10 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
           const previous = runID && !isLatest ? runsByID.get(runID) : undefined
           const draft = showAccepted && accepted.run.id === runID ? accepted : undefined
           return <div key={key}>
-            {user && (user.content || !!user.attachments?.length) && <ChatMessage role="user" text={user.content} attachments={user.attachments} space={space}
+            {user && (user.content || !!user.attachments?.length) && <ChatMessage role="user" text={user.content} attachments={user.attachments} space={space} sessionID={sessionID}
               contentID={user.truncated ? user.content_id : undefined} timestamp={run?.created_at} />}
-            {draft && <ChatMessage role="user" text={draft.text} attachments={draft.attachments} space={space} timestamp={draft.run.created_at} />}
-            <AssistantTurn space={space} messages={assistant} state={isLatest ? liveState : null} run={run} isLatest={isLatest} />
+            {draft && <ChatMessage role="user" text={draft.text} attachments={draft.attachments} space={space} sessionID={sessionID} timestamp={draft.run.created_at} />}
+            <AssistantTurn space={space} sessionID={sessionID} messages={assistant} state={isLatest ? liveState : null} run={run} isLatest={isLatest} />
             {previous && <PastRunPlan space={space} runID={previous.id} />}
             {previous && <div className="past-run">
               {previous.status !== 'succeeded' && <span>{statuses[previous.status]}{previous.error && ` · ${previous.error}`}</span>}
@@ -691,9 +691,9 @@ async function uploadAttachment(sessionURL: string, file: File) {
   return request<Attachment>(`${sessionURL}/attachments`, 'POST', { name: file.name || `image.${mediaType.split('/')[1]}`, media_type: mediaType, content_base64: btoa(binary) })
 }
 
-function ChatMessage({ role, text, live, attachments, localImages, space, contentID, pending, timestamp }: {
+function ChatMessage({ role, text, live, attachments, localImages, space, sessionID, contentID, pending, timestamp }: {
   role: 'user' | 'assistant'; text: string; live?: Schema['UIMessage']; attachments?: Attachment[]
-  localImages?: string[]; space: string; contentID?: string; pending?: boolean; timestamp?: string
+  localImages?: string[]; space: string; sessionID?: string; contentID?: string; pending?: boolean; timestamp?: string
 }) {
   const { showSnackbar } = useSnackbar()
   const [lightbox, setLightbox] = useState<{ src: string; name: string; download?: string } | null>(null)
@@ -705,11 +705,13 @@ function ChatMessage({ role, text, live, attachments, localImages, space, conten
   const imageAttachments = attachments?.filter(isImageAttachment) ?? []
   const fileAttachments = attachments?.filter(a => !isImageAttachment(a)) ?? []
   const formattedTime = role === 'user' ? formatMessageTime(timestamp) : ''
+  const sessionQuery = sessionID ? `?session_id=${encodeURIComponent(sessionID)}` : ''
+  const inlineQuery = sessionID ? `?inline=1&session_id=${encodeURIComponent(sessionID)}` : '?inline=1'
   const handleCopy = async () => {
     let value = text
     if (contentID) {
       try {
-        value = await payloadText(`/spaces/${space}/payloads/${contentID}`, undefined, { maxBytes: 4 * 1024 * 1024 })
+        value = await payloadText(`/spaces/${space}/payloads/${contentID}${sessionQuery}`, undefined, { maxBytes: 4 * 1024 * 1024 })
       } catch {
         value = text
       }
@@ -727,8 +729,8 @@ function ChatMessage({ role, text, live, attachments, localImages, space, conten
   const bubble = <div className="chat-turn-content">
     {imageAttachments.length > 0 && <div className="attached-images">
       {imageAttachments.map(a => {
-        const inlineURL = `/api/v1/spaces/${space}/payloads/${a.ref.object_id}?inline=1`
-        const downloadURL = `/api/v1/spaces/${space}/payloads/${a.ref.object_id}`
+        const inlineURL = `/api/v1/spaces/${space}/payloads/${a.ref.object_id}${inlineQuery}`
+        const downloadURL = `/api/v1/spaces/${space}/payloads/${a.ref.object_id}${sessionQuery}`
         return <button key={a.id} type="button" className="attached-image-button" title={a.name}
           onClick={() => setLightbox({ src: inlineURL, name: a.name, download: downloadURL })}>
           <img className="attached-image-thumb" src={inlineURL} alt={a.name} loading="lazy" />
@@ -739,8 +741,8 @@ function ChatMessage({ role, text, live, attachments, localImages, space, conten
       {localImages.map((src, i) => <img key={i} className="attached-image-thumb" src={src} alt={`待发送图片 ${i + 1}`} />)}
     </div>}
     <MessageText text={text} plain={role === 'user'} live={live} />
-    {fileAttachments.map(a => <a className="attached-file icon-link" key={a.id} href={`/api/v1/spaces/${space}/payloads/${a.ref.object_id}`} download><Icon name="file" size={16} />{a.name}</a>)}
-    {contentID && <a className="attached-file icon-link" href={`/api/v1/spaces/${space}/payloads/${contentID}`} download><Icon name="download" size={16} />下载完整内容</a>}
+    {fileAttachments.map(a => <a className="attached-file icon-link" key={a.id} href={`/api/v1/spaces/${space}/payloads/${a.ref.object_id}${sessionQuery}`} download><Icon name="file" size={16} />{a.name}</a>)}
+    {contentID && <a className="attached-file icon-link" href={`/api/v1/spaces/${space}/payloads/${contentID}${sessionQuery}`} download><Icon name="download" size={16} />下载完整内容</a>}
     {pending && <small>正在发送…</small>}
   </div>
   return <article className={`chat-turn ${role}`}>
@@ -785,17 +787,18 @@ function MessageText({ text, plain, live }: { text: string; plain?: boolean; liv
   return <Suspense fallback={<div className="chat-plain">{text}</div>}><SafeMarkdown text={text} showSource={false} /></Suspense>
 }
 
-function AssistantStepView({ space, step, subagents }: { space: string; step: AssistantStep; subagents?: Schema['UISubagent'][] }) {
+function AssistantStepView({ space, sessionID, step, subagents }: { space: string; sessionID?: string; step: AssistantStep; subagents?: Schema['UISubagent'][] }) {
+  const sessionQuery = sessionID ? `?session_id=${encodeURIComponent(sessionID)}` : ''
   return <div className="assistant-step">
     <MessageText text={step.text} live={step.live} />
     {step.live?.incomplete && <small className="assistant-incomplete">输出未完成</small>}
-    {step.contentID && <a className="attached-file icon-link" href={`/api/v1/spaces/${space}/payloads/${step.contentID}`} download><Icon name="download" size={16} />下载完整内容</a>}
+    {step.contentID && <a className="attached-file icon-link" href={`/api/v1/spaces/${space}/payloads/${step.contentID}${sessionQuery}`} download><Icon name="download" size={16} />下载完整内容</a>}
     <ToolActivity tools={step.tools} subagents={subagents} />
   </div>
 }
 
-function AssistantTurn({ space, messages, state, run, isLatest }: {
-  space: string; messages: Message[]; state: Schema['UIState'] | null; run?: Run; isLatest?: boolean
+function AssistantTurn({ space, sessionID, messages, state, run, isLatest }: {
+  space: string; sessionID?: string; messages: Message[]; state: Schema['UIState'] | null; run?: Run; isLatest?: boolean
 }) {
   const { steps, processSteps, finalStep, unattached, collapseProcess, reasoningCount, toolCount } = buildAssistantTurn(messages, state, run, isLatest)
   if (!steps.length && !unattached.length) return null
@@ -807,13 +810,13 @@ function AssistantTurn({ space, messages, state, run, isLatest }: {
         <details className="assistant-process">
           <summary><Icon name="chevron" size={14} />{processSummaryLabel(reasoningCount, toolCount)}</summary>
           <div className="assistant-process-body">
-            {processSteps.map(step => <AssistantStepView key={step.id} space={space} step={step} subagents={state?.subagents} />)}
+            {processSteps.map(step => <AssistantStepView key={step.id} space={space} sessionID={sessionID} step={step} subagents={state?.subagents} />)}
             <ToolActivity tools={unattached} subagents={state?.subagents} />
           </div>
         </details>
-        <AssistantStepView key={finalStep.id} space={space} step={finalStep} subagents={state?.subagents} />
+        <AssistantStepView key={finalStep.id} space={space} sessionID={sessionID} step={finalStep} subagents={state?.subagents} />
       </> : <>
-        {steps.map(step => <AssistantStepView key={step.id} space={space} step={step} subagents={state?.subagents} />)}
+        {steps.map(step => <AssistantStepView key={step.id} space={space} sessionID={sessionID} step={step} subagents={state?.subagents} />)}
         <ToolActivity tools={unattached} subagents={state?.subagents} />
       </>}
     </div>

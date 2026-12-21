@@ -54,7 +54,7 @@ func (w *RunWorkspaces) restoreMissing(ctx context.Context, actor string, sessio
 		if base == "" {
 			return storage.ErrWorkspace
 		}
-		snapshot, err := snapshots.Repo.Snapshot(ctx, actor, space, base)
+		snapshot, err := LoadSessionSnapshot(ctx, snapshots.Repo, actor, space, id, base)
 		if err != nil {
 			return err
 		}

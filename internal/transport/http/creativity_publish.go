@@ -11,6 +11,7 @@ import (
 	"github.com/imalimin/mass/internal/app/session"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
+	"github.com/imalimin/mass/internal/resource"
 )
 
 var (
@@ -100,7 +101,7 @@ func handleCreativityPublish(w http.ResponseWriter, r *http.Request, actor ident
 	if last.WorkspaceSnapshotID != snapshotID || last.FinishedAt == nil {
 		return errPublishSnapshot
 	}
-	snapshot, err := runtime.Snapshots.Repo.Snapshot(ctx, actor.ID, space, snapshotID)
+	snapshot, err := resource.LoadSessionSnapshot(ctx, runtime.Snapshots.Repo, actor.ID, space, id, snapshotID)
 	if err != nil {
 		return err
 	}

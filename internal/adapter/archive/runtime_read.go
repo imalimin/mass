@@ -297,29 +297,52 @@ func (r *Runtime) RuntimeArtifacts(ctx context.Context, actor, space, id string)
 	return items, nil
 }
 
+func (r *Runtime) SessionArtifact(ctx context.Context, actor, space, sessionID, id string) (run.Artifact, error) {
+	s, err := r.memberSession(ctx, actor, space, sessionID)
+	if err != nil {
+		return run.Artifact{}, err
+	}
+	defer s.Unlock()
+	for _, e := range s.events {
+		if e.Type == "artifact.published" {
+			a := fromJSON[run.Artifact](e.Data)
+			if a.ID == id {
+				return a, nil
+			}
+		}
+	}
+	return run.Artifact{}, identity.ErrNotFound
+}
+
 func (r *Runtime) RuntimeArtifact(ctx context.Context, actor, space, id string) (run.Artifact, error) {
 	if err := r.access(ctx, actor, space); err != nil {
 		return run.Artifact{}, err
 	}
-	sessions, err := r.sessionIDs(ctx, space)
-	if err != nil {
-		return run.Artifact{}, err
-	}
-	for _, session := range sessions {
-		s, err := r.lock(ctx, space, session)
-		if err != nil {
-			return run.Artifact{}, err
+	prefix := space + "/"
+	var found run.Artifact
+	var ok bool
+	r.sessions.Range(func(key, value any) bool {
+		if !strings.HasPrefix(key.(string), prefix) {
+			return true
 		}
-		for _, e := range s.events {
-			if e.Type == "artifact.published" {
-				a := fromJSON[run.Artifact](e.Data)
-				if a.ID == id {
-					s.Unlock()
-					return a, nil
+		s := value.(*conversation)
+		s.Lock()
+		if s.loaded {
+			for _, e := range s.events {
+				if e.Type == "artifact.published" {
+					a := fromJSON[run.Artifact](e.Data)
+					if a.ID == id {
+						found, ok = a, true
+						break
+					}
 				}
 			}
 		}
 		s.Unlock()
+		return !ok
+	})
+	if ok {
+		return found, nil
 	}
 	return run.Artifact{}, identity.ErrNotFound
 }
@@ -423,11 +446,44 @@ func (r *Runtime) RuntimeSnapshots(ctx context.Context, actor, space, id string)
 	return items, nil
 }
 
+func (r *Runtime) SessionSnapshot(ctx context.Context, actor, space, sessionID, id string) (storage.Snapshot, error) {
+	s, err := r.memberSession(ctx, actor, space, sessionID)
+	if err != nil {
+		return storage.Snapshot{}, err
+	}
+	v, ok := s.snapshots[id]
+	s.Unlock()
+	if !ok {
+		return storage.Snapshot{}, identity.ErrNotFound
+	}
+	return v, nil
+}
+
 func (r *Runtime) Snapshot(ctx context.Context, actor, space, id string) (storage.Snapshot, error) {
 	if err := r.access(ctx, actor, space); err != nil {
 		return storage.Snapshot{}, err
 	}
-	return r.lookupSnapshot(ctx, space, id)
+	prefix := space + "/"
+	var found storage.Snapshot
+	var ok bool
+	r.sessions.Range(func(key, value any) bool {
+		if !strings.HasPrefix(key.(string), prefix) {
+			return true
+		}
+		s := value.(*conversation)
+		s.Lock()
+		if s.loaded {
+			if v, hit := s.snapshots[id]; hit {
+				found, ok = v, true
+			}
+		}
+		s.Unlock()
+		return !ok
+	})
+	if ok {
+		return found, nil
+	}
+	return storage.Snapshot{}, identity.ErrNotFound
 }
 
 // LoadedSessionCreativity returns cached creativity metadata when the session is
@@ -465,7 +521,7 @@ func (r *Runtime) RunBaseSnapshot(ctx context.Context, run run.Snapshot) (storag
 			if found {
 				return snapshot, nil
 			}
-			return r.lookupSnapshot(ctx, run.SpaceID, baseID)
+			return storage.Snapshot{}, identity.ErrNotFound
 		}
 		s.Unlock()
 	}
@@ -485,25 +541,6 @@ func (r *Runtime) RunBaseSnapshot(ctx context.Context, run run.Snapshot) (storag
 	session.Unlock()
 	if found {
 		return snapshot, nil
-	}
-	return r.lookupSnapshot(ctx, run.SpaceID, baseID)
-}
-
-func (r *Runtime) lookupSnapshot(ctx context.Context, space, id string) (storage.Snapshot, error) {
-	ids, err := r.sessionIDs(ctx, space)
-	if err != nil {
-		return storage.Snapshot{}, err
-	}
-	for _, session := range ids {
-		s, err := r.lock(ctx, space, session)
-		if err != nil {
-			return storage.Snapshot{}, err
-		}
-		v, ok := s.snapshots[id]
-		s.Unlock()
-		if ok {
-			return v, nil
-		}
 	}
 	return storage.Snapshot{}, identity.ErrNotFound
 }

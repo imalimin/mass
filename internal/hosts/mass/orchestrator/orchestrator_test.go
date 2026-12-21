@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/imalimin/mass/internal/domain/run"
+	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/pkg/harness"
 )
 
@@ -283,4 +284,48 @@ func TestSupervisorStartupFailuresPopulateFailureDetailAndKeepWorkspaceClean(t *
 			t.Fatalf("expected WorkspaceDirty=true for cleanup run failure, got %+v", finisher.plans)
 		}
 	})
+
+	t.Run("workspace_restore_preserves_diagnostic_cause_codes", func(t *testing.T) {
+		cases := []struct {
+			name string
+			err  error
+			want string
+		}{
+			{name: "integrity", err: storage.ErrIntegrity, want: "content_unavailable"},
+			{name: "conflict", err: storage.ErrConflict, want: "conflict"},
+			{name: "http_503", err: fakeHTTPStatusErr{status: 503}, want: "http_503"},
+			{name: "tos_transport", err: fakeTransportCauseErr{cause: "tos_transport_failed"}, want: "tos_transport_failed"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				finisher := &fakeFinisher{}
+				sup := &Supervisor{
+					Guard:          &fakeGuard{},
+					Coordinator:    fakeCoord{},
+					Workspaces:     errWS{err: tc.err},
+					Finisher:       finisher,
+					CleanupTimeout: time.Second,
+					NewRunner:      func(context.Context, run.Snapshot, time.Time, []string) (Runner, error) { return nil, nil },
+				}
+				sup.run(t.Context(), run.View{Snapshot: baseSnap})
+				if len(finisher.plans) != 1 {
+					t.Fatalf("expected 1 cleanup plan, got %d", len(finisher.plans))
+				}
+				d := finisher.plans[0].Outcome.FailureDetail
+				if d == nil || d.Source != "workspace_restore" || d.Stage != "restore" || d.Reason != tc.want {
+					t.Fatalf("unexpected FailureDetail: %+v (want reason %q)", d, tc.want)
+				}
+			})
+		}
+	})
 }
+
+type fakeHTTPStatusErr struct{ status int }
+
+func (e fakeHTTPStatusErr) Error() string   { return "remote http error" }
+func (e fakeHTTPStatusErr) HTTPStatus() int { return e.status }
+
+type fakeTransportCauseErr struct{ cause string }
+
+func (e fakeTransportCauseErr) Error() string          { return "remote transport error" }
+func (e fakeTransportCauseErr) TransportCause() string { return e.cause }

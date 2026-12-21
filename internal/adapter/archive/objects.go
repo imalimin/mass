@@ -26,14 +26,16 @@ func (r Ref) Metadata() storage.Object {
 }
 
 type ObjectLookup func(context.Context, string, string) (Ref, error)
+type SessionObjectLookup func(context.Context, string, string, string) (Ref, error)
 
 // Objects holds uploads until their owning record references them. Its index is
 // process-local; after a restart the owning records resolve every retained object.
 type Objects struct {
-	mu        sync.Mutex
-	pending   map[string]storage.Object
-	Authorize func(context.Context, string, string, bool) error
-	Lookups   []ObjectLookup
+	mu            sync.Mutex
+	pending       map[string]storage.Object
+	Authorize     func(context.Context, string, string, bool) error
+	Lookups       []ObjectLookup
+	SessionLookup SessionObjectLookup
 }
 
 func (s *Objects) BeginObject(_ context.Context, _ string, o storage.Object) (storage.Object, error) {
@@ -92,6 +94,20 @@ func (s *Objects) Object(ctx context.Context, actor, space, id string, committed
 		}
 	}
 	return storage.Object{}, identity.ErrNotFound
+}
+
+func (s *Objects) SessionObject(ctx context.Context, actor, space, sessionID, id string) (storage.Object, error) {
+	if err := s.Authorize(ctx, actor, space, false); err != nil {
+		return storage.Object{}, err
+	}
+	if s.SessionLookup == nil {
+		return storage.Object{}, identity.ErrNotFound
+	}
+	r, err := s.SessionLookup(ctx, space, sessionID, id)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	return r.Metadata(), nil
 }
 
 func Key(prefix, space string, names ...string) string {

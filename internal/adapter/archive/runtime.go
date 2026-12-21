@@ -120,6 +120,25 @@ func (r *Runtime) OpenInline(ctx context.Context, actor, space, id string) (stor
 	return storage.Object{}, nil, storage.ErrBlobNotFound
 }
 
+func (r *Runtime) OpenInlineInSession(ctx context.Context, actor, space, sessionID, id string) (storage.Object, io.ReadCloser, error) {
+	if o, reader, err := r.OpenInline(ctx, actor, space, id); !errors.Is(err, storage.ErrBlobNotFound) {
+		return o, reader, err
+	}
+	if sessionID == "" {
+		return storage.Object{}, nil, storage.ErrBlobNotFound
+	}
+	s, err := r.memberSession(ctx, actor, space, sessionID)
+	if err != nil {
+		return storage.Object{}, nil, err
+	}
+	s.Unlock()
+	if value, ok := r.inline.Load(space + "/" + id); ok {
+		item := value.(inline)
+		return item.object, io.NopCloser(bytes.NewReader(item.raw)), nil
+	}
+	return storage.Object{}, nil, storage.ErrBlobNotFound
+}
+
 func (r *Runtime) remember(space, id, kind string, content any) storage.Ref {
 	raw, ok := content.([]byte)
 	if !ok {
@@ -1081,38 +1100,44 @@ func (r *Runtime) runSession(ctx context.Context, actor, space, id string) (*con
 	return r.lock(ctx, space, session)
 }
 
-func (r *Runtime) sessionIDs(ctx context.Context, space string) ([]string, error) {
-	rows, err := r.DB.DB.QueryContext(ctx, "SELECT id FROM sessions WHERE space_id=?", space)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
-}
-
-func (r *Runtime) Lookup(ctx context.Context, space, id string) (Ref, error) {
-	ids, err := r.sessionIDs(ctx, space)
+func (r *Runtime) LookupInSession(ctx context.Context, space, sessionID, id string) (Ref, error) {
+	s, err := r.lock(ctx, space, sessionID)
 	if err != nil {
 		return Ref{}, err
 	}
-	for _, session := range ids {
-		s, err := r.lock(ctx, space, session)
-		if err != nil {
-			return Ref{}, err
+	ref, ok := s.blobs[id]
+	if !ok {
+		ref, ok = s.draftPackages[id]
+	}
+	s.Unlock()
+	if !ok {
+		return Ref{}, identity.ErrNotFound
+	}
+	return ref, nil
+}
+
+func (r *Runtime) Lookup(_ context.Context, space, id string) (Ref, error) {
+	prefix := space + "/"
+	var found Ref
+	var ok bool
+	r.sessions.Range(func(key, value any) bool {
+		if !strings.HasPrefix(key.(string), prefix) {
+			return true
 		}
-		ref, ok := s.blobs[id]
+		s := value.(*conversation)
+		s.Lock()
+		if s.loaded {
+			if ref, hit := s.blobs[id]; hit {
+				found, ok = ref, true
+			} else if ref, hit := s.draftPackages[id]; hit {
+				found, ok = ref, true
+			}
+		}
 		s.Unlock()
-		if ok {
-			return ref, nil
-		}
+		return !ok
+	})
+	if ok {
+		return found, nil
 	}
 	return Ref{}, identity.ErrNotFound
 }
