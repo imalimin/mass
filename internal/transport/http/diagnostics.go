@@ -4,17 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 
 	"github.com/imalimin/mass/internal/app/identity"
 	"github.com/imalimin/mass/internal/diagnostic"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
+	"github.com/imalimin/mass/internal/resource/sessionlog"
 	"github.com/imalimin/mass/internal/resource/trace"
 )
 
 type sessionDiagnostics interface {
 	Diagnostics(context.Context, string, string, string) ([]json.RawMessage, error)
+}
+
+type streamingSessionDiagnostics interface {
+	OpenRemoteDiagnostics(context.Context, string, string, string) (io.ReadCloser, string, error)
 }
 
 func diagnosticIDs(r *http.Request) (sessionID, runID string, err error) {
@@ -74,6 +80,28 @@ type runDiagnostics struct {
 
 func (runtime *RuntimeOptions) diagnostics(w http.ResponseWriter, r *http.Request, u identity.User) error {
 	query := r.URL.Query()
+	if repo, ok := runtime.Repo.(streamingSessionDiagnostics); ok {
+		sessionID, runID, err := diagnosticIDs(r)
+		if err != nil {
+			return err
+		}
+		rc, filterRunID, err := repo.OpenRemoteDiagnostics(r.Context(), u.ID, sessionID, runID)
+		if err != nil {
+			return err
+		}
+		defer rc.Close()
+		wrote, err := sessionlog.WriteDiagnosticJSON(r.Context(), w, rc, filterRunID, func() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+		})
+		if err != nil {
+			if wrote {
+				panic(http.ErrAbortHandler)
+			}
+			return err
+		}
+		return nil
+	}
 	if repo, ok := runtime.Repo.(sessionDiagnostics); ok {
 		sessionID, runID, err := diagnosticIDs(r)
 		if err != nil {

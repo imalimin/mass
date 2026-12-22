@@ -69,12 +69,16 @@ func (s *Store) Read(ctx context.Context, space, session string) ([]json.RawMess
 	return read(ctx, r)
 }
 
-func (s *Store) ReadRemote(ctx context.Context, space, session string) ([]json.RawMessage, error) {
+func (s *Store) OpenRemote(ctx context.Context, space, session string) (io.ReadCloser, error) {
 	_, key, err := s.paths(space, session)
 	if err != nil {
 		return nil, err
 	}
-	r, err := s.Blobs.Open(ctx, key, "")
+	return s.Blobs.Open(ctx, key, "")
+}
+
+func (s *Store) ReadRemote(ctx context.Context, space, session string) ([]json.RawMessage, error) {
+	r, err := s.OpenRemote(ctx, space, session)
 	if err != nil {
 		return nil, err
 	}
@@ -82,27 +86,46 @@ func (s *Store) ReadRemote(ctx context.Context, space, session string) ([]json.R
 	return read(ctx, r)
 }
 
-func read(ctx context.Context, r io.Reader) ([]json.RawMessage, error) {
-	var records []json.RawMessage
+// Scan streams and validates session.jsonl records one line at a time without
+// buffering the full file in memory. The slice passed to fn is reused across
+// iterations and must be copied if retained.
+func Scan(ctx context.Context, r io.Reader, fn func(Header, json.RawMessage) error) error {
 	in := bufio.NewScanner(r)
 	in.Buffer(make([]byte, 32<<10), 128<<20)
 	in.Split(splitRecord)
+	var seq int64
 	for in.Scan() {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
+		raw := in.Bytes()
 		var h Header
-		if json.Unmarshal(in.Bytes(), &h) != nil || !h.valid() || h.Seq != int64(len(records))+1 ||
+		if json.Unmarshal(raw, &h) != nil || !h.valid() || h.Seq != seq+1 ||
 			(h.Type == SessionCreated) != (h.Seq == 1) {
-			return nil, storage.ErrIntegrity
+			return storage.ErrIntegrity
 		}
-		records = append(records, append(json.RawMessage(nil), in.Bytes()...))
+		seq++
+		if err := fn(h, raw); err != nil {
+			return err
+		}
 	}
 	if err := in.Err(); err != nil {
-		return nil, err
+		return err
 	}
-	if len(records) == 0 {
-		return nil, storage.ErrIntegrity
+	if seq == 0 {
+		return storage.ErrIntegrity
+	}
+	return nil
+}
+
+func read(ctx context.Context, r io.Reader) ([]json.RawMessage, error) {
+	var records []json.RawMessage
+	err := Scan(ctx, r, func(_ Header, raw json.RawMessage) error {
+		records = append(records, append(json.RawMessage(nil), raw...))
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return records, nil
 }
@@ -451,6 +474,49 @@ func DiagnosticForRuns(records []json.RawMessage, runIDs []string) ([]json.RawMe
 	return diagnostic(records, func(id string) bool { return slices.Contains(runIDs, id) })
 }
 
+// WriteDiagnosticJSON streams redacted diagnostic records from r into w as
+// `{"items":[...]}\n` without loading the entire session.jsonl into memory.
+// onStart (when non-nil) is invoked once the first record has been validated
+// and before any bytes are written to w; wrote reports whether bytes were sent.
+func WriteDiagnosticJSON(ctx context.Context, w io.Writer, r io.Reader, runID string, onStart func()) (wrote bool, err error) {
+	include := func(id string) bool { return runID == "" || id == runID }
+	bw := bufio.NewWriterSize(w, 32<<10)
+	first := true
+	err = Scan(ctx, r, func(h Header, raw json.RawMessage) error {
+		if !wrote {
+			if onStart != nil {
+				onStart()
+			}
+			wrote = true
+			if _, werr := bw.WriteString(`{"items":[`); werr != nil {
+				return werr
+			}
+		}
+		if !include(h.RunID) {
+			return nil
+		}
+		redacted, rerr := redactDiagnostic(h, raw)
+		if rerr != nil {
+			return rerr
+		}
+		if !first {
+			if werr := bw.WriteByte(','); werr != nil {
+				return werr
+			}
+		}
+		first = false
+		_, werr := bw.Write(redacted)
+		return werr
+	})
+	if err != nil {
+		return wrote, err
+	}
+	if _, err := bw.WriteString("]}\n"); err != nil {
+		return wrote, err
+	}
+	return wrote, bw.Flush()
+}
+
 func diagnostic(records []json.RawMessage, include func(string) bool) ([]json.RawMessage, error) {
 	out := []json.RawMessage{}
 	for _, raw := range records {
@@ -461,58 +527,66 @@ func diagnostic(records []json.RawMessage, include func(string) bool) ([]json.Ra
 		if !include(h.RunID) {
 			continue
 		}
-		switch h.Type {
-		case SessionCreated:
-			var value map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &value); err != nil {
-				return nil, err
-			}
-			delete(value, "draft_skill_packages")
-			raw, _ = json.Marshal(value)
-		case RunAccepted:
-			var value map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &value); err != nil {
-				return nil, err
-			}
-			delete(value, "request_key")
-			delete(value, "request_digest")
-			delete(value, "base_snapshot_id")
-			raw, _ = json.Marshal(value)
-		case ModelStep:
-			var value map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &value); err != nil {
-				return nil, err
-			}
-			if _, ok := value["native_message"]; ok {
-				delete(value, "native_message")
-				raw, _ = json.Marshal(value)
-			}
-		case RunWaiting, RunFinished, WorkspaceSnapshotAttached:
-			var value map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &value); err != nil {
-				return nil, err
-			}
-			present := len(value["workspace_snapshot"]) > 0 && string(value["workspace_snapshot"]) != "null"
-			delete(value, "workspace_snapshot")
-			value["workspace_snapshot_committed"], _ = json.Marshal(present)
-			raw, _ = json.Marshal(value)
-		case InteractionAnswered:
-			var value map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &value); err != nil {
-				return nil, err
-			}
-			delete(value, "request_key")
-			delete(value, "request_digest")
-			raw, _ = json.Marshal(value)
-		case WorkspaceRestored:
-			var value map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &value); err != nil {
-				return nil, err
-			}
-			delete(value, "snapshot_id")
-			raw, _ = json.Marshal(value)
+		redacted, err := redactDiagnostic(h, raw)
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, raw)
+		out = append(out, redacted)
 	}
 	return out, nil
+}
+
+func redactDiagnostic(h Header, raw json.RawMessage) (json.RawMessage, error) {
+	switch h.Type {
+	case SessionCreated:
+		var value map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		delete(value, "draft_skill_packages")
+		raw, _ = json.Marshal(value)
+	case RunAccepted:
+		var value map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		delete(value, "request_key")
+		delete(value, "request_digest")
+		delete(value, "base_snapshot_id")
+		raw, _ = json.Marshal(value)
+	case ModelStep:
+		var value map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		if _, ok := value["native_message"]; ok {
+			delete(value, "native_message")
+			raw, _ = json.Marshal(value)
+		}
+	case RunWaiting, RunFinished, WorkspaceSnapshotAttached:
+		var value map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		present := len(value["workspace_snapshot"]) > 0 && string(value["workspace_snapshot"]) != "null"
+		delete(value, "workspace_snapshot")
+		value["workspace_snapshot_committed"], _ = json.Marshal(present)
+		raw, _ = json.Marshal(value)
+	case InteractionAnswered:
+		var value map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		delete(value, "request_key")
+		delete(value, "request_digest")
+		raw, _ = json.Marshal(value)
+	case WorkspaceRestored:
+		var value map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		delete(value, "snapshot_id")
+		raw, _ = json.Marshal(value)
+	}
+	return raw, nil
 }

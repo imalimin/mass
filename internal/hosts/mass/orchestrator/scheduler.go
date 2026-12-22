@@ -24,10 +24,17 @@ type Launcher interface {
 	Start(context.Context, run.View) bool
 }
 
+type activeCounter interface {
+	ActiveCount() int
+}
+
+const DefaultMaxConcurrentRuns = 16
+
 type Scheduler struct {
 	Repo           SchedulerRepository
 	Launcher       Launcher
 	Logger         *slog.Logger
+	MaxConcurrent  int
 	PollInterval   time.Duration
 	InitialBackoff time.Duration
 	MaxBackoff     time.Duration
@@ -138,7 +145,19 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				return fatal
 			}
 		}
-		candidates, err := s.Repo.Candidates(ctx, 100)
+		batchLimit := 100
+		if s.MaxConcurrent > 0 {
+			if counter, ok := s.Launcher.(activeCounter); ok {
+				avail := s.MaxConcurrent - counter.ActiveCount()
+				if avail <= 0 {
+					continue
+				}
+				if avail < batchLimit {
+					batchLimit = avail
+				}
+			}
+		}
+		candidates, err := s.Repo.Candidates(ctx, batchLimit)
 		if err != nil {
 			if fatal, retry := handleErr("candidates", run.Snapshot{}, err); retry {
 				continue
@@ -153,6 +172,11 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			backoff = 0
 		}
 		for _, candidate := range candidates {
+			if s.MaxConcurrent > 0 {
+				if counter, ok := s.Launcher.(activeCounter); ok && counter.ActiveCount() >= s.MaxConcurrent {
+					break
+				}
+			}
 			view, err := s.Repo.Claim(ctx, candidate)
 			if err != nil {
 				if errors.Is(err, run.ErrState) || errors.Is(err, run.ErrCancelled) {

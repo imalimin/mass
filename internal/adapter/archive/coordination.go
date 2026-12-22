@@ -664,7 +664,7 @@ func (r *Runtime) resolveWaitingRun(ctx context.Context, space, session, id, act
 		if n, _ := res.RowsAffected(); n != 1 {
 			return run.ErrState
 		}
-		r.tools.Store(id+"/"+pending.CallID, trace.Tool{
+		r.storeTool(s, id+"/"+pending.CallID, trace.Tool{
 			CallID:       pending.CallID,
 			NativeCallID: pending.ToolCallID,
 			Name:         run.AskUserTool,
@@ -932,7 +932,18 @@ func (c *cleanup) StoreInline(ctx context.Context, o storage.Object, r []byte) e
 	if o.SpaceID != c.snapshot.SpaceID || !c.validScopedID(ctx, "manifest", o.ID) {
 		return storage.ErrInvalid
 	}
-	return c.Runtime.StoreInline(ctx, o, r)
+	if err := c.Runtime.StoreInline(ctx, o, r); err != nil {
+		return err
+	}
+	if value, ok := c.sessions.Load(o.SpaceID + "/" + c.snapshot.SessionID); ok {
+		s := value.(*conversation)
+		s.Lock()
+		if !s.evicted && s.loaded {
+			s.trackInline(o.SpaceID + "/" + o.ID)
+		}
+		s.Unlock()
+	}
+	return nil
 }
 
 func (c *cleanup) OpenInline(ctx context.Context, _, space, id string) (storage.Object, io.ReadCloser, error) {
@@ -956,10 +967,12 @@ func (r *Runtime) RetryUploads(ctx context.Context) error {
 	r.sessions.Range(func(_, value any) bool {
 		s := value.(*conversation)
 		s.Lock()
-		for _, state := range s.runs {
-			if state.needsPublish() {
-				targets = append(targets, pending{sessionID: s.session.ID, conv: s})
-				break
+		if !s.evicted {
+			for _, state := range s.runs {
+				if state.needsPublish() {
+					targets = append(targets, pending{sessionID: s.session.ID, conv: s})
+					break
+				}
 			}
 		}
 		s.Unlock()

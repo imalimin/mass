@@ -836,7 +836,7 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 				tool.ArtifactSize = s.blobs[a.ObjectID].Size
 			}
 			row.Tools = append(row.Tools, tool)
-			r.tools.Store(id+"/"+t.CallID, t)
+			r.storeTool(s, id+"/"+t.CallID, t)
 			r.recordSpilledOutputs(s, t.CallID, t.Result)
 			r.recordToolImages(s, t.Result)
 		}
@@ -1037,6 +1037,7 @@ func (r *Runtime) updateSummary(ctx context.Context, s *conversation, state *run
 		state.pendingSnapshotEvent = nil
 	}
 	state.finished = true
+	s.lastAccess = time.Now()
 	if r.Recorder != nil {
 		r.Recorder.Forget(end.RunID)
 	}

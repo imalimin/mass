@@ -37,6 +37,7 @@ type Runtime struct {
 	Recorder         *trace.Recorder
 	Live             *agui.Live
 	CatalogObject    ObjectLookup
+	SessionIdleTTL   time.Duration
 	sessions         sync.Map
 	inline           sync.Map
 	tools            sync.Map
@@ -46,10 +47,13 @@ type Runtime struct {
 	progress         map[string]*progressTask
 }
 
+const DefaultSessionIdleTTL = 2 * time.Minute
+
 type conversation struct {
 	sync.Mutex
 	lastAccess time.Time
 	logPending bool
+	evicted    bool
 	conversationState
 }
 
@@ -72,6 +76,8 @@ type conversationState struct {
 	publishPlans   map[string]run.CreativityPublishPlan
 	publications   []run.CreativityPublication
 	lastDebugPlan  run.CreativityPublishPlan
+	inlineKeys     map[string]struct{}
+	toolKeys       map[string]struct{}
 	maintenance    bool
 	active         string
 }
@@ -168,15 +174,71 @@ func newConversation() *conversation {
 	}}
 }
 
-// SweepIdleSessions releases replayed history while keeping the same session lock.
+func (s *conversation) trackInline(key string) {
+	if s == nil || key == "" {
+		return
+	}
+	if s.inlineKeys == nil {
+		s.inlineKeys = make(map[string]struct{})
+	}
+	s.inlineKeys[key] = struct{}{}
+}
+
+func (s *conversation) trackTool(key string) {
+	if s == nil || key == "" {
+		return
+	}
+	if s.toolKeys == nil {
+		s.toolKeys = make(map[string]struct{})
+	}
+	s.toolKeys[key] = struct{}{}
+}
+
+func (r *Runtime) rememberFor(s *conversation, space, id, kind string, content any) storage.Ref {
+	ref := r.remember(space, id, kind, content)
+	if s != nil {
+		s.trackInline(space + "/" + id)
+	}
+	return ref
+}
+
+func (r *Runtime) storeTool(s *conversation, key string, tool trace.Tool) {
+	r.tools.Store(key, tool)
+	if s != nil {
+		s.trackTool(key)
+	}
+}
+
+func (r *Runtime) deleteOwnedLocked(s *conversation) {
+	for k := range s.inlineKeys {
+		r.inline.Delete(k)
+	}
+	for k := range s.toolKeys {
+		r.tools.Delete(k)
+	}
+}
+
+func (r *Runtime) sessionIdleTTL() time.Duration {
+	if r.SessionIdleTTL > 0 {
+		return r.SessionIdleTTL
+	}
+	return DefaultSessionIdleTTL
+}
+
+// SweepIdleSessions evicts persisted idle sessions along with all owned inline
+// payloads, tool results, and the session map shell itself.
 func (r *Runtime) SweepIdleSessions(now time.Time) {
-	idleBefore := now.Add(-5 * time.Minute)
-	r.sessions.Range(func(_, value any) bool {
+	idleBefore := now.Add(-r.sessionIdleTTL())
+	r.sessions.Range(func(key, value any) bool {
 		s := value.(*conversation)
 		if !s.TryLock() {
 			return true
 		}
 		defer s.Unlock()
+		if s.evicted {
+			r.sessions.CompareAndDelete(key, value)
+			return true
+		}
 		if !s.loaded || !s.persisted || !s.cacheReady || s.logPending || s.active != "" ||
 			s.maintenance || s.lastAccess.After(idleBefore) {
 			return true
@@ -186,7 +248,10 @@ func (r *Runtime) SweepIdleSessions(now time.Time) {
 				return true
 			}
 		}
+		r.deleteOwnedLocked(s)
 		s.conversationState = conversationState{}
+		s.evicted = true
+		r.sessions.CompareAndDelete(key, value)
 		return true
 	})
 }
@@ -223,12 +288,30 @@ func (r *Runtime) loadConversation(ctx context.Context, s *conversation, space, 
 	}
 	replay.inline.Range(func(key, value any) bool {
 		r.inline.Store(key, value)
+		if k, ok := key.(string); ok {
+			next.trackInline(k)
+		}
 		return true
 	})
 	replay.tools.Range(func(key, value any) bool {
 		r.tools.Store(key, value)
+		if k, ok := key.(string); ok {
+			next.trackTool(k)
+		}
 		return true
 	})
+	// Release any inline/tool keys owned by the previous state that are no longer
+	// referenced after reload.
+	for k := range s.inlineKeys {
+		if _, keep := next.inlineKeys[k]; !keep {
+			r.inline.Delete(k)
+		}
+	}
+	for k := range s.toolKeys {
+		if _, keep := next.toolKeys[k]; !keep {
+			r.tools.Delete(k)
+		}
+	}
 	next.records, next.loaded, next.persisted, next.syncedSeq = log.Records, true, true, remoteSeq
 	s.conversationState = next.conversationState
 	return nil
@@ -249,9 +332,19 @@ func (r *Runtime) lock(ctx context.Context, space, id string) (*conversation, er
 			return nil, notFound(err)
 		}
 	}
-	value, _ := r.sessions.LoadOrStore(space+"/"+id, &conversation{})
-	s := value.(*conversation)
-	s.Lock()
+	key := space + "/" + id
+	var s *conversation
+	for {
+		value, _ := r.sessions.LoadOrStore(key, &conversation{})
+		s = value.(*conversation)
+		s.Lock()
+		if s.evicted {
+			s.Unlock()
+			r.sessions.CompareAndDelete(key, value)
+			continue
+		}
+		break
+	}
 	s.lastAccess = time.Now()
 	if !s.loaded || (hasDB && remoteSeq > s.syncedSeq) {
 		if err := r.loadConversation(ctx, s, space, id, remoteSeq); err != nil {
@@ -557,7 +650,7 @@ func (r *Runtime) restoreCreated(s *conversation, d sessionlog.Created) {
 		}
 	}
 	s.definition = d.Definition.Runtime(d.AgentID, d.VersionID)
-	ref := r.remember(d.SpaceID, stable(d.SessionID, "definition"), "session.definition", s.definition)
+	ref := r.rememberFor(s, d.SpaceID, stable(d.SessionID, "definition"), "session.definition", s.definition)
 	ref.Role = "definition"
 	s.session = run.Session{ID: d.SessionID, SpaceID: d.SpaceID, ActorID: d.ActorID, Title: d.Title, Creativity: d.Creativity, DraftRevision: d.DraftRevision,
 		AgentSourceSpaceID: d.AgentSourceSpaceID, AgentName: d.AgentName,
@@ -572,7 +665,7 @@ func (r *Runtime) restoreCreated(s *conversation, d sessionlog.Created) {
 }
 
 func (r *Runtime) restoreAccepted(s *conversation, d sessionlog.Accepted) {
-	ref := r.remember(s.session.SpaceID, stable(d.RunID, "user"), "user.message", []byte(d.Message.Text))
+	ref := r.rememberFor(s, s.session.SpaceID, stable(d.RunID, "user"), "user.message", []byte(d.Message.Text))
 	ref.Role = "content"
 	e := journal.New(d.ActorID, "user.message.accepted", "", journal.UserMessageData{
 		ID: d.MessageID, ContentID: ref.ObjectID, Attachments: d.Message.Attachments}, ref)
@@ -651,7 +744,7 @@ func (r *Runtime) restoreStep(s *conversation, d sessionlog.Step) {
 	}
 	if d.Context != nil {
 		v := d.Context
-		ref := r.remember(s.session.SpaceID, stable(v.EventID, "projection"), "context.projection", v)
+		ref := r.rememberFor(s, s.session.SpaceID, stable(v.EventID, "projection"), "context.projection", v)
 		ref.Role = "projection"
 		e := journal.New(a, "context.projected", d.RunID, journal.ProjectionData{ID: v.ID, ContentID: ref.ObjectID,
 			Fingerprint: v.Fingerprint, Through: v.Spec.Through, Counter: v.Spec.Counter, Epoch: v.Spec.Epoch,
@@ -688,14 +781,14 @@ func (r *Runtime) restoreStep(s *conversation, d sessionlog.Step) {
 	}
 	reply := run.Reply{MessageID: d.MessageID, Message: run.Message{Role: "assistant", Content: d.Model.Text, ToolCalls: messageCalls, Native: d.NativeMessage},
 		FinishReason: d.Model.FinishReason, Usage: usage, Observation: observation, ResponseEventID: d.EventID, Source: "ark"}
-	ref := r.remember(s.session.SpaceID, stable(d.EventID, "response"), "model.response", reply)
+	ref := r.rememberFor(s, s.session.SpaceID, stable(d.EventID, "response"), "model.response", reply)
 	ref.Role = "response"
 	res := journal.New(a, "model.response.completed", d.RunID, journal.ResponseData{AttemptID: d.AttemptID, MessageID: d.MessageID,
 		ContentID: ref.ObjectID, FinishReason: d.Model.FinishReason, Usage: usage, Observation: observation, Calls: journal.ResponseCalls(messageCalls), Preview: preview(d.Model.Text)}, ref)
 	res.EventID, res.OccurredAt, res.CausationID = d.EventID, when, d.StartID
 	s.append(res)
 	for _, tool := range d.Tools {
-		r.tools.Store(d.RunID+"/"+tool.CallID, trace.Tool{CallID: tool.CallID, NativeCallID: tool.ToolCallID, Name: tool.Name,
+		r.storeTool(s, d.RunID+"/"+tool.CallID, trace.Tool{CallID: tool.CallID, NativeCallID: tool.ToolCallID, Name: tool.Name,
 			Status: tool.Status, DurationMS: tool.DurationMS, Result: tool.Result})
 		r.recordSpilledOutputs(s, tool.CallID, tool.Result)
 		r.recordToolImages(s, tool.Result)
@@ -741,7 +834,7 @@ func (r *Runtime) restoreSummary(s *conversation, replay *sessionlog.SummaryRepl
 	if err := replay.Rebase(&d.Summary, sequences); err != nil {
 		return err
 	}
-	ref := r.remember(s.session.SpaceID, d.ContentID, "context.summary", d.Summary)
+	ref := r.rememberFor(s, s.session.SpaceID, d.ContentID, "context.summary", d.Summary)
 	ref.Role = "summary"
 	*replay = sessionlog.SummaryReplay{Ref: &ref, Through: d.Summary.Through}
 	e := journal.NewSummary(s.session.ActorID, d.RunID, d.Summary, ref)
@@ -780,7 +873,7 @@ func (r *Runtime) restoreWaiting(s *conversation, d sessionlog.Waiting) error {
 		ref.Key = r.workspaceKey(s, spec.ID)
 		ref.URI = r.Log.Blobs.URI(ref.Key)
 		s.blobs[archiveID] = ref
-		r.remember(s.session.SpaceID, manifestID, "workspace.manifest", spec.Manifest)
+		r.rememberFor(s, s.session.SpaceID, manifestID, "workspace.manifest", spec.Manifest)
 		snapshot := storage.Snapshot{ID: spec.ID, SpaceID: s.session.SpaceID, SessionID: s.session.ID, SourceRunID: d.RunID,
 			BaseSnapshotID: v.BaseSnapshotID, ObjectID: archiveID, ManifestRef: manifestID, SHA256: spec.ArchiveSHA256, URI: ref.URI, FormatVersion: 1}
 		s.snapshots[spec.ID] = snapshot
@@ -806,7 +899,7 @@ func (r *Runtime) restoreAnswered(s *conversation, d sessionlog.Answered) error 
 	if state == nil {
 		return storage.ErrIntegrity
 	}
-	r.tools.Store(d.RunID+"/"+d.CallID, trace.Tool{
+	r.storeTool(s, d.RunID+"/"+d.CallID, trace.Tool{
 		CallID:       d.CallID,
 		NativeCallID: d.ToolCallID,
 		Name:         run.AskUserTool,

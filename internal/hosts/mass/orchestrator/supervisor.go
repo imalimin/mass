@@ -42,6 +42,8 @@ type Supervisor struct {
 	Finisher       Finisher
 	NewRunner      func(context.Context, run.Snapshot, time.Time, []string) (Runner, error)
 	CleanupTimeout time.Duration
+	MaxConcurrent  int
+	OnDone         func()
 	mu             sync.Mutex
 	active         map[string]context.CancelCauseFunc
 	wg             sync.WaitGroup
@@ -57,16 +59,35 @@ func (s *Supervisor) Start(parent context.Context, v run.View) bool {
 		s.mu.Unlock()
 		return false
 	}
+	if s.MaxConcurrent > 0 && len(s.active) >= s.MaxConcurrent {
+		s.mu.Unlock()
+		return false
+	}
 	ctx, cancel := context.WithCancelCause(parent)
 	s.active[v.ID] = cancel
 	s.wg.Add(1)
 	s.mu.Unlock()
 	go func() {
 		defer s.wg.Done()
-		defer func() { s.mu.Lock(); delete(s.active, v.ID); s.mu.Unlock(); cancel(nil) }()
+		defer func() {
+			s.mu.Lock()
+			delete(s.active, v.ID)
+			onDone := s.OnDone
+			s.mu.Unlock()
+			cancel(nil)
+			if onDone != nil {
+				onDone()
+			}
+		}()
 		s.run(ctx, v)
 	}()
 	return true
+}
+
+func (s *Supervisor) ActiveCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.active)
 }
 
 func (s *Supervisor) Cancel(id string) {

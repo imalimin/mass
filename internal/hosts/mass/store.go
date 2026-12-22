@@ -2,6 +2,7 @@ package mass
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -106,6 +107,13 @@ type anchoredNotice struct {
 	record                harness.Record
 }
 
+const defaultStoreCacheMaxBytes int64 = 16 << 20
+
+type cachedObject struct {
+	key string
+	raw []byte
+}
+
 // Store bridges pkg/harness.RunStore to MASS's journal.Journal, resource.ContentStore,
 // trace.Recorder, and optional *storearchive.Runtime. It supports both archived
 // session.jsonl mode and SQL-only mariadb.Store mode.
@@ -119,9 +127,13 @@ type Store struct {
 	MissingLocalFiles []string
 	DefaultSource     string
 	State             *runState
+	CacheMaxBytes     int64
 
-	cacheMu sync.Mutex
-	cache   map[string][]byte
+	cacheMu       sync.Mutex
+	cache         map[string]*list.Element
+	cacheOrder    *list.List
+	cacheBytes    int64
+	projMetaCache map[string]harness.ProjectionMeta
 
 	noticeMu        sync.Mutex
 	lastAssistantID string
@@ -167,9 +179,18 @@ func (s *Store) snapshotRunNotices() []anchoredNotice {
 	return out
 }
 
+func (s *Store) cacheMaxBytes() int64 {
+	if s.CacheMaxBytes > 0 {
+		return s.CacheMaxBytes
+	}
+	return defaultStoreCacheMaxBytes
+}
+
 func (s *Store) readContent(ctx context.Context, objectID string, maxBytes int64) ([]byte, error) {
 	s.cacheMu.Lock()
-	if raw, ok := s.cache[objectID]; ok {
+	if el, ok := s.cache[objectID]; ok {
+		s.cacheOrder.MoveToFront(el)
+		raw := el.Value.(*cachedObject).raw
 		s.cacheMu.Unlock()
 		return raw, nil
 	}
@@ -180,13 +201,65 @@ func (s *Store) readContent(ctx context.Context, objectID string, maxBytes int64
 		return nil, mapDomainError(err)
 	}
 
-	s.cacheMu.Lock()
-	if s.cache == nil {
-		s.cache = make(map[string][]byte)
+	limit := s.cacheMaxBytes()
+	size := int64(len(raw))
+	if size <= limit {
+		s.cacheMu.Lock()
+		if s.cache == nil {
+			s.cache = make(map[string]*list.Element)
+			s.cacheOrder = list.New()
+		}
+		if el, ok := s.cache[objectID]; ok {
+			s.cacheOrder.MoveToFront(el)
+			old := el.Value.(*cachedObject)
+			s.cacheBytes += size - int64(len(old.raw))
+			old.raw = raw
+		} else {
+			el := s.cacheOrder.PushFront(&cachedObject{key: objectID, raw: raw})
+			s.cache[objectID] = el
+			s.cacheBytes += size
+		}
+		for s.cacheBytes > limit && s.cacheOrder.Len() > 0 {
+			tail := s.cacheOrder.Back()
+			entry := tail.Value.(*cachedObject)
+			s.cacheOrder.Remove(tail)
+			delete(s.cache, entry.key)
+			s.cacheBytes -= int64(len(entry.raw))
+		}
+		s.cacheMu.Unlock()
 	}
-	s.cache[objectID] = raw
-	s.cacheMu.Unlock()
 	return raw, nil
+}
+
+func (s *Store) readProjectionMeta(ctx context.Context, contentID string) (*harness.ProjectionMeta, bool) {
+	s.cacheMu.Lock()
+	if m, ok := s.projMetaCache[contentID]; ok {
+		s.cacheMu.Unlock()
+		cp := m
+		return &cp, true
+	}
+	s.cacheMu.Unlock()
+
+	_, praw, err := s.Content.ReadObjectBytes(ctx, s.Snapshot.ActorID, s.Snapshot.SpaceID, contentID, 32<<20)
+	if err != nil {
+		return nil, false
+	}
+	var prev run.Prepared
+	if json.Unmarshal(praw, &prev) != nil {
+		return nil, false
+	}
+	m := runPreparedToMeta(prev)
+	if m.ModelSHA256 == journal.Digest(s.Snapshot.Definition.Model) {
+		m.ModelSHA256 = harness.Digest(harnessModelConfig(s.Snapshot))
+	}
+	s.cacheMu.Lock()
+	if s.projMetaCache == nil {
+		s.projMetaCache = make(map[string]harness.ProjectionMeta)
+	}
+	s.projMetaCache[contentID] = m
+	s.cacheMu.Unlock()
+	cp := m
+	return &cp, true
 }
 
 func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, error) {
@@ -464,15 +537,8 @@ func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, er
 			var projMeta *harness.ProjectionMeta
 			if projEvID := attemptProj[d.AttemptID]; projEvID != "" {
 				if pd, ok := projections[projEvID]; ok && pd.ContentID != "" {
-					if praw, perr := s.readContent(ctx, pd.ContentID, 32<<20); perr == nil {
-						var prev run.Prepared
-						if json.Unmarshal(praw, &prev) == nil {
-							m := runPreparedToMeta(prev)
-							if m.ModelSHA256 == journal.Digest(s.Snapshot.Definition.Model) {
-								m.ModelSHA256 = harness.Digest(harnessModelConfig(s.Snapshot))
-							}
-							projMeta = &m
-						}
+					if m, ok := s.readProjectionMeta(ctx, pd.ContentID); ok {
+						projMeta = m
 					}
 				}
 			}

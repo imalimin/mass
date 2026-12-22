@@ -72,7 +72,8 @@ func (r *Runtime) CopySession(ctx context.Context, target storage.BlobStore, pre
 		return 0, err
 	}
 	s := newConversation()
-	if err := origin.rehydrate(s, lines); err != nil {
+	replay := &Runtime{Log: origin.Log}
+	if err := replay.rehydrate(s, lines); err != nil {
 		return 0, err
 	}
 	if s.session.SpaceID != space || s.session.ID != session || s.active != "" {

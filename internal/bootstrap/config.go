@@ -67,6 +67,8 @@ type Config struct {
 	Runtime struct {
 		WorkspaceTempRoot string        `yaml:"workspace_temp_root"`
 		SnapshotTimeout   time.Duration `yaml:"snapshot_timeout"`
+		SessionIdleTTL    time.Duration `yaml:"session_idle_ttl"`
+		MaxConcurrentRuns int           `yaml:"max_concurrent_runs"`
 		Context           struct {
 			EmergencyTargetPercent int    `yaml:"emergency_target_percent"`
 			ReasoningPolicy        string `yaml:"reasoning_policy"`
@@ -150,6 +152,8 @@ func ParseConfig(data []byte) (Config, error) {
 	c.TOS.MultipartPartSize = tos.DefaultMultipartPartSize
 	c.TOS.MultipartConcurrency = tos.DefaultMultipartConcurrency
 	c.LLM.Timeout = ark.DefaultTimeout
+	c.Runtime.SessionIdleTTL = 2 * time.Minute
+	c.Runtime.MaxConcurrentRuns = 16
 	c.Runtime.Context.EmergencyTargetPercent = run.DefaultEmergencyTargetPercent
 	c.Runtime.Context.ReasoningPolicy = run.DefaultReasoningPolicy
 	c.Runtime.Context.MaxToolImages = run.DefaultMaxToolImages
@@ -228,6 +232,12 @@ func (c Config) ValidateService() error {
 	}
 	if c.HTTP.ShutdownTimeout <= 0 || c.Auth.SessionTTL < time.Second || c.Runtime.SnapshotTimeout <= 0 {
 		return errors.New("timeouts must be positive")
+	}
+	if c.Runtime.SessionIdleTTL <= 0 {
+		return errors.New("runtime.session_idle_ttl must be positive")
+	}
+	if c.Runtime.MaxConcurrentRuns < 1 || c.Runtime.MaxConcurrentRuns > 1024 {
+		return errors.New("runtime.max_concurrent_runs must be between 1 and 1024")
 	}
 	if !filepath.IsAbs(c.Runtime.WorkspaceTempRoot) || filepath.Clean(c.Runtime.WorkspaceTempRoot) == string(filepath.Separator) {
 		return errors.New("workspace_temp_root must be an absolute dedicated directory")

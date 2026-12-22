@@ -77,7 +77,9 @@ func TestConfig(t *testing.T) {
 		{"global_model_url_removed", strings.Replace(string(data), "  framework: \"eino\"", "  base_url_env: MODEL_URL\n  framework: \"eino\"", 1)},
 		{"multiple_documents", string(data) + "---\nhttp: {}\n"},
 		{"duplicate", string(data) + "http: {}\n"},
-		{"run_concurrency_removed", strings.Replace(string(data), "runtime:\n", "runtime:\n  max_concurrent_runs: 4\n", 1)},
+		{"nonpositive_max_concurrent_runs", strings.Replace(string(data), "runtime:\n", "runtime:\n  max_concurrent_runs: 0\n", 1)},
+		{"excessive_max_concurrent_runs", strings.Replace(string(data), "runtime:\n", "runtime:\n  max_concurrent_runs: 1025\n", 1)},
+		{"nonpositive_session_idle_ttl", strings.Replace(string(data), "runtime:\n", "runtime:\n  session_idle_ttl: 0s\n", 1)},
 		{"nonpositive_model_timeout", strings.Replace(string(data), `timeout: "30m"`, `timeout: "0s"`, 1)},
 		{"insecure_remote_cookie", strings.Replace(string(data), "http://127.0.0.1:8080", "http://example.com", 1)},
 		{"relative_workspace", strings.Replace(string(data), "/tmp/mass-workspaces", "relative", 1)},
@@ -107,6 +109,27 @@ func TestModelTimeoutConfiguration(t *testing.T) {
 		if err != nil || config.LLM.Timeout != tc.want {
 			t.Fatalf("model timeout = %s, want %s, err = %v", config.LLM.Timeout, tc.want, err)
 		}
+	}
+}
+
+func TestRuntimeMemoryLimitsConfig(t *testing.T) {
+	def, err := ParseConfig([]byte("runtime:\n  workspace_temp_root: /tmp/mass\n"))
+	if err != nil {
+		t.Fatalf("ParseConfig defaults: %v", err)
+	}
+	if def.Runtime.SessionIdleTTL != 2*time.Minute {
+		t.Fatalf("default session_idle_ttl = %s, want 2m", def.Runtime.SessionIdleTTL)
+	}
+	if def.Runtime.MaxConcurrentRuns != 16 {
+		t.Fatalf("default max_concurrent_runs = %d, want 16", def.Runtime.MaxConcurrentRuns)
+	}
+
+	custom, err := ParseConfig([]byte("runtime:\n  session_idle_ttl: 90s\n  max_concurrent_runs: 8\n"))
+	if err != nil {
+		t.Fatalf("ParseConfig custom: %v", err)
+	}
+	if custom.Runtime.SessionIdleTTL != 90*time.Second || custom.Runtime.MaxConcurrentRuns != 8 {
+		t.Fatalf("unexpected custom runtime config: ttl=%s max_concurrent=%d", custom.Runtime.SessionIdleTTL, custom.Runtime.MaxConcurrentRuns)
 	}
 }
 

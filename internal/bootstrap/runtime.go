@@ -242,8 +242,9 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 	}
 	finisher := &resource.Finisher{Scope: scope, Content: content, Workspaces: workspaces, Timeout: c.Runtime.SnapshotTimeout, DiagnosticLog: diagnosticLog}
 	snapshots.DiagnosticLog = diagnosticLog
-	supervisorService := &orchestrator.Supervisor{Guard: auth, Coordinator: coordinator, Workspaces: workspaceService, Finisher: finisher, CleanupTimeout: c.Runtime.SnapshotTimeout + 5*time.Second, DiagnosticLog: diagnosticLog}
-	schedulerService := &orchestrator.Scheduler{Repo: coordinator, Launcher: supervisorService, Logger: logger}
+	supervisorService := &orchestrator.Supervisor{Guard: auth, Coordinator: coordinator, Workspaces: workspaceService, Finisher: finisher, CleanupTimeout: c.Runtime.SnapshotTimeout + 5*time.Second, MaxConcurrent: c.Runtime.MaxConcurrentRuns, DiagnosticLog: diagnosticLog}
+	schedulerService := &orchestrator.Scheduler{Repo: coordinator, Launcher: supervisorService, Logger: logger, MaxConcurrent: c.Runtime.MaxConcurrentRuns}
+	supervisorService.OnDone = schedulerService.Notify
 	runtimeLogger := logger.With("node_id", lease.ID, "pid", os.Getpid())
 	fault := func(err error) {
 		active := supervisorService.ActiveIDs()
@@ -605,9 +606,13 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		lastStaleRecovery := time.Now()
 		lastCacheSweep := time.Time{}
 		lastSessionSweep := time.Time{}
+		sessionSweepInterval := 30 * time.Second
+		if c.Runtime.SessionIdleTTL > 0 && c.Runtime.SessionIdleTTL/4 < sessionSweepInterval {
+			sessionSweepInterval = max(time.Second, c.Runtime.SessionIdleTTL/4)
+		}
 		for {
 			ready := saveTraces(ctx)
-			if sessions != nil && time.Since(lastSessionSweep) >= time.Minute {
+			if sessions != nil && time.Since(lastSessionSweep) >= sessionSweepInterval {
 				lastSessionSweep = time.Now()
 				sessions.SweepIdleSessions(lastSessionSweep)
 			}

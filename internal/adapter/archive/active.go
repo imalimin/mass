@@ -38,7 +38,7 @@ func (a *activeRun) lockLoaded(ctx context.Context, space, session string) (*con
 	if value, ok := a.sessions.Load(space + "/" + session); ok {
 		s := value.(*conversation)
 		s.Lock()
-		if s.loaded && s.active == a.snapshot.ID {
+		if !s.evicted && s.loaded && s.active == a.snapshot.ID {
 			s.lastAccess = time.Now()
 			return s, nil
 		}
@@ -141,6 +141,24 @@ func (a *activeRun) Object(ctx context.Context, _, space, id string, committed b
 	}
 	ref, err = a.CatalogObject(ctx, space, id)
 	return ref.Metadata(), err
+}
+
+func (a *activeRun) StoreInline(ctx context.Context, o storage.Object, raw []byte) error {
+	if err := a.within(ctx, o.SpaceID); err != nil {
+		return err
+	}
+	if err := a.Runtime.StoreInline(ctx, o, raw); err != nil {
+		return err
+	}
+	if value, ok := a.sessions.Load(o.SpaceID + "/" + a.snapshot.SessionID); ok {
+		s := value.(*conversation)
+		s.Lock()
+		if !s.evicted && s.loaded {
+			s.trackInline(o.SpaceID + "/" + o.ID)
+		}
+		s.Unlock()
+	}
+	return nil
 }
 
 func (a *activeRun) OpenInline(ctx context.Context, _, space, id string) (storage.Object, io.ReadCloser, error) {

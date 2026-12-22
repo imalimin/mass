@@ -106,10 +106,11 @@ type Repository interface {
 // Write calls use the original actor. Reads receive only IDs returned by those
 // calls for the current case, never IDs supplied by an HTTP request.
 type Calls struct {
-	CheckAgent       func(ctx context.Context, actor, space, agent, version string) error
-	Create           func(ctx context.Context, actor, space string, in sessionapp.CreateInput) (run.Session, error)
-	UploadAttachment func(ctx context.Context, actor, space, session, name, media string, source io.Reader) (run.Attachment, error)
-	Submit           func(ctx context.Context, actor, space, session string, in sessionapp.SubmitInput) (run.View, error)
-	Run              func(ctx context.Context, space, session, id string) (run.View, error)
-	Diagnostics      func(ctx context.Context, space, session string, ids []string) ([]json.RawMessage, error)
+	CheckAgent        func(ctx context.Context, actor, space, agent, version string) error
+	Create            func(ctx context.Context, actor, space string, in sessionapp.CreateInput) (run.Session, error)
+	UploadAttachment  func(ctx context.Context, actor, space, session, name, media string, source io.Reader) (run.Attachment, error)
+	Submit            func(ctx context.Context, actor, space, session string, in sessionapp.SubmitInput) (run.View, error)
+	Run               func(ctx context.Context, space, session, id string) (run.View, error)
+	Diagnostics       func(ctx context.Context, space, session string, ids []string) ([]json.RawMessage, error)
+	StreamDiagnostics func(ctx context.Context, space, session string, ids []string, fn func(json.RawMessage) error) error
 }

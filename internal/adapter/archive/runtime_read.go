@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -368,6 +369,20 @@ func (r *Runtime) Diagnostics(ctx context.Context, actor, session, id string) ([
 	return sessionlog.Diagnostic(records, id)
 }
 
+// OpenRemoteDiagnostics opens the remote session.jsonl stream for line-by-line
+// diagnostic redaction and HTTP streaming without buffering the full log in RAM.
+func (r *Runtime) OpenRemoteDiagnostics(ctx context.Context, actor, session, id string) (io.ReadCloser, string, error) {
+	space, session, err := r.DiagnosticScope(ctx, actor, session, id)
+	if err != nil {
+		return nil, "", err
+	}
+	rc, err := r.Log.OpenRemote(ctx, space, session)
+	if err != nil {
+		return nil, "", notFound(err)
+	}
+	return rc, id, nil
+}
+
 // AcceptedRunDiagnostics exposes only the accepted Runs of the current case.
 func (r *Runtime) AcceptedRunDiagnostics(ctx context.Context, space, session string, ids []string) ([]json.RawMessage, error) {
 	if len(ids) == 0 {
@@ -389,6 +404,37 @@ func (r *Runtime) AcceptedRunDiagnostics(ctx context.Context, space, session str
 		return nil, err
 	}
 	return sessionlog.DiagnosticForRuns(records, ids)
+}
+
+// StreamAcceptedRunRecords validates accepted Run IDs and streams remote
+// session.jsonl records for those runs one line at a time without loading the
+// full file or redacting unused fields.
+func (r *Runtime) StreamAcceptedRunRecords(ctx context.Context, space, session string, ids []string, fn func(json.RawMessage) error) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	s, err := r.lock(ctx, space, session)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if s.runs[id] == nil {
+			s.Unlock()
+			return identity.ErrNotFound
+		}
+	}
+	s.Unlock()
+	rc, err := r.Log.OpenRemote(ctx, space, session)
+	if err != nil {
+		return notFound(err)
+	}
+	defer rc.Close()
+	return sessionlog.Scan(ctx, rc, func(h sessionlog.Header, raw json.RawMessage) error {
+		if !slices.Contains(ids, h.RunID) {
+			return nil
+		}
+		return fn(raw)
+	})
 }
 
 func (r *Runtime) readDiagnosticRecords(ctx context.Context, space, session string) ([]json.RawMessage, error) {

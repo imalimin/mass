@@ -72,7 +72,7 @@ func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) e
 	}
 	defer workspaces.Close()
 	objects := &archive.Objects{Authorize: store.CheckAccess}
-	sessions := &archive.Runtime{DB: store, Objects: objects, Log: &sessionlog.Store{
+	sessions := &archive.Runtime{DB: store, Objects: objects, SessionIdleTTL: c.Runtime.SessionIdleTTL, Log: &sessionlog.Store{
 		Root: filepath.Join(workspaces.LocalPath(), ".sessions"), Prefix: c.TOS.Prefix, Blobs: blobs}}
 	sessions.DiagnosticLog = diagnostic.NewStore(sessions.Log.Root, sessions.Log.Prefix, blobs, logger)
 	content := &resource.ContentStore{Repo: objects, Blobs: blobs, Prefix: c.TOS.Prefix, MaxBytes: storage.MaxContentObjectBytes, Inline: sessions}
@@ -130,11 +130,12 @@ func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) e
 				}
 				return nil
 			},
-			Create:           runtimeOptions.Service.Create,
-			UploadAttachment: runtimeOptions.Service.UploadAttachment,
-			Submit:           runtimeOptions.Service.Submit,
-			Run:              sessions.AcceptedRunStatus,
-			Diagnostics:      sessions.AcceptedRunDiagnostics,
+			Create:            runtimeOptions.Service.Create,
+			UploadAttachment:  runtimeOptions.Service.UploadAttachment,
+			Submit:            runtimeOptions.Service.Submit,
+			Run:               sessions.AcceptedRunStatus,
+			Diagnostics:       sessions.AcceptedRunDiagnostics,
+			StreamDiagnostics: sessions.StreamAcceptedRunRecords,
 		},
 	}
 	evaluations.Start(ctx)

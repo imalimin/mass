@@ -70,9 +70,11 @@ func ValidateDatasetForSpace(space string, in DatasetInput) error {
 	}
 	return nil
 }
+
+const MaxExperimentConcurrency = 64
+
 func validateExperiment(in ExperimentInput) error {
-	const maxStoredConcurrency = 1<<16 - 1 // evaluation_experiments.concurrency is SMALLINT UNSIGNED.
-	if !storage.ValidShortID(in.DatasetID) || !storage.ValidShortID(in.AgentID) || !storage.ValidID(in.AgentVersionID) || !keyPattern.MatchString(in.Key) || in.Concurrency < 1 || in.Concurrency > maxStoredConcurrency {
+	if !storage.ValidShortID(in.DatasetID) || !storage.ValidShortID(in.AgentID) || !storage.ValidID(in.AgentVersionID) || !keyPattern.MatchString(in.Key) || in.Concurrency < 1 || in.Concurrency > MaxExperimentConcurrency {
 		return identity.ErrInvalid
 	}
 	return nil

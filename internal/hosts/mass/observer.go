@@ -72,6 +72,9 @@ func (o *Observer) Emit(ctx context.Context, ev harness.Event) {
 			return
 		}
 		prepared := harnessPreparedToRun(o.Snapshot, *ev.Projection)
+		// Strip large prompt payloads before inline persistence; session.jsonl and
+		// history replay only consume ProjectionMeta headers, never Messages/Tools.
+		prepared.Messages, prepared.Tools = nil, nil
 		raw, _ := json.Marshal(prepared)
 		obj, err := o.Content.Put(ctx, o.Snapshot.ActorID, o.Snapshot.SpaceID, uuid.NewString(), "context.projection", "application/json", bytes.NewReader(raw))
 		if err != nil {

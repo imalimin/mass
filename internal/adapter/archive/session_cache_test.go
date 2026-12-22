@@ -12,13 +12,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/imalimin/mass/internal/adapter/mariadb"
+	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
+	"github.com/imalimin/mass/internal/resource/trace"
 	"github.com/imalimin/mass/tests/fakes"
 )
 
@@ -211,5 +214,102 @@ func TestPendingSessionCommitPinsIdleHistory(t *testing.T) {
 	rt.SweepIdleSessions(time.Now())
 	if conv.loaded {
 		t.Fatal("uploaded history remained pinned")
+	}
+}
+
+func TestSweepIdleSessionsEvictsSessionsInlineAndTools(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+	space, id, runID, actor := storage.NewShortID(), storage.NewShortID(), storage.NewShortID(), storage.NewShortID()
+	blobs := &checksumTestBlobs{Blobs: fakes.NewBlobs()}
+	logRoot := t.TempDir()
+	writer := &sessionlog.Store{Root: logRoot, Blobs: blobs}
+	callID := uuid.NewString()
+	projEventID := uuid.NewString()
+	if err := writer.Save(ctx, space, id, nil,
+		sessionlog.Created{
+			Header:        sessionlog.Header{Seq: 1, Type: sessionlog.SessionCreated, Role: "system"},
+			SchemaVersion: 1, SpaceID: space, SessionID: id, ActorID: actor, EventID: uuid.NewString(), CreatedAt: now,
+		},
+		sessionlog.Accepted{
+			Header:  sessionlog.Header{Seq: 2, Type: sessionlog.RunAccepted, Role: "user", RunID: runID},
+			ActorID: actor, EventID: uuid.NewString(), UserEventID: uuid.NewString(), MessageID: uuid.NewString(),
+			Message: sessionlog.Message{Text: "hello"}, AcceptedAt: now,
+		},
+		sessionlog.Step{
+			Header: sessionlog.Header{Seq: 3, Type: sessionlog.ModelStep, Role: "assistant", RunID: runID},
+			Step:   1, AttemptID: uuid.NewString(), Purpose: "task", StartedAt: now,
+			StartID: uuid.NewString(), EventID: uuid.NewString(), MessageID: uuid.NewString(),
+			ProjectionEventID: projEventID,
+			Context:           &run.Prepared{ID: uuid.NewString(), EventID: projEventID},
+			Model: trace.Model{
+				Status: "succeeded", Text: "done", FinishReason: "stop",
+				ToolCalls: []run.NativeToolCall{{ID: "native-1", Type: "function", Function: run.NativeFunctionCall{Name: "read_file", Arguments: `{"path":"a.go"}`}}},
+			},
+			Tools: []sessionlog.Tool{{
+				Role: "tool", ToolCallID: "native-1", CallID: callID, Name: "read_file",
+				Status: "completed", Result: json.RawMessage(`{"status":"completed"}`),
+			}},
+		},
+		sessionlog.Finished{
+			Header: sessionlog.Header{Seq: 4, Type: sessionlog.RunFinished, Role: "system", RunID: runID},
+			Status: "succeeded", EventID: uuid.NewString(), FinishedAt: now,
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Upload(ctx, space, id); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := &Runtime{
+		SessionIdleTTL: 2 * time.Minute,
+		Log:            &sessionlog.Store{Root: t.TempDir(), Blobs: blobs},
+	}
+	s, err := rt.lock(ctx, space, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.lastAccess = now
+	s.Unlock()
+
+	countSyncMap := func(m *sync.Map) int {
+		n := 0
+		m.Range(func(_, _ any) bool { n++; return true })
+		return n
+	}
+	if countSyncMap(&rt.sessions) != 1 || countSyncMap(&rt.inline) == 0 || countSyncMap(&rt.tools) != 1 {
+		t.Fatalf("expected populated maps before sweep: sessions=%d inline=%d tools=%d",
+			countSyncMap(&rt.sessions), countSyncMap(&rt.inline), countSyncMap(&rt.tools))
+	}
+
+	// Within the 2-minute idle TTL, everything must stay resident.
+	rt.SweepIdleSessions(now.Add(time.Minute))
+	if countSyncMap(&rt.sessions) != 1 || countSyncMap(&rt.inline) == 0 || countSyncMap(&rt.tools) != 1 {
+		t.Fatalf("session evicted before idle TTL: sessions=%d inline=%d tools=%d",
+			countSyncMap(&rt.sessions), countSyncMap(&rt.inline), countSyncMap(&rt.tools))
+	}
+
+	// Past the 2-minute TTL, sessions shell, inline payloads, and tools must all be deleted.
+	rt.SweepIdleSessions(now.Add(2*time.Minute + time.Second))
+	if countSyncMap(&rt.sessions) != 0 || countSyncMap(&rt.inline) != 0 || countSyncMap(&rt.tools) != 0 {
+		t.Fatalf("expected all maps empty after eviction: sessions=%d inline=%d tools=%d",
+			countSyncMap(&rt.sessions), countSyncMap(&rt.inline), countSyncMap(&rt.tools))
+	}
+
+	// Subsequent access must cleanly reload from disk cache without extra TOS GETs.
+	getsBefore := blobs.gets
+	reloaded, err := rt.lock(ctx, space, id)
+	if err != nil {
+		t.Fatalf("reload after eviction failed: %v", err)
+	}
+	status := reloaded.runs[runID].view.Status
+	reloaded.Unlock()
+	if status != "succeeded" || blobs.gets != getsBefore {
+		t.Fatalf("reload mismatch: status=%q getsBefore=%d getsAfter=%d", status, getsBefore, blobs.gets)
+	}
+	if countSyncMap(&rt.sessions) != 1 || countSyncMap(&rt.inline) == 0 || countSyncMap(&rt.tools) != 1 {
+		t.Fatalf("expected maps repopulated after reload: sessions=%d inline=%d tools=%d",
+			countSyncMap(&rt.sessions), countSyncMap(&rt.inline), countSyncMap(&rt.tools))
 	}
 }
