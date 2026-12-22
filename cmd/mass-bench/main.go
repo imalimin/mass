@@ -33,26 +33,30 @@ func main() {
 func run(args []string) int {
 	fs := flag.NewFlagSet("mass-bench", flag.ContinueOnError)
 	var (
-		instruction        string
-		instructionFile    string
-		systemPrompt       string
-		workDir            string
-		providerName       string
-		modelID            string
-		baseURL            string
-		timeout            time.Duration
-		cmdTimeout         time.Duration
-		maxSteps           int
-		maxInputTokens     int
-		maxOutputTokens    int
-		maxTotalTokens     int64
-		maxRunOutputTokens int64
-		gatesEnabled       bool
-		contextWindow      int
-		temperature        float64
-		trajectoryPath     string
-		spillDir           string
-		showVersion        bool
+		instruction             string
+		instructionFile         string
+		systemPrompt            string
+		workDir                 string
+		providerName            string
+		modelID                 string
+		baseURL                 string
+		timeout                 time.Duration
+		cmdTimeout              time.Duration
+		maxSteps                int
+		maxInputTokens          int
+		maxOutputTokens         int
+		maxTotalTokens          int64
+		maxRunOutputTokens      int64
+		subagentMaxDepth        int
+		subagentMaxSteps        int
+		subagentMaxOutputTokens int64
+		memLimit                string
+		gatesEnabled            bool
+		contextWindow           int
+		temperature             float64
+		trajectoryPath          string
+		spillDir                string
+		showVersion             bool
 	)
 	fs.StringVar(&instruction, "instruction", "", "Task instruction text (reads stdin if both --instruction and --instruction-file are empty)")
 	fs.StringVar(&instructionFile, "instruction-file", "", "Path to a file containing the task instruction")
@@ -68,6 +72,10 @@ func run(args []string) int {
 	fs.IntVar(&maxOutputTokens, "max-output-tokens", 16384, "Reserved maximum output tokens per step")
 	fs.Int64Var(&maxTotalTokens, "max-total-tokens", 0, "Optional explicit total token budget across the run (0 = derived)")
 	fs.Int64Var(&maxRunOutputTokens, "max-run-output-tokens", gates.DefaultMaxRunOutputTokens, "Cumulative output token hard cap across the run including reasoning tokens (0 = unlimited)")
+	fs.IntVar(&subagentMaxDepth, "subagent-max-depth", 1, "Maximum nested sub-agent depth")
+	fs.IntVar(&subagentMaxSteps, "subagent-max-steps", harness.DefaultSubagentMaxSteps, "Default maximum ReAct steps per run_subagent invocation")
+	fs.Int64Var(&subagentMaxOutputTokens, "subagent-max-output-tokens", harness.DefaultSubagentMaxOutputTokens, "Default cumulative output token cap per run_subagent invocation")
+	fs.StringVar(&memLimit, "mem-limit", "", "Optional Go soft memory limit (e.g. 4GiB; empty auto-detects cgroup 75% or falls back to 4GiB)")
 	fs.BoolVar(&gatesEnabled, "gates", true, "Enable Event-driven Gates runtime guardrails")
 	fs.IntVar(&contextWindow, "context-window", 1000000, "Model context window size")
 	fs.Float64Var(&temperature, "temperature", 0.0, "Model sampling temperature")
@@ -84,6 +92,10 @@ func run(args []string) int {
 	}
 	if strings.TrimSpace(modelID) == "" {
 		fmt.Fprintln(os.Stderr, "error: --model or MASS_MODEL_ID is required")
+		return 2
+	}
+	if _, err := harness.ApplyMemoryLimit(memLimit, harness.DefaultBenchMemoryLimitBytes); err != nil {
+		fmt.Fprintf(os.Stderr, "error: invalid --mem-limit: %v\n", err)
 		return 2
 	}
 	if instructionFile != "" {
@@ -177,14 +189,17 @@ func run(args []string) int {
 			MaxAttempts:     3,
 		},
 		Budget: harness.BudgetConfig{
-			MaxSteps:               maxSteps,
-			Timeout:                timeout,
-			MaxInputTokens:         maxInputTokens,
-			MaxTotalTokens:         maxTotalTokens,
-			Compression:            harness.CompressionSummary,
-			EmergencyTargetPercent: harness.DefaultEmergencyTargetPercent,
-			CommandTimeout:         cmdTimeout,
-			SubagentMaxDepth:       2,
+			MaxSteps:                maxSteps,
+			Timeout:                 timeout,
+			MaxInputTokens:          maxInputTokens,
+			MaxTotalTokens:          maxTotalTokens,
+			MaxRunOutputTokens:      maxRunOutputTokens,
+			Compression:             harness.CompressionSummary,
+			EmergencyTargetPercent:  harness.DefaultEmergencyTargetPercent,
+			CommandTimeout:          cmdTimeout,
+			SubagentMaxDepth:        subagentMaxDepth,
+			SubagentMaxSteps:        subagentMaxSteps,
+			SubagentMaxOutputTokens: subagentMaxOutputTokens,
 		},
 		InitialInput: &harness.UserInput{Text: instruction},
 	})

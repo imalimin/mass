@@ -119,17 +119,27 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (Outcome, error) {
 		e.cfg.Observer.Emit(octx, ev)
 	})
 
+	gateCfg := gates.DefaultConfig()
+	if e.cfg.GateConfig != nil {
+		gateCfg = *e.cfg.GateConfig
+	}
+	effectiveMaxRunOutput := req.Budget.MaxRunOutputTokens
+	if effectiveMaxRunOutput <= 0 && gateCfg.Enabled && gateCfg.Budget.MaxRunOutputTokens > 0 {
+		effectiveMaxRunOutput = gateCfg.Budget.MaxRunOutputTokens
+	}
+
 	ctrl := budget.New(budget.Config{
-		SessionID:      req.SessionID,
-		RunID:          req.RunID,
-		StartedAt:      startedAt,
-		Timeout:        req.Budget.Timeout,
-		MaxSteps:       req.Budget.MaxSteps,
-		StepsCompleted: req.StepsCompleted,
-		MaxInputTokens: req.Budget.MaxInputTokens,
-		MaxOutput:      req.Model.MaxOutputTokens,
-		MaxTotalTokens: req.Budget.MaxTotalTokens,
-		Observer:       wrappedObs,
+		SessionID:          req.SessionID,
+		RunID:              req.RunID,
+		StartedAt:          startedAt,
+		Timeout:            req.Budget.Timeout,
+		MaxSteps:           req.Budget.MaxSteps,
+		StepsCompleted:     req.StepsCompleted,
+		MaxInputTokens:     req.Budget.MaxInputTokens,
+		MaxOutput:          req.Model.MaxOutputTokens,
+		MaxTotalTokens:     req.Budget.MaxTotalTokens,
+		MaxRunOutputTokens: effectiveMaxRunOutput,
+		Observer:           wrappedObs,
 	})
 
 	reg := tool.NewRegistry()
@@ -163,17 +173,26 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (Outcome, error) {
 	if maxDepth <= 0 {
 		maxDepth = 1
 	}
+	subMaxOutput := req.Budget.SubagentMaxOutputTokens
+	if subMaxOutput <= 0 {
+		subMaxOutput = DefaultSubagentMaxOutputTokens
+	}
+	if effectiveMaxRunOutput > 0 && effectiveMaxRunOutput < subMaxOutput {
+		subMaxOutput = effectiveMaxRunOutput
+	}
 	subRunner := &subagent.Runner{
-		ParentRequest:    req,
-		Depth:            0,
-		MaxDepth:         maxDepth,
-		MaxSummaryTokens: req.Budget.SubagentMaxSummary,
-		Client:           e.cfg.Model,
-		ParentStore:      e.cfg.Store,
-		Env:              e.cfg.Env,
-		ParentBudget:     ctrl,
-		Registry:         reg,
-		Observer:         wrappedObs,
+		ParentRequest:          req,
+		Depth:                  0,
+		MaxDepth:               maxDepth,
+		DefaultMaxSteps:        req.Budget.SubagentMaxSteps,
+		DefaultMaxOutputTokens: subMaxOutput,
+		MaxSummaryTokens:       req.Budget.SubagentMaxSummary,
+		Client:                 e.cfg.Model,
+		ParentStore:            e.cfg.Store,
+		Env:                    e.cfg.Env,
+		ParentBudget:           ctrl,
+		Registry:               reg,
+		Observer:               wrappedObs,
 	}
 	reg.Register(subRunner)
 
@@ -203,11 +222,6 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (Outcome, error) {
 		Observer:  wrappedObs,
 		SessionID: req.SessionID,
 		RunID:     req.RunID,
-	}
-
-	gateCfg := gates.DefaultConfig()
-	if e.cfg.GateConfig != nil {
-		gateCfg = *e.cfg.GateConfig
 	}
 
 	var engineering bool
@@ -240,7 +254,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (Outcome, error) {
 		factTracker = gates.NewFactTracker(
 			req.Budget.MaxSteps,
 			int64(req.Model.ContextWindow),
-			gateCfg.Budget.MaxRunOutputTokens,
+			effectiveMaxRunOutput,
 			origInstr,
 		)
 		envProbe = gates.NewEnvProbe(e.cfg.Env)

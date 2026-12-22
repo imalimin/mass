@@ -166,3 +166,211 @@ func TestTrajectoryObserverIncrementalAtomicFlushAndSubagentUsage(t *testing.T) 
 		t.Fatalf("expected 1 gate_event in ATIF extra, got %+v", gotAfter.Extra["gate_events"])
 	}
 }
+
+func TestCLIEnvRejectsNonRegularFilesWithoutBlocking(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	wd := t.TempDir()
+	env, err := NewEnv(EnvConfig{WorkDir: wd, SpillRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a named FIFO (blocking os.Open would hang until deadline) and a normal file alongside it.
+	fifoPath := filepath.Join(wd, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	normalPath := filepath.Join(wd, "normal.txt")
+	if err := os.WriteFile(normalPath, []byte("alpha\nneedle-ok\nomega\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	assertNotRegular := func(op string, err error) {
+		t.Helper()
+		var te *harness.ToolError
+		if !errors.As(err, &te) || te.Code != "not_regular_file" {
+			t.Fatalf("%s: expected ToolError(not_regular_file), got %T %v", op, err, err)
+		}
+	}
+
+	// FIFO must be rejected immediately without blocking on ReadFile, EditFile, and direct Grep.
+	_, err = env.ReadFile(ctx, harness.ReadFileReq{Path: "pipe.fifo"})
+	assertNotRegular("ReadFile(fifo)", err)
+
+	_, err = env.EditFile(ctx, harness.EditFileReq{
+		Path:  "pipe.fifo",
+		Edits: []harness.EditSpec{{OldText: "a", NewText: "b"}},
+	})
+	assertNotRegular("EditFile(fifo)", err)
+
+	_, err = env.Grep(ctx, harness.GrepReq{Path: "pipe.fifo", Pattern: "needle"})
+	assertNotRegular("Grep(fifo)", err)
+
+	// Directory Grep must skip the FIFO without blocking and still match the regular file.
+	grepResp, err := env.Grep(ctx, harness.GrepReq{Path: ".", Pattern: "needle-ok"})
+	if err != nil {
+		t.Fatalf("directory grep with FIFO failed: %v", err)
+	}
+	if len(grepResp.Matches) != 1 || grepResp.Matches[0].Path != "normal.txt" {
+		t.Fatalf("unexpected directory grep matches: %+v", grepResp.Matches)
+	}
+	if grepResp.SkippedFiles < 1 {
+		t.Fatalf("expected FIFO to be counted in SkippedFiles, got %+v", grepResp)
+	}
+
+	// /dev/zero (device file with Size() == 0) must also be rejected across all three tools.
+	if _, statErr := os.Stat("/dev/zero"); statErr == nil {
+		_, err = env.ReadFile(ctx, harness.ReadFileReq{Path: "/dev/zero"})
+		assertNotRegular("ReadFile(/dev/zero)", err)
+
+		_, err = env.EditFile(ctx, harness.EditFileReq{
+			Path:  "/dev/zero",
+			Edits: []harness.EditSpec{{OldText: "a", NewText: "b"}},
+		})
+		assertNotRegular("EditFile(/dev/zero)", err)
+
+		_, err = env.Grep(ctx, harness.GrepReq{Path: "/dev/zero", Pattern: "needle"})
+		assertNotRegular("Grep(/dev/zero)", err)
+	}
+}
+
+func TestCLIEnvBoundedReadsAndLongNoNewlineFiles(t *testing.T) {
+	ctx := context.Background()
+	wd := t.TempDir()
+	env, err := NewEnv(EnvConfig{WorkDir: wd, SpillRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3 MiB single line without any newline, with a needle near the tail (within 4 MiB grep cap).
+	longNoNL := strings.Repeat("a", (3<<20)-16) + "NEEDLE_TAIL_1234"
+	if err := os.WriteFile(filepath.Join(wd, "long_line.txt"), []byte(longNoNL), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 5 MiB file exceeding both 4 MiB edit cap and 4 MiB grep cap.
+	oversized := strings.Repeat("b", 5<<20)
+	if err := os.WriteFile(filepath.Join(wd, "huge.txt"), []byte(oversized), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Line-range ReadFile on a 3 MiB no-newline file stays strictly bounded to MaxPreviewBytes.
+	startLine, endLine := 1, 5
+	readResp, err := env.ReadFile(ctx, harness.ReadFileReq{
+		Path:            "long_line.txt",
+		Range:           &harness.Range{StartLine: &startLine, EndLine: &endLine},
+		MaxPreviewBytes: 4096,
+	})
+	if err != nil {
+		t.Fatalf("ReadFile line range on long no-newline file failed: %v", err)
+	}
+	if len(readResp.Content) != 4096 || !readResp.Truncated || readResp.Complete {
+		t.Fatalf("expected bounded 4096-byte truncated preview, got len=%d truncated=%v complete=%v",
+			len(readResp.Content), readResp.Truncated, readResp.Complete)
+	}
+
+	// 2. Byte-range ReadFile caps huge requested Length to DefaultPreviewBytes (64 KiB).
+	off, hugeLen := int64(0), int64(10<<20)
+	byteResp, err := env.ReadFile(ctx, harness.ReadFileReq{
+		Path:  "long_line.txt",
+		Range: &harness.Range{Offset: &off, Length: &hugeLen},
+	})
+	if err != nil {
+		t.Fatalf("ReadFile byte range failed: %v", err)
+	}
+	if byteResp.Length != int64(harness.DefaultPreviewBytes) || !byteResp.Truncated {
+		t.Fatalf("expected byte range capped at %d bytes, got len=%d truncated=%v",
+			harness.DefaultPreviewBytes, byteResp.Length, byteResp.Truncated)
+	}
+
+	// 3. EditFile rejects files exceeding maxEditFileBytes (4 MiB).
+	_, err = env.EditFile(ctx, harness.EditFileReq{
+		Path:  "huge.txt",
+		Edits: []harness.EditSpec{{OldText: "bbbb", NewText: "cccc"}},
+	})
+	var te *harness.ToolError
+	if !errors.As(err, &te) || te.Code != "file_too_large" {
+		t.Fatalf("expected ToolError(file_too_large) on 5 MiB EditFile, got %T %v", err, err)
+	}
+
+	// 4. Streaming Grep matches the needle at the tail of a 3 MiB single line and skips the 5 MiB file.
+	grepResp, err := env.Grep(ctx, harness.GrepReq{Path: ".", Pattern: "NEEDLE_TAIL_1234"})
+	if err != nil {
+		t.Fatalf("Grep on long no-newline file failed: %v", err)
+	}
+	if len(grepResp.Matches) != 1 || grepResp.Matches[0].Path != "long_line.txt" || grepResp.Matches[0].Line != 1 {
+		t.Fatalf("expected sliding-window match on long_line.txt:1, got %+v", grepResp.Matches)
+	}
+	if grepResp.SkippedFiles != 1 {
+		t.Fatalf("expected 5 MiB huge.txt to be skipped, got SkippedFiles=%d", grepResp.SkippedFiles)
+	}
+}
+
+func TestTrajectoryObserverStreamingFlushAndToolThrottling(t *testing.T) {
+	outPath := filepath.Join(t.TempDir(), "trajectory.json")
+	obs := NewTrajectoryObserver(outPath, "s-throttle", "v1", "gpt-test", "solve")
+	obs.mu.Lock()
+	obs.flushMinInterval = time.Hour
+	obs.mu.Unlock()
+
+	in1, out1 := int64(10), int64(5)
+	obs.Emit(context.Background(), harness.Event{
+		Kind:      harness.EventModelAttemptCompleted,
+		Timestamp: time.Now().UTC(),
+		Reply: &harness.ModelReply{
+			Message: harness.Message{
+				Role: "assistant",
+				ToolCalls: []harness.ToolCall{{
+					ID:        "call-1",
+					Name:      harness.ReadFileTool,
+					Arguments: `{"path":"a.go"}`,
+				}},
+			},
+			Usage: harness.Usage{Input: &in1, Output: &out1},
+		},
+	})
+
+	// Tool completion immediately after model attempt is throttled on disk, but visible in Snapshot().
+	obs.Emit(context.Background(), harness.Event{
+		Kind:      harness.EventToolCompleted,
+		Timestamp: time.Now().UTC(),
+		CallID:    "call-1",
+		ToolResult: &harness.ToolResult{
+			CallID: "call-1",
+			Status: "completed",
+		},
+	})
+
+	rawBefore, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read trajectory before explicit flush: %v", err)
+	}
+	var diskBefore ATIFTrajectory
+	if err := json.Unmarshal(rawBefore, &diskBefore); err != nil {
+		t.Fatalf("unmarshal trajectory before explicit flush: %v", err)
+	}
+	if len(diskBefore.Steps) != 2 || diskBefore.Steps[1].Observation != nil {
+		t.Fatalf("expected EventToolCompleted disk write to be throttled, got steps=%+v", diskBefore.Steps)
+	}
+	snap := obs.Snapshot()
+	if snap.Steps[1].Observation == nil || len(snap.Steps[1].Observation.Results) != 1 {
+		t.Fatalf("expected Snapshot() to include buffered tool result immediately, got %+v", snap.Steps[1])
+	}
+
+	// Explicit Flush streams the buffered tool observation atomically to disk.
+	if err := obs.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	rawAfter, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read trajectory after explicit flush: %v", err)
+	}
+	var diskAfter ATIFTrajectory
+	if err := json.Unmarshal(rawAfter, &diskAfter); err != nil {
+		t.Fatalf("unmarshal trajectory after explicit flush: %v", err)
+	}
+	if diskAfter.Steps[1].Observation == nil || len(diskAfter.Steps[1].Observation.Results) != 1 {
+		t.Fatalf("expected flushed trajectory to contain tool observation, got %+v", diskAfter.Steps[1])
+	}
+}

@@ -82,17 +82,19 @@ type RunResult struct {
 // Runner implements core.ToolHandler for run_subagent and serves as the unified
 // execution engine for Gate-spawned isolated sub-agents.
 type Runner struct {
-	ParentRequest    core.RunRequest
-	ParentSubagentID string
-	Depth            int
-	MaxDepth         int
-	MaxSummaryTokens int
-	Client           core.ModelClient
-	ParentStore      core.RunStore
-	Env              core.Environment
-	ParentBudget     *budget.Controller
-	Registry         *tool.Registry
-	Observer         core.Observer
+	ParentRequest          core.RunRequest
+	ParentSubagentID       string
+	Depth                  int
+	MaxDepth               int
+	DefaultMaxSteps        int
+	DefaultMaxOutputTokens int64
+	MaxSummaryTokens       int
+	Client                 core.ModelClient
+	ParentStore            core.RunStore
+	Env                    core.Environment
+	ParentBudget           *budget.Controller
+	Registry               *tool.Registry
+	Observer               core.Observer
 }
 
 func (r *Runner) obs() core.Observer {
@@ -284,17 +286,19 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec) (RunResult, error) {
 	}
 	if spec.AllowNested && nextDepth < maxDepth && hasName(effectiveAllowed, core.SubagentTool) {
 		childReg.Register(&Runner{
-			ParentRequest:    childReq,
-			ParentSubagentID: subagentID,
-			Depth:            nextDepth,
-			MaxDepth:         maxDepth,
-			MaxSummaryTokens: r.MaxSummaryTokens,
-			Client:           r.Client,
-			ParentStore:      r.ParentStore,
-			Env:              r.Env,
-			ParentBudget:     childBudget,
-			Registry:         childReg,
-			Observer:         r.obs(),
+			ParentRequest:          childReq,
+			ParentSubagentID:       subagentID,
+			Depth:                  nextDepth,
+			MaxDepth:               maxDepth,
+			DefaultMaxSteps:        r.DefaultMaxSteps,
+			DefaultMaxOutputTokens: r.DefaultMaxOutputTokens,
+			MaxSummaryTokens:       r.MaxSummaryTokens,
+			Client:                 r.Client,
+			ParentStore:            r.ParentStore,
+			Env:                    r.Env,
+			ParentBudget:           childBudget,
+			Registry:               childReg,
+			Observer:               r.obs(),
 		})
 	}
 
@@ -374,7 +378,7 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec) (RunResult, error) {
 			sideEffect = "unknown"
 			fatalErr = core.ErrUnknownEffect
 		case errors.Is(execErr, core.ErrBudget):
-			if r.ParentBudget != nil && (r.ParentBudget.Check(ctx) != nil || r.ParentBudget.TokenBudgetExceeded()) {
+			if r.ParentBudget != nil && (r.ParentBudget.Check(ctx) != nil || r.ParentBudget.TokenBudgetExceeded() || r.ParentBudget.OutputBudgetExceeded()) {
 				errCode = "budget_exceeded"
 				fatalErr = core.ErrBudget
 			} else if childBudget.OutputBudgetExceeded() {
@@ -596,23 +600,40 @@ func (r *Runner) Execute(ctx context.Context, call core.ToolCall, args map[strin
 		skills = append([]core.SkillMeta(nil), namedSpec.Skills...)
 	}
 
+	childMaxSteps := r.DefaultMaxSteps
+	if childMaxSteps <= 0 {
+		childMaxSteps = core.DefaultSubagentMaxSteps
+	}
+	if r.ParentRequest.Budget.MaxSteps > 0 && r.ParentRequest.Budget.MaxSteps < childMaxSteps {
+		childMaxSteps = r.ParentRequest.Budget.MaxSteps
+	}
+	childMaxOutput := r.DefaultMaxOutputTokens
+	if childMaxOutput <= 0 {
+		childMaxOutput = core.DefaultSubagentMaxOutputTokens
+	}
+	if r.ParentRequest.Budget.MaxRunOutputTokens > 0 && r.ParentRequest.Budget.MaxRunOutputTokens < childMaxOutput {
+		childMaxOutput = r.ParentRequest.Budget.MaxRunOutputTokens
+	}
+
 	res, runErr := r.Run(ctx, RunSpec{
-		SubagentID:    subagentID,
-		ParentCallID:  call.ID,
-		Role:          role,
-		Mode:          mode,
-		Task:          task,
-		SystemPrompt:  buildChildInstructions(namedSpec, instructions, role, mode),
-		Instructions:  instructions,
-		Skills:        skills,
-		AllowedTools:  allowedNames,
-		AllowNested:   nextDepth < maxDepth,
-		EnableCompact: hasName(allowedNames, core.CompactContextTool),
-		PriorRecords:  priorRecords,
-		AgentAlias:    agentAlias,
-		AgentID:       agentID,
-		VersionID:     versionID,
-		ResumedFrom:   resumedFrom,
+		SubagentID:      subagentID,
+		ParentCallID:    call.ID,
+		Role:            role,
+		Mode:            mode,
+		Task:            task,
+		SystemPrompt:    buildChildInstructions(namedSpec, instructions, role, mode),
+		Instructions:    instructions,
+		Skills:          skills,
+		AllowedTools:    allowedNames,
+		MaxSteps:        childMaxSteps,
+		MaxOutputTokens: childMaxOutput,
+		AllowNested:     nextDepth < maxDepth,
+		EnableCompact:   hasName(allowedNames, core.CompactContextTool),
+		PriorRecords:    priorRecords,
+		AgentAlias:      agentAlias,
+		AgentID:         agentID,
+		VersionID:       versionID,
+		ResumedFrom:     resumedFrom,
 	})
 	if res.Status != "succeeded" {
 		if res.Status == "" && runErr != nil {

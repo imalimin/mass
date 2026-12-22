@@ -22,6 +22,9 @@ var (
 	ErrSpillUnsupported   = errors.New("spill_unsupported")
 	ErrBlobNotFound       = errors.New("blob_not_found")
 	ErrVerificationFailed = errors.New("verification_failed")
+	ErrIsDirectory        = errors.New("is_directory")
+	ErrNotRegularFile     = errors.New("not_regular_file")
+	ErrFileTooLarge       = errors.New("file_too_large")
 )
 
 // ModelFailure carries bounded public diagnostics for model HTTP failures.

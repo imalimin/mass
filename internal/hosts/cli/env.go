@@ -3,13 +3,13 @@
 package cli
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -28,6 +28,7 @@ import (
 
 const (
 	defaultReadPreviewBytes = 14 << 10
+	maxEditFileBytes        = 4 << 20
 	defaultGlobLimit        = 200
 	maxGlobLimit            = 500
 	defaultGrepLimit        = 100
@@ -37,6 +38,19 @@ const (
 	maxGrepFileBytes        = 4 << 20
 	maxGrepLineBytes        = 1024
 )
+
+func mapRegularFileError(err error, displayPath string, maxBytes int64) error {
+	switch {
+	case errors.Is(err, harness.ErrIsDirectory):
+		return harness.ToolFailure("is_directory", "none")
+	case errors.Is(err, harness.ErrNotRegularFile):
+		return harness.ToolFailureDetail("not_regular_file", "none", fmt.Sprintf("Path %q is not a regular file.", displayPath))
+	case errors.Is(err, harness.ErrFileTooLarge):
+		return harness.ToolFailureDetail("file_too_large", "none", fmt.Sprintf("File %q exceeds the %d-byte limit.", displayPath, maxBytes))
+	default:
+		return err
+	}
+}
 
 // EnvConfig configures the container-direct CLI Environment.
 type EnvConfig struct {
@@ -157,18 +171,11 @@ func (e *Env) ReadFile(ctx context.Context, req harness.ReadFileReq) (harness.Re
 	if err != nil {
 		return harness.ReadFileResp{}, err
 	}
-	f, err := os.Open(target)
+	f, info, err := harness.OpenRegularFile(target)
 	if err != nil {
-		return harness.ReadFileResp{}, err
+		return harness.ReadFileResp{}, mapRegularFileError(err, req.Path, harness.DefaultPreviewBytes)
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return harness.ReadFileResp{}, err
-	}
-	if info.IsDir() {
-		return harness.ReadFileResp{}, harness.ToolFailure("is_directory", "none")
-	}
 
 	// Sniff leading 16 bytes for image when Range == nil.
 	if req.Range == nil && info.Size() > 0 {
@@ -210,22 +217,29 @@ func (e *Env) ReadFile(ctx context.Context, req harness.ReadFileReq) (harness.Re
 	if previewLimit <= 0 {
 		previewLimit = defaultReadPreviewBytes
 	}
+	if previewLimit > harness.DefaultPreviewBytes {
+		previewLimit = harness.DefaultPreviewBytes
+	}
 
-	if req.Range != nil && req.Range.Offset != nil && req.Range.Length != nil {
-		off := *req.Range.Offset
-		length := *req.Range.Length
-		if off < 0 || length < 1 {
+	if req.Range != nil && (req.Range.Offset != nil || req.Range.Length != nil) {
+		if req.Range.StartLine != nil || req.Range.EndLine != nil || req.Range.Offset == nil || req.Range.Length == nil {
 			return harness.ReadFileResp{}, harness.ErrInvalid
 		}
+		off := *req.Range.Offset
+		length := *req.Range.Length
+		if off < 0 || length < 1 || off > info.Size() {
+			return harness.ReadFileResp{}, harness.ErrInvalid
+		}
+		readLen := min(length, int64(harness.DefaultPreviewBytes))
 		if _, err := f.Seek(off, io.SeekStart); err != nil {
 			return harness.ReadFileResp{}, err
 		}
-		raw, err := io.ReadAll(io.LimitReader(f, length))
+		raw, err := io.ReadAll(io.LimitReader(f, readLen))
 		if err != nil {
 			return harness.ReadFileResp{}, err
 		}
 		sum := sha256.Sum256(raw)
-		complete := off+int64(len(raw)) >= info.Size()
+		complete := off+int64(len(raw)) >= info.Size() && readLen == length
 		return harness.ReadFileResp{
 			Path:      req.Path,
 			Content:   string(raw),
@@ -238,84 +252,25 @@ func (e *Env) ReadFile(ctx context.Context, req harness.ReadFileReq) (harness.Re
 		}, nil
 	}
 
-	if req.Range != nil && req.Range.StartLine != nil && req.Range.EndLine != nil {
-		startLine := *req.Range.StartLine
-		endLine := *req.Range.EndLine
-		if startLine < 1 || endLine < startLine {
-			return harness.ReadFileResp{}, harness.ErrInvalid
-		}
-		return readLinesRange(ctx, f, req.Path, info.Size(), startLine, endLine, previewLimit)
-	}
-
-	// Default full/prefix read up to previewLimit.
-	raw, err := io.ReadAll(io.LimitReader(f, int64(previewLimit)+1))
+	rangeRes, err := harness.ReadRangeFromReader(ctx, f, info.Size(), req.Range, harness.RangeOptions{
+		DefaultLimit:    int64(previewLimit),
+		MaxPreviewBytes: int64(previewLimit),
+		MaxLineSpan:     -1,
+		StopEarly:       true,
+	})
 	if err != nil {
-		return harness.ReadFileResp{}, err
+		return harness.ReadFileResp{}, mapRegularFileError(err, req.Path, harness.DefaultPreviewBytes)
 	}
-	truncated := len(raw) > previewLimit
-	if truncated {
-		raw = []byte(harness.TruncateUTF8Prefix(string(raw), previewLimit))
-	}
-	sum := sha256.Sum256(raw)
 	return harness.ReadFileResp{
-		Path:      req.Path,
-		Content:   string(raw),
-		SHA256:    hex.EncodeToString(sum[:]),
-		Size:      info.Size(),
-		Complete:  !truncated,
-		Truncated: truncated,
-	}, nil
-}
-
-func readLinesRange(ctx context.Context, r io.Reader, displayPath string, size int64, startLine, endLine, maxBytes int) (harness.ReadFileResp, error) {
-	br := bufio.NewReaderSize(r, 32<<10)
-	var out strings.Builder
-	lineNo := 0
-	actualEnd := 0
-	truncated := false
-	for {
-		if err := ctx.Err(); err != nil {
-			return harness.ReadFileResp{}, err
-		}
-		line, err := br.ReadString('\n')
-		if len(line) > 0 {
-			lineNo++
-			if lineNo >= startLine && lineNo <= endLine {
-				if out.Len()+len(line) > maxBytes {
-					rem := maxBytes - out.Len()
-					if rem > 0 {
-						out.WriteString(harness.TruncateUTF8Prefix(line, rem))
-					}
-					actualEnd = lineNo
-					truncated = true
-					break
-				}
-				out.WriteString(line)
-				actualEnd = lineNo
-			}
-		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return harness.ReadFileResp{}, err
-		}
-		if lineNo >= endLine {
-			break
-		}
-	}
-	content := out.String()
-	sum := sha256.Sum256([]byte(content))
-	return harness.ReadFileResp{
-		Path:       displayPath,
-		Content:    content,
-		SHA256:     hex.EncodeToString(sum[:]),
-		Size:       size,
-		TotalLines: lineNo,
-		StartLine:  startLine,
-		EndLine:    actualEnd,
-		Complete:   !truncated,
-		Truncated:  truncated,
+		Path:       req.Path,
+		Content:    rangeRes.Content,
+		SHA256:     rangeRes.SHA256,
+		Size:       rangeRes.Size,
+		TotalLines: rangeRes.TotalLines,
+		StartLine:  rangeRes.StartLine,
+		EndLine:    rangeRes.EndLine,
+		Complete:   rangeRes.Complete,
+		Truncated:  rangeRes.Truncated,
 	}, nil
 }
 
@@ -378,11 +333,11 @@ func (e *Env) EditFile(ctx context.Context, req harness.EditFileReq) (harness.Ed
 	if readOnly {
 		return harness.EditFileResp{}, harness.ToolFailure("read_only_path", "none")
 	}
-	raw, err := os.ReadFile(target)
+	raw, _, err := harness.ReadRegularFileBounded(ctx, target, maxEditFileBytes)
 	if err != nil {
-		return harness.EditFileResp{}, err
+		return harness.EditFileResp{}, mapRegularFileError(err, req.Path, maxEditFileBytes)
 	}
-	if !utf8.Valid(raw) {
+	if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
 		return harness.EditFileResp{}, harness.ToolFailure("binary_file", "none")
 	}
 	content := string(raw)
@@ -563,59 +518,51 @@ func (e *Env) Grep(ctx context.Context, req harness.GrepReq) (harness.GrepResp, 
 
 	resp := harness.GrepResp{Path: displayBase, Pattern: req.Pattern, Matches: []harness.GrepMatch{}}
 	scanFile := func(filePath, display string) error {
-		fi, err := os.Stat(filePath)
-		if err != nil || fi.IsDir() {
+		f, fi, err := harness.OpenRegularFile(filePath)
+		if err != nil {
+			if errors.Is(err, harness.ErrNotRegularFile) {
+				resp.SkippedFiles++
+			}
 			return nil
 		}
+		defer f.Close()
 		if fi.Size() > maxGrepFileBytes {
 			resp.SkippedFiles++
 			return nil
 		}
-		raw, err := os.ReadFile(filePath)
+		grepRes, err := harness.StreamGrepReader(ctx, f, re, harness.StreamGrepOptions{
+			DisplayPath:  display,
+			MaxFileBytes: maxGrepFileBytes,
+			ContextLines: req.ContextLines,
+			MaxMatches:   limit - len(resp.Matches),
+			MaxLineBytes: maxGrepLineBytes,
+		})
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
 			return nil
 		}
-		if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+		if grepRes.Skipped {
 			resp.SkippedFiles++
 			return nil
 		}
 		resp.FilesSearched++
-		lines := strings.Split(string(raw), "\n")
-		if len(lines) > 0 && lines[len(lines)-1] == "" {
-			lines = lines[:len(lines)-1]
-		}
-		matchedFile := false
-		for i, line := range lines {
-			if !re.MatchString(line) {
-				continue
-			}
-			if len(resp.Matches) >= limit {
-				resp.Truncated = true
-				return fs.SkipAll
-			}
-			matchedFile = true
-			m := harness.GrepMatch{
-				Path: display,
-				Line: i + 1,
-				Text: harness.TruncateUTF8Prefix(line, maxGrepLineBytes),
-			}
-			if req.ContextLines > 0 {
-				for b := max(0, i-req.ContextLines); b < i; b++ {
-					m.Before = append(m.Before, harness.TruncateUTF8Prefix(lines[b], maxGrepLineBytes))
-				}
-				for a := i + 1; a <= min(len(lines)-1, i+req.ContextLines); a++ {
-					m.After = append(m.After, harness.TruncateUTF8Prefix(lines[a], maxGrepLineBytes))
-				}
-			}
-			resp.Matches = append(resp.Matches, m)
-		}
-		if matchedFile {
+		if len(grepRes.Matches) > 0 {
 			resp.FilesMatched++
+			resp.Matches = append(resp.Matches, grepRes.Matches...)
+		}
+		if grepRes.HitLimit {
+			resp.Truncated = true
+			return fs.SkipAll
 		}
 		return nil
 	}
 
 	if !info.IsDir() {
+		if !info.Mode().IsRegular() {
+			return harness.GrepResp{}, mapRegularFileError(harness.ErrNotRegularFile, displayBase, maxGrepFileBytes)
+		}
 		if err := scanFile(rootPath, displayBase); err != nil && !errors.Is(err, fs.SkipAll) {
 			return harness.GrepResp{}, err
 		}

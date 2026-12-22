@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"os"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/imalimin/mass/pkg/harness"
 )
+
+const defaultToolFlushInterval = 2 * time.Second
 
 // ATIFTrajectory follows the Harbor Agent Trajectory Interchange Format (ATIF)
 // and aggregates both main-agent and nested sub-agent steps & token metrics.
@@ -73,19 +76,23 @@ type ATIFMetrics struct {
 }
 
 // TrajectoryObserver records harness events into an ATIF trajectory and
-// atomically flushes to disk after every step to survive hard container timeouts.
+// atomically flushes to disk incrementally to survive hard container timeouts.
 type TrajectoryObserver struct {
-	mu       sync.Mutex
-	path     string
-	traj     ATIFTrajectory
-	byCallID map[string]int // callID -> step index in traj.Steps
+	mu               sync.Mutex
+	flushMu          sync.Mutex
+	path             string
+	traj             ATIFTrajectory
+	byCallID         map[string]int // callID -> step index in traj.Steps
+	flushMinInterval time.Duration
+	lastFlush        time.Time
 }
 
 // NewTrajectoryObserver creates an incremental ATIF TrajectoryObserver.
 func NewTrajectoryObserver(outputPath, sessionID, version, modelID, instruction string) *TrajectoryObserver {
 	obs := &TrajectoryObserver{
-		path:     outputPath,
-		byCallID: make(map[string]int),
+		path:             outputPath,
+		byCallID:         make(map[string]int),
+		flushMinInterval: defaultToolFlushInterval,
 		traj: ATIFTrajectory{
 			SchemaVersion: "ATIF-v1.2",
 			SessionID:     sessionID,
@@ -111,6 +118,7 @@ func NewTrajectoryObserver(outputPath, sessionID, version, modelID, instruction 
 
 func (o *TrajectoryObserver) Emit(_ context.Context, ev harness.Event) {
 	dirty := false
+	immediate := false
 	o.mu.Lock()
 	switch ev.Kind {
 	case harness.EventModelAttemptCompleted:
@@ -151,6 +159,7 @@ func (o *TrajectoryObserver) Emit(_ context.Context, ev harness.Event) {
 			}
 			o.traj.FinalMetrics.TotalSteps = len(o.traj.Steps)
 			dirty = true
+			immediate = true
 		}
 	case harness.EventToolCompleted:
 		if ev.ToolResult != nil {
@@ -199,6 +208,7 @@ func (o *TrajectoryObserver) Emit(_ context.Context, ev harness.Event) {
 			}
 			o.traj.Extra["gate_events"] = append(gateEvents, entry)
 			dirty = true
+			immediate = true
 		}
 	case harness.EventSubagentFinished:
 		if ev.SubagentTurn != nil {
@@ -229,26 +239,58 @@ func (o *TrajectoryObserver) Emit(_ context.Context, ev harness.Event) {
 			}
 			o.traj.FinalMetrics.TotalSteps = len(o.traj.Steps)
 			dirty = true
+			immediate = true
 		}
 	}
+	shouldFlush := dirty && (immediate || o.flushMinInterval <= 0 || time.Since(o.lastFlush) >= o.flushMinInterval)
 	o.mu.Unlock()
-	if dirty {
+	if shouldFlush {
 		_ = o.Flush()
 	}
 }
 
-// Flush atomically writes the current trajectory snapshot to disk (write-temp + rename).
+func (o *TrajectoryObserver) snapshotLocked() ATIFTrajectory {
+	cp := o.traj
+	cp.Steps = make([]ATIFStep, len(o.traj.Steps))
+	for i, st := range o.traj.Steps {
+		if st.Observation != nil {
+			obsCopy := ATIFObservation{
+				Results: append([]ATIFToolResult(nil), st.Observation.Results...),
+			}
+			st.Observation = &obsCopy
+		}
+		cp.Steps[i] = st
+	}
+	if o.traj.Extra != nil {
+		extraCopy := make(map[string]any, len(o.traj.Extra))
+		for k, v := range o.traj.Extra {
+			if k == "gate_events" {
+				if evs, ok := v.([]map[string]any); ok {
+					extraCopy[k] = append([]map[string]any(nil), evs...)
+					continue
+				}
+			}
+			extraCopy[k] = v
+		}
+		cp.Extra = extraCopy
+	}
+	return cp
+}
+
+// Flush atomically streams the current trajectory snapshot to disk (write-temp + rename).
 func (o *TrajectoryObserver) Flush() error {
 	if o == nil || o.path == "" {
 		return nil
 	}
+	o.flushMu.Lock()
+	defer o.flushMu.Unlock()
+
 	o.mu.Lock()
-	o.traj.UpdatedAt = time.Now().UTC()
-	raw, err := json.MarshalIndent(o.traj, "", "  ")
+	now := time.Now().UTC()
+	o.traj.UpdatedAt = now
+	snap := o.snapshotLocked()
 	o.mu.Unlock()
-	if err != nil {
-		return err
-	}
+
 	dir := filepath.Dir(o.path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -264,7 +306,15 @@ func (o *TrajectoryObserver) Flush() error {
 			_ = os.Remove(tmpName)
 		}
 	}()
-	if _, err := tmp.Write(append(raw, '\n')); err != nil {
+	bw := bufio.NewWriterSize(tmp, 32<<10)
+	enc := json.NewEncoder(bw)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(snap); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := bw.Flush(); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -279,6 +329,10 @@ func (o *TrajectoryObserver) Flush() error {
 		return err
 	}
 	cleanup = false
+
+	o.mu.Lock()
+	o.lastFlush = time.Now()
+	o.mu.Unlock()
 	return nil
 }
 
@@ -286,9 +340,7 @@ func (o *TrajectoryObserver) Flush() error {
 func (o *TrajectoryObserver) Snapshot() ATIFTrajectory {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	cp := o.traj
-	cp.Steps = append([]ATIFStep(nil), o.traj.Steps...)
-	return cp
+	return o.snapshotLocked()
 }
 
 func usageToStepMetrics(u harness.Usage) *ATIFStepMetrics {

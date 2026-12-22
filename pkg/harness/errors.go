@@ -22,6 +22,9 @@ var (
 	ErrSpillUnsupported   = core.ErrSpillUnsupported
 	ErrBlobNotFound       = core.ErrBlobNotFound
 	ErrVerificationFailed = core.ErrVerificationFailed
+	ErrIsDirectory        = core.ErrIsDirectory
+	ErrNotRegularFile     = core.ErrNotRegularFile
+	ErrFileTooLarge       = core.ErrFileTooLarge
 
 	ToolFailure       = core.ToolFailure
 	ToolFailureDetail = core.ToolFailureDetail

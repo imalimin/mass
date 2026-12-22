@@ -1,13 +1,10 @@
 package resource
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -19,6 +16,7 @@ import (
 
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
+	"github.com/imalimin/mass/pkg/harness/core"
 )
 
 const (
@@ -452,17 +450,6 @@ func trimGrepMatches(matches []GrepMatch, budget int) []GrepMatch {
 	return out
 }
 
-func truncateUTF8Line(line string, maxBytes int) string {
-	if len(line) <= maxBytes {
-		return line
-	}
-	n := maxBytes
-	for n > 0 && !utf8.RuneStart(line[n]) {
-		n--
-	}
-	return line[:n] + "…"
-}
-
 func (f *FileService) Grep(ctx context.Context, s run.Snapshot, in GrepInput) (run.ToolResult, error) {
 	if in.Pattern == "" || len(in.Pattern) > 512 || !utf8.ValidString(in.Pattern) {
 		return run.ToolResult{}, storage.ErrInvalid
@@ -549,147 +536,43 @@ func (f *FileService) Grep(ctx context.Context, s run.Snapshot, in GrepInput) (r
 		}
 		defer file.Close()
 
-		limited := io.LimitReader(storage.ContextReader{Context: ctx, Reader: file}, maxFileBytes+1)
-		br := bufio.NewReaderSize(limited, grepReadBufBytes)
-
-		var utf8Check utf8StreamValidator
-		var totalBytes int64
 		formattedPath := formatSearchResultPath(displayPrefix, entryPath)
-
-		type grepLineItem struct {
-			lineNum int
-			preview string
-			matched bool
+		grepRes, err := core.StreamGrepReader(ctx, file, re, core.StreamGrepOptions{
+			DisplayPath:              formattedPath,
+			MaxFileBytes:             maxFileBytes,
+			ContextLines:             in.ContextLines,
+			MaxMatches:               limit - len(matches),
+			MaxOutputBytes:           maxOutputCollect - outputBytes,
+			HasPriorMatches:          len(matches) > 0,
+			MaxLineBytes:             maxGrepLineBytes,
+			ReadBufBytes:             grepReadBufBytes,
+			MaxLineCollectBytes:      maxGrepLineCollectBytes,
+			LongLineOverlap:          grepLongLineOverlapBytes,
+			ValidateRemainingOnLimit: true,
+		})
+		if err != nil {
+			return err
 		}
-		window := make([]grepLineItem, 0, in.ContextLines+1)
-		beforeBuf := make([]string, 0, in.ContextLines)
-		fileMatches := []GrepMatch{}
-		fileOutputBytes := 0
-		hitLimit := false
-
-		emitLine := func(cur grepLineItem, afterItems []grepLineItem) bool {
-			if cur.matched {
-				if len(matches)+len(fileMatches) >= limit {
-					hitLimit = true
-					return false
-				}
-				m := GrepMatch{
-					Path: formattedPath,
-					Line: cur.lineNum,
-					Text: cur.preview,
-				}
-				entryCost := len(m.Path) + len(m.Text) + 48
-				if in.ContextLines > 0 {
-					if len(beforeBuf) > 0 {
-						m.Before = append([]string(nil), beforeBuf...)
-						for _, sLine := range m.Before {
-							entryCost += len(sLine) + 4
-						}
-					}
-					afterCount := min(len(afterItems), in.ContextLines)
-					if afterCount > 0 {
-						m.After = make([]string, afterCount)
-						for i := 0; i < afterCount; i++ {
-							m.After[i] = afterItems[i].preview
-							entryCost += len(afterItems[i].preview) + 4
-						}
-					}
-				}
-				if len(matches)+len(fileMatches) > 0 && outputBytes+fileOutputBytes+entryCost > maxOutputCollect {
-					hitLimit = true
-					return false
-				}
-				fileOutputBytes += entryCost
-				fileMatches = append(fileMatches, m)
-			}
-			if in.ContextLines > 0 {
-				if len(beforeBuf) == in.ContextLines {
-					copy(beforeBuf, beforeBuf[1:])
-					beforeBuf[len(beforeBuf)-1] = cur.preview
-				} else {
-					beforeBuf = append(beforeBuf, cur.preview)
-				}
-			}
-			return true
-		}
-
-		lineNum := 0
-		for !hitLimit {
-			preview, matched, hasLine, hasNUL, oversized, eof, readErr := readNextGrepLine(br, re, &utf8Check, &totalBytes, maxFileBytes)
-			if readErr != nil {
-				return readErr
-			}
-			if hasNUL || oversized {
-				skippedFiles++
-				return nil
-			}
-			if !hasLine {
-				break
-			}
-			lineNum++
-			window = append(window, grepLineItem{lineNum: lineNum, preview: preview, matched: matched})
-			if len(window) > in.ContextLines {
-				cur := window[0]
-				window = window[1:]
-				if !emitLine(cur, window) {
-					break
-				}
-			}
-			if eof {
-				break
-			}
-		}
-
-		if hitLimit {
-			// Finish validating remaining bytes so binary/invalid-UTF-8/oversized files
-			// are skipped identically to full-file validation.
-			var drainBuf [grepReadBufBytes]byte
-			for {
-				n, drainErr := br.Read(drainBuf[:])
-				if n > 0 {
-					chunk := drainBuf[:n]
-					totalBytes += int64(n)
-					if totalBytes > maxFileBytes || bytes.IndexByte(chunk, 0) >= 0 {
-						skippedFiles++
-						return nil
-					}
-					utf8Check.Write(chunk)
-					if !utf8Check.Valid() && utf8Check.bad {
-						skippedFiles++
-						return nil
-					}
-				}
-				if drainErr == io.EOF {
-					break
-				}
-				if drainErr != nil {
-					return drainErr
-				}
-			}
-		}
-
-		if totalBytes > maxFileBytes || !utf8Check.Valid() {
+		if grepRes.Skipped {
 			skippedFiles++
 			return nil
 		}
 
-		if !hitLimit {
-			for len(window) > 0 {
-				cur := window[0]
-				window = window[1:]
-				if !emitLine(cur, window) {
-					break
-				}
-			}
-		}
-
 		filesSearched++
-		if len(fileMatches) > 0 {
+		if len(grepRes.Matches) > 0 {
 			filesMatched++
-			matches = append(matches, fileMatches...)
-			outputBytes += fileOutputBytes
+			for _, m := range grepRes.Matches {
+				matches = append(matches, GrepMatch{
+					Path:   m.Path,
+					Line:   m.Line,
+					Text:   m.Text,
+					Before: m.Before,
+					After:  m.After,
+				})
+			}
+			outputBytes += grepRes.OutputBytes
 		}
-		if hitLimit {
+		if grepRes.HitLimit {
 			truncated = true
 			return fs.SkipAll
 		}
@@ -803,128 +686,4 @@ func (f *FileService) Grep(ctx context.Context, s run.Snapshot, in GrepInput) (r
 	res.Complete = !truncated
 	res.Truncated = truncated
 	return res, nil
-}
-
-// readNextGrepLine streams a single line from br, updating utf8Check and totalBytes.
-// Normal lines (<= maxGrepLineCollectBytes) are matched as a whole; pathological
-// multi-megabyte single lines (e.g. minified JSON) switch to bounded overlapping
-// chunk matching so heap usage stays O(maxGrepLineCollectBytes) regardless of file size.
-func readNextGrepLine(
-	br *bufio.Reader,
-	re *regexp.Regexp,
-	utf8Check *utf8StreamValidator,
-	totalBytes *int64,
-	maxFileBytes int64,
-) (preview string, matched, hasLine, hasNUL, oversized, eof bool, err error) {
-	chunk, readErr := br.ReadSlice('\n')
-	if len(chunk) == 0 && errors.Is(readErr, io.EOF) {
-		return "", false, false, false, false, true, nil
-	}
-	if len(chunk) > 0 {
-		*totalBytes += int64(len(chunk))
-		if *totalBytes > maxFileBytes {
-			return "", false, false, false, true, false, nil
-		}
-		if bytes.IndexByte(chunk, 0) >= 0 {
-			return "", false, false, true, false, false, nil
-		}
-		utf8Check.Write(chunk)
-		if utf8Check.bad {
-			return "", false, false, true, false, false, nil
-		}
-	}
-	// Fast path: entire line fit inside bufio.Reader buffer (<= 32 KiB).
-	if readErr == nil || errors.Is(readErr, io.EOF) {
-		line := bytes.TrimSuffix(chunk, []byte{'\n'})
-		line = bytes.TrimSuffix(line, []byte{'\r'})
-		return truncateUTF8Line(string(line), maxGrepLineBytes), re.Match(line), true, false, false, errors.Is(readErr, io.EOF), nil
-	}
-	if !errors.Is(readErr, bufio.ErrBufferFull) {
-		return "", false, false, false, false, false, readErr
-	}
-
-	// Slow path: line exceeds 32 KiB buffer. Collect up to maxGrepLineCollectBytes;
-	// if still not terminated, switch to bounded sliding-window matching.
-	buf := make([]byte, len(chunk), min(len(chunk)*2, maxGrepLineCollectBytes))
-	copy(buf, chunk)
-	streaming := false
-	previewCaptured := false
-	var linePreview string
-
-	for {
-		part, partErr := br.ReadSlice('\n')
-		if len(part) > 0 {
-			*totalBytes += int64(len(part))
-			if *totalBytes > maxFileBytes {
-				return "", false, false, false, true, false, nil
-			}
-			if bytes.IndexByte(part, 0) >= 0 {
-				return "", false, false, true, false, false, nil
-			}
-			utf8Check.Write(part)
-			if utf8Check.bad {
-				return "", false, false, true, false, false, nil
-			}
-		}
-
-		doneLine := partErr == nil || errors.Is(partErr, io.EOF)
-		if !doneLine && !errors.Is(partErr, bufio.ErrBufferFull) {
-			return "", false, false, false, false, false, partErr
-		}
-
-		piece := part
-		if doneLine {
-			piece = bytes.TrimSuffix(piece, []byte{'\n'})
-			piece = bytes.TrimSuffix(piece, []byte{'\r'})
-		}
-
-		if !streaming {
-			if len(buf)+len(piece) <= maxGrepLineCollectBytes {
-				buf = append(buf, piece...)
-				if doneLine {
-					buf = bytes.TrimSuffix(buf, []byte{'\r'})
-					return truncateUTF8Line(string(buf), maxGrepLineBytes), re.Match(buf), true, false, false, errors.Is(partErr, io.EOF), nil
-				}
-				continue
-			}
-			// Transition to sliding-window matching for ultra-long single lines.
-			streaming = true
-			previewLen := min(len(buf), maxGrepLineBytes+4)
-			linePreview = truncateUTF8Line(string(buf[:previewLen]), maxGrepLineBytes)
-			previewCaptured = true
-			if !matched && re.Match(buf) {
-				matched = true
-			}
-			// Retain only a bounded overlap tail.
-			if len(buf) > grepLongLineOverlapBytes {
-				tail := buf[len(buf)-grepLongLineOverlapBytes:]
-				for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
-					tail = tail[1:]
-				}
-				buf = append(buf[:0], tail...)
-			}
-		}
-
-		if !matched && len(piece) > 0 {
-			buf = append(buf, piece...)
-			if re.Match(buf) {
-				matched = true
-			}
-			if len(buf) > grepLongLineOverlapBytes {
-				tail := buf[len(buf)-grepLongLineOverlapBytes:]
-				for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
-					tail = tail[1:]
-				}
-				buf = append(buf[:0], tail...)
-			}
-		}
-
-		if doneLine {
-			if !previewCaptured {
-				previewLen := min(len(buf), maxGrepLineBytes+4)
-				linePreview = truncateUTF8Line(string(buf[:previewLen]), maxGrepLineBytes)
-			}
-			return linePreview, matched, true, false, false, errors.Is(partErr, io.EOF), nil
-		}
-	}
 }

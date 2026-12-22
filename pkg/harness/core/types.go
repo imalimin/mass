@@ -26,6 +26,8 @@ const (
 	SkillsDirEnv                    = "MASS_SKILLS_DIR"
 	SkillDocumentPath               = "SKILL.md"
 	DefaultSubagentMaxSummaryTokens = 4000
+	DefaultSubagentMaxSteps         = 40
+	DefaultSubagentMaxOutputTokens  = int64(40000)
 	DefaultEmergencyTargetPercent   = 80
 
 	CommandTool        = "run_command"
@@ -121,20 +123,23 @@ type ModelConfig struct {
 
 // BudgetConfig controls step, wall-clock, token, and context compaction budgets for a Run.
 type BudgetConfig struct {
-	MaxSteps               int           `json:"max_steps"`
-	Timeout                time.Duration `json:"timeout"`
-	MaxInputTokens         int           `json:"max_input_tokens"`
-	MaxTotalTokens         int64         `json:"max_total_tokens,omitempty"`
-	Compression            string        `json:"compression,omitempty"`
-	EmergencyTargetPercent int           `json:"emergency_target_percent,omitempty"`
-	ReasoningPolicy        string        `json:"reasoning_policy,omitempty"`
-	CommandTimeout         time.Duration `json:"command_timeout,omitempty"`
-	MaxLogBytes            int           `json:"max_log_bytes,omitempty"`
-	InlineBytes            int           `json:"inline_bytes,omitempty"`
-	ContextExcerptBytes    int           `json:"context_excerpt_bytes,omitempty"`
-	SubagentMaxDepth       int           `json:"subagent_max_depth,omitempty"`
-	SubagentMaxSummary     int           `json:"subagent_max_summary_tokens,omitempty"`
-	MaxToolImages          int           `json:"max_tool_images,omitempty"`
+	MaxSteps                int           `json:"max_steps"`
+	Timeout                 time.Duration `json:"timeout"`
+	MaxInputTokens          int           `json:"max_input_tokens"`
+	MaxTotalTokens          int64         `json:"max_total_tokens,omitempty"`
+	MaxRunOutputTokens      int64         `json:"max_run_output_tokens,omitempty"`
+	Compression             string        `json:"compression,omitempty"`
+	EmergencyTargetPercent  int           `json:"emergency_target_percent,omitempty"`
+	ReasoningPolicy         string        `json:"reasoning_policy,omitempty"`
+	CommandTimeout          time.Duration `json:"command_timeout,omitempty"`
+	MaxLogBytes             int           `json:"max_log_bytes,omitempty"`
+	InlineBytes             int           `json:"inline_bytes,omitempty"`
+	ContextExcerptBytes     int           `json:"context_excerpt_bytes,omitempty"`
+	SubagentMaxDepth        int           `json:"subagent_max_depth,omitempty"`
+	SubagentMaxSteps        int           `json:"subagent_max_steps,omitempty"`
+	SubagentMaxOutputTokens int64         `json:"subagent_max_output_tokens,omitempty"`
+	SubagentMaxSummary      int           `json:"subagent_max_summary_tokens,omitempty"`
+	MaxToolImages           int           `json:"max_tool_images,omitempty"`
 }
 
 // SkillResourceMeta describes a read-only resource bundled inside a Skill.

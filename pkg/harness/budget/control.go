@@ -331,6 +331,16 @@ func (c *Controller) reserveChildTokens(ctx context.Context, id string, upper in
 		}
 		return nil
 	}
+	if c.maxRunOutput > 0 && c.chargedOutput >= c.maxRunOutput {
+		c.outputBudgetExceeded = true
+		if c.parent == nil {
+			c.tokenBudgetExceeded = true
+		}
+		chargedOut, maxOut := c.chargedOutput, c.maxRunOutput
+		c.mu.Unlock()
+		c.emitLimit(ctx, fmt.Sprintf("limit=run_output_tokens stage=reserve charged_output=%d max_run_output=%d", chargedOut, maxOut))
+		return core.ErrBudget
+	}
 	if c.parent != nil {
 		parent, childKey := c.parent, c.namespace+":"+id
 		c.mu.Unlock()
@@ -345,13 +355,13 @@ func (c *Controller) reserveChildTokens(ctx context.Context, id string, upper in
 			}
 			return nil
 		}
-	} else if c.maxRunOutput > 0 && c.chargedOutput >= c.maxRunOutput {
-		c.outputBudgetExceeded = true
-		c.tokenBudgetExceeded = true
-		chargedOut, maxOut := c.chargedOutput, c.maxRunOutput
-		c.mu.Unlock()
-		c.emitLimit(ctx, fmt.Sprintf("limit=run_output_tokens stage=reserve charged_output=%d max_run_output=%d", chargedOut, maxOut))
-		return core.ErrBudget
+		if c.maxRunOutput > 0 && c.chargedOutput >= c.maxRunOutput {
+			c.outputBudgetExceeded = true
+			chargedOut, maxOut := c.chargedOutput, c.maxRunOutput
+			c.mu.Unlock()
+			c.emitLimit(ctx, fmt.Sprintf("limit=run_output_tokens stage=reserve charged_output=%d max_run_output=%d", chargedOut, maxOut))
+			return core.ErrBudget
+		}
 	} else if upper > c.maxTokens-c.charged {
 		c.tokenBudgetExceeded = true
 		charged, maxTokens := c.charged, c.maxTokens

@@ -19,6 +19,7 @@ import (
 	"github.com/imalimin/mass/internal/adapter/mariadb"
 	"github.com/imalimin/mass/internal/app/identity"
 	"github.com/imalimin/mass/internal/bootstrap"
+	"github.com/imalimin/mass/pkg/harness/core"
 )
 
 var version = "dev"
@@ -209,5 +210,9 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 		_, err = fmt.Fprintln(out, u.ID)
 		return err
 	}
-	return bootstrap.Serve(ctx, c, version, slog.New(slog.NewJSONHandler(out, nil)))
+	logger := slog.New(slog.NewJSONHandler(out, nil))
+	if memRes, err := core.ApplyMemoryLimit("", 0); err == nil && memRes.Applied {
+		logger.Info("go memory soft limit configured", "source", memRes.Source, "limit_bytes", memRes.LimitBytes, "cgroup_bytes", memRes.CgroupBytes)
+	}
+	return bootstrap.Serve(ctx, c, version, logger)
 }

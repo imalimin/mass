@@ -18,7 +18,12 @@ const (
 	SkillsDirEnv                    = core.SkillsDirEnv
 	SkillDocumentPath               = core.SkillDocumentPath
 	DefaultSubagentMaxSummaryTokens = core.DefaultSubagentMaxSummaryTokens
+	DefaultSubagentMaxSteps         = core.DefaultSubagentMaxSteps
+	DefaultSubagentMaxOutputTokens  = core.DefaultSubagentMaxOutputTokens
 	DefaultEmergencyTargetPercent   = core.DefaultEmergencyTargetPercent
+	DefaultPreviewBytes             = core.DefaultPreviewBytes
+	DefaultCgroupMemoryRatio        = core.DefaultCgroupMemoryRatio
+	DefaultBenchMemoryLimitBytes    = core.DefaultBenchMemoryLimitBytes
 
 	CommandTool        = core.CommandTool
 	ReadFileTool       = core.ReadFileTool
@@ -118,6 +123,11 @@ type (
 	ExecResp             = core.ExecResp
 	SpillReq             = core.SpillReq
 	ToolLimitRejection   = core.ToolLimitRejection
+	RangeOptions         = core.RangeOptions
+	RangeResult          = core.RangeResult
+	StreamGrepOptions    = core.StreamGrepOptions
+	StreamGrepResult     = core.StreamGrepResult
+	MemoryLimitResult    = core.MemoryLimitResult
 )
 
 const (
@@ -165,4 +175,12 @@ var (
 	RejectToolLimit             = core.RejectToolLimit
 	WithRejectSuspend           = core.WithRejectSuspend
 	RejectSuspend               = core.RejectSuspend
+	OpenRegularFile             = core.OpenRegularFile
+	ReadRegularFileBounded      = core.ReadRegularFileBounded
+	ReadRangeFromReader         = core.ReadRangeFromReader
+	ReadRangeBytes              = core.ReadRangeBytes
+	StreamGrepReader            = core.StreamGrepReader
+	TruncateUTF8Line            = core.TruncateUTF8Line
+	ApplyMemoryLimit            = core.ApplyMemoryLimit
+	ParseByteSize               = core.ParseByteSize
 )
