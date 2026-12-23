@@ -2,11 +2,17 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/imalimin/mass/internal/diagnostic"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/pkg/harness"
@@ -99,7 +105,12 @@ func (p *panicRunner) Execute(context.Context, run.Snapshot) (run.Outcome, error
 func TestPanicStillFinishesOnce(t *testing.T) {
 	finisher := &fakeFinisher{}
 	runner := &panicRunner{started: make(chan struct{})}
+	diagRoot := t.TempDir()
+	diagStore := diagnostic.NewStore(diagRoot, "diag", nil, slog.New(slog.DiscardHandler))
+	spaceID := storage.NewShortID()
+	sessionID := storage.NewShortID()
 	sup := &Supervisor{
+		DiagnosticLog:  diagStore,
 		Guard:          &fakeGuard{},
 		Coordinator:    fakeCoord{},
 		Workspaces:     fakeWS{},
@@ -109,7 +120,12 @@ func TestPanicStillFinishesOnce(t *testing.T) {
 			return runner, nil
 		},
 	}
-	view := run.View{Snapshot: run.Snapshot{ID: "r-panic", Definition: run.Definition{TimeoutSeconds: 30}}}
+	view := run.View{Snapshot: run.Snapshot{
+		ID:         "r-panic",
+		SpaceID:    spaceID,
+		SessionID:  sessionID,
+		Definition: run.Definition{TimeoutSeconds: 30},
+	}}
 	if !sup.Start(context.Background(), view) {
 		t.Fatal("failed to start panic run")
 	}
@@ -119,6 +135,42 @@ func TestPanicStillFinishesOnce(t *testing.T) {
 	}
 	if len(finisher.plans) != 1 || finisher.plans[0].Outcome.Status != "failed" || finisher.plans[0].Outcome.Error != "executor_panic" {
 		t.Fatalf("expected single failed finish with executor_panic, got %+v", finisher.plans)
+	}
+	detail := finisher.plans[0].Outcome.FailureDetail
+	if detail == nil || detail.Source != "supervisor" || detail.Stage != "executing" || detail.Reason != "executor_panic" {
+		t.Fatalf("expected executor_panic FailureDetail, got %+v", detail)
+	}
+
+	diagPath := filepath.Join(diagRoot, "diag", spaceID, "sessions", sessionID, sessionID+".jsonl")
+	raw, err := os.ReadFile(diagPath)
+	if err != nil {
+		t.Fatalf("read diagnostic log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) == 0 {
+		t.Fatal("expected at least one diagnostic log entry")
+	}
+	var entry diagnostic.Entry
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &entry); err != nil {
+		t.Fatalf("unmarshal diagnostic entry: %v", err)
+	}
+	if entry.Level != "error" || entry.Event != "run.interrupted" {
+		t.Fatalf("unexpected diagnostic entry header: %+v", entry)
+	}
+	if !strings.Contains(entry.Message, "reason=executor_panic") ||
+		!strings.Contains(entry.Message, `panic="injected runner panic"`) ||
+		!strings.Contains(entry.Message, "stack=") ||
+		!strings.Contains(entry.Message, "panicRunner") {
+		t.Fatalf("diagnostic entry missing panic value or stack: %s", entry.Message)
+	}
+
+	oversized := make([]byte, maxPanicStackBytes+128)
+	for i := range oversized {
+		oversized[i] = 'a'
+	}
+	truncated := formatPanicStack(oversized)
+	if !strings.HasSuffix(truncated, "...(truncated)") || len(truncated) > maxPanicStackBytes+len("...(truncated)") {
+		t.Fatalf("unexpected truncated stack length=%d", len(truncated))
 	}
 }
 

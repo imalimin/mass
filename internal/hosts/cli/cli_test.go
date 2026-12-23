@@ -20,17 +20,18 @@ func TestCLIEnvPreservesHomeStripsAPIKeyAndKeepsBackgroundDaemon(t *testing.T) {
 	wd := t.TempDir()
 	spillDir := t.TempDir()
 
-	t.Setenv("MASS_API_KEY", "secret-should-never-leak")
-	creds, err := LoadAndScrubCredentials("https://api.example.test/v1")
+	t.Setenv("MASS_API_KEY", "env-key-must-be-ignored")
+	t.Setenv("MASS_BASE_URL", "https://env.example.test/v1")
+	creds, err := NewStaticCredentials("secret-should-never-leak", "https://api.example.test/v1")
 	if err != nil {
-		t.Fatalf("load creds: %v", err)
+		t.Fatalf("new creds: %v", err)
 	}
-	if os.Getenv("MASS_API_KEY") != "" {
-		t.Fatal("MASS_API_KEY should be scrubbed from process env")
+	if os.Getenv("MASS_API_KEY") != "" || os.Getenv("MASS_BASE_URL") != "" {
+		t.Fatal("ambient MASS_API_KEY / MASS_BASE_URL should be scrubbed from process env")
 	}
-	k, _, _ := creds(ctx)
-	if k != "secret-should-never-leak" {
-		t.Fatalf("unexpected key %q", k)
+	k, u, _ := creds(ctx)
+	if k != "secret-should-never-leak" || u != "https://api.example.test/v1" {
+		t.Fatalf("unexpected credentials key=%q baseURL=%q", k, u)
 	}
 
 	env, err := NewEnv(EnvConfig{WorkDir: wd, SpillRoot: spillDir})

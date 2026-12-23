@@ -40,6 +40,7 @@ func run(args []string) int {
 		providerName            string
 		modelID                 string
 		baseURL                 string
+		apiKey                  string
 		timeout                 time.Duration
 		cmdTimeout              time.Duration
 		maxSteps                int
@@ -54,6 +55,7 @@ func run(args []string) int {
 		gatesEnabled            bool
 		contextWindow           int
 		temperature             float64
+		reasoningEffort         string
 		trajectoryPath          string
 		spillDir                string
 		showVersion             bool
@@ -62,9 +64,10 @@ func run(args []string) int {
 	fs.StringVar(&instructionFile, "instruction-file", "", "Path to a file containing the task instruction")
 	fs.StringVar(&systemPrompt, "system-prompt", defaultBenchSystemPrompt, "System instructions for the agent")
 	fs.StringVar(&workDir, "workdir", "", "Working directory (defaults to current directory)")
-	fs.StringVar(&providerName, "provider", "openai", "Model provider (openai or ark)")
-	fs.StringVar(&modelID, "model", os.Getenv("MASS_MODEL_ID"), "Model identifier (defaults to MASS_MODEL_ID)")
-	fs.StringVar(&baseURL, "base-url", "", "Provider base URL (overrides MASS_BASE_URL)")
+	fs.StringVar(&providerName, "provider", "openai", "Model provider (openai, openai-responses, or ark)")
+	fs.StringVar(&modelID, "model", "", "Model identifier (required)")
+	fs.StringVar(&baseURL, "base-url", "", "Provider base URL")
+	fs.StringVar(&apiKey, "api-key", "", "Provider API key (required)")
 	fs.DurationVar(&timeout, "timeout", 8*time.Hour, "Overall run timeout")
 	fs.DurationVar(&cmdTimeout, "cmd-timeout", 10*time.Minute, "Per-command execution timeout")
 	fs.IntVar(&maxSteps, "max-steps", 300, "Maximum ReAct steps")
@@ -79,6 +82,7 @@ func run(args []string) int {
 	fs.BoolVar(&gatesEnabled, "gates", true, "Enable Event-driven Gates runtime guardrails")
 	fs.IntVar(&contextWindow, "context-window", 1000000, "Model context window size")
 	fs.Float64Var(&temperature, "temperature", 0.0, "Model sampling temperature")
+	fs.StringVar(&reasoningEffort, "reasoning-effort", "", "Optional reasoning effort for OpenAI Responses models (e.g. low, medium, high)")
 	fs.StringVar(&trajectoryPath, "trajectory", "/logs/agent/trajectory.json", "Path to write Harbor ATIF trajectory JSON (empty disables)")
 	fs.StringVar(&spillDir, "spill-dir", "/tmp/mass-bench", "Directory for spilled tool outputs")
 	fs.BoolVar(&showVersion, "version", false, "Print version and exit")
@@ -91,7 +95,11 @@ func run(args []string) int {
 		return 0
 	}
 	if strings.TrimSpace(modelID) == "" {
-		fmt.Fprintln(os.Stderr, "error: --model or MASS_MODEL_ID is required")
+		fmt.Fprintln(os.Stderr, "error: --model is required")
+		return 2
+	}
+	if strings.TrimSpace(apiKey) == "" {
+		fmt.Fprintln(os.Stderr, "error: --api-key is required")
 		return 2
 	}
 	if _, err := harness.ApplyMemoryLimit(memLimit, harness.DefaultBenchMemoryLimitBytes); err != nil {
@@ -120,7 +128,7 @@ func run(args []string) int {
 		return 2
 	}
 
-	creds, err := cli.LoadAndScrubCredentials(baseURL)
+	creds, err := cli.NewStaticCredentials(apiKey, baseURL)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
@@ -186,6 +194,7 @@ func run(args []string) int {
 			ContextWindow:   contextWindow,
 			MaxOutputTokens: maxOutputTokens,
 			Temperature:     temperature,
+			ReasoningEffort: reasoningEffort,
 			MaxAttempts:     3,
 		},
 		Budget: harness.BudgetConfig{

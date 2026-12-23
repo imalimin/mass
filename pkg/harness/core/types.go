@@ -118,6 +118,7 @@ type ModelConfig struct {
 	ContextWindow   int     `json:"context_window"`
 	MaxOutputTokens int     `json:"max_output_tokens"`
 	Temperature     float64 `json:"temperature"`
+	ReasoningEffort string  `json:"reasoning_effort,omitempty"`
 	MaxAttempts     int     `json:"max_attempts,omitempty"`
 }
 
@@ -361,6 +362,7 @@ type ModelRequest struct {
 	Messages     []Message
 	Tools        []ToolSpec
 	Purpose      string
+	CacheKey     string
 	IncludeUsage bool
 	LoadImage    ImageLoader
 }

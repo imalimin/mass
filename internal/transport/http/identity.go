@@ -578,7 +578,13 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 		if err := svc.CheckAccess(r.Context(), u.ID, r.PathValue("space_id")); err != nil {
 			return err
 		}
-		writeJSON(w, 200, map[string]any{"provider": "ark", "input_types": []string{"text"}, "streaming": true, "tool_calling": true})
+		writeJSON(w, 200, map[string]any{
+			"provider":     identity.ModelProviderOpenAI,
+			"providers":    identity.SupportedModelProviders(),
+			"input_types":  []string{"text"},
+			"streaming":    true,
+			"tool_calling": true,
+		})
 		return nil
 	})
 	if options.Storage != nil {

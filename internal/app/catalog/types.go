@@ -139,7 +139,7 @@ type Config struct {
 
 func (c Config) SupportsModel(model identity.Model) bool {
 	c.Context.Normalize()
-	return model.Enabled && model.Provider == "ark" &&
+	return model.Enabled && identity.SupportedModelProvider(model.Provider) &&
 		c.Context.MaxInputTokens+c.Context.MaxTokens <= model.ContextWindow &&
 		c.Context.MaxTokens <= model.MaxOutputTokens
 }

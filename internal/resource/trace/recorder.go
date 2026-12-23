@@ -166,6 +166,9 @@ func (r *Recorder) ModelDone(id string, reply run.Reply, status, code string, el
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	steps := r.runs[id]
+	if len(steps) == 0 {
+		return
+	}
 	step := steps[len(steps)-1]
 	completeModel(step, reply, status, code, elapsed)
 	if status == "succeeded" {

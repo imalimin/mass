@@ -916,16 +916,7 @@ func previewText(text string) string {
 }
 
 func normalizeSource(src, fallback string) string {
-	switch src {
-	case "ark", "fake", "openai":
-		return src
-	}
-	switch fallback {
-	case "ark", "fake", "openai":
-		return fallback
-	default:
-		return "ark"
-	}
+	return run.NormalizeModelSource(src, fallback)
 }
 
 func int64Val(p *int64) int64 {

@@ -752,9 +752,10 @@ func (r *Runtime) restoreStep(s *conversation, d sessionlog.Step) {
 		e.EventID, e.OccurredAt = v.EventID, d.StartedAt
 		s.append(e)
 	}
+	source := run.NormalizeModelSource(state.view.Definition.Model.Provider, run.ModelProviderArk)
 	start := journal.New(a, "model.attempt.started", d.RunID, journal.AttemptData{
 		ID: d.AttemptID, RetryOf: d.RetryOf, MessageID: d.MessageID, Purpose: d.Purpose,
-		ProjectionEventID: d.ProjectionEventID, Source: "ark"})
+		ProjectionEventID: d.ProjectionEventID, Source: source})
 	start.EventID, start.OccurredAt = d.StartID, d.StartedAt
 	s.append(start)
 	when := d.StartedAt.Add(time.Duration(d.Model.DurationMS) * time.Millisecond)
@@ -780,7 +781,7 @@ func (r *Runtime) restoreStep(s *conversation, d sessionlog.Step) {
 			Arguments: call.Function.Arguments, ResponseEventID: d.EventID})
 	}
 	reply := run.Reply{MessageID: d.MessageID, Message: run.Message{Role: "assistant", Content: d.Model.Text, ToolCalls: messageCalls, Native: d.NativeMessage},
-		FinishReason: d.Model.FinishReason, Usage: usage, Observation: observation, ResponseEventID: d.EventID, Source: "ark"}
+		FinishReason: d.Model.FinishReason, Usage: usage, Observation: observation, ResponseEventID: d.EventID, Source: source}
 	ref := r.rememberFor(s, s.session.SpaceID, stable(d.EventID, "response"), "model.response", reply)
 	ref.Role = "response"
 	res := journal.New(a, "model.response.completed", d.RunID, journal.ResponseData{AttemptID: d.AttemptID, MessageID: d.MessageID,

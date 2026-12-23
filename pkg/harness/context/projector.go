@@ -786,6 +786,43 @@ func stripNativeReasoning(raw json.RawMessage) (json.RawMessage, bool) {
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
 		return nil, true
 	}
+	var proto string
+	if pRaw, ok := obj["protocol"]; ok && json.Unmarshal(pRaw, &proto) == nil && proto == "responses" {
+		itemsRaw, ok := obj["items"]
+		if !ok {
+			return raw, false
+		}
+		var items []json.RawMessage
+		if err := json.Unmarshal(itemsRaw, &items); err != nil {
+			return nil, true
+		}
+		kept := make([]json.RawMessage, 0, len(items))
+		removed := false
+		for _, item := range items {
+			var meta struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(item, &meta) == nil && meta.Type == "reasoning" {
+				removed = true
+				continue
+			}
+			kept = append(kept, item)
+		}
+		if !removed {
+			return raw, false
+		}
+		if len(kept) == 0 {
+			return nil, true
+		}
+		stripped, err := json.Marshal(struct {
+			Protocol string            `json:"protocol"`
+			Items    []json.RawMessage `json:"items"`
+		}{Protocol: "responses", Items: kept})
+		if err != nil {
+			return nil, true
+		}
+		return stripped, true
+	}
 	changed := false
 	for _, key := range []string{"reasoning_content", "reasoning"} {
 		if _, ok := obj[key]; ok {
@@ -830,8 +867,10 @@ func extractNativeReasoning(raw json.RawMessage) string {
 		return ""
 	}
 	var obj struct {
-		ReasoningContent string `json:"reasoning_content"`
-		Reasoning        string `json:"reasoning"`
+		Protocol         string            `json:"protocol"`
+		Items            []json.RawMessage `json:"items"`
+		ReasoningContent string            `json:"reasoning_content"`
+		Reasoning        string            `json:"reasoning"`
 		Extra            struct {
 			ArkReasoningContent string `json:"ark-reasoning-content"`
 			ReasoningContent    string `json:"reasoning_content"`
@@ -839,6 +878,30 @@ func extractNativeReasoning(raw json.RawMessage) string {
 	}
 	if json.Unmarshal(raw, &obj) != nil {
 		return ""
+	}
+	if obj.Protocol == "responses" && len(obj.Items) > 0 {
+		var b strings.Builder
+		for _, item := range obj.Items {
+			var rItem struct {
+				Type             string `json:"type"`
+				EncryptedContent string `json:"encrypted_content"`
+				Summary          []struct {
+					Text string `json:"text"`
+				} `json:"summary"`
+			}
+			if json.Unmarshal(item, &rItem) != nil || rItem.Type != "reasoning" {
+				continue
+			}
+			for _, s := range rItem.Summary {
+				if s.Text != "" {
+					b.WriteString(s.Text)
+				}
+			}
+			if rItem.EncryptedContent != "" {
+				b.WriteString(rItem.EncryptedContent)
+			}
+		}
+		return b.String()
 	}
 	switch {
 	case obj.ReasoningContent != "":

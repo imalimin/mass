@@ -182,7 +182,7 @@ func (s *Service) CheckAccess(ctx context.Context, actor, space string) error {
 
 func (s *Service) SaveModel(ctx context.Context, actor, space, id string, m Model) (Model, error) {
 	create := id == ""
-	if m.Provider != "ark" {
+	if !SupportedModelProvider(m.Provider) {
 		return Model{}, ErrCapability
 	}
 	if !validName(m.Name) || !modelPattern.MatchString(m.ModelID) || m.ContextWindow <= m.MaxOutputTokens || m.ContextWindow > 2000000 || m.MaxOutputTokens < 1 || m.MaxOutputTokens > 1000000 || math.IsNaN(m.Temperature) || math.IsInf(m.Temperature, 0) || m.Temperature < 0 || m.Temperature > 2 || (!create && (!validID(id) || m.Revision < 1)) {

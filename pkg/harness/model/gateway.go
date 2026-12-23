@@ -304,6 +304,7 @@ func (g *Gateway) callOnce(ctx context.Context, prepared core.PreparedContext, s
 		Messages:     prepared.Messages,
 		Tools:        prepared.Tools,
 		Purpose:      purpose,
+		CacheKey:     g.SessionID,
 		IncludeUsage: true,
 		LoadImage:    g.loadImage,
 	}, func(d core.TextDelta) error {

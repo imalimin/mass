@@ -45,6 +45,12 @@ func NewModelClient(providerName string, creds harness.CredentialFunc, timeout t
 			Base:        base,
 			Timeout:     timeout,
 		}
+	case "openai-responses", "responses":
+		return &openai.ResponsesClient{
+			Credentials: creds,
+			Base:        base,
+			Timeout:     timeout,
+		}
 	default:
 		return &ark.Client{
 			Credentials: creds,

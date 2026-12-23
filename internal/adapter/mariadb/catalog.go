@@ -185,7 +185,7 @@ func prepareCatalog(ctx context.Context, tx *sql.Tx, space, id string, revision 
 	if err != nil {
 		return b, err
 	}
-	if c.Context.MaxInputTokens+c.Context.MaxTokens > m.ContextWindow || c.Context.MaxTokens > m.MaxOutputTokens || m.Provider != "ark" {
+	if c.Context.MaxInputTokens+c.Context.MaxTokens > m.ContextWindow || c.Context.MaxTokens > m.MaxOutputTokens || !identity.SupportedModelProvider(m.Provider) {
 		return b, identity.ErrCapability
 	}
 	b.Model = &m

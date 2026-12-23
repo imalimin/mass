@@ -334,6 +334,9 @@ export function Models({ space }: { space: Space }) {
                   <span className={`openapi-status ${model.enabled ? 'openapi-status-active' : 'openapi-status-revoked'}`}>
                     {model.enabled ? '已启用' : '已停用'}
                   </span>
+                  <span className="openapi-status" title={model.provider}>
+                    {modelProviderLabel(model.provider)}
+                  </span>
                 </div>
               </td>
               <td>
@@ -440,6 +443,44 @@ export function Models({ space }: { space: Space }) {
   )
 }
 
+type ModelProvider = Schema['Model']['provider']
+
+const ALL_MODEL_PROVIDERS: ModelProvider[] = ['openai', 'openai-responses', 'ark']
+
+const MODEL_PROVIDER_META: Record<ModelProvider, {
+  label: string
+  shortLabel: string
+  defaultBaseURL: string
+  urlPlaceholder: string
+  modelPlaceholder: string
+}> = {
+  openai: {
+    label: 'OpenAI Chat Completions',
+    shortLabel: 'Chat Completions',
+    defaultBaseURL: 'https://api.openai.com/v1',
+    urlPlaceholder: 'https://api.openai.com/v1',
+    modelPlaceholder: '例如 gpt-4.1 / deepseek-chat / 推理接入点 ID',
+  },
+  'openai-responses': {
+    label: 'OpenAI Responses API',
+    shortLabel: 'Responses API',
+    defaultBaseURL: 'https://api.openai.com/v1',
+    urlPlaceholder: 'https://api.openai.com/v1',
+    modelPlaceholder: '例如 gpt-5 / o3 / gpt-4.1',
+  },
+  ark: {
+    label: '火山方舟 (Ark)',
+    shortLabel: 'Ark',
+    defaultBaseURL: 'https://ark.cn-beijing.volces.com/api/v3',
+    urlPlaceholder: 'https://…/api/v3',
+    modelPlaceholder: '已开通的模型或推理接入点 ID',
+  },
+}
+
+function modelProviderLabel(provider: ModelProvider): string {
+  return MODEL_PROVIDER_META[provider]?.shortLabel ?? provider
+}
+
 function ModelFormDialog({ base, editing, capabilities, onClose, onSaved }: {
   base: string
   editing: Model | null
@@ -447,14 +488,27 @@ function ModelFormDialog({ base, editing, capabilities, onClose, onSaved }: {
   onClose: () => void
   onSaved: (name: string) => void
 }) {
+  const providers: ModelProvider[] = capabilities.providers?.length ? capabilities.providers : ALL_MODEL_PROVIDERS
+  const initialProvider: ModelProvider = editing?.provider ?? capabilities.provider
+  const [provider, setProvider] = useState<ModelProvider>(initialProvider)
   const [name, setName] = useState(editing?.name ?? '')
   const [modelID, setModelID] = useState(editing?.model_id ?? '')
-  const [baseURL, setBaseURL] = useState(editing?.base_url ?? 'https://ark.cn-beijing.volces.com/api/v3')
+  const [baseURL, setBaseURL] = useState(editing?.base_url ?? MODEL_PROVIDER_META[initialProvider].defaultBaseURL)
   const [apiKey, setAPIKey] = useState('')
   const [context, setContext] = useState(editing?.context_window ?? 32768)
   const [output, setOutput] = useState(editing?.max_output_tokens ?? 4096)
   const [temperature, setTemperature] = useState(editing?.temperature ?? 0.7)
   const [enabled, setEnabled] = useState(editing?.enabled ?? true)
+
+  const providerMeta = MODEL_PROVIDER_META[provider] ?? MODEL_PROVIDER_META.openai
+
+  const handleProviderChange = (next: ModelProvider) => {
+    const prevDefault = MODEL_PROVIDER_META[provider]?.defaultBaseURL
+    setProvider(next)
+    if (!editing && (!baseURL.trim() || baseURL === prevDefault)) {
+      setBaseURL(MODEL_PROVIDER_META[next].defaultBaseURL)
+    }
+  }
 
   const save = useMutation({
     mutationFn: () => request(
@@ -465,7 +519,7 @@ function ModelFormDialog({ base, editing, capabilities, onClose, onSaved }: {
         model_id: modelID,
         base_url: baseURL,
         api_key: apiKey,
-        provider: capabilities.provider,
+        provider,
         context_window: context,
         max_output_tokens: output,
         temperature,
@@ -489,19 +543,33 @@ function ModelFormDialog({ base, editing, capabilities, onClose, onSaved }: {
       {dismiss => (
         <form className="form-grid model-dialog-form" onSubmit={event => { event.preventDefault(); if (!save.isPending) save.mutate() }}>
           <p className="muted full-width" style={{ margin: 0 }}>
-            Ark · 文本输入 · 工具调用 · 流式输出。API Key 加密保存，保存后不会再次显示。
+            {providerMeta.label} · 文本输入 · 工具调用 · 流式输出。API Key 加密保存，保存后不会再次显示。
           </p>
+          <label className="full-width">
+            模型协议
+            <select
+              value={provider}
+              onChange={e => handleProviderChange(e.target.value as ModelProvider)}
+              disabled={save.isPending}
+            >
+              {providers.map(p => (
+                <option key={p} value={p}>
+                  {MODEL_PROVIDER_META[p]?.label ?? p}
+                </option>
+              ))}
+            </select>
+          </label>
           <label>
             模型名称
             <input value={name} onChange={e => setName(e.target.value)} required maxLength={100} autoFocus disabled={save.isPending} />
           </label>
           <label>
-            Ark 模型 ID
-            <input value={modelID} onChange={e => setModelID(e.target.value)} required maxLength={128} placeholder="已开通的模型或推理接入点 ID" disabled={save.isPending} />
+            模型 ID
+            <input value={modelID} onChange={e => setModelID(e.target.value)} required maxLength={128} placeholder={providerMeta.modelPlaceholder} disabled={save.isPending} />
           </label>
           <label className="full-width">
             Base URL
-            <input type="url" value={baseURL} onChange={e => setBaseURL(e.target.value)} required maxLength={2048} placeholder="https://…/api/v3" disabled={save.isPending} />
+            <input type="url" value={baseURL} onChange={e => setBaseURL(e.target.value)} required maxLength={2048} placeholder={providerMeta.urlPlaceholder} disabled={save.isPending} />
           </label>
           <label className="full-width">
             {editing ? 'API Key（留空保留）' : 'API Key'}

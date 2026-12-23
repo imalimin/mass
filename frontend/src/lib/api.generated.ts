@@ -1692,8 +1692,8 @@ export interface components {
         Model: {
             id: components["schemas"]["ResourceID"];
             name: string;
-            /** @constant */
-            provider: "ark";
+            /** @enum {string} */
+            provider: "openai" | "openai-responses" | "ark";
             model_id: string;
             /** Format: uri */
             base_url: string;
@@ -1707,8 +1707,9 @@ export interface components {
             revision: number;
         };
         ModelCapabilities: {
-            /** @constant */
-            provider: "ark";
+            /** @enum {string} */
+            provider: "openai" | "openai-responses" | "ark";
+            providers?: ("openai" | "openai-responses" | "ark")[];
             input_types: "text"[];
             /** @constant */
             streaming: true;
@@ -1717,8 +1718,8 @@ export interface components {
         };
         ModelInput: {
             name: string;
-            /** @constant */
-            provider: "ark";
+            /** @enum {string} */
+            provider: "openai" | "openai-responses" | "ark";
             model_id: string;
             /** Format: uri */
             base_url: string;
@@ -1747,8 +1748,8 @@ export interface components {
         };
         ModelUpdate: {
             name: string;
-            /** @constant */
-            provider: "ark";
+            /** @enum {string} */
+            provider: "openai" | "openai-responses" | "ark";
             model_id: string;
             /** Format: uri */
             base_url: string;

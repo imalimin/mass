@@ -3,8 +3,11 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/imalimin/mass/internal/diagnostic"
 	"github.com/imalimin/mass/internal/domain/run"
@@ -28,7 +31,21 @@ type Workspaces interface {
 	Ensure(context.Context, run.Snapshot) ([]string, error)
 }
 
-const checkTimeout = 3 * time.Second
+const (
+	checkTimeout       = 3 * time.Second
+	maxPanicStackBytes = 8192
+)
+
+func formatPanicStack(stack []byte) string {
+	if len(stack) <= maxPanicStackBytes {
+		return string(stack)
+	}
+	cut := stack[:maxPanicStackBytes]
+	for len(cut) > 0 && !utf8.Valid(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return string(cut) + "...(truncated)"
+}
 
 type Finisher interface {
 	Finish(context.Context, run.Snapshot, run.CleanupPlan) error
@@ -201,9 +218,21 @@ func (s *Supervisor) run(parent context.Context, v run.View) {
 	runStarted := time.Now()
 	ctx, stop := context.WithTimeout(diagnostic.WithRun(parent, s.DiagnosticLog, snapshot), runTimeout)
 	defer func() {
-		if recover() != nil {
-			outcome = run.Outcome{Status: "failed", Error: "executor_panic"}
-			diagnostic.Record(ctx, "error", "run.interrupted", "reason=executor_panic")
+		if rec := recover(); rec != nil {
+			now := time.Now().UTC()
+			outcome = run.Outcome{
+				Status: "failed",
+				Error:  "executor_panic",
+				FailureDetail: &run.FailureDetail{
+					Source:     "supervisor",
+					Stage:      "executing",
+					Reason:     "executor_panic",
+					FailedAt:   now,
+					DurationMS: max(0, now.Sub(runStarted).Milliseconds()),
+					TimeoutMS:  max(0, runTimeout.Milliseconds()),
+				},
+			}
+			diagnostic.Record(ctx, "error", "run.interrupted", "reason=executor_panic panic=%q stack=%s", fmt.Sprint(rec), formatPanicStack(debug.Stack()))
 		}
 		if outcome.FailureDetail == nil && outcome.Status == "failed" && outcome.Error == "run_timeout" && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			deadline, _ := ctx.Deadline()

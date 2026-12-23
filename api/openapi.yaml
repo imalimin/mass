@@ -5474,7 +5474,10 @@ components:
           maxLength: 100
         provider:
           type: string
-          const: ark
+          enum:
+            - openai
+            - openai-responses
+            - ark
         model_id:
           type: string
           pattern: ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$
@@ -5522,7 +5525,18 @@ components:
       properties:
         provider:
           type: string
-          const: ark
+          enum:
+            - openai
+            - openai-responses
+            - ark
+        providers:
+          type: array
+          items:
+            type: string
+            enum:
+              - openai
+              - openai-responses
+              - ark
         input_types:
           type: array
           items:
@@ -5554,7 +5568,10 @@ components:
           maxLength: 100
         provider:
           type: string
-          const: ark
+          enum:
+            - openai
+            - openai-responses
+            - ark
         model_id:
           type: string
           pattern: ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$
@@ -5652,7 +5669,10 @@ components:
           maxLength: 100
         provider:
           type: string
-          const: ark
+          enum:
+            - openai
+            - openai-responses
+            - ark
         model_id:
           type: string
           pattern: ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$

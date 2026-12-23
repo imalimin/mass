@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/imalimin/mass/internal/domain/run"
 )
 
 var (
@@ -29,6 +31,21 @@ type Member struct {
 	User
 	IsOwner bool `json:"is_owner"`
 }
+
+const (
+	ModelProviderOpenAI          = run.ModelProviderOpenAI
+	ModelProviderOpenAIResponses = run.ModelProviderOpenAIResponses
+	ModelProviderArk             = run.ModelProviderArk
+)
+
+func SupportedModelProvider(provider string) bool {
+	return run.ValidModelProvider(provider)
+}
+
+func SupportedModelProviders() []string {
+	return run.SupportedModelProviders()
+}
+
 type Model struct {
 	ID              string  `json:"id"`
 	Name            string  `json:"name"`
