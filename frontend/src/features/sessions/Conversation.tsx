@@ -23,6 +23,8 @@ type SubmittedMessage = { run: Run; text: string; attachments: Attachment[] }
 const cleanupText = '帮我清理当前工作区的非产物中间文件'
 const MAX_IMAGE_UPLOAD_BYTES = 20 * 1024 * 1024
 const MAX_IMAGES_PER_TURN = 8
+const COMPOSER_MIN_HEIGHT = 38
+const COMPOSER_MAX_HEIGHT = 104
 const IMAGE_ACCEPT = 'image/jpeg,image/png,image/webp,image/gif'
 const IMAGE_MEDIA_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
 const IMAGE_EXT_MEDIA_TYPES: Record<string, string> = {
@@ -445,7 +447,9 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     const node = composer.current
     if (!node) return
     node.style.height = 'auto'
-    node.style.height = `${node.scrollHeight}px`
+    const nextHeight = Math.min(Math.max(node.scrollHeight, COMPOSER_MIN_HEIGHT), COMPOSER_MAX_HEIGHT)
+    node.style.height = `${nextHeight}px`
+    node.style.overflowY = node.scrollHeight > COMPOSER_MAX_HEIGHT ? 'auto' : 'hidden'
   }, [text, sessionID, ownsSession])
 
   const history = messages.data?.pages.slice().reverse().flatMap(page => page.items) ?? []
@@ -597,6 +601,11 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
       </div>}
       {fileError && <p role="alert">{fileError}</p>}
       {errors.map((error, i) => <p role="alert" key={i}>{error?.message}</p>)}
+      {files.length > 0 && <ul className="composer-files">{files.map((file, index) => <li className="composer-image-item" key={`${file.name}-${file.size}-${index}`}>
+        <img className="composer-image-thumb" src={previewURLs[index]} alt={file.name} title={file.name} />
+        <button className="icon-button composer-image-remove" type="button" disabled={submit.isPending} aria-label={`移除图片 ${file.name}`} title={`移除图片 ${file.name}`}
+          onClick={() => { setFileError(''); setFiles(items => items.filter(item => item !== file)) }}><Icon name="close" size={12} /></button>
+      </li>)}</ul>}
       <form className={`chat-composer${draggingImages ? ' is-dragging' : ''}`}
         onSubmit={event => { event.preventDefault(); send() }}
         onDragOver={event => {
@@ -615,14 +624,21 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
           if (submit.isPending || waiting) return
           if (event.dataTransfer.files?.length) addImages(event.dataTransfer.files)
         }}>
-        {files.length > 0 && <ul className="composer-files">{files.map((file, index) => <li className="composer-image-item" key={`${file.name}-${file.size}-${index}`}>
-          <img className="composer-image-thumb" src={previewURLs[index]} alt={file.name} />
-          <span title={file.name}>{file.name}</span>
-          <button className="icon-button" type="button" disabled={submit.isPending} aria-label={`移除图片 ${file.name}`} title={`移除图片 ${file.name}`}
-            onClick={() => { setFileError(''); setFiles(items => items.filter(item => item !== file)) }}><Icon name="close" size={14} /></button>
-        </li>)}</ul>}
+        <div className="composer-attach-wrap">
+          <input ref={fileInput} type="file" accept={IMAGE_ACCEPT} multiple hidden aria-label="选择图片文件" disabled={submit.isPending || waiting || files.length >= MAX_IMAGES_PER_TURN}
+            onChange={event => {
+              const picked = event.currentTarget.files
+              if (picked?.length) addImages(picked)
+              event.currentTarget.value = ''
+            }} />
+          <button type="button" className="composer-attach-button" aria-label="添加图片" disabled={submit.isPending || waiting || files.length >= MAX_IMAGES_PER_TURN}
+            onClick={() => fileInput.current?.click()} title={waiting ? '回答等待中的问题时不支持添加图片' : `添加图片（超过 3 MB 将自动降级为 JPG，单张不超过 20 MB，单轮最多 ${MAX_IMAGES_PER_TURN} 张）`}>
+            <Icon name="plus" size={20} />
+          </button>
+          {files.length > 0 && <span className="composer-attach-badge" aria-hidden="true">{files.length}</span>}
+        </div>
         <textarea ref={composer} aria-label="输入任务" value={text} onChange={event => setText(event.target.value)} readOnly={submit.isPending || answer.isPending}
-          maxLength={262144} rows={2} placeholder={waiting ? '也可以直接在这里输入回复，继续当前任务…' : '输入任务，或粘贴/拖拽图片…'}
+          maxLength={262144} rows={1} placeholder={waiting ? '也可以直接在这里输入回复，继续当前任务…' : '输入任务，或粘贴/拖拽图片…'}
           onPaste={event => {
             if (submit.isPending || waiting) return
             const pastedImages: File[] = []
@@ -643,37 +659,45 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
               if (!event.repeat) send()
             }
           }} />
-        <div className="composer-tools">
-          <div className="composer-options">
-            <input ref={fileInput} type="file" accept={IMAGE_ACCEPT} multiple hidden aria-label="添加图片" disabled={submit.isPending || waiting || files.length >= MAX_IMAGES_PER_TURN}
-              onChange={event => {
-                const picked = event.currentTarget.files
-                if (picked?.length) addImages(picked)
-                event.currentTarget.value = ''
-              }} />
-            <button type="button" className="secondary attach-button" disabled={submit.isPending || waiting || files.length >= MAX_IMAGES_PER_TURN}
-              onClick={() => fileInput.current?.click()} title={waiting ? '回答等待中的问题时不支持添加图片' : `添加图片（超过 3 MB 将自动降级为 JPG，单张不超过 20 MB，单轮最多 ${MAX_IMAGES_PER_TURN} 张）`}><Icon name="attach" />图片{files.length > 0 ? ` (${files.length}/${MAX_IMAGES_PER_TURN})` : ''}</button>
-            {draftRevision ? <span className="composer-version">草稿调试 · r{draftRevision}</span>
-              : fixedVersion ? <select className="composer-version" aria-label="当前版本" disabled value={fixedVersion} title={fixedVersion}>
-                <option value={fixedVersion}>{fixedVersionText}</option>
-              </select>
-              : <select className="composer-version" aria-label="Agent 版本" disabled={submit.isPending || !availableVersions.length}
-                value={validVersion ? versionID : ''} onChange={event => setSelectedVersion(event.target.value)}>
-                <option value="" disabled>选择 Agent 版本</option>
-                {availableVersions.map(version => <option key={version.id} value={version.id}>
-                  {version.debug ? `调试快照 ${version.id.slice(0, 8)}` : version.label}
-                </option>)}
-              </select>}
-          </div>
-          {busy && latest
-            ? <button type="button" className="stop-button secondary" aria-label="取消运行" disabled={cancel.isPending || stopRequested} onClick={() => cancel.mutate({ id: latest.id })}>
-              <Icon name="stop" size={16} />{stopRequested || cancel.isPending ? '正在停止' : '停止'}
-            </button>
-            : <button type="submit" className="send-button" aria-label={waiting ? '发送回复' : '发送任务'} title={submit.isPending || answer.isPending ? '正在发送…' : waiting ? '发送回复' : '发送任务'}
-              aria-busy={submit.isPending || answer.isPending} disabled={!canSend}><Icon name={submit.isPending || answer.isPending ? 'loader' : 'arrowUp'} size={21} className={submit.isPending || answer.isPending ? 'icon-spin' : undefined} /></button>}
-        </div>
+        {(() => {
+          const stopping = !!(busy && latest)
+          const stopPending = cancel.isPending || stopRequested
+          const sendPending = submit.isPending || answer.isPending
+          return <button
+            type={stopping ? 'button' : 'submit'}
+            className={`composer-action-button ${stopping ? 'stop-button' : 'send-button'}`}
+            aria-label={stopping ? '取消运行' : waiting ? '发送回复' : '发送任务'}
+            title={stopping
+              ? (stopPending ? '正在停止…' : '停止运行')
+              : (sendPending ? '正在发送…' : waiting ? '发送回复' : '发送任务')}
+            aria-busy={stopping ? stopPending : sendPending}
+            disabled={stopping ? stopPending : !canSend}
+            onClick={stopping ? () => cancel.mutate({ id: latest.id }) : undefined}
+          >
+            {stopping
+              ? (stopPending
+                ? <Icon name="loader" size={18} className="icon-spin" />
+                : <svg className="icon" width={15} height={15} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3" /></svg>)
+              : <Icon name={sendPending ? 'loader' : 'arrowUp'} size={20} className={sendPending ? 'icon-spin' : undefined} />}
+          </button>
+        })()}
       </form>
-      <p className="composer-hint">Enter 发送 · Shift + Enter 换行</p>
+      <div className="composer-meta">
+        <div className="composer-version-wrap">
+          {draftRevision ? <span className="composer-version">草稿调试 · r{draftRevision}</span>
+            : fixedVersion ? <select className="composer-version" aria-label="当前版本" disabled value={fixedVersion} title={fixedVersion}>
+              <option value={fixedVersion}>{fixedVersionText}</option>
+            </select>
+            : <select className="composer-version" aria-label="Agent 版本" disabled={submit.isPending || !availableVersions.length}
+              value={validVersion ? versionID : ''} onChange={event => setSelectedVersion(event.target.value)}>
+              <option value="" disabled>选择 Agent 版本</option>
+              {availableVersions.map(version => <option key={version.id} value={version.id}>
+                {version.debug ? `调试快照 ${version.id.slice(0, 8)}` : version.label}
+              </option>)}
+            </select>}
+        </div>
+        <p className="composer-hint">Enter 发送 · Shift + Enter 换行</p>
+      </div>
     </div>
     }
     {readOnly && <p className="readonly-replay">测评会话 · 只读回放</p>}
