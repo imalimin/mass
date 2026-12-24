@@ -110,7 +110,7 @@ export function App() {
   </Link>
     <WorkspacePicker spaces={spaces.data} current={space} pending={spaces.isPending} />
     {space && <nav aria-label="空间导航">{['工作空间', '定义与资源', '评测', '空间管理'].map(group => <div key={group}><div className="nav-caption">{group}</div>{workspaceSections.filter(s => s.group === group && (!('ownerOnly' in s) || !s.ownerOnly || space.is_owner)).map(s => <NavLink key={s.path} to={spacePath(space.id, s.path)} end={!s.path}><Icon name={s.icon} />{s.label}</NavLink>)}</div>)}</nav>}
-    <AccountSettings username={me.data.username} pending={logout.isPending} onLogout={() => logout.mutate()} /></aside>
+    <AccountSettings user={me.data} pending={logout.isPending} onLogout={() => logout.mutate()} /></aside>
     <main id="main-content" className={creativityHome ? 'creativity-main' : agentStudio ? 'agent-studio-main' : workspaceList ? 'workspace-list-main' : undefined}>
       {!creativityHome && !workspaceList && !agentStudio && <>
         <nav className="breadcrumbs" aria-label="面包屑"><Link to={space ? spacePath(space.id) : workspaceHomePath}>{space?.name ?? '工作台'}</Link>{space && section && <><span aria-hidden="true">/</span><span aria-current="page">{page?.label ?? '页面未找到'}</span></>}</nav>
@@ -128,8 +128,8 @@ export function App() {
       {!space && !creativityHome && !workspaceList && !agentStudio && <IcpFooter />}
     </main></div>
 }
-function AccountSettings({ username, pending, onLogout }: { username: string; pending: boolean; onLogout: () => void }) {
-  const [open, setOpen] = useState(false), [creating, setCreating] = useState(false), root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null)
+function AccountSettings({ user, pending, onLogout }: { user: Schema['User']; pending: boolean; onLogout: () => void }) {
+  const [open, setOpen] = useState(false), [creating, setCreating] = useState(false), [editingProfile, setEditingProfile] = useState(false), root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null)
   const location = useLocation()
   useEffect(() => { setOpen(false) }, [location.pathname])
   useEffect(() => {
@@ -142,17 +142,59 @@ function AccountSettings({ username, pending, onLogout }: { username: string; pe
     return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
   }, [open])
   return <><div className="sidebar-footer account-settings" ref={root} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false) }}>
-    <span className="account-name icon-link" title={username}><Icon name="user" /><span>{username}</span></span>
+    <span className="account-name icon-link" title={user.username}><Icon name="user" /><span>{user.username}</span></span>
     <button className="settings-toggle" type="button" ref={trigger} aria-label="账号设置" title="账号设置" aria-expanded={open} aria-controls={open ? 'account-settings-panel' : undefined} aria-haspopup="dialog" onClick={() => setOpen(value => !value)}>
       <Icon name="settings" />
     </button>
     {open && <div className="account-popover" id="account-settings-panel" role="dialog" aria-label="账号设置" ref={panel} tabIndex={-1}>
-      <div className="account-popover-title">账号设置 · {username}</div>
+      <div className="account-popover-title">账号设置 · {user.username}</div>
+      <button className="account-action" type="button" onClick={() => { setOpen(false); setEditingProfile(true) }}><Icon name="user" />个人信息</button>
       <button className="account-action" type="button" onClick={() => { setOpen(false); setCreating(true) }}><Icon name="plus" />创建空间</button>
       <div className="account-action-divider" />
       <button className="logout-action" type="button" disabled={pending} onClick={onLogout}><Icon name="logout" />{pending ? '正在退出…' : '退出登录'}</button>
     </div>}
-  </div>{creating && <CreateSpaceDialog onClose={() => { setCreating(false); trigger.current?.focus() }} />}</>
+  </div>{editingProfile && <ProfileDialog user={user} onClose={() => { setEditingProfile(false); trigger.current?.focus() }} />}{creating && <CreateSpaceDialog onClose={() => { setCreating(false); trigger.current?.focus() }} />}</>
+}
+function ProfileDialog({ user, onClose }: { user: Schema['User']; onClose: () => void }) {
+  const client = useQueryClient(), { showSnackbar } = useSnackbar(), dialog = useRef<HTMLDialogElement>(null), abort = useRef<AbortController | null>(null)
+  const [email, setEmail] = useState(user.email ?? '')
+  const close = () => { dialog.current?.close(); onClose() }
+  useEffect(() => {
+    const controller = new AbortController(); abort.current = controller
+    dialog.current?.showModal()
+    return () => controller.abort()
+  }, [])
+  const save = useMutation({
+    mutationFn: (nextEmail: string) => request<Schema['User']>('/auth/me/profile', 'PUT', { email: nextEmail }, abort.current?.signal),
+    onSuccess: (updated, nextEmail) => {
+      if (abort.current?.signal.aborted) return
+      client.setQueryData<Schema['User']>(['me'], updated)
+      void client.invalidateQueries({ queryKey: ['me'] })
+      showSnackbar({ title: nextEmail.trim() ? '个人邮箱已更新' : '个人邮箱已清空', icon: 'check' })
+      close()
+    },
+  })
+  const errorMessage = save.error instanceof APIError
+    ? save.error.status === 409 && save.error.code === 'email_already_in_use'
+      ? '该邮箱已被其他账号占用。'
+      : save.error.status === 400
+        ? '请输入有效的邮箱地址。'
+        : save.error.message
+    : save.error?.message
+  return <dialog className="create-space-dialog" ref={dialog} aria-labelledby="profile-dialog-title" onCancel={event => { event.preventDefault(); if (!save.isPending) close() }} onClick={event => { if (event.target === event.currentTarget && !save.isPending) { const rect = event.currentTarget.getBoundingClientRect(); if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) close() } }}>
+    <form onSubmit={event => { event.preventDefault(); if (!save.isPending) save.mutate(email.trim()) }}>
+      <h2 id="profile-dialog-title">个人信息</h2>
+      <p className="muted">维护当前账号的个人邮箱信息。</p>
+      <label>用户名<input value={user.username} disabled readOnly /></label>
+      <label>个人邮箱<input type="email" autoComplete="email" placeholder="name@example.com" value={email} onChange={event => setEmail(event.target.value)} maxLength={254} disabled={save.isPending} /></label>
+      {errorMessage && <p role="alert">{errorMessage}</p>}
+      <div className="dialog-actions">
+        {user.email && <button className="secondary" type="button" disabled={save.isPending} onClick={() => save.mutate('')}>清空邮箱</button>}
+        <button className="secondary" type="button" disabled={save.isPending} onClick={close}>取消</button>
+        <button disabled={save.isPending}>{save.isPending ? '正在保存…' : '保存'}</button>
+      </div>
+    </form>
+  </dialog>
 }
 function Login({ onSuccess }: { onSuccess: () => void }) {
   const [username, setUsername] = useState(''), [password, setPassword] = useState('')

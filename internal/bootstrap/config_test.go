@@ -455,3 +455,55 @@ func TestTOSConfiguration(t *testing.T) {
 		})
 	}
 }
+
+func TestNotificationsEmailConfigValidation(t *testing.T) {
+	base := fixtureConfig(t)
+	if base.Notifications.Email.Enable {
+		t.Fatal("expected notifications.email.enable to default to false")
+	}
+	// Disabled email notifications skip SMTP validation even with empty fields.
+	disabled := base
+	disabled.Notifications.Email.Enable = false
+	disabled.Notifications.Email.SMTPHost = ""
+	disabled.Notifications.Email.SMTPPort = 0
+	disabled.Notifications.Email.SMTPEmail = ""
+	disabled.Notifications.Email.SMTPPassword = ""
+	if err := disabled.ValidateService(); err != nil {
+		t.Fatalf("disabled email notifications should pass validation: %v", err)
+	}
+
+	valid := base
+	valid.Notifications.Email.Enable = true
+	valid.Notifications.Email.SMTPHost = "smtp.exmail.qq.com"
+	valid.Notifications.Email.SMTPPort = 465
+	valid.Notifications.Email.SMTPEmail = "noreply@afinn.cn"
+	valid.Notifications.Email.SMTPPassword = "super-secret-smtp-password"
+	if err := valid.ValidateService(); err != nil {
+		t.Fatalf("valid enabled email notifications rejected: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		mut  func(*Config)
+	}{
+		{"empty_host", func(c *Config) { c.Notifications.Email.SMTPHost = "" }},
+		{"host_with_space", func(c *Config) { c.Notifications.Email.SMTPHost = "smtp.exmail.qq.com bad" }},
+		{"port_zero", func(c *Config) { c.Notifications.Email.SMTPPort = 0 }},
+		{"port_too_high", func(c *Config) { c.Notifications.Email.SMTPPort = 65536 }},
+		{"invalid_email", func(c *Config) { c.Notifications.Email.SMTPEmail = "not-an-email" }},
+		{"empty_password", func(c *Config) { c.Notifications.Email.SMTPPassword = "   " }},
+		{"newline_password", func(c *Config) { c.Notifications.Email.SMTPPassword = "secret\nline" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := valid
+			tc.mut(&c)
+			err := c.ValidateService()
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			if strings.Contains(err.Error(), "secret") {
+				t.Fatalf("error disclosed secret: %v", err)
+			}
+		})
+	}
+}

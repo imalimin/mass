@@ -689,8 +689,8 @@ func (r *Runtime) restoreAccepted(s *conversation, d sessionlog.Accepted) {
 		def.Skills[i].Markdown, def.Skills[i].Resources = "", nil
 	}
 	v := run.Snapshot{ID: d.RunID, SpaceID: s.session.SpaceID, SessionID: s.session.ID, ActorID: d.ActorID,
-		AgentSourceSpaceID: s.session.AgentSourceSpaceID,
-		DefinitionRef:      s.session.DefinitionRef, UserEventID: d.UserEventID, WorkspaceCleanup: d.WorkspaceCleanup, Definition: def, Build: d.Execution.Build,
+		AgentSourceSpaceID: s.session.AgentSourceSpaceID, Hide: s.session.Hide,
+		DefinitionRef: s.session.DefinitionRef, UserEventID: d.UserEventID, WorkspaceCleanup: d.WorkspaceCleanup, Definition: def, Build: d.Execution.Build,
 		Profile: "mass-agui-v1", MapperVersion: 1, ParserVersion: 1,
 		Interactive: d.Interactive, InteractionTimeoutSeconds: d.InteractionTimeoutSeconds, CreatedAt: d.AcceptedAt}
 	if d.BaseSnapshotID != nil {
@@ -1147,6 +1147,9 @@ func (r *Runtime) memberSession(ctx context.Context, actor, space, id string) (*
 	s, err := r.lock(ctx, space, id)
 	if err == nil {
 		s.session.Hide = hide
+		for _, state := range s.runs {
+			state.view.Hide = hide
+		}
 		if title.Valid {
 			s.session.Title = title.String
 		}

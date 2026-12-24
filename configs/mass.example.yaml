@@ -51,6 +51,13 @@ creativity:
   agent_workspace_id: ""
 web:
   icp_number: "" # ICP filing number statically embedded into the web UI at build time.
+notifications:
+  email:
+    enable: false # Enable official SMTP email notifications via POST /api/v1/functions/invoke (notify.email).
+    smtp_host: "smtp.exmail.qq.com"
+    smtp_port: 465 # 465 uses implicit TLS (SMTPS); other ports require STARTTLS.
+    smtp_email: "noreply@example.com"
+    smtp_password: "REPLACE_SMTP_PASSWORD"
 tools:
   code:
     timeout: "5s"

@@ -20,6 +20,7 @@ var (
 type User struct {
 	ID       string `json:"id"`
 	Username string `json:"username"`
+	Email    string `json:"email,omitempty"`
 }
 type Space struct {
 	ID        string    `json:"id"`
@@ -90,10 +91,13 @@ const (
 )
 
 type BearerPrincipal struct {
-	User    User
-	SpaceID string
-	TokenID string
-	Scope   string
+	User      User
+	SpaceID   string
+	RunID     string
+	SessionID string
+	Eval      bool
+	TokenID   string
+	Scope     string
 }
 type Page[T any] struct {
 	Items      []T     `json:"items"`
@@ -108,6 +112,8 @@ type Query struct {
 // shared by management and removal. No cached membership authorizes a request.
 type Repository interface {
 	CreateUser(context.Context, User, []byte) error
+	UserByID(context.Context, string) (User, error)
+	UpdateUserEmail(context.Context, string, *string) (User, error)
 	Password(context.Context, string) (User, []byte, error)
 	SaveSession(context.Context, []byte, string, time.Time) error
 	Session(context.Context, []byte) (User, error)

@@ -508,6 +508,7 @@ func (s *Service) acceptSessionAndRun(ctx context.Context, actor, space string, 
 		BaseSnapshotID: in.SourceSnapshotID, Definition: runDef, Build: s.Build,
 		Profile: "mass-agui-v1", MapperVersion: 1, ParserVersion: 1,
 		Interactive: interactive, InteractionTimeoutSeconds: timeoutSec,
+		Hide:      in.Hide,
 		CreatedAt: time.Now().UTC().Truncate(time.Microsecond),
 	}
 	runEvent := journal.New(actor, "run.created", runID, journal.RunData{Snapshot: &snapshot})
@@ -808,6 +809,7 @@ func (s *Service) submitNewRun(ctx context.Context, actor string, session run.Se
 	}
 	snapshot := run.Snapshot{ID: id, SpaceID: space, SessionID: sessionID, ActorID: actor, DefinitionRef: session.DefinitionRef, UserEventID: message.EventID, BaseSnapshotID: session.LatestSnapshotID, Definition: definition, Build: s.Build, Profile: "mass-agui-v1", MapperVersion: 1, ParserVersion: 1, Interactive: interactive, InteractionTimeoutSeconds: timeoutSec, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
 	snapshot.AgentSourceSpaceID = session.AgentSourceSpaceID
+	snapshot.Hide = session.Hide
 	snapshot.WorkspaceCleanup = workspaceCleanup
 	created := journal.New(actor, "run.created", id, journal.RunData{Snapshot: &snapshot})
 	created.CausationID = message.EventID

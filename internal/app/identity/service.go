@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math"
+	"net/mail"
 	"regexp"
 	"strconv"
 	"strings"
@@ -59,8 +60,69 @@ func (s *Service) CreateUser(ctx context.Context, name, password string) (User, 
 	if err != nil {
 		return User{}, err
 	}
-	u := User{uuid.NewString(), name}
+	u := User{ID: uuid.NewString(), Username: name}
 	return u, s.Repo.CreateUser(ctx, u, hash)
+}
+
+// NormalizeEmail validates and canonicalizes an optional email address.
+// An empty or whitespace-only input returns (nil, nil) so callers persist SQL NULL.
+func NormalizeEmail(raw string) (*string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	canonical, err := ValidEmail(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	return &canonical, nil
+}
+
+// ValidEmail validates and canonicalizes a required single ASCII email address.
+func ValidEmail(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 254 {
+		return "", ErrInvalid
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c <= 0x20 || c >= 0x7f || c == '<' || c == '>' || c == '"' || c == ',' || c == ';' {
+			return "", ErrInvalid
+		}
+	}
+	normalized := strings.ToLower(trimmed)
+	addr, err := mail.ParseAddress(normalized)
+	if err != nil || addr.Name != "" || addr.Address != normalized {
+		return "", ErrInvalid
+	}
+	local, domain, ok := strings.Cut(normalized, "@")
+	if !ok || len(local) == 0 || len(local) > 64 || len(domain) == 0 || !strings.Contains(domain, ".") {
+		return "", ErrInvalid
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", ErrInvalid
+		}
+	}
+	return normalized, nil
+}
+
+func (s *Service) UserByID(ctx context.Context, userID string) (User, error) {
+	if !validID(userID) {
+		return User{}, ErrNotFound
+	}
+	return s.Repo.UserByID(ctx, userID)
+}
+
+func (s *Service) UpdateUserEmail(ctx context.Context, userID, rawEmail string) (User, error) {
+	if !validID(userID) {
+		return User{}, ErrInvalid
+	}
+	email, err := NormalizeEmail(rawEmail)
+	if err != nil {
+		return User{}, err
+	}
+	return s.Repo.UpdateUserEmail(ctx, userID, email)
 }
 func tokenHash(token string) ([]byte, error) {
 	b, err := hex.DecodeString(token)

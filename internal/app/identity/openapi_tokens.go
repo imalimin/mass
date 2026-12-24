@@ -152,10 +152,24 @@ func (s *Service) RevokeOpenAPIToken(ctx context.Context, actor, space, tokenID 
 	return nil
 }
 
+type RunTokenOptions struct {
+	SpaceID   string
+	ActorID   string
+	RunID     string
+	SessionID string
+	Eval      bool
+}
+
 // IssueRunReadToken mints an in-memory, read-only Bearer token scoped to the
 // current run's space and actor. Calling revoke immediately invalidates it.
 func (s *Service) IssueRunReadToken(space, actorID string) (string, func(), error) {
-	if space == "" || actorID == "" {
+	return s.IssueRunToken(RunTokenOptions{SpaceID: space, ActorID: actorID})
+}
+
+// IssueRunToken mints an in-memory Bearer token bound to the current run's
+// trusted server-side context. Calling revoke immediately invalidates it.
+func (s *Service) IssueRunToken(opts RunTokenOptions) (string, func(), error) {
+	if opts.SpaceID == "" || opts.ActorID == "" {
 		return "", nil, ErrInvalid
 	}
 	var randomBytes [32]byte
@@ -165,10 +179,13 @@ func (s *Service) IssueRunReadToken(space, actorID string) (string, func(), erro
 	rawToken := base64.RawURLEncoding.EncodeToString(randomBytes[:])
 	sum := sha256.Sum256([]byte(rawToken))
 	principal := BearerPrincipal{
-		User:    User{ID: actorID},
-		SpaceID: space,
-		TokenID: "run:" + uuid.NewString(),
-		Scope:   BearerScopeRunRead,
+		User:      User{ID: opts.ActorID},
+		SpaceID:   opts.SpaceID,
+		RunID:     opts.RunID,
+		SessionID: opts.SessionID,
+		Eval:      opts.Eval,
+		TokenID:   "run:" + uuid.NewString(),
+		Scope:     BearerScopeRunRead,
 	}
 	s.mu.Lock()
 	if s.ephemeral == nil {
@@ -185,6 +202,20 @@ func (s *Service) IssueRunReadToken(space, actorID string) (string, func(), erro
 		})
 	}
 	return rawToken, revoke, nil
+}
+
+// AuthenticateRunToken verifies a space-independent ephemeral run token minted
+// by IssueRunToken/IssueRunReadToken. Persistent OpenAPI tokens are rejected.
+func (s *Service) AuthenticateRunToken(_ context.Context, rawToken string) (BearerPrincipal, error) {
+	hash, err := bearerTokenHash(rawToken)
+	if err != nil {
+		return BearerPrincipal{}, err
+	}
+	principal, ok := s.lookupEphemeralBearer(hash)
+	if !ok {
+		return BearerPrincipal{}, ErrUnauthenticated
+	}
+	return principal, nil
 }
 
 func (s *Service) lookupEphemeralBearer(hash []byte) (BearerPrincipal, bool) {

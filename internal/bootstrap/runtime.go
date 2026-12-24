@@ -79,7 +79,13 @@ func buildCommandEnv(c Config, auth *identity.Service, s run.Snapshot) ([]string
 		}
 		return nil, nil, nil
 	}
-	tok, revoke, err := auth.IssueRunReadToken(s.SpaceID, s.ActorID)
+	tok, revoke, err := auth.IssueRunToken(identity.RunTokenOptions{
+		SpaceID:   s.SpaceID,
+		ActorID:   s.ActorID,
+		RunID:     s.ID,
+		SessionID: s.SessionID,
+		Eval:      s.Hide,
+	})
 	if err != nil {
 		return nil, nil, err
 	}

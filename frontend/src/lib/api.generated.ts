@@ -84,6 +84,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/auth/me/profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["updateCurrentUserProfile"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/functions/invoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["invokeInternalFunction"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/logout": {
         parameters: {
             query?: never;
@@ -1665,6 +1697,36 @@ export interface components {
         User: {
             id: components["schemas"]["ResourceID"];
             username: string;
+            /** Format: email */
+            email?: string;
+        };
+        UserProfileInput: {
+            email?: string | null;
+        };
+        FunctionInvokeRequest: {
+            function: string;
+            arguments: {
+                [key: string]: unknown;
+            };
+        };
+        FunctionInvokeResponse: {
+            /** @constant */
+            ok: true;
+            request_id: string;
+            result: {
+                [key: string]: unknown;
+            };
+        };
+        FunctionInvokeErrorResponse: {
+            /** @constant */
+            ok: false;
+            request_id: string;
+            error: {
+                code: string;
+                message: string;
+                /** @enum {string} */
+                effect?: "none" | "unknown";
+            };
         };
         Space: {
             id: components["schemas"]["ShortResourceID"];
@@ -2628,6 +2690,78 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    updateCurrentUserProfile: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Must exactly match configured public origin; JSON Content-Type is required. */
+                Origin: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UserProfileInput"];
+            };
+        };
+        responses: {
+            /** @description Updated user profile. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["User"];
+                };
+            };
+            /** @description 400 invalid email format, 401 unauthenticated, 403 forbidden, 409 email_already_in_use, 415 content type or 500 storage failure. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    invokeInternalFunction: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional per-run idempotency key for deduplicating internal function invocations. */
+                "Idempotency-Key"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FunctionInvokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Function invocation succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FunctionInvokeResponse"];
+                };
+            };
+            /** @description Structured error envelope (400 invalid_request, 401 unauthenticated, 403 notification_disabled_in_eval, 404 function_not_found, 409 idempotency_in_progress/idempotency_conflict, 422 user_email_not_configured, 429 rate_limited, 502 delivery_failed, 503 notification_unavailable). */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FunctionInvokeErrorResponse"];
                 };
             };
         };

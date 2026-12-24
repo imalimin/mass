@@ -23,6 +23,7 @@ import (
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/hosts/mass"
 	"github.com/imalimin/mass/internal/journal"
+	"github.com/imalimin/mass/internal/notify"
 	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
 	httptransport "github.com/imalimin/mass/internal/transport/http"
@@ -161,9 +162,30 @@ func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) e
 			Description: spec.Description,
 		})
 	}
+	fnRegistry := httptransport.NewFunctionRegistry()
+	var emailSender notify.EmailSender
+	if c.Notifications.Email.Enable {
+		emailSender = notify.NewSMTPSender(notify.SMTPConfig{
+			Host:     strings.TrimSpace(c.Notifications.Email.SMTPHost),
+			Port:     c.Notifications.Email.SMTPPort,
+			Email:    strings.TrimSpace(c.Notifications.Email.SMTPEmail),
+			Password: c.Notifications.Email.SMTPPassword,
+			Timeout:  notify.DefaultTimeout,
+		})
+	}
+	fnRegistry.Register("notify.email", httptransport.NewEmailNotifyHandler(httptransport.EmailNotifyConfig{
+		Enabled: c.Notifications.Email.Enable,
+		Users:   service,
+		Sender:  emailSender,
+	}))
 	identityOptions := httptransport.IdentityOptions{
 		Service: service, Origin: strings.TrimSuffix(c.HTTP.PublicURL, "/"), Secure: c.Auth.CookieSecure,
 		Storage: storageOptions, Catalog: catalogue, Runtime: runtimeOptions, Evaluation: evaluations,
+		Functions: &httptransport.FunctionsOptions{
+			Registry:      fnRegistry,
+			DiagnosticLog: sessions.DiagnosticLog,
+			Audit:         store.Audit,
+		},
 		Tools: platformTools,
 	}
 	if c.lanLoopback != "" {

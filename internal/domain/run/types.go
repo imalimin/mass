@@ -288,6 +288,7 @@ type Snapshot struct {
 	CreatedAt                 time.Time   `json:"created_at"`
 
 	WorkspaceCleanup bool `json:"workspace_cleanup,omitempty"`
+	Hide             bool `json:"-"`
 	StepsCompleted   int  `json:"-"`
 }
 

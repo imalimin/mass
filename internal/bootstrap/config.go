@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/imalimin/mass/internal/adapter/tos"
+	"github.com/imalimin/mass/internal/app/identity"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/pkg/harness/provider/ark"
@@ -89,6 +90,15 @@ type Config struct {
 	Web struct {
 		ICPNumber string `yaml:"icp_number"`
 	} `yaml:"web"`
+	Notifications struct {
+		Email struct {
+			Enable       bool   `yaml:"enable"`
+			SMTPHost     string `yaml:"smtp_host"`
+			SMTPPort     int    `yaml:"smtp_port"`
+			SMTPEmail    string `yaml:"smtp_email"`
+			SMTPPassword string `yaml:"smtp_password"`
+		} `yaml:"email"`
+	} `yaml:"notifications"`
 	Tools struct {
 		Code struct {
 			Timeout             time.Duration `yaml:"timeout"`
@@ -343,6 +353,21 @@ func (c Config) ValidateService() error {
 	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(c.Secrets.MasterKey))
 	if err != nil || len(key) != 32 {
 		return errors.New("secrets.master_key must be a base64 encoded 32-byte key")
+	}
+	if email := c.Notifications.Email; email.Enable {
+		host := strings.TrimSpace(email.SMTPHost)
+		if host == "" || host != email.SMTPHost || strings.ContainsAny(host, " \t\r\n\x00") {
+			return errors.New("notifications.email.smtp_host must be a valid non-empty host")
+		}
+		if email.SMTPPort < 1 || email.SMTPPort > 65535 {
+			return errors.New("notifications.email.smtp_port must be between 1 and 65535")
+		}
+		if _, err := identity.ValidEmail(email.SMTPEmail); err != nil {
+			return errors.New("notifications.email.smtp_email must be a valid email address")
+		}
+		if strings.TrimSpace(email.SMTPPassword) == "" || strings.ContainsAny(email.SMTPPassword, "\r\n\x00") {
+			return errors.New("notifications.email.smtp_password requires a nonempty value")
+		}
 	}
 	return nil
 }

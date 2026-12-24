@@ -13,8 +13,42 @@ func (s *Store) CreateUser(ctx context.Context, u identity.User, hash []byte) er
 	_, err := s.DB.ExecContext(ctx, "INSERT INTO users(id,username,password_hash) VALUES(?,?,?)", u.ID, u.Username, hash)
 	return dbError(err)
 }
+func (s *Store) UserByID(ctx context.Context, userID string) (u identity.User, err error) {
+	var email sql.NullString
+	err = s.DB.QueryRowContext(ctx, "SELECT id,username,email FROM users WHERE id=?", userID).Scan(&u.ID, &u.Username, &email)
+	if email.Valid {
+		u.Email = email.String
+	}
+	return u, dbError(err)
+}
+func (s *Store) UpdateUserEmail(ctx context.Context, userID string, email *string) (u identity.User, err error) {
+	var nullable any
+	if email != nil {
+		nullable = *email
+	}
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		res, execErr := tx.ExecContext(ctx, "UPDATE users SET email=? WHERE id=?", nullable, userID)
+		if execErr != nil {
+			return execErr
+		}
+		var storedEmail sql.NullString
+		if scanErr := tx.QueryRowContext(ctx, "SELECT id,username,email FROM users WHERE id=?", userID).Scan(&u.ID, &u.Username, &storedEmail); scanErr != nil {
+			return scanErr
+		}
+		if storedEmail.Valid {
+			u.Email = storedEmail.String
+		}
+		_, _ = res.RowsAffected()
+		return nil
+	})
+	return u, err
+}
 func (s *Store) Password(ctx context.Context, name string) (u identity.User, hash []byte, err error) {
-	err = s.DB.QueryRowContext(ctx, "SELECT id,username,password_hash FROM users WHERE username=?", name).Scan(&u.ID, &u.Username, &hash)
+	var email sql.NullString
+	err = s.DB.QueryRowContext(ctx, "SELECT id,username,email,password_hash FROM users WHERE username=?", name).Scan(&u.ID, &u.Username, &email, &hash)
+	if email.Valid {
+		u.Email = email.String
+	}
 	return u, hash, dbError(err)
 }
 func (s *Store) SaveSession(ctx context.Context, hash []byte, user string, expiry time.Time) error {
@@ -22,9 +56,13 @@ func (s *Store) SaveSession(ctx context.Context, hash []byte, user string, expir
 	return err
 }
 func (s *Store) Session(ctx context.Context, hash []byte) (u identity.User, err error) {
-	err = s.DB.QueryRowContext(ctx, "SELECT u.id,u.username FROM auth_sessions a JOIN users u ON u.id=a.user_id WHERE a.token_hash=? AND a.expires_at>UTC_TIMESTAMP(6)", hash).Scan(&u.ID, &u.Username)
+	var email sql.NullString
+	err = s.DB.QueryRowContext(ctx, "SELECT u.id,u.username,u.email FROM auth_sessions a JOIN users u ON u.id=a.user_id WHERE a.token_hash=? AND a.expires_at>UTC_TIMESTAMP(6)", hash).Scan(&u.ID, &u.Username, &email)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = identity.ErrUnauthenticated
+	}
+	if email.Valid {
+		u.Email = email.String
 	}
 	return
 }

@@ -39,6 +39,7 @@ type IdentityOptions struct {
 	Runtime        *RuntimeOptions
 	Storage        *StorageOptions
 	Service        *identity.Service
+	Functions      *FunctionsOptions
 	Tools          []PlatformTool
 	Origin         string
 	LoopbackOrigin string
@@ -80,7 +81,7 @@ func (l *loginLimiter) allow(address string) bool {
 	return true
 }
 func decodeBody(w http.ResponseWriter, r *http.Request, v any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
 	if err := d.Decode(v); err != nil {
@@ -325,6 +326,28 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 		return nil
 	})
 	register("GET /api/v1/auth/me", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error { writeJSON(w, 200, u); return nil })
+	register("PUT /api/v1/auth/me/profile", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		var body struct {
+			Email *string `json:"email"`
+		}
+		if err := decodeBody(w, r, &body); err != nil {
+			return err
+		}
+		rawEmail := ""
+		if body.Email != nil {
+			rawEmail = *body.Email
+		}
+		updated, err := svc.UpdateUserEmail(r.Context(), u.ID, rawEmail)
+		if err != nil {
+			if errors.Is(err, identity.ErrConflict) {
+				writeError(w, http.StatusConflict, "email_already_in_use", "Email address is already in use")
+				return nil
+			}
+			return err
+		}
+		writeJSON(w, 200, updated)
+		return nil
+	})
 	register("POST /api/v1/auth/logout", false, func(w http.ResponseWriter, r *http.Request, _ identity.User) error {
 		if err := svc.Logout(r.Context(), token(r)); err != nil {
 			return err
@@ -372,6 +395,9 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 	registerCatalog(register, registerMedia, registerResourceBearer, options, query)
 	registerEvaluation(register, options, query)
 	registerRuntime(mux, register, registerOpenAPIBearerWithTimeout, options, query, token, logger)
+	if options.Functions != nil {
+		registerFunctions(mux, options, logger)
+	}
 	mux.HandleFunc("GET /api/v1/openapi/context", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)

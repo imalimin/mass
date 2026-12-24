@@ -110,6 +110,76 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/v1/auth/me/profile:
+    put:
+      operationId: updateCurrentUserProfile
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: Origin
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uri
+          description: Must exactly match configured public origin; JSON Content-Type is required.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserProfileInput'
+      responses:
+        '200':
+          description: Updated user profile.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        default:
+          description: >-
+            400 invalid email format, 401 unauthenticated, 403 forbidden, 409 email_already_in_use, 415 content type or
+            500 storage failure.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/functions/invoke:
+    post:
+      operationId: invokeInternalFunction
+      security:
+        - BearerToken: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+          description: Optional per-run idempotency key for deduplicating internal function invocations.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FunctionInvokeRequest'
+      responses:
+        '200':
+          description: Function invocation succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FunctionInvokeResponse'
+        default:
+          description: >-
+            Structured error envelope (400 invalid_request, 401 unauthenticated, 403 notification_disabled_in_eval,
+            404 function_not_found, 409 idempotency_in_progress/idempotency_conflict, 422 user_email_not_configured,
+            429 rate_limited, 502 delivery_failed, 503 notification_unavailable).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FunctionInvokeErrorResponse'
   /api/v1/auth/logout:
     post:
       operationId: logout
@@ -5383,6 +5453,78 @@ components:
         username:
           type: string
           pattern: ^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,63}$
+        email:
+          type: string
+          format: email
+          maxLength: 254
+    UserProfileInput:
+      type: object
+      additionalProperties: false
+      properties:
+        email:
+          type:
+            - string
+            - 'null'
+          maxLength: 254
+    FunctionInvokeRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - function
+        - arguments
+      properties:
+        function:
+          type: string
+          minLength: 1
+          maxLength: 128
+        arguments:
+          type: object
+          additionalProperties: true
+    FunctionInvokeResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ok
+        - request_id
+        - result
+      properties:
+        ok:
+          type: boolean
+          const: true
+        request_id:
+          type: string
+        result:
+          type: object
+          additionalProperties: true
+    FunctionInvokeErrorResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ok
+        - request_id
+        - error
+      properties:
+        ok:
+          type: boolean
+          const: false
+        request_id:
+          type: string
+        error:
+          type: object
+          additionalProperties: false
+          required:
+            - code
+            - message
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            effect:
+              type: string
+              enum:
+                - none
+                - unknown
     Space:
       type: object
       additionalProperties: false
