@@ -107,6 +107,13 @@ func TestOpenAIClientErrorClassification(t *testing.T) {
 		{400, `{"error":{"message":"model does not support vision"}}`, func(err error) bool {
 			return errors.Is(err, core.ErrVisionUnsupported)
 		}},
+		{400, `{"error":{"type":"invalid_request_error","code":"invalid_param","message":"bad field with Bearer tok-secret-123"}}`, func(err error) bool {
+			var mf *core.ModelFailure
+			return errors.As(err, &mf) && !mf.Retryable && mf.Status == 400 && mf.Code == "model_http_400" &&
+				strings.Contains(mf.Detail, "invalid_param") &&
+				!strings.Contains(mf.Detail, "tok-secret-123") &&
+				strings.Contains(err.Error(), "http 400")
+		}},
 	}
 	for _, tc := range cases {
 		client := &Client{

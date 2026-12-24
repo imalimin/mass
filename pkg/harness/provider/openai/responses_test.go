@@ -168,7 +168,7 @@ func TestResponsesClientStreamingReasoningToolCallsAndStatelessRoundTrip(t *test
 	if streamedText.String() != "Let me check." || streamedReason.String() != "Inspecting app.go" {
 		t.Fatalf("unexpected deltas: text=%q reason=%q", streamedText.String(), streamedReason.String())
 	}
-	if len(reply1.Message.ToolCalls) != 1 || reply1.Message.ToolCalls[0].NativeID != "call_abc" || reply1.Message.ToolCalls[0].Arguments != `{"path":"app.go"}` {
+	if len(reply1.Message.ToolCalls) != 1 || reply1.Message.ToolCalls[0].ID != "call_abc" || reply1.Message.ToolCalls[0].NativeID != "call_abc" || reply1.Message.ToolCalls[0].Arguments != `{"path":"app.go"}` {
 		t.Fatalf("unexpected tool calls: %+v", reply1.Message.ToolCalls)
 	}
 	if reply1.Usage.Input == nil || *reply1.Usage.Input != 120 || reply1.Usage.CacheRead == nil || *reply1.Usage.CacheRead != 64 ||
@@ -288,8 +288,125 @@ func TestResponsesClientMultimodalImagesAndErrorHandling(t *testing.T) {
 			Model:    core.ModelConfig{ModelID: "gpt-5"},
 			Messages: []core.Message{{Role: "user", Content: "hi"}},
 		}, nil)
-		if !errors.Is(err, core.ErrProtocol) {
-			t.Fatalf("expected ErrProtocol on premature EOF, got %v", err)
+		if !errors.Is(err, core.ErrProtocol) || !strings.Contains(err.Error(), "missing terminal response event") {
+			t.Fatalf("expected ErrProtocol with missing terminal event reason on premature EOF, got %v", err)
+		}
+	})
+
+	t.Run("invalid_sse_json_includes_subreason", func(t *testing.T) {
+		c := newClient(func(*http.Request) (*http.Response, error) {
+			return sseHTTPResponse(http.StatusOK, "req-bad-json",
+				"event: response.output_text.delta\ndata: {not valid json}\n\n",
+			), nil
+		})
+		_, err := c.Stream(context.Background(), core.ModelRequest{
+			Model:    core.ModelConfig{ModelID: "gpt-5"},
+			Messages: []core.Message{{Role: "user", Content: "hi"}},
+		}, nil)
+		if !errors.Is(err, core.ErrProtocol) || !strings.Contains(err.Error(), "invalid sse json") {
+			t.Fatalf("expected ErrProtocol with invalid sse json reason, got %v", err)
+		}
+	})
+
+	t.Run("http_400_preserves_sanitized_truncated_summary", func(t *testing.T) {
+		longTail := strings.Repeat("x", 400)
+		c := newClient(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Header:     make(http.Header),
+				Body: io.NopCloser(bytes.NewBufferString(
+					`{"error":{"type":"invalid_request_error","code":"invalid_value","param":"reasoning.summary","message":"bad key Bearer secret-token-123 sk-supersecretkey999 ` + longTail + `"}}`,
+				)),
+			}, nil
+		})
+		_, err := c.Stream(context.Background(), core.ModelRequest{
+			Model:    core.ModelConfig{ModelID: "gpt-5"},
+			Messages: []core.Message{{Role: "user", Content: "hi"}},
+		}, nil)
+		var mf *core.ModelFailure
+		if !errors.As(err, &mf) || mf.Retryable || mf.Status != http.StatusBadRequest || mf.Code != "model_http_400" {
+			t.Fatalf("expected non-retryable 400 ModelFailure, got %v", err)
+		}
+		if !strings.Contains(mf.Detail, "invalid_request_error") || !strings.Contains(mf.Detail, "param=reasoning.summary") {
+			t.Fatalf("expected structured error tags in detail, got %q", mf.Detail)
+		}
+		if strings.Contains(mf.Detail, "secret-token-123") || strings.Contains(mf.Detail, "sk-supersecretkey999") {
+			t.Fatalf("expected secrets redacted from error detail, got %q", mf.Detail)
+		}
+		if !strings.HasSuffix(mf.Detail, "…") || len(mf.Detail) > maxErrorSummaryBytes+len("…") {
+			t.Fatalf("expected truncated error detail, got len=%d %q", len(mf.Detail), mf.Detail)
+		}
+		if !strings.Contains(err.Error(), "http 400") || !strings.Contains(err.Error(), "param=reasoning.summary") {
+			t.Fatalf("expected status and summary in err.Error(), got %q", err.Error())
+		}
+	})
+
+	t.Run("stream_failed_preserves_error_detail", func(t *testing.T) {
+		c := newClient(func(*http.Request) (*http.Response, error) {
+			return sseHTTPResponse(http.StatusOK, "req-stream-fail",
+				"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r_fail\",\"status\":\"failed\",\"error\":{\"code\":\"unsupported_parameter\",\"message\":\"reasoning.summary is not supported\"}}}\n\n",
+			), nil
+		})
+		_, err := c.Stream(context.Background(), core.ModelRequest{
+			Model:    core.ModelConfig{ModelID: "gpt-5"},
+			Messages: []core.Message{{Role: "user", Content: "hi"}},
+		}, nil)
+		var mf *core.ModelFailure
+		if !errors.As(err, &mf) || mf.Retryable || !strings.Contains(mf.Detail, "unsupported_parameter") || !strings.Contains(mf.Detail, "reasoning.summary is not supported") {
+			t.Fatalf("expected ModelFailure with stream error detail, got %v", err)
+		}
+	})
+
+	t.Run("compatibility_knobs_disable_encrypted_reasoning_and_summary", func(t *testing.T) {
+		captureBody := func(disableEnc bool, summary string) map[string]any {
+			t.Helper()
+			var got map[string]any
+			c := &ResponsesClient{
+				DisableEncryptedReasoning: disableEnc,
+				ReasoningSummary:          summary,
+				Credentials: func(context.Context) (string, string, error) {
+					return "k", "https://api.example.test/v1", nil
+				},
+				Base: responsesRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					raw, _ := io.ReadAll(r.Body)
+					_ = json.Unmarshal(raw, &got)
+					return sseHTTPResponse(http.StatusOK, "req-compat",
+						"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n",
+					), nil
+				}),
+			}
+			_, err := c.Stream(context.Background(), core.ModelRequest{
+				Model:    core.ModelConfig{ModelID: "gpt-5", ReasoningEffort: "high"},
+				Messages: []core.Message{{Role: "user", Content: "hi"}},
+			}, nil)
+			if err != nil {
+				t.Fatalf("Stream failed: %v", err)
+			}
+			return got
+		}
+
+		// Default behavior unchanged: include reasoning.encrypted_content + reasoning.summary="auto".
+		defBody := captureBody(false, "")
+		if _, hasInclude := defBody["include"]; !hasInclude {
+			t.Fatalf("expected include by default, got %+v", defBody)
+		}
+		if r, _ := defBody["reasoning"].(map[string]any); r["effort"] != "high" || r["summary"] != "auto" {
+			t.Fatalf("expected default reasoning summary=auto, got %+v", defBody["reasoning"])
+		}
+
+		// Disabled encrypted reasoning + summary="none": omit both include and reasoning.summary.
+		compatBody := captureBody(true, "none")
+		if _, hasInclude := compatBody["include"]; hasInclude {
+			t.Fatalf("expected include omitted when DisableEncryptedReasoning=true, got %+v", compatBody)
+		}
+		if r, _ := compatBody["reasoning"].(map[string]any); r["effort"] != "high" || r["summary"] != nil {
+			t.Fatalf("expected reasoning.summary omitted when ReasoningSummary=none, got %+v", compatBody["reasoning"])
+		}
+
+		// Explicit concise summary.
+		conciseBody := captureBody(false, "concise")
+		if r, _ := conciseBody["reasoning"].(map[string]any); r["summary"] != "concise" {
+			t.Fatalf("expected reasoning.summary=concise, got %+v", conciseBody["reasoning"])
 		}
 	})
 

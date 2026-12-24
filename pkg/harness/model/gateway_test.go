@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -147,5 +148,104 @@ func TestGatewayFinishReasonLengthReturnsErrOutputTruncatedWithoutRetry(t *testi
 	st := recs[0].AssistantStep
 	if st.Status != "failed" || st.Error != "model_output_truncated" || st.FinishReason != "length" {
 		t.Fatalf("unexpected persisted step: %+v", st)
+	}
+}
+
+type captureObserver struct {
+	events []core.Event
+}
+
+func (o *captureObserver) Emit(_ context.Context, ev core.Event) {
+	o.events = append(o.events, ev)
+}
+
+func TestGatewayProtocolErrorSubreasonsAndObserverDetail(t *testing.T) {
+	cases := []struct {
+		name       string
+		reply      core.ModelReply
+		wantSubstr string
+	}{
+		{
+			name: "empty_tool_call_id",
+			reply: core.ModelReply{
+				FinishReason: "tool_calls",
+				Message: core.Message{
+					Role: "assistant",
+					ToolCalls: []core.ToolCall{{
+						ID:        "",
+						NativeID:  "call_1",
+						Name:      "read_file",
+						Arguments: `{"path":"a.go"}`,
+					}},
+				},
+			},
+			wantSubstr: "empty tool call id",
+		},
+		{
+			name: "duplicate_tool_call_id",
+			reply: core.ModelReply{
+				FinishReason: "tool_calls",
+				Message: core.Message{
+					Role: "assistant",
+					ToolCalls: []core.ToolCall{
+						{ID: "call_dup", Name: "read_file", Arguments: `{"path":"a.go"}`},
+						{ID: "call_dup", Name: "read_file", Arguments: `{"path":"b.go"}`},
+					},
+				},
+			},
+			wantSubstr: "duplicate tool call id",
+		},
+		{
+			name: "empty_content_on_stop",
+			reply: core.ModelReply{
+				FinishReason: "stop",
+				Message:      core.Message{Role: "assistant", Content: ""},
+			},
+			wantSubstr: "empty assistant content on stop",
+		},
+		{
+			name: "finish_reason_mismatch",
+			reply: core.ModelReply{
+				FinishReason: "stop",
+				Message: core.Message{
+					Role:      "assistant",
+					Content:   "hi",
+					ToolCalls: []core.ToolCall{{ID: "call_1", Name: "read_file", Arguments: `{}`}},
+				},
+			},
+			wantSubstr: "inconsistent with tool_calls count",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			obs := &captureObserver{}
+			gw := &Gateway{
+				Client: fakeClient{fn: func(_ context.Context, _ core.ModelRequest, _ func(core.TextDelta) error) (core.ModelReply, error) {
+					return tc.reply, nil
+				}},
+				Store:     memstore.New(),
+				Observer:  obs,
+				SessionID: "s-proto",
+				RunID:     "r-proto",
+				Model:     core.ModelConfig{ModelID: "m1", MaxOutputTokens: 100, MaxAttempts: 1},
+			}
+			_, err := gw.Call(context.Background(), core.PreparedContext{Meta: core.ProjectionMeta{Purpose: "task"}})
+			if !errors.Is(err, core.ErrProtocol) {
+				t.Fatalf("expected ErrProtocol, got %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("expected err %q to contain %q", err.Error(), tc.wantSubstr)
+			}
+			var failedEv *core.Event
+			for i := range obs.events {
+				if obs.events[i].Kind == core.EventModelAttemptFailed {
+					failedEv = &obs.events[i]
+				}
+			}
+			if failedEv == nil || failedEv.Error != "model_protocol_error" || !strings.Contains(failedEv.Message, tc.wantSubstr) {
+				t.Fatalf("expected EventModelAttemptFailed with subreason %q, got %+v", tc.wantSubstr, failedEv)
+			}
+		})
 	}
 }

@@ -54,9 +54,11 @@ func run(args []string) int {
 		memLimit                string
 		gatesEnabled            bool
 		contextWindow           int
-		temperature             float64
-		reasoningEffort         string
-		trajectoryPath          string
+		temperature               float64
+		reasoningEffort           string
+		reasoningSummary          string
+		disableEncryptedReasoning bool
+		trajectoryPath            string
 		spillDir                string
 		showVersion             bool
 	)
@@ -83,6 +85,8 @@ func run(args []string) int {
 	fs.IntVar(&contextWindow, "context-window", 1000000, "Model context window size")
 	fs.Float64Var(&temperature, "temperature", 0.0, "Model sampling temperature")
 	fs.StringVar(&reasoningEffort, "reasoning-effort", "", "Optional reasoning effort for OpenAI Responses models (e.g. low, medium, high)")
+	fs.StringVar(&reasoningSummary, "reasoning-summary", "auto", "Reasoning summary mode for openai-responses models (auto, concise, detailed, none, or off)")
+	fs.BoolVar(&disableEncryptedReasoning, "disable-encrypted-reasoning", false, "Omit include=[\"reasoning.encrypted_content\"] for openai-responses gateways that do not support it")
 	fs.StringVar(&trajectoryPath, "trajectory", "/logs/agent/trajectory.json", "Path to write Harbor ATIF trajectory JSON (empty disables)")
 	fs.StringVar(&spillDir, "spill-dir", "/tmp/mass-bench", "Directory for spilled tool outputs")
 	fs.BoolVar(&showVersion, "version", false, "Print version and exit")
@@ -133,7 +137,10 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
 	}
-	modelClient, err := cli.NewModelClient(providerName, creds)
+	modelClient, err := cli.NewModelClientWithOptions(providerName, creds, cli.ModelClientOptions{
+		DisableEncryptedReasoning: disableEncryptedReasoning,
+		ReasoningSummary:          reasoningSummary,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2

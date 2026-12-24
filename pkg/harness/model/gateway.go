@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -116,9 +117,16 @@ type attemptState struct {
 	partial  bool
 }
 
-type retryableProtocol struct{}
+type retryableProtocol struct {
+	reason string
+}
 
-func (retryableProtocol) Error() string { return core.ErrProtocol.Error() }
+func (e retryableProtocol) Error() string {
+	if e.reason != "" {
+		return fmt.Sprintf("%s: %s", core.ErrProtocol.Error(), e.reason)
+	}
+	return core.ErrProtocol.Error()
+}
 func (retryableProtocol) Unwrap() error { return core.ErrProtocol }
 
 func retryable(err error) bool {
@@ -153,7 +161,7 @@ func (g *Gateway) Call(ctx context.Context, prepared core.PreparedContext) (core
 		case <-timer.C:
 		}
 	}
-	return core.ModelReply{}, core.ErrProtocol
+	return core.ModelReply{}, fmt.Errorf("%w: model call exhausted attempts", core.ErrProtocol)
 }
 
 func (g *Gateway) callOnce(ctx context.Context, prepared core.PreparedContext, state *attemptState) (reply core.ModelReply, err error) {
@@ -167,7 +175,7 @@ func (g *Gateway) callOnce(ctx context.Context, prepared core.PreparedContext, s
 		purpose = "task"
 	}
 	if purpose != "task" {
-		return reply, core.ErrProtocol
+		return reply, fmt.Errorf("%w: unsupported purpose %q", core.ErrProtocol, purpose)
 	}
 	attemptID, messageID := state.id, uuid.NewString()
 	stepNum := g.nextStep(state.retryOf != "")
@@ -309,7 +317,7 @@ func (g *Gateway) callOnce(ctx context.Context, prepared core.PreparedContext, s
 		LoadImage:    g.loadImage,
 	}, func(d core.TextDelta) error {
 		if !utf8.ValidString(d.Text) || !utf8.ValidString(d.Reasoning) {
-			return core.ErrProtocol
+			return fmt.Errorf("%w: invalid utf-8 in stream delta", core.ErrProtocol)
 		}
 		if d.Text != "" {
 			state.partial = true
@@ -338,14 +346,20 @@ func (g *Gateway) callOnce(ctx context.Context, prepared core.PreparedContext, s
 	if reply.FinishReason == "length" {
 		return reply, core.ErrOutputTruncated
 	}
-	if !utf8.ValidString(reply.Message.Content) ||
-		(reply.FinishReason != "stop" && reply.FinishReason != "tool_calls") ||
-		(len(reply.Message.ToolCalls) > 0) != (reply.FinishReason == "tool_calls") ||
-		len(reply.Message.ToolCalls) > core.MaxProtocolToolCallsPerStep {
-		return reply, core.ErrProtocol
+	if !utf8.ValidString(reply.Message.Content) {
+		return reply, fmt.Errorf("%w: invalid utf-8 in assistant content", core.ErrProtocol)
+	}
+	if reply.FinishReason != "stop" && reply.FinishReason != "tool_calls" {
+		return reply, fmt.Errorf("%w: unexpected finish_reason %q", core.ErrProtocol, reply.FinishReason)
+	}
+	if (len(reply.Message.ToolCalls) > 0) != (reply.FinishReason == "tool_calls") {
+		return reply, fmt.Errorf("%w: finish_reason %q inconsistent with tool_calls count %d", core.ErrProtocol, reply.FinishReason, len(reply.Message.ToolCalls))
+	}
+	if len(reply.Message.ToolCalls) > core.MaxProtocolToolCallsPerStep {
+		return reply, fmt.Errorf("%w: tool_calls count %d exceeds limit %d", core.ErrProtocol, len(reply.Message.ToolCalls), core.MaxProtocolToolCallsPerStep)
 	}
 	if reply.FinishReason == "stop" && reply.Message.Content == "" {
-		return reply, core.ErrProtocol
+		return reply, fmt.Errorf("%w: empty assistant content on stop", core.ErrProtocol)
 	}
 
 	reply.MessageID = messageID
@@ -354,11 +368,23 @@ func (g *Gateway) callOnce(ctx context.Context, prepared core.PreparedContext, s
 
 	seen := map[string]bool{}
 	for i, c := range reply.Message.ToolCalls {
-		if c.ID == "" || len(c.ID) > 128 || !utf8.ValidString(c.ID) || seen[c.ID] || len(c.Arguments) > 2<<20 {
-			return reply, core.ErrProtocol
+		if c.ID == "" {
+			return reply, fmt.Errorf("%w: empty tool call id at index %d (tool %q)", core.ErrProtocol, i, c.Name)
+		}
+		if len(c.ID) > 128 {
+			return reply, fmt.Errorf("%w: tool call id too long (%d bytes) at index %d", core.ErrProtocol, len(c.ID), i)
+		}
+		if !utf8.ValidString(c.ID) {
+			return reply, fmt.Errorf("%w: invalid utf-8 tool call id at index %d", core.ErrProtocol, i)
+		}
+		if seen[c.ID] {
+			return reply, fmt.Errorf("%w: duplicate tool call id %q", core.ErrProtocol, c.ID)
+		}
+		if len(c.Arguments) > 2<<20 {
+			return reply, fmt.Errorf("%w: tool call arguments exceed 2MiB for tool %q", core.ErrProtocol, c.Name)
 		}
 		if !json.Valid([]byte(c.Arguments)) {
-			return reply, retryableProtocol{}
+			return reply, retryableProtocol{reason: fmt.Sprintf("invalid tool call arguments json for tool %q", c.Name)}
 		}
 		seen[c.ID] = true
 		reply.Message.ToolCalls[i].NativeID = c.ID

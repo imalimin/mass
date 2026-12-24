@@ -32,13 +32,34 @@ func NewStaticCredentials(apiKey, baseURL string) (harness.CredentialFunc, error
 	}, nil
 }
 
+// ModelClientOptions configures optional provider compatibility knobs.
+type ModelClientOptions struct {
+	DisableEncryptedReasoning bool
+	ReasoningSummary          string
+}
+
 // NewModelClient constructs the requested provider client ("openai", "openai-responses", or "ark").
 func NewModelClient(providerName string, creds harness.CredentialFunc) (harness.ModelClient, error) {
+	return NewModelClientWithOptions(providerName, creds, ModelClientOptions{})
+}
+
+// NewModelClientWithOptions constructs the requested provider client with optional compatibility knobs.
+func NewModelClientWithOptions(providerName string, creds harness.CredentialFunc, opts ModelClientOptions) (harness.ModelClient, error) {
+	summary := strings.ToLower(strings.TrimSpace(opts.ReasoningSummary))
+	switch summary {
+	case "", "auto", "concise", "detailed", "none", "off":
+	default:
+		return nil, fmt.Errorf("invalid reasoning summary %q (expected auto, concise, detailed, none, or off)", opts.ReasoningSummary)
+	}
 	switch strings.ToLower(strings.TrimSpace(providerName)) {
 	case "", "openai":
 		return &openai.Client{Credentials: creds}, nil
 	case "openai-responses", "responses":
-		return &openai.ResponsesClient{Credentials: creds}, nil
+		return &openai.ResponsesClient{
+			Credentials:               creds,
+			DisableEncryptedReasoning: opts.DisableEncryptedReasoning,
+			ReasoningSummary:          summary,
+		}, nil
 	case "ark":
 		return &ark.Client{Credentials: creds}, nil
 	default:

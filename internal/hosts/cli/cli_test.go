@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/imalimin/mass/pkg/harness"
+	"github.com/imalimin/mass/pkg/harness/provider/openai"
 )
 
 func TestCLIEnvPreservesHomeStripsAPIKeyAndKeepsBackgroundDaemon(t *testing.T) {
@@ -373,5 +374,32 @@ func TestTrajectoryObserverStreamingFlushAndToolThrottling(t *testing.T) {
 	}
 	if diskAfter.Steps[1].Observation == nil || len(diskAfter.Steps[1].Observation.Results) != 1 {
 		t.Fatalf("expected flushed trajectory to contain tool observation, got %+v", diskAfter.Steps[1])
+	}
+}
+
+func TestNewModelClientWithOptions(t *testing.T) {
+	creds, err := NewStaticCredentials("sk-test", "https://api.example.test/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewModelClientWithOptions("openai-responses", creds, ModelClientOptions{
+		DisableEncryptedReasoning: true,
+		ReasoningSummary:          "none",
+	})
+	if err != nil {
+		t.Fatalf("NewModelClientWithOptions failed: %v", err)
+	}
+	rc, ok := client.(*openai.ResponsesClient)
+	if !ok {
+		t.Fatalf("expected *openai.ResponsesClient, got %T", client)
+	}
+	if !rc.DisableEncryptedReasoning || rc.ReasoningSummary != "none" {
+		t.Fatalf("unexpected ResponsesClient options: DisableEncryptedReasoning=%v ReasoningSummary=%q",
+			rc.DisableEncryptedReasoning, rc.ReasoningSummary)
+	}
+	if _, err := NewModelClientWithOptions("openai-responses", creds, ModelClientOptions{
+		ReasoningSummary: "invalid-mode",
+	}); err == nil {
+		t.Fatal("expected error on invalid ReasoningSummary")
 	}
 }

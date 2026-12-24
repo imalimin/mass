@@ -1,6 +1,9 @@
 package core
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 var (
 	ErrState              = errors.New("run_state_conflict")
@@ -33,9 +36,25 @@ type ModelFailure struct {
 	Code      string
 	Status    int
 	Retryable bool
+	Detail    string
 }
 
-func (e *ModelFailure) Error() string { return e.Code }
+func (e *ModelFailure) Error() string {
+	code := e.Code
+	if code == "" {
+		code = "model_http_failed"
+	}
+	switch {
+	case e.Status > 0 && e.Detail != "":
+		return fmt.Sprintf("%s (http %d): %s", code, e.Status, e.Detail)
+	case e.Status > 0:
+		return fmt.Sprintf("%s (http %d)", code, e.Status)
+	case e.Detail != "":
+		return fmt.Sprintf("%s: %s", code, e.Detail)
+	default:
+		return code
+	}
+}
 
 // ToolError represents a structured tool execution failure with known side-effect semantics.
 type ToolError struct {

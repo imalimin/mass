@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -27,7 +28,99 @@ const (
 	minResponseBodyBytes    = 64 << 20
 	maxResponseBodyBytesCap = 256 << 20
 	maxErrorBodyBytes       = 8192
+	maxErrorSummaryBytes    = 256
 )
+
+var (
+	bearerSecretPattern = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+`)
+	apiKeySecretPattern = regexp.MustCompile(`(?i)(?:\bsk-[A-Za-z0-9_-]{8,}|\bapi[_-]?key\s*[:=]\s*[^\s,;'"}\]]+)`)
+)
+
+func sanitizeErrorSnippet(raw string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, raw)
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	if cleaned == "" {
+		return ""
+	}
+	cleaned = bearerSecretPattern.ReplaceAllString(cleaned, "Bearer [REDACTED]")
+	cleaned = apiKeySecretPattern.ReplaceAllString(cleaned, "[REDACTED]")
+	if len(cleaned) > maxErrorSummaryBytes {
+		cleaned = core.TruncateUTF8Prefix(cleaned, maxErrorSummaryBytes) + "…"
+	}
+	return cleaned
+}
+
+func summarizeProviderError(body []byte) string {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var payload struct {
+		Code    string          `json:"code"`
+		Type    string          `json:"type"`
+		Message string          `json:"message"`
+		Detail  string          `json:"detail"`
+		Error   json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(trimmed, &payload) == nil {
+		var errType, errCode, errParam, errMsg string
+		if len(payload.Error) > 0 {
+			var errObj struct {
+				Code    string `json:"code"`
+				Type    string `json:"type"`
+				Param   string `json:"param"`
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(payload.Error, &errObj) == nil {
+				errType = strings.TrimSpace(errObj.Type)
+				errCode = strings.TrimSpace(errObj.Code)
+				errParam = strings.TrimSpace(errObj.Param)
+				errMsg = strings.TrimSpace(errObj.Message)
+			} else {
+				var errStr string
+				if json.Unmarshal(payload.Error, &errStr) == nil {
+					errMsg = strings.TrimSpace(errStr)
+				}
+			}
+		}
+		if errType == "" {
+			errType = strings.TrimSpace(payload.Type)
+		}
+		if errCode == "" {
+			errCode = strings.TrimSpace(payload.Code)
+		}
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(payload.Message)
+		}
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(payload.Detail)
+		}
+		var tags []string
+		if errType != "" {
+			tags = append(tags, errType)
+		}
+		if errCode != "" && !strings.EqualFold(errCode, errType) {
+			tags = append(tags, errCode)
+		}
+		if errParam != "" {
+			tags = append(tags, "param="+errParam)
+		}
+		switch {
+		case len(tags) > 0 && errMsg != "":
+			return sanitizeErrorSnippet(strings.Join(tags, ", ") + ": " + errMsg)
+		case errMsg != "":
+			return sanitizeErrorSnippet(errMsg)
+		case len(tags) > 0:
+			return sanitizeErrorSnippet(strings.Join(tags, ", "))
+		}
+	}
+	return sanitizeErrorSnippet(string(trimmed))
+}
 
 func maxResponseBodyBytesFor(maxOutputTokens int) int64 {
 	limit := int64(minResponseBodyBytes)
@@ -113,7 +206,7 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return reply, core.ErrProtocol
+		return reply, fmt.Errorf("%w: marshal request payload: %v", core.ErrProtocol, err)
 	}
 	if !hasImages && len(bodyBytes) > maxRequestBodyBytes {
 		return reply, core.ErrOverflow
@@ -121,7 +214,7 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return reply, core.ErrProtocol
+		return reply, fmt.Errorf("%w: build http request: %v", core.ErrProtocol, err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
@@ -151,8 +244,9 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 
 	if resp.StatusCode >= http.StatusBadRequest {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		detail := summarizeProviderError(errBody)
 		if resp.StatusCode == 429 || resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504 {
-			return reply, &core.ModelFailure{Code: "model_http_failed", Status: resp.StatusCode, Retryable: true}
+			return reply, &core.ModelFailure{Code: "model_http_failed", Status: resp.StatusCode, Retryable: true, Detail: detail}
 		}
 		if IsContextOverflow(resp.StatusCode, errBody, nil) {
 			return reply, core.ErrOverflow
@@ -160,7 +254,7 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 		if IsVisionUnsupported(resp.StatusCode, errBody, nil) {
 			return reply, core.ErrVisionUnsupported
 		}
-		return reply, &core.ModelFailure{Code: fmt.Sprintf("model_http_%d", resp.StatusCode), Status: resp.StatusCode, Retryable: false}
+		return reply, &core.ModelFailure{Code: fmt.Sprintf("model_http_%d", resp.StatusCode), Status: resp.StatusCode, Retryable: false, Detail: detail}
 	}
 
 	limited := &boundedReader{r: resp.Body, ctx: ctx, remaining: maxResponseBodyBytesFor(req.Model.MaxOutputTokens)}
@@ -204,7 +298,7 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 		}
 		var chunk sseChunk
 		if err := json.Unmarshal(data, &chunk); err != nil {
-			return reply, core.ErrProtocol
+			return reply, fmt.Errorf("%w: invalid sse json: %v", core.ErrProtocol, err)
 		}
 		if chunk.Usage != nil {
 			mergeUsage(&reply, chunk.Usage)
@@ -219,7 +313,7 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 		d := choice.Delta
 		if d.Role != "" {
 			if role != "" && role != d.Role {
-				return reply, core.ErrProtocol
+				return reply, fmt.Errorf("%w: conflicting delta role %q vs %q", core.ErrProtocol, d.Role, role)
 			}
 			role = d.Role
 		}
@@ -259,7 +353,7 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 				indexedCalls[idx] = cur
 			}
 			if !mergeString(&cur.id, tc.ID) || !mergeString(&cur.typ, tc.Type) || !mergeString(&cur.name, tc.Function.Name) {
-				return reply, core.ErrProtocol
+				return reply, fmt.Errorf("%w: conflicting tool call metadata at index %d", core.ErrProtocol, idx)
 			}
 			cur.args.WriteString(tc.Function.Arguments)
 		}
@@ -274,13 +368,13 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 		return reply, fmt.Errorf("model_stream_failed: %w", err)
 	}
 	if !sawDone && finishReason == "" {
-		return reply, core.ErrProtocol
+		return reply, fmt.Errorf("%w: incomplete stream without done or finish_reason", core.ErrProtocol)
 	}
 	if role == "" {
 		role = "assistant"
 	}
 	if role != "assistant" {
-		return reply, core.ErrProtocol
+		return reply, fmt.Errorf("%w: unexpected assistant role %q", core.ErrProtocol, role)
 	}
 
 	calls := make([]core.ToolCall, 0, len(unindexedCalls)+len(indexedCalls))
@@ -436,7 +530,7 @@ func buildMessages(ctx context.Context, msgs []core.Message, loader core.ImageLo
 					}
 					parts = append(parts, map[string]any{"type": "image_url", "image_url": imgObj})
 				default:
-					return nil, false, core.ErrProtocol
+					return nil, false, fmt.Errorf("%w: unsupported content part type %q", core.ErrProtocol, p.Type)
 				}
 			}
 			msg := map[string]any{"role": m.Role, "content": parts}

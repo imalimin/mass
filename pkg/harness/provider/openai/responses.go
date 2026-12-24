@@ -32,6 +32,20 @@ type ResponsesClient struct {
 	Timeout                   time.Duration
 	SourceName                string
 	DisableEncryptedReasoning bool
+	// ReasoningSummary controls reasoning.summary when ReasoningEffort is set.
+	// Empty defaults to "auto"; "none" or "off" omits the summary field.
+	ReasoningSummary string
+}
+
+func (c *ResponsesClient) effectiveReasoningSummary() string {
+	switch s := strings.ToLower(strings.TrimSpace(c.ReasoningSummary)); s {
+	case "":
+		return "auto"
+	case "none", "off":
+		return ""
+	default:
+		return s
+	}
 }
 
 func (c *ResponsesClient) source() string {
@@ -126,10 +140,13 @@ func (c *ResponsesClient) Stream(ctx context.Context, req core.ModelRequest, onD
 		payload["max_output_tokens"] = req.Model.MaxOutputTokens
 	}
 	if effort := strings.TrimSpace(req.Model.ReasoningEffort); effort != "" {
-		payload["reasoning"] = map[string]any{
-			"effort":  effort,
-			"summary": "auto",
+		reasoningCfg := map[string]any{
+			"effort": effort,
 		}
+		if summary := c.effectiveReasoningSummary(); summary != "" {
+			reasoningCfg["summary"] = summary
+		}
+		payload["reasoning"] = reasoningCfg
 	} else if req.Model.Temperature >= 0 {
 		payload["temperature"] = req.Model.Temperature
 	}
@@ -145,7 +162,7 @@ func (c *ResponsesClient) Stream(ctx context.Context, req core.ModelRequest, onD
 
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return reply, core.ErrProtocol
+		return reply, fmt.Errorf("%w: marshal request payload: %v", core.ErrProtocol, err)
 	}
 	if !hasImages && len(bodyBytes) > maxRequestBodyBytes {
 		return reply, core.ErrOverflow
@@ -153,7 +170,7 @@ func (c *ResponsesClient) Stream(ctx context.Context, req core.ModelRequest, onD
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return reply, core.ErrProtocol
+		return reply, fmt.Errorf("%w: build http request: %v", core.ErrProtocol, err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
@@ -182,8 +199,9 @@ func (c *ResponsesClient) Stream(ctx context.Context, req core.ModelRequest, onD
 
 	if resp.StatusCode >= http.StatusBadRequest {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		detail := summarizeProviderError(errBody)
 		if resp.StatusCode == 429 || resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504 {
-			return reply, &core.ModelFailure{Code: "model_http_failed", Status: resp.StatusCode, Retryable: true}
+			return reply, &core.ModelFailure{Code: "model_http_failed", Status: resp.StatusCode, Retryable: true, Detail: detail}
 		}
 		if IsContextOverflow(resp.StatusCode, errBody, nil) {
 			return reply, core.ErrOverflow
@@ -191,7 +209,7 @@ func (c *ResponsesClient) Stream(ctx context.Context, req core.ModelRequest, onD
 		if IsVisionUnsupported(resp.StatusCode, errBody, nil) {
 			return reply, core.ErrVisionUnsupported
 		}
-		return reply, &core.ModelFailure{Code: "model_http_failed", Status: resp.StatusCode, Retryable: false}
+		return reply, &core.ModelFailure{Code: fmt.Sprintf("model_http_%d", resp.StatusCode), Status: resp.StatusCode, Retryable: false, Detail: detail}
 	}
 
 	limit := maxResponseBodyBytesFor(req.Model.MaxOutputTokens)
@@ -282,7 +300,7 @@ func (c *ResponsesClient) Stream(ctx context.Context, req core.ModelRequest, onD
 
 		var ev responsesSSEEvent
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
-			return reply, core.ErrProtocol
+			return reply, fmt.Errorf("%w: invalid sse json: %v", core.ErrProtocol, err)
 		}
 		evType := ev.Type
 		if evType == "" {
@@ -445,12 +463,12 @@ func (c *ResponsesClient) Stream(ctx context.Context, req core.ModelRequest, onD
 			return reply, ctx.Err()
 		}
 		if errors.Is(err, bufio.ErrTooLong) {
-			return reply, core.ErrProtocol
+			return reply, fmt.Errorf("%w: sse line exceeds max buffer (%d bytes)", core.ErrProtocol, maxResponsesSSELineBytes)
 		}
 		return reply, fmt.Errorf("model_stream_read_failed: %w", err)
 	}
 	if !terminalReceived {
-		return reply, core.ErrProtocol
+		return reply, fmt.Errorf("%w: missing terminal response event", core.ErrProtocol)
 	}
 
 	ordered := make([]*responsesOutputItem, 0, len(items))
@@ -474,6 +492,7 @@ func (c *ResponsesClient) Stream(ctx context.Context, req core.ModelRequest, onD
 			}
 			args := it.args.String()
 			calls = append(calls, core.ToolCall{
+				ID:        callID,
 				NativeID:  callID,
 				Name:      it.name,
 				Arguments: args,
@@ -734,11 +753,12 @@ func classifyResponsesStreamError(code, msg string) error {
 	if IsVisionUnsupported(http.StatusBadRequest, body, nil) {
 		return core.ErrVisionUnsupported
 	}
+	detail := summarizeProviderError(body)
 	switch strings.ToLower(strings.TrimSpace(code)) {
 	case "rate_limit_exceeded", "server_error", "service_unavailable", "too_many_requests":
-		return &core.ModelFailure{Code: "model_http_failed", Status: http.StatusServiceUnavailable, Retryable: true}
+		return &core.ModelFailure{Code: "model_http_failed", Status: http.StatusServiceUnavailable, Retryable: true, Detail: detail}
 	}
-	return &core.ModelFailure{Code: "model_http_failed", Status: http.StatusBadRequest, Retryable: false}
+	return &core.ModelFailure{Code: "model_http_failed", Status: http.StatusBadRequest, Retryable: false, Detail: detail}
 }
 
 func buildResponsesInput(ctx context.Context, msgs []core.Message, loader core.ImageLoader) (string, []any, bool, error) {
@@ -774,7 +794,7 @@ func buildResponsesInput(ctx context.Context, msgs []core.Message, loader core.I
 				}
 				wireParts = append(wireParts, imgPart)
 			default:
-				return nil, core.ErrProtocol
+				return nil, fmt.Errorf("%w: unsupported content part type %q", core.ErrProtocol, p.Type)
 			}
 		}
 		return wireParts, nil
