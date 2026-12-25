@@ -63,18 +63,36 @@ func registerCatalog(register func(string, bool, endpoint), registerMedia func(s
 		base := "/api/v1/spaces/{space_id}/" + kind + "s"
 		registerResourceBearer("GET "+base, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 			includeDescription := false
+			source := "custom"
 			if kind == "skill" {
 				raw := r.URL.Query().Get("include_description")
 				if raw != "" && raw != "true" && raw != "false" {
 					return identity.ErrInvalid
 				}
 				includeDescription = raw == "true"
+				if rawSource := r.URL.Query().Get("source"); rawSource != "" {
+					if rawSource != "custom" && rawSource != "builtin" && rawSource != "all" {
+						return identity.ErrInvalid
+					}
+					source = rawSource
+				}
+			}
+			space := r.PathValue("space_id")
+			if kind == "skill" && source == "builtin" {
+				if err := options.Service.CheckAccess(r.Context(), u.ID, space); err != nil {
+					return err
+				}
+				items, err := svc.ListBuiltinSkills(r.Context(), u.ID, space, true)
+				if err != nil {
+					return err
+				}
+				writeJSON(w, 200, identity.Page[catalog.Definition]{Items: items})
+				return nil
 			}
 			q, n, scope, e := query(r, u)
 			if e != nil {
 				return e
 			}
-			space := r.PathValue("space_id")
 			items, e := svc.Repo.CatalogList(r.Context(), u.ID, space, kind, q)
 			if e != nil {
 				return e
@@ -85,6 +103,13 @@ func registerCatalog(register func(string, bool, endpoint), registerMedia func(s
 					desc := svc.SkillDescription(r.Context(), u.ID, space, page.Items[i].ID)
 					page.Items[i].Description = &desc
 				}
+			}
+			if kind == "skill" && source == "all" && q.After == "" {
+				builtins, err := svc.ListBuiltinSkills(r.Context(), u.ID, space, includeDescription)
+				if err != nil {
+					return err
+				}
+				page.Items = append(page.Items, builtins...)
 			}
 			writeJSON(w, 200, page)
 			return nil
@@ -149,6 +174,27 @@ func registerCatalog(register func(string, bool, endpoint), registerMedia func(s
 			return nil
 		})
 		if kind == "skill" {
+			register("PUT "+base+"/{id}/enabled", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+				space := r.PathValue("space_id")
+				if err := options.Service.CheckAccess(r.Context(), u.ID, space); err != nil {
+					return err
+				}
+				var b struct {
+					Enabled *bool `json:"enabled"`
+				}
+				if e := decodeBody(w, r, &b); e != nil {
+					return e
+				}
+				if b.Enabled == nil {
+					return catalog.ErrConfig
+				}
+				v, e := svc.SetBuiltinSkillEnabled(r.Context(), u.ID, space, r.PathValue("id"), *b.Enabled)
+				if e != nil {
+					return e
+				}
+				writeJSON(w, 200, v)
+				return nil
+			})
 			register("GET "+base+"/{id}/usage", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 				items, e := svc.SkillUsage(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("id"))
 				if e != nil {
@@ -315,6 +361,9 @@ func registerCatalog(register func(string, bool, endpoint), registerMedia func(s
 				action = "version.archive"
 			}
 			register("PUT "+path, true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+				if kind == "skill" && svc.IsBuiltinSkill(r.PathValue("id")) {
+					return catalog.ErrBuiltinReadOnly
+				}
 				var b struct {
 					Archived bool `json:"archived"`
 				}
@@ -329,6 +378,9 @@ func registerCatalog(register func(string, bool, endpoint), registerMedia func(s
 			})
 		}
 		register("DELETE "+base+"/{id}/versions/{version_id}", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+			if kind == "skill" && svc.IsBuiltinSkill(r.PathValue("id")) {
+				return catalog.ErrBuiltinReadOnly
+			}
 			return svc.Repo.CatalogState(r.Context(), u.ID, r.PathValue("space_id"), kind, r.PathValue("id"), r.PathValue("version_id"), "delete", false)
 		})
 		if kind == "agent" {

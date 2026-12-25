@@ -51,6 +51,8 @@ creativity:
   agent_workspace_id: ""
 web:
   icp_number: "" # ICP filing number statically embedded into the web UI at build time.
+skills:
+  builtin_manifest: "" # Optional path to built-in Skills JSON manifest (e.g. "./builtin-skills.example.json", relative to mass.yaml).
 notifications:
   email:
     enable: false # Enable official SMTP email notifications via POST /api/v1/functions/invoke (notify.email).

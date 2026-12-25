@@ -112,7 +112,7 @@ func apiError(w http.ResponseWriter, err error, logger *slog.Logger) {
 		status  int
 		message string
 	}{
-		{catalog.ErrDraft, 409, "Draft changed; compare and reload before saving"}, {catalog.ErrVersion, 409, "Version label already published"}, {catalog.ErrReferenced, 409, "Version is referenced"}, {catalog.ErrConfig, 400, "Invalid definition or operation"}, {catalog.ErrToolCredentialRequired, 400, "Enabling web requires configuring a DeepSeek API Key"},
+		{catalog.ErrDraft, 409, "Draft changed; compare and reload before saving"}, {catalog.ErrVersion, 409, "Version label already published"}, {catalog.ErrReferenced, 409, "Version is referenced"}, {catalog.ErrConfig, 400, "Invalid definition or operation"}, {catalog.ErrBuiltinReadOnly, 403, "Built-in Skill is read-only and cannot be modified or deleted"}, {catalog.ErrToolCredentialRequired, 400, "Enabling web requires configuring a DeepSeek API Key"},
 		{catalog.ErrSkillDocumentMissing, 400, "SKILL.md is required at the ZIP root"},
 		{catalog.ErrAgentNotPublic, 403, "Agent is not available for cross-space use"},
 		{catalog.ErrIterationDraft, 409, "Draft changed; restart iteration from the Agent management page"},

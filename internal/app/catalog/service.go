@@ -21,10 +21,12 @@ import (
 )
 
 type Service struct {
-	Repo            Repository
-	Content         *resource.ContentStore
-	ToolCredentials ToolCredentialStore
-	BundleCache     *BundleCache
+	Repo              Repository
+	Content           *resource.ContentStore
+	ToolCredentials   ToolCredentialStore
+	BundleCache       *BundleCache
+	BuiltinRegistry   *BuiltinRegistry
+	BuiltinStateStore BuiltinSkillStateStore
 
 	cacheOnce    sync.Once
 	defaultCache *BundleCache
@@ -70,6 +72,9 @@ func (s *Service) attachToolCredentials(ctx context.Context, actor, space string
 }
 
 func (s *Service) Draft(ctx context.Context, actor, space, kind, id string) (Draft, error) {
+	if kind == "skill" && s.IsBuiltinSkill(id) {
+		return s.BuiltinSkillDraft(ctx, actor, space, id)
+	}
 	d, err := s.Repo.CatalogDraft(ctx, actor, space, kind, id)
 	if err != nil {
 		return d, err
@@ -121,6 +126,9 @@ func (s *Service) Save(ctx context.Context, actor, space, kind, id string, revis
 }
 
 func (s *Service) SaveWithCredentials(ctx context.Context, actor, space, kind, id string, revision int64, doc Document, creds map[string]ToolCredentialInput) (Draft, error) {
+	if kind == "skill" && s.IsBuiltinSkill(id) {
+		return Draft{}, ErrBuiltinReadOnly
+	}
 	if len(creds) > 0 && kind != "agent" {
 		return Draft{}, ErrConfig
 	}
@@ -226,6 +234,9 @@ func (s *Service) Upload(ctx context.Context, actor, space, kind, id, path, medi
 	if kind != "skill" {
 		return Draft{}, ErrConfig
 	}
+	if s.IsBuiltinSkill(id) {
+		return Draft{}, ErrBuiltinReadOnly
+	}
 	d, err := s.Draft(ctx, actor, space, kind, id)
 	if err != nil {
 		return d, err
@@ -266,6 +277,9 @@ func (s *Service) Publish(ctx context.Context, actor, space, kind, id, label str
 }
 
 func (s *Service) publish(ctx context.Context, actor, space, kind, id, label string, revision int64, debug bool, base *string, versionID string) (Version, error) {
+	if kind == "skill" && s.IsBuiltinSkill(id) {
+		return Version{}, ErrBuiltinReadOnly
+	}
 	if (!debug && label != "" && !ValidLabel(label)) || (debug && kind != "agent") {
 		return Version{}, ErrConfig
 	}
@@ -531,6 +545,9 @@ func decodeAgentVersion(f io.Reader, v *Version) error {
 	return decodeAgentBundleBytes(raw, v)
 }
 func (s *Service) Copy(ctx context.Context, actor, space, kind, id, name string) (Draft, error) {
+	if kind == "skill" && s.IsBuiltinSkill(id) {
+		return Draft{}, ErrBuiltinReadOnly
+	}
 	d, err := s.Draft(ctx, actor, space, kind, id)
 	if err != nil {
 		return d, err
@@ -675,6 +692,9 @@ func (s *Service) SkillUsage(ctx context.Context, actor, space, skillID string) 
 
 // Delete permanently removes an Agent or Skill definition from the space catalog.
 func (s *Service) Delete(ctx context.Context, actor, space, kind, id string) error {
+	if kind == "skill" && s.IsBuiltinSkill(id) {
+		return ErrBuiltinReadOnly
+	}
 	if err := s.Repo.CatalogDelete(ctx, actor, space, kind, id); err != nil {
 		return err
 	}
@@ -692,4 +712,102 @@ func (s *Service) DeleteSkill(ctx context.Context, actor, space, skillID string)
 // DeleteAgent permanently removes an Agent definition from the space catalog.
 func (s *Service) DeleteAgent(ctx context.Context, actor, space, agentID string) error {
 	return s.Delete(ctx, actor, space, "agent", agentID)
+}
+
+// IsBuiltinSkill reports whether id matches a configured built-in Skill.
+func (s *Service) IsBuiltinSkill(id string) bool {
+	return s != nil && s.BuiltinRegistry != nil && s.BuiltinRegistry.Has(id)
+}
+
+// BuiltinSkillFiles returns the validated files of a built-in Skill for SkillCache unpacking.
+func (s *Service) BuiltinSkillFiles(skillID, digest string) (map[string][]byte, bool) {
+	if s == nil || s.BuiltinRegistry == nil {
+		return nil, false
+	}
+	return s.BuiltinRegistry.Files(skillID, digest)
+}
+
+func (s *Service) builtinStates(ctx context.Context, actor, space string) (map[string]BuiltinSkillState, error) {
+	if s.BuiltinStateStore == nil {
+		return nil, nil
+	}
+	return s.BuiltinStateStore.ListBuiltinSkillStates(ctx, actor, space)
+}
+
+// ListBuiltinSkills lists configured built-in Skills merged with the space's enable/disable state.
+func (s *Service) ListBuiltinSkills(ctx context.Context, actor, space string, includeDescription bool) ([]Definition, error) {
+	skills := s.BuiltinRegistry.Skills()
+	states, err := s.builtinStates(ctx, actor, space)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]Definition, 0, len(skills))
+	for _, skill := range skills {
+		enabled := skill.DefaultEnabled
+		var updatedAt time.Time
+		if st, ok := states[skill.ID]; ok {
+			enabled = st.Enabled
+			updatedAt = st.UpdatedAt
+		}
+		items = append(items, skill.definition(enabled, updatedAt, includeDescription))
+	}
+	return items, nil
+}
+
+// EnabledBuiltinSkills returns run.Skill definitions for all built-in Skills enabled in space.
+func (s *Service) EnabledBuiltinSkills(ctx context.Context, actor, space string) ([]run.Skill, error) {
+	skills := s.BuiltinRegistry.Skills()
+	if len(skills) == 0 {
+		return nil, nil
+	}
+	states, err := s.builtinStates(ctx, actor, space)
+	if err != nil {
+		return nil, err
+	}
+	enabledSkills := make([]run.Skill, 0, len(skills))
+	for _, skill := range skills {
+		enabled := skill.DefaultEnabled
+		if st, ok := states[skill.ID]; ok {
+			enabled = st.Enabled
+		}
+		if enabled {
+			enabledSkills = append(enabledSkills, skill.ToRunSkill())
+		}
+	}
+	return enabledSkills, nil
+}
+
+// BuiltinSkillDraft returns a read-only Draft view of a built-in Skill.
+func (s *Service) BuiltinSkillDraft(ctx context.Context, actor, space, id string) (Draft, error) {
+	skill, ok := s.BuiltinRegistry.Get(id)
+	if !ok {
+		return Draft{}, identity.ErrNotFound
+	}
+	states, err := s.builtinStates(ctx, actor, space)
+	if err != nil {
+		return Draft{}, err
+	}
+	enabled := skill.DefaultEnabled
+	var updatedAt time.Time
+	if st, ok := states[skill.ID]; ok {
+		enabled = st.Enabled
+		updatedAt = st.UpdatedAt
+	}
+	return skill.draft(enabled, updatedAt), nil
+}
+
+// SetBuiltinSkillEnabled toggles a built-in Skill's enabled state for the space.
+func (s *Service) SetBuiltinSkillEnabled(ctx context.Context, actor, space, id string, enabled bool) (Definition, error) {
+	skill, ok := s.BuiltinRegistry.Get(id)
+	if !ok {
+		return Definition{}, identity.ErrNotFound
+	}
+	if s.BuiltinStateStore == nil {
+		return Definition{}, ErrConfig
+	}
+	st, err := s.BuiltinStateStore.SetBuiltinSkillEnabled(ctx, actor, space, id, enabled)
+	if err != nil {
+		return Definition{}, err
+	}
+	return skill.definition(st.Enabled, st.UpdatedAt, true), nil
 }

@@ -221,6 +221,25 @@ func (s *Service) resolveCreateDefinition(ctx context.Context, actor, space stri
 			Markdown:    skillBundle.Document.Markdown,
 		})
 	}
+	if s.Catalog != nil {
+		builtinSkills, err := s.Catalog.EnabledBuiltinSkills(ctx, actor, space)
+		if err != nil {
+			return resolvedCreate{}, err
+		}
+		if len(builtinSkills) > 0 {
+			boundNames := make(map[string]bool, len(d.Skills))
+			for _, existing := range d.Skills {
+				boundNames[existing.Name] = true
+			}
+			for _, bs := range builtinSkills {
+				if boundNames[bs.Name] {
+					continue
+				}
+				boundNames[bs.Name] = true
+				d.Skills = append(d.Skills, bs)
+			}
+		}
+	}
 	for _, name := range c.Tools {
 		d.Tools = append(d.Tools, run.ToolSpec{Name: name, Version: "1"})
 	}

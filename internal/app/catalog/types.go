@@ -48,7 +48,10 @@ type Definition struct {
 	ID            string     `json:"id"`
 	Kind          string     `json:"kind"`
 	Name          string     `json:"name"`
+	Title         string     `json:"title,omitempty"`
 	Archived      bool       `json:"archived"`
+	Builtin       bool       `json:"builtin,omitempty"`
+	Enabled       *bool      `json:"enabled,omitempty"`
 	Visibility    Visibility `json:"visibility,omitempty"`
 	LatestVersion string     `json:"latest_version,omitempty"`
 	UpdatedAt     time.Time  `json:"updated_at,omitzero"`

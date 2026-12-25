@@ -761,6 +761,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/spaces/{space_id}/skills/{id}/enabled": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Enable or disable a built-in Skill for a space. */
+        put: operations["setBuiltinSkillEnabled"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/spaces/{space_id}/skills/{id}/archive": {
         parameters: {
             query?: never;
@@ -1471,7 +1488,13 @@ export interface components {
             /** @enum {string} */
             kind: "agent" | "skill";
             name: string;
+            /** @description Optional display title for built-in Skills. */
+            title?: string;
             archived: boolean;
+            /** @description True for deployment-configured built-in Skills. */
+            builtin?: boolean;
+            /** @description Effective enabled state for built-in Skills in this space. */
+            enabled?: boolean;
             visibility?: components["schemas"]["AgentVisibility"];
             /** @description Label of the latest non-archived formal version, when available in the definition list. */
             latest_version?: string;
@@ -1485,7 +1508,6 @@ export interface components {
         };
         DefinitionAsset: {
             path: string;
-            /** Format: uuid */
             object_id: string;
             sha256: string;
             size: number;
@@ -1516,7 +1538,14 @@ export interface components {
             /** @enum {string} */
             kind: "agent" | "skill";
             name: string;
+            title?: string;
             archived: boolean;
+            builtin?: boolean;
+            enabled?: boolean;
+            latest_version?: string;
+            /** Format: date-time */
+            updated_at?: string;
+            description?: string;
             revision: number;
             document: components["schemas"]["DefinitionDocument"];
             tool_credentials?: {
@@ -1678,8 +1707,10 @@ export interface components {
         };
         /** @description Server-generated space, Agent, or session ID. */
         ShortResourceID: string;
-        /** @description Agent definitions use short IDs and Skill definitions use UUIDs. */
-        DefinitionID: components["schemas"]["ShortResourceID"] | components["schemas"]["ResourceID"];
+        /** @description Deployment-configured built-in Skill identifier. */
+        BuiltinSkillID: string;
+        /** @description Agent definitions use short IDs, custom Skills use UUIDs, and built-in Skills use slug IDs. */
+        DefinitionID: components["schemas"]["ShortResourceID"] | components["schemas"]["ResourceID"] | components["schemas"]["BuiltinSkillID"];
         /**
          * Format: uuid
          * @description Server-generated UUID; opaque to callers, case-sensitive in storage.
@@ -1896,7 +1927,6 @@ export interface components {
         RuntimeRef: {
             role: string;
             ordinal: number;
-            /** Format: uuid */
             object_id: string;
             sha256: string;
         };
@@ -2134,7 +2164,6 @@ export interface components {
             /** Format: uuid */
             run_id: string;
             call_id: string;
-            /** Format: uuid */
             object_id: string;
             sha256: string;
             name: string;
@@ -2313,7 +2342,6 @@ export interface components {
         };
         SkillResource: {
             path: string;
-            /** Format: uuid */
             object_id: string;
             sha256: string;
             size: number;
@@ -4873,6 +4901,8 @@ export interface operations {
                 limit?: number;
                 /** @description When true, includes description extracted from SKILL.md frontmatter for each returned skill. */
                 include_description?: boolean;
+                /** @description Filter returned skills by source. Defaults to custom skills; use builtin for deployment-configured built-in skills. */
+                source?: "custom" | "builtin" | "all";
             };
             header?: never;
             path: {
@@ -6120,6 +6150,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SkillUsageList"];
+                };
+            };
+            /** @description Rejected or unavailable. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    setBuiltinSkillEnabled: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: components["schemas"]["ShortResourceID"];
+                id: components["schemas"]["BuiltinSkillID"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    enabled: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description Updated built-in Skill state. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Definition"];
                 };
             };
             /** @description Rejected or unavailable. */

@@ -163,6 +163,9 @@ func (s *Service) ImportSkill(ctx context.Context, actor, space, filename string
 }
 
 func (s *Service) OverwriteSkill(ctx context.Context, actor, space, id string, revision int64, source io.Reader) (Draft, error) {
+	if s.IsBuiltinSkill(id) {
+		return Draft{}, ErrBuiltinReadOnly
+	}
 	d, err := s.Repo.CatalogDraft(ctx, actor, space, "skill", id)
 	if err != nil {
 		return Draft{}, err

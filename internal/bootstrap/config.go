@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/imalimin/mass/internal/adapter/tos"
+	"github.com/imalimin/mass/internal/app/catalog"
 	"github.com/imalimin/mass/internal/app/identity"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
@@ -24,6 +25,7 @@ import (
 // Config is the single deployment configuration tree. It must never be serialized to clients.
 type Config struct {
 	lanLoopback string
+	configDir   string
 
 	HTTP struct {
 		Listen          string        `yaml:"listen"`
@@ -90,6 +92,9 @@ type Config struct {
 	Web struct {
 		ICPNumber string `yaml:"icp_number"`
 	} `yaml:"web"`
+	Skills struct {
+		BuiltinManifest string `yaml:"builtin_manifest"`
+	} `yaml:"skills"`
 	Notifications struct {
 		Email struct {
 			Enable       bool   `yaml:"enable"`
@@ -150,7 +155,32 @@ func LoadConfig(path string) (Config, error) {
 	if len(data) > 1<<20 {
 		return Config{}, errors.New("configuration exceeds 1 MiB")
 	}
-	return ParseConfig(data)
+	c, err := ParseConfig(data)
+	if err != nil {
+		return c, err
+	}
+	if abs, absErr := filepath.Abs(path); absErr == nil {
+		c.configDir = filepath.Dir(abs)
+	} else {
+		c.configDir = filepath.Dir(path)
+	}
+	return c, nil
+}
+
+// ResolveBuiltinManifestPath returns the cleaned path to the configured built-in
+// Skills manifest, resolving relative paths against the configuration file's directory.
+func (c Config) ResolveBuiltinManifestPath() string {
+	raw := strings.TrimSpace(c.Skills.BuiltinManifest)
+	if raw == "" {
+		return ""
+	}
+	if filepath.IsAbs(raw) {
+		return filepath.Clean(raw)
+	}
+	if c.configDir != "" {
+		return filepath.Clean(filepath.Join(c.configDir, raw))
+	}
+	return filepath.Clean(raw)
 }
 
 func ParseConfig(data []byte) (Config, error) {
@@ -367,6 +397,11 @@ func (c Config) ValidateService() error {
 		}
 		if strings.TrimSpace(email.SMTPPassword) == "" || strings.ContainsAny(email.SMTPPassword, "\r\n\x00") {
 			return errors.New("notifications.email.smtp_password requires a nonempty value")
+		}
+	}
+	if manifestPath := c.ResolveBuiltinManifestPath(); manifestPath != "" {
+		if err := catalog.ValidateBuiltinManifest(manifestPath); err != nil {
+			return fmt.Errorf("skills.builtin_manifest: %w", err)
 		}
 	}
 	return nil

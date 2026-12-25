@@ -2057,6 +2057,16 @@ paths:
             type: boolean
             default: false
           description: When true, includes description extracted from SKILL.md frontmatter for each returned skill.
+        - name: source
+          in: query
+          schema:
+            type: string
+            enum:
+              - custom
+              - builtin
+              - all
+            default: custom
+          description: Filter returned skills by source. Defaults to custom skills; use builtin for deployment-configured built-in skills.
       responses:
         '200':
           description: Successful definition operation.
@@ -3112,6 +3122,48 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SkillUsageList'
+        default:
+          description: Rejected or unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/spaces/{space_id}/skills/{id}/enabled:
+    put:
+      operationId: setBuiltinSkillEnabled
+      summary: Enable or disable a built-in Skill for a space.
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: space_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+        - name: id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/BuiltinSkillID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+                - enabled
+              properties:
+                enabled:
+                  type: boolean
+      responses:
+        '200':
+          description: Updated built-in Skill state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Definition'
         default:
           description: Rejected or unavailable.
           content:
@@ -4845,8 +4897,17 @@ components:
             - skill
         name:
           type: string
+        title:
+          type: string
+          description: Optional display title for built-in Skills.
         archived:
           type: boolean
+        builtin:
+          type: boolean
+          description: True for deployment-configured built-in Skills.
+        enabled:
+          type: boolean
+          description: Effective enabled state for built-in Skills in this space.
         visibility:
           $ref: '#/components/schemas/AgentVisibility'
         latest_version:
@@ -4873,7 +4934,6 @@ components:
           type: string
         object_id:
           type: string
-          format: uuid
         sha256:
           type: string
           pattern: ^[a-f0-9]{64}$
@@ -4955,8 +5015,21 @@ components:
             - skill
         name:
           type: string
+        title:
+          type: string
         archived:
           type: boolean
+        builtin:
+          type: boolean
+        enabled:
+          type: boolean
+        latest_version:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        description:
+          type: string
         revision:
           type: integer
           minimum: 1
@@ -5406,11 +5479,16 @@ components:
       type: string
       pattern: ^[a-z2-7]{16}$
       description: Server-generated space, Agent, or session ID.
+    BuiltinSkillID:
+      type: string
+      pattern: ^[a-z][a-z0-9_-]{0,63}$
+      description: Deployment-configured built-in Skill identifier.
     DefinitionID:
       anyOf:
         - $ref: '#/components/schemas/ShortResourceID'
         - $ref: '#/components/schemas/ResourceID'
-      description: Agent definitions use short IDs and Skill definitions use UUIDs.
+        - $ref: '#/components/schemas/BuiltinSkillID'
+      description: Agent definitions use short IDs, custom Skills use UUIDs, and built-in Skills use slug IDs.
     ResourceID:
       type: string
       format: uuid
@@ -6036,7 +6114,6 @@ components:
           type: integer
         object_id:
           type: string
-          format: uuid
         sha256:
           type: string
     RuntimeTool:
@@ -6618,7 +6695,6 @@ components:
           type: string
         object_id:
           type: string
-          format: uuid
         sha256:
           type: string
         name:
@@ -7088,7 +7164,6 @@ components:
           type: string
         object_id:
           type: string
-          format: uuid
         sha256:
           type: string
         size:

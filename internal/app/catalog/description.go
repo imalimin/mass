@@ -72,6 +72,9 @@ func ExtractSkillName(markdown string) string {
 // SkillDescription extracts a Skill's description from its latest non-archived
 // formal version's SKILL.md, falling back to the current draft when unpublished.
 func (s *Service) SkillDescription(ctx context.Context, actor, space, id string) string {
+	if skill, ok := s.BuiltinRegistry.Get(id); ok {
+		return skill.Description
+	}
 	if finder, ok := s.Repo.(interface {
 		LatestFormalVersion(context.Context, string, string, string, string) (Version, bool, error)
 	}); ok {

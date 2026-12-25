@@ -288,6 +288,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 	skillCache := &resource.SkillCache{
 		Root:               skillCacheRoot,
 		SharedSkillPackage: catalogue.OpenPublicAgentSkillPackage,
+		BuiltinSkillFiles:  catalogue.BuiltinSkillFiles,
 	}
 	toolOutputRoot := filepath.Join(traceRoot, ".sessions")
 	toolOutputPrefix := content.Prefix

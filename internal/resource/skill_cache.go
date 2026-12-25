@@ -23,6 +23,7 @@ const SkillsDirEnv = "MASS_SKILLS_DIR"
 type SkillCache struct {
 	Root               string
 	SharedSkillPackage func(context.Context, string, run.Skill) (storage.Object, *File, error)
+	BuiltinSkillFiles  func(skillID, sha256 string) (map[string][]byte, bool)
 	mu                 sync.Mutex
 }
 
@@ -56,6 +57,9 @@ func (c *SkillCache) ensure(ctx context.Context, content *ContentStore, s run.Sn
 		return "", err
 	}
 	target := filepath.Join(c.Root, key)
+	if skill.ObjectID == "" {
+		target = filepath.Join(c.Root, "builtin-"+key)
+	}
 	if info, err := os.Stat(target); err == nil && info.IsDir() {
 		return resolveDir(target)
 	}
@@ -77,8 +81,14 @@ func (c *SkillCache) ensure(ctx context.Context, content *ContentStore, s run.Sn
 		}
 	}()
 
-	if err := c.unpackPackage(ctx, content, s, skill, temp); err != nil {
-		return "", err
+	if skill.ObjectID == "" {
+		if err := c.unpackBuiltin(ctx, skill, temp); err != nil {
+			return "", err
+		}
+	} else {
+		if err := c.unpackPackage(ctx, content, s, skill, temp); err != nil {
+			return "", err
+		}
 	}
 	if err := os.Rename(temp, target); err != nil {
 		if info, statErr := os.Stat(target); statErr == nil && info.IsDir() {
@@ -88,6 +98,33 @@ func (c *SkillCache) ensure(ctx context.Context, content *ContentStore, s run.Sn
 	}
 	cleanup = false
 	return resolveDir(target)
+}
+
+func (c *SkillCache) unpackBuiltin(ctx context.Context, skill run.Skill, dst string) error {
+	if c.BuiltinSkillFiles == nil {
+		return storage.ErrIntegrity
+	}
+	files, ok := c.BuiltinSkillFiles(skill.ID, skill.SHA256)
+	if !ok || len(files) == 0 {
+		return storage.ErrIntegrity
+	}
+	root, err := os.OpenRoot(dst)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for rel, raw := range files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if rel != SkillDocumentPath && !ValidSkillPath(rel) {
+			return storage.ErrIntegrity
+		}
+		if err := writeSkillCacheFile(root, rel, raw); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *SkillCache) unpackPackage(ctx context.Context, content *ContentStore, s run.Snapshot, skill run.Skill, dst string) error {
