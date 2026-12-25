@@ -126,47 +126,48 @@ else
 fi
 
 ENDPOINT="${MASS_API_URL%/}/api/v1/functions/invoke"
-TMP_RESP="$(mktemp)"
-trap 'rm -f "$TMP_RESP"' EXIT
 
 if [ -n "$IDEMPOTENCY_KEY" ]; then
-  HTTP_CODE="$(curl -sS -o "$TMP_RESP" -w '%{http_code}' \
+  RAW_RESP="$(curl -sS -w '\n%{http_code}' \
     -X POST "$ENDPOINT" \
     -H "Authorization: Bearer $MASS_RUN_TOKEN" \
     -H "Content-Type: application/json" \
     -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
     --data-binary "$PAYLOAD")"
 else
-  HTTP_CODE="$(curl -sS -o "$TMP_RESP" -w '%{http_code}' \
+  RAW_RESP="$(curl -sS -w '\n%{http_code}' \
     -X POST "$ENDPOINT" \
     -H "Authorization: Bearer $MASS_RUN_TOKEN" \
     -H "Content-Type: application/json" \
     --data-binary "$PAYLOAD")"
 fi
 
+NL='
+'
+HTTP_CODE="${RAW_RESP##*"$NL"}"
+RESP_BODY="${RAW_RESP%"$NL"*}"
+
 if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
-  cat "$TMP_RESP"
-  printf '\n'
+  printf '%s\n' "$RESP_BODY"
   exit 0
 fi
 
 if command -v jq >/dev/null 2>&1; then
-  ERR_CODE="$(jq -r '.error.code // .code // "unknown_error"' "$TMP_RESP" 2>/dev/null || echo "unknown_error")"
-  ERR_MSG="$(jq -r '.error.message // .message // "request failed"' "$TMP_RESP" 2>/dev/null || echo "request failed")"
-  ERR_EFFECT="$(jq -r '.error.effect // ""' "$TMP_RESP" 2>/dev/null || echo "")"
+  ERR_CODE="$(printf '%s' "$RESP_BODY" | jq -r '.error.code // .code // "unknown_error"' 2>/dev/null || echo "unknown_error")"
+  ERR_MSG="$(printf '%s' "$RESP_BODY" | jq -r '.error.message // .message // "request failed"' 2>/dev/null || echo "request failed")"
+  ERR_EFFECT="$(printf '%s' "$RESP_BODY" | jq -r '.error.effect // ""' 2>/dev/null || echo "")"
   if [ -n "$ERR_EFFECT" ]; then
     printf 'notify.email failed (http=%s code=%s effect=%s): %s\n' "$HTTP_CODE" "$ERR_CODE" "$ERR_EFFECT" "$ERR_MSG" >&2
   else
     printf 'notify.email failed (http=%s code=%s): %s\n' "$HTTP_CODE" "$ERR_CODE" "$ERR_MSG" >&2
   fi
 elif command -v python3 >/dev/null 2>&1; then
-  python3 - "$HTTP_CODE" "$TMP_RESP" >&2 <<'PY'
+  printf '%s' "$RESP_BODY" | python3 - "$HTTP_CODE" >&2 <<'PY'
 import json, sys
 code = sys.argv[1]
-path = sys.argv[2]
+raw = sys.stdin.read()
 try:
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    data = json.loads(raw)
     err = data.get("error") if isinstance(data, dict) else None
     if isinstance(err, dict):
         ec = err.get("code", "unknown_error")
@@ -179,12 +180,9 @@ try:
     else:
         print(f"notify.email failed (http={code}): {json.dumps(data, ensure_ascii=False)}")
 except Exception:
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        print(f"notify.email failed (http={code}): {f.read().strip()}")
+    print(f"notify.email failed (http={code}): {raw.strip()}")
 PY
 else
-  printf 'notify.email failed (http=%s): ' "$HTTP_CODE" >&2
-  cat "$TMP_RESP" >&2
-  printf '\n' >&2
+  printf 'notify.email failed (http=%s): %s\n' "$HTTP_CODE" "$RESP_BODY" >&2
 fi
 exit 1

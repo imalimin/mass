@@ -486,13 +486,11 @@ func TestFunctionsInvokeNotifyEmailAndSkillCLI(t *testing.T) {
 	stubCurl := filepath.Join(stubDir, "curl")
 	stubScript := `#!/bin/sh
 set -eu
-OUT=""
 BODY=""
 HEADERS=""
 URL=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    -o) OUT="$2"; shift 2 ;;
     -H) HEADERS="${HEADERS}$2
 "; shift 2 ;;
     --data-binary) BODY="$2"; shift 2 ;;
@@ -502,10 +500,17 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 printf 'URL=%s\n%sBODY=%s\n' "$URL" "$HEADERS" "$BODY" > "$MASS_STUB_CAPTURE"
-cp "$MASS_STUB_RESP" "$OUT"
+cat "$MASS_STUB_RESP"
+printf '\n'
 cat "$MASS_STUB_STATUS"
 `
 	if err := os.WriteFile(stubCurl, []byte(stubScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Shadow mktemp with an always-failing stub to ensure notify.sh works without
+	// writing temporary files (critical under macOS sandbox-exec where BSD mktemp
+	// ignores TMPDIR and fails with Operation not permitted).
+	if err := os.WriteFile(filepath.Join(stubDir, "mktemp"), []byte("#!/bin/sh\necho 'mktemp must not be called' >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(stubRespFile, []byte(`{"ok":true,"request_id":"req-1","result":{"channel":"email","to_masked":"a***@example.com","message_id":"<m@afinn.cn>"}}`), 0o600); err != nil {

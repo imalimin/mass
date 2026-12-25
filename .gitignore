@@ -41,6 +41,7 @@ frontend/dist/
 internal/transport/http/ui/dist/
 bin/
 mass.yaml
+builtin-skills.json
 frontend/test-results/
 frontend/playwright-report/
 output/android-vm/
