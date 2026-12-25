@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { spacePath, workspaceHomePath } from '../../app/routes'
 import { Icon } from '../../components/Icon'
@@ -7,7 +7,6 @@ import { useSnackbar } from '../../components/Snackbar'
 import { APIError, request, type Schema } from '../../lib/api'
 
 export function ProfilePage({ user, fallbackSpaceID }: { user: Schema['User']; fallbackSpaceID?: string }) {
-  const navigate = useNavigate()
   const [editingEmail, setEditingEmail] = useState(false)
   const editTriggerRef = useRef<HTMLButtonElement>(null)
   const backTarget = fallbackSpaceID ? spacePath(fallbackSpaceID) : workspaceHomePath
@@ -21,11 +20,6 @@ export function ProfilePage({ user, fallbackSpaceID }: { user: Schema['User']; f
           <span aria-hidden="true">/</span>
           <span aria-current="page">个人信息</span>
         </nav>
-        <div className="workspace-list-actions">
-          <button type="button" className="secondary" onClick={() => navigate(backTarget)}>
-            <Icon name="arrowLeft" size={16} />返回
-          </button>
-        </div>
       </header>
 
       <div className="profile-card">
@@ -137,20 +131,17 @@ function EditEmailDialog({ initialEmail, onClose }: { initialEmail: string; onCl
         if (!save.isPending && trimmed) save.mutate(trimmed)
       }}>
         <h2 id="edit-email-dialog-title">修改邮箱</h2>
-        <p className="muted">请输入新的个人邮箱地址。</p>
-        <label>
-          邮箱
-          <input
-            type="email"
-            autoComplete="email"
-            placeholder="name@example.com"
-            value={email}
-            onChange={event => setEmail(event.target.value)}
-            maxLength={254}
-            required
-            disabled={save.isPending}
-          />
-        </label>
+        <input
+          type="email"
+          aria-label="邮箱"
+          autoComplete="email"
+          placeholder="name@example.com"
+          value={email}
+          onChange={event => setEmail(event.target.value)}
+          maxLength={254}
+          required
+          disabled={save.isPending}
+        />
         {errorMessage && <p role="alert">{errorMessage}</p>}
         <div className="dialog-actions">
           <button className="secondary" type="button" disabled={save.isPending} onClick={close}>取消</button>

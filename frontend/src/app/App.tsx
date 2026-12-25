@@ -25,6 +25,7 @@ export function App() {
   const { showSnackbar, dismissSnackbar } = useSnackbar()
   const match = useMatch('/spaces/:spaceId/*'), spaceID = match?.params.spaceId
   const lastSpace = useRef<string | null>(null)
+  const [rememberedSpaceID, setRememberedSpaceID] = useState('')
   const justLoggedIn = useRef(false)
   const me = useQuery({ queryKey: ['me'], queryFn: ({ signal }) => request<Schema['User']>('/auth/me', 'GET', undefined, signal), retry: false, refetchInterval: q => q.state.error ? false : 30000 })
   const spaces = useQuery({ queryKey: ['spaces'], queryFn: ({ signal }) => list<Schema['Space']>('/spaces', signal), enabled: me.isSuccess, select: sortSpacesByCreation, refetchInterval: q => q.state.error ? false : 5000 })
@@ -32,6 +33,7 @@ export function App() {
   const section = match?.params['*'] ?? ''
   const page = workspaceSections.find(s => s.path === section || s.path !== '' && section.startsWith(s.path + '/'))
   const profilePage = !!useMatch(profilePath)
+  const sidebarSpace = space ?? (profilePage ? (spaces.data?.find(s => s.id === rememberedSpaceID) ?? spaces.data?.[0]) : undefined)
   const creativityHome = !!space && !section
   const workspaceList = profilePage || !!space && (['agents', 'skills', 'evaluation/datasets', 'evaluation/experiments', 'models', 'members', 'openapi', 'openapi/docs'].includes(section) || section.startsWith('evaluation/experiments/'))
   const agentStudio = !!space && (section.startsWith('agents/') || section.startsWith('skills/') || section.startsWith('evaluation/datasets/'))
@@ -68,7 +70,11 @@ export function App() {
     }
   }, [spaces.isSuccess, spaces.data, spaceID, space, navigate])
   useEffect(() => {
-    if (space) { lastSpace.current = space.id; return }
+    if (space) {
+      lastSpace.current = space.id
+      setRememberedSpaceID(space.id)
+      return
+    }
     if (spaceID && spaces.isSuccess && lastSpace.current === spaceID) {
       lastSpace.current = null
       showSnackbar({ title: '空间访问权限已失效，已关闭当前空间。', icon: 'alert', role: 'alert', durationMs: 6000 })
@@ -110,8 +116,8 @@ export function App() {
     </svg>
     <span>MASS</span>
   </Link>
-    <WorkspacePicker spaces={spaces.data} current={space} pending={spaces.isPending} />
-    {space && <nav aria-label="空间导航">{['工作空间', '定义与资源', '评测', '空间管理'].map(group => <div key={group}><div className="nav-caption">{group}</div>{workspaceSections.filter(s => s.group === group && (!('ownerOnly' in s) || !s.ownerOnly || space.is_owner)).map(s => <NavLink key={s.path} to={spacePath(space.id, s.path)} end={!s.path}><Icon name={s.icon} />{s.label}</NavLink>)}</div>)}</nav>}
+    <WorkspacePicker spaces={spaces.data} current={sidebarSpace} pending={spaces.isPending} />
+    {sidebarSpace && <nav aria-label="空间导航">{['工作空间', '定义与资源', '评测', '空间管理'].map(group => <div key={group}><div className="nav-caption">{group}</div>{workspaceSections.filter(s => s.group === group && (!('ownerOnly' in s) || !s.ownerOnly || sidebarSpace.is_owner)).map(s => <NavLink key={s.path} to={spacePath(sidebarSpace.id, s.path)} end={!s.path}><Icon name={s.icon} />{s.label}</NavLink>)}</div>)}</nav>}
     <AccountSettings user={me.data} activeProfile={profilePage} pending={logout.isPending} onLogout={() => logout.mutate()} /></aside>
     <main id="main-content" className={creativityHome ? 'creativity-main' : agentStudio ? 'agent-studio-main' : workspaceList ? 'workspace-list-main' : undefined}>
       {!creativityHome && !workspaceList && !agentStudio && <>
@@ -123,7 +129,7 @@ export function App() {
       </>}
       {logout.error && <p role="alert">{logout.error.message}</p>}
       <Routes><Route path="/" element={<Navigate to="/spaces" replace />} /><Route path="/login" element={<Navigate to="/spaces" replace />} />
-        <Route path="/profile" element={<ProfilePage user={me.data} fallbackSpaceID={spaces.data?.[0]?.id} />} />
+        <Route path="/profile" element={<ProfilePage user={me.data} fallbackSpaceID={sidebarSpace?.id} />} />
         <Route path="/spaces" element={<SpacesLanding spaces={spaces.data} pending={spaces.isPending} error={spaces.error} />} />
         <Route path="/spaces/:spaceId/*" element={<SpaceWorkspace user={me.data} space={space} pending={spaces.isPending} error={spaces.error} />} />
         <Route path="*" element={<NotFound />} /></Routes>
