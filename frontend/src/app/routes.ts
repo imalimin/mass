@@ -1,4 +1,5 @@
 export const workspaceHomePath = '/spaces'
+export const profilePath = '/profile'
 
 export const workspaceSections = [
   { path: '', label: '创意', icon: 'sparkle', description: '通过对话把想法变成 Agent。', group: '工作空间' },

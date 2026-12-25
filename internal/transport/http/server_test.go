@@ -77,7 +77,7 @@ func TestRoutingBoundaries(t *testing.T) {
 		status       int
 		contentType  string
 	}{
-		{"GET", "/", 200, "text/html"}, {"GET", "/spaces", 200, "text/html"}, {"GET", "/favicon.svg", 200, "image/svg+xml"}, {"GET", "/assets/app.js", 200, "javascript"},
+		{"GET", "/", 200, "text/html"}, {"GET", "/spaces", 200, "text/html"}, {"GET", "/profile", 200, "text/html"}, {"GET", "/profile/extra", 404, "application/json"}, {"GET", "/favicon.svg", 200, "image/svg+xml"}, {"GET", "/assets/app.js", 200, "javascript"},
 		{"GET", "/spaces/example", 200, "text/html"},
 		{"GET", "/spaces/example/overview", 200, "text/html"}, {"GET", "/spaces/example/creativity/sessions/session", 200, "text/html"},
 		{"GET", "/spaces/example/creativity/sessions", 404, "application/json"}, {"GET", "/spaces/example/creativity/sessions/session/extra", 404, "application/json"},

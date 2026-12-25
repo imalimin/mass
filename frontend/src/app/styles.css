@@ -547,3 +547,95 @@ button.icon-button.openapi-copy-icon:enabled:is(:hover, :focus-visible) { backgr
     animation: none;
   }
 }
+
+/* Profile page (/profile) */
+.account-settings .account-name {
+  padding: 6px 8px;
+  margin-left: -8px;
+  border-radius: 8px;
+  transition: background-color .14s ease, color .14s ease;
+}
+.account-settings .account-name:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.account-settings .account-name.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 500;
+}
+.profile-page {
+  max-width: 720px;
+}
+.profile-card {
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  border-radius: 14px;
+  padding: 4px 24px;
+}
+.profile-row {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr);
+  align-items: center;
+  gap: 16px;
+  min-height: 68px;
+  padding: 16px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+}
+.profile-row:last-child {
+  border-bottom: 0;
+}
+.profile-label {
+  font-size: 13.5px;
+  color: var(--muted);
+}
+.profile-value-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+.profile-value {
+  font-size: 14px;
+  color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.profile-value.is-empty {
+  color: var(--subtle);
+}
+.profile-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--focus) 36%, transparent);
+  color: var(--accent-text);
+  font-size: 14px;
+  font-weight: 600;
+}
+button.profile-edit-trigger {
+  flex: none;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 13px;
+}
+button.profile-edit-trigger:enabled:hover {
+  filter: none;
+  background: var(--accent-soft);
+}
+@media (max-width: 700px) {
+  .profile-card {
+    padding: 2px 16px;
+  }
+  .profile-row {
+    grid-template-columns: 76px minmax(0, 1fr);
+    gap: 12px;
+  }
+}

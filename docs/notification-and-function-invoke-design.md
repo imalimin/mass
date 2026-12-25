@@ -47,7 +47,7 @@ Skill CLI 透传结果给 Agent（失败时返回明确错误码，不打断继�
 | `internal/bootstrap` | 扩展 `Config.Notifications.Email` 配置解析与校验；在 `buildCommandEnv` 中签发带 `RunID`/`SessionID`/`Eval` 的 `MASS_RUN_TOKEN`；装配 `notify` 与 `functions/invoke` 处理器。 |
 | `internal/notify` | 新增纯发送层：渠道抽象接口 + SMTP 实现（SMTPS / STARTTLS、UTF-8 MIME、Header 注入防护、纯 Go Markdown 转安全 HTML）。 |
 | `internal/transport/http` | 调整通用 `decodeBody` 上限为 `64 KiB`；新增 `PUT /api/v1/auth/me/profile`（个人资料邮箱维护）与独立 `POST /api/v1/functions/invoke` 网关。 |
-| `api/openapi.yaml` & 前端 | 更新 OpenAPI 契约并运行 `make generate` 同步 `api.generated.ts`；在侧边栏 `AccountSettings` 菜单新增「个人信息」弹窗。 |
+| `api/openapi.yaml` & 前端 | 更新 OpenAPI 契约并运行 `make generate` 同步 `api.generated.ts`；新增独立「个人信息」页面（`/profile`，同步放行后端 `isUIRoute()`）。 |
 | 官方 Skill (`mass-notify`) | 作为标准 Skill 包提供 `SKILL.md` 与极薄 CLI 脚本，由管理员按需导入空间并自主绑定到目标 Agent，零凭证、零 SMTP 依赖。 |
 
 ---
@@ -119,16 +119,13 @@ ALTER TABLE users
      - `200 OK`：返回更新后的 `identity.User`。
      - `400 Bad Request`：邮箱格式不合法。
      - `409 Conflict`：该邮箱已被其他账号占用（`email_already_in_use`）。
-3. **前端「个人信息」交互设计（`frontend/src/app/App.tsx`）**：
-   - **入口位置**：复用侧边栏底部的 `AccountSettings` 弹出菜单，在「创建空间」上方新增「个人信息」菜单项，与「创建空间」「退出登录」并列。
-   - **弹窗形态**：点击「个人信息」后打开 `<dialog>` 模态框（沿用现有 `CreateSpaceDialog` 的样式、焦点的恢复与 ESC/遮罩关闭规范），**不新增顶层前端路由**，因此无需改动后端 `isUIRoute()` 白名单，且在任意空间或子页面内均可随时打开与关闭而不打断当前工作流。
-   - **表单内容与行为**：
-     - 只读展示当前「用户名」（`me.data.username`）；
-     - 「个人邮箱」输入框（`type="email"`，初始值为 `me.data.email ?? ""`，placeholder 如 `name@example.com`，支持直接修改或清空）；
-     - 底部操作区提供「清空邮箱」（当前有值时可用）、「取消」、「保存」按钮；提交留空内容或点击「清空邮箱」均向 `PUT /api/v1/auth/me/profile` 发送 `{"email": ""}`（服务端落库为 `NULL`）；
-     - 提交中禁用输入与按钮防重复提交；成功后更新 `['me']` React Query 缓存、弹出 Snackbar 提示（如“个人邮箱已更新”/“个人邮箱已清空”）并关闭弹窗；
-     - 失败时在弹窗内以 `role="alert"` 展示明确提示（`400` 提示邮箱格式不合法、`409` `email_already_in_use` 提示该邮箱已被其他账号占用）；
-     - 全程不依赖、不判断后端 SMTP 开关状态（`notifications.email.enable`）。
+3. **前端独立「个人信息」页面（`/profile`）**：
+   - **路由与入口**：新增独立页面路由 `/profile`（同步在后端 `internal/transport/http/server.go` 的 `isUIRoute()` 放行 `/profile` 以支持直接访问与刷新）；侧边栏左下角点击用户名或「账号设置 → 个人信息」均可进入，页头提供面包屑与返回入口。
+   - **双列极简布局**：页面采用单张双列卡片（左列项目名称，右列项目值，可修改项在值右侧显示修改入口），首版仅包含 3 行：
+     1. **头像**：首字母圆形头像（只读）；
+     2. **昵称**：当前用户名（只读）；
+     3. **邮箱**：显示当前邮箱（未设置时显示 `未设置`），右侧提供「修改」按钮。
+   - **弹窗修改交互**：点击「邮箱」右侧「修改」弹出 `<dialog>` 对话框（沿用 `CreateSpaceDialog` 规范），不提供清空功能，输入非空合法邮箱后点击「保存」提交 `PUT /api/v1/auth/me/profile`；成功后更新 `['me']` 缓存并弹出 Snackbar 提示；失败时展示内联错误（`400` 格式不合法、`409` `email_already_in_use` 该邮箱已被其他账号占用）；全程不依赖后端 SMTP 开关状态。
 
 ---
 
@@ -320,6 +317,6 @@ type FunctionHandler func(
    - 调整 `decodeBody` 上限为 `64 KiB`；实现 `PUT /api/v1/auth/me/profile` 及 `GET /api/v1/auth/me` 返回 `email`（鉴权、格式校验、唯一冲突 `409`、清空置 `NULL`、`GET /api/v1/openapi/context` 不暴露邮箱测试）；
    - 实现独立 `POST /api/v1/functions/invoke` 网关（`128 KiB` 上限、`request_id`、仅允许 `MASS_RUN_TOKEN`）与 `notify.email` 处理器（鉴权、评测会话拦截 `403`、未配置邮箱 `422`、未启用 `503`、频控 `429`、幂等并发/参数冲突 `409`、会话诊断日志写入、审计失败降级、正常发信测试）；
    - 更新 `api/openapi.yaml` 并执行 `make generate` 同步 `frontend/src/lib/api.generated.ts`；
-   - 在前端 `AccountSettings` 菜单实现「个人信息」`<dialog>` 弹窗（邮箱查看、保存、清空与错误提示）。
+   - 在前端实现独立「个人信息」页面（`/profile`，双列三行布局 + 弹窗修改邮箱，不提供清空功能）并在后端 `isUIRoute()` 放行 `/profile`。
 4. **官方通知 Skill**：
    - 编写标准 Skill 包 `mass-notify`（`SKILL.md` + `scripts/notify.sh`，支持 `jq` → `python3` 安全 JSON 编码与 `--idempotency-key`），由管理员导入空间并绑定到测试 Agent 完成端到端联调（已配邮箱发送成功、未配邮箱返回失败且不中断 Run）。

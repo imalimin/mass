@@ -111,7 +111,7 @@ func NewHandler(assets fs.FS, version string, logger *slog.Logger, options ...Id
 // Only known application routes fall back to the SPA; missing assets and API
 // endpoints retain their JSON 404 responses.
 func isUIRoute(urlPath string) bool {
-	if urlPath == "/" || urlPath == "/spaces" || urlPath == "/login" {
+	if urlPath == "/" || urlPath == "/spaces" || urlPath == "/login" || urlPath == "/profile" {
 		return true
 	}
 	parts := strings.Split(strings.Trim(urlPath, "/"), "/")
