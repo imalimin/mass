@@ -74,7 +74,7 @@ func ResponseCalls(original []run.Call) []run.Call {
 	for i := range calls {
 		calls[i].ArgumentsSHA256 = Digest(calls[i].Arguments)
 		encoded, _ := json.Marshal(calls[i])
-		if len(calls[i].Arguments) > 8192 || len(encoded) > inlineBytes {
+		if !json.Valid([]byte(calls[i].Arguments)) || len(calls[i].Arguments) > 8192 || len(encoded) > inlineBytes {
 			calls[i].Arguments = ""
 		} else {
 			inlineBytes -= len(encoded)

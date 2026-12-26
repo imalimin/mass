@@ -962,7 +962,7 @@ func WireBytes(messages []core.Message, tools []core.ToolSpec) int {
 				if id == "" {
 					id = c.ID
 				}
-				wm.ToolCalls[j] = wireToolCall{ID: id, Name: c.Name, Arguments: c.Arguments}
+				wm.ToolCalls[j] = wireToolCall{ID: id, Name: c.Name, Arguments: core.SanitizeToolArguments(c.Arguments)}
 			}
 		}
 		wireMsgs[i] = wm

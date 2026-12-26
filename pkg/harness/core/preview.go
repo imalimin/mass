@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -34,6 +35,16 @@ func TruncateUTF8Suffix(s string, limit int) string {
 		start++
 	}
 	return s[start:]
+}
+
+// SanitizeToolArguments returns raw unchanged when it is valid JSON, or "{}"
+// when a historical tool call contained malformed JSON so strict model APIs
+// and server-side chat templates never reject subsequent turns.
+func SanitizeToolArguments(raw string) string {
+	if json.Valid([]byte(raw)) {
+		return raw
+	}
+	return "{}"
 }
 
 // FormatHeadTailPreview builds a head+tail preview of s fitting within maxBytes

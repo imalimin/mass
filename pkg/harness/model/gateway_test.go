@@ -21,7 +21,7 @@ func (f fakeClient) Stream(ctx context.Context, req core.ModelRequest, onDelta f
 	return f.fn(ctx, req, onDelta)
 }
 
-func TestGatewayRetryOnMalformedToolJSONAnd503(t *testing.T) {
+func TestGatewayRetryOn503(t *testing.T) {
 	ctx := context.Background()
 	store := memstore.New()
 	var attempts atomic.Int32
@@ -32,15 +32,6 @@ func TestGatewayRetryOnMalformedToolJSONAnd503(t *testing.T) {
 			n := attempts.Add(1)
 			if n == 1 {
 				return core.ModelReply{}, &core.ModelFailure{Code: "model_http_failed", Status: 503, Retryable: true}
-			}
-			if n == 2 {
-				return core.ModelReply{
-					FinishReason: "tool_calls",
-					Message: core.Message{
-						Role:      "assistant",
-						ToolCalls: []core.ToolCall{{ID: "tc1", Name: "read_file", Arguments: `{"path":`}}, // malformed JSON
-					},
-				}, nil
 			}
 			in, out := int64(50), int64(10)
 			return core.ModelReply{
@@ -62,8 +53,40 @@ func TestGatewayRetryOnMalformedToolJSONAnd503(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected retry recovery, got err=%v", err)
 	}
-	if reply.Message.Content != "recovered" || attempts.Load() != 3 {
+	if reply.Message.Content != "recovered" || attempts.Load() != 2 {
 		t.Fatalf("unexpected reply=%+v attempts=%d", reply, attempts.Load())
+	}
+}
+
+func TestGatewayAllowsMalformedToolJSONForDispatcherRecovery(t *testing.T) {
+	ctx := context.Background()
+	store := memstore.New()
+	malformed := `{"path":"enterprise/scheduler.py","new_text":"normalise_artifact(\"/", x)"}`
+
+	gw := &Gateway{
+		Client: fakeClient{fn: func(_ context.Context, _ core.ModelRequest, onDelta func(core.TextDelta) error) (core.ModelReply, error) {
+			_ = onDelta(core.TextDelta{Text: "Applying chunk 2..."})
+			return core.ModelReply{
+				FinishReason: "tool_calls",
+				Message: core.Message{
+					Role:      "assistant",
+					Content:   "Applying chunk 2...",
+					ToolCalls: []core.ToolCall{{ID: "tc1", Name: "edit_file", Arguments: malformed}},
+				},
+			}, nil
+		}},
+		Store:     store,
+		SessionID: "s1",
+		RunID:     "r1",
+		Model:     core.ModelConfig{ModelID: "m1", MaxOutputTokens: 100, MaxAttempts: 2},
+	}
+
+	reply, err := gw.Call(ctx, core.PreparedContext{Meta: core.ProjectionMeta{Purpose: "task"}})
+	if err != nil {
+		t.Fatalf("expected malformed tool JSON to pass gateway for tool_result recovery, got err=%v", err)
+	}
+	if len(reply.Message.ToolCalls) != 1 || reply.Message.ToolCalls[0].Arguments != malformed {
+		t.Fatalf("unexpected reply tool calls: %+v", reply.Message.ToolCalls)
 	}
 }
 
@@ -202,6 +225,21 @@ func TestGatewayProtocolErrorSubreasonsAndObserverDetail(t *testing.T) {
 				Message:      core.Message{Role: "assistant", Content: ""},
 			},
 			wantSubstr: "empty assistant content on stop",
+		},
+		{
+			name: "invalid_utf8_tool_arguments",
+			reply: core.ModelReply{
+				FinishReason: "tool_calls",
+				Message: core.Message{
+					Role: "assistant",
+					ToolCalls: []core.ToolCall{{
+						ID:        "call_utf8",
+						Name:      "edit_file",
+						Arguments: string([]byte{0xff, 0xfe}),
+					}},
+				},
+			},
+			wantSubstr: "invalid utf-8 tool call arguments",
 		},
 		{
 			name: "finish_reason_mismatch",

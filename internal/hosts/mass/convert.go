@@ -594,7 +594,7 @@ func harnessSubagentTurnToTrace(s run.Snapshot, turn harness.SubagentTurn) trace
 					CallID:       tc.ID,
 					NativeCallID: tc.NativeID,
 					Name:         tc.Name,
-					Arguments:    json.RawMessage(tc.Arguments),
+					Arguments:    trace.RawArguments(tc.Arguments),
 					Status:       "not_started",
 				}
 				if o, ok := outcomeByCall[tc.ID]; ok {
@@ -720,7 +720,7 @@ func traceSubagentHistoryToHarness(hist trace.SubagentHistory) harness.SubagentH
 					ID:              tl.CallID,
 					NativeID:        tl.NativeCallID,
 					Name:            tl.Name,
-					Arguments:       string(tl.Arguments),
+					Arguments:       trace.DecodeArguments(tl.Arguments),
 					ResponseEventID: respEvID,
 				})
 			}

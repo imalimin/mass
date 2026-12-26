@@ -46,6 +46,9 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 			if json.Unmarshal(m.Native, &out) != nil {
 				return reply, core.ErrProtocol
 			}
+			for i := range out.ToolCalls {
+				out.ToolCalls[i].Function.Arguments = core.SanitizeToolArguments(out.ToolCalls[i].Function.Arguments)
+			}
 		} else if len(m.Parts) > 0 {
 			out.Role = schema.RoleType(m.Role)
 			out.ToolCallID = m.ToolCallID
@@ -93,7 +96,7 @@ func (c *Client) Stream(ctx context.Context, req core.ModelRequest, onDelta func
 				out.ToolCalls = append(out.ToolCalls, schema.ToolCall{
 					ID:       id,
 					Type:     "function",
-					Function: schema.FunctionCall{Name: call.Name, Arguments: call.Arguments},
+					Function: schema.FunctionCall{Name: call.Name, Arguments: core.SanitizeToolArguments(call.Arguments)},
 				})
 			}
 		}

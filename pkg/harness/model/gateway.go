@@ -5,7 +5,6 @@ package model
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -117,25 +116,12 @@ type attemptState struct {
 	partial  bool
 }
 
-type retryableProtocol struct {
-	reason string
-}
-
-func (e retryableProtocol) Error() string {
-	if e.reason != "" {
-		return fmt.Sprintf("%s: %s", core.ErrProtocol.Error(), e.reason)
-	}
-	return core.ErrProtocol.Error()
-}
-func (retryableProtocol) Unwrap() error { return core.ErrProtocol }
-
 func retryable(err error) bool {
 	var failure *core.ModelFailure
 	if errors.As(err, &failure) {
 		return failure.Retryable
 	}
-	var protocol retryableProtocol
-	return errors.As(err, &protocol)
+	return false
 }
 
 // Call executes one logical model step with bounded retries and appends the
@@ -383,9 +369,12 @@ func (g *Gateway) callOnce(ctx context.Context, prepared core.PreparedContext, s
 		if len(c.Arguments) > 2<<20 {
 			return reply, fmt.Errorf("%w: tool call arguments exceed 2MiB for tool %q", core.ErrProtocol, c.Name)
 		}
-		if !json.Valid([]byte(c.Arguments)) {
-			return reply, retryableProtocol{reason: fmt.Sprintf("invalid tool call arguments json for tool %q", c.Name)}
+		if !utf8.ValidString(c.Arguments) {
+			return reply, fmt.Errorf("%w: invalid utf-8 tool call arguments for tool %q", core.ErrProtocol, c.Name)
 		}
+		// Malformed JSON arguments are intentionally allowed past the gateway
+		// so the tool dispatcher returns a recoverable invalid_tool_input
+		// tool_result and lets the model self-correct on the next step.
 		seen[c.ID] = true
 		reply.Message.ToolCalls[i].NativeID = c.ID
 		reply.Message.ToolCalls[i].ID = uuid.NewString()

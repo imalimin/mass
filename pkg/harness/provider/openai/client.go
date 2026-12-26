@@ -551,7 +551,7 @@ func buildMessages(ctx context.Context, msgs []core.Message, loader core.ImageLo
 					clean["reasoning_content"] = rc
 				}
 				if tc, ok := nativeObj["tool_calls"]; ok && tc != nil {
-					clean["tool_calls"] = tc
+					clean["tool_calls"] = sanitizeNativeToolCalls(tc)
 				}
 				if id, ok := nativeObj["tool_call_id"]; ok && id != "" {
 					clean["tool_call_id"] = id
@@ -576,7 +576,7 @@ func buildMessages(ctx context.Context, msgs []core.Message, loader core.ImageLo
 					"type": "function",
 					"function": map[string]any{
 						"name":      tc.Name,
-						"arguments": tc.Arguments,
+						"arguments": core.SanitizeToolArguments(tc.Arguments),
 					},
 				})
 			}
@@ -585,6 +585,27 @@ func buildMessages(ctx context.Context, msgs []core.Message, loader core.ImageLo
 		out = append(out, msg)
 	}
 	return out, hasImages, nil
+}
+
+func sanitizeNativeToolCalls(raw any) any {
+	list, ok := raw.([]any)
+	if !ok {
+		return raw
+	}
+	for _, entry := range list {
+		callMap, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		fn, ok := callMap["function"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if args, ok := fn["arguments"].(string); ok {
+			fn["arguments"] = core.SanitizeToolArguments(args)
+		}
+	}
+	return list
 }
 
 func buildTools(tools []core.ToolSpec) ([]map[string]any, error) {

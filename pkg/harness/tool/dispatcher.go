@@ -126,6 +126,9 @@ func (d *Dispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) 
 			}
 			if argErr != nil {
 				detail := fmt.Sprintf("Invalid %s arguments: %.1024s", call.Name, argErr)
+				if !json.Valid([]byte(call.Arguments)) {
+					detail = fmt.Sprintf("Invalid %s arguments: malformed JSON (%.512s). Re-emit valid JSON with properly escaped quotes and backslashes; for large edits, split into smaller chunks.", call.Name, argErr)
+				}
 				raw, _ := json.Marshal(map[string]string{"error_detail": detail})
 				result = core.ToolResult{
 					Status:     "failed",

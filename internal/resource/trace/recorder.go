@@ -162,6 +162,26 @@ func (r *Recorder) Start(s run.Snapshot, attempt, previous, purpose string, at t
 	})
 }
 
+// RawArguments wraps tool call arguments as valid JSON for trace serialization.
+// Valid JSON is preserved verbatim; malformed JSON is encoded as a JSON string
+// so marshaling trace records never fails while retaining the raw payload.
+func RawArguments(raw string) json.RawMessage {
+	if json.Valid([]byte(raw)) {
+		return json.RawMessage(raw)
+	}
+	encoded, _ := json.Marshal(raw)
+	return json.RawMessage(encoded)
+}
+
+// DecodeArguments reverses RawArguments for reconstructing raw tool call strings.
+func DecodeArguments(raw json.RawMessage) string {
+	var quoted string
+	if len(raw) > 0 && raw[0] == '"' && json.Unmarshal(raw, &quoted) == nil {
+		return quoted
+	}
+	return string(raw)
+}
+
 func (r *Recorder) ModelDone(id string, reply run.Reply, status, code string, elapsed time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -173,7 +193,7 @@ func (r *Recorder) ModelDone(id string, reply run.Reply, status, code string, el
 	completeModel(step, reply, status, code, elapsed)
 	if status == "succeeded" {
 		for _, call := range reply.Message.ToolCalls {
-			step.Tools = append(step.Tools, Tool{CallID: call.ID, NativeCallID: call.NativeID, Name: call.Name, Arguments: json.RawMessage(call.Arguments), Status: "not_started"})
+			step.Tools = append(step.Tools, Tool{CallID: call.ID, NativeCallID: call.NativeID, Name: call.Name, Arguments: RawArguments(call.Arguments), Status: "not_started"})
 		}
 	}
 }

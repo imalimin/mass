@@ -844,7 +844,7 @@ func buildResponsesInput(ctx context.Context, msgs []core.Message, loader core.I
 				var env responsesNativeEnvelope
 				if json.Unmarshal(m.Native, &env) == nil && env.Protocol == "responses" && len(env.Items) > 0 {
 					for _, item := range env.Items {
-						out = append(out, item)
+						out = append(out, sanitizeResponsesNativeItem(item))
 					}
 					continue
 				}
@@ -868,7 +868,7 @@ func buildResponsesInput(ctx context.Context, msgs []core.Message, loader core.I
 					"type":      "function_call",
 					"call_id":   callID,
 					"name":      tc.Name,
-					"arguments": tc.Arguments,
+					"arguments": core.SanitizeToolArguments(tc.Arguments),
 				})
 			}
 
@@ -900,6 +900,23 @@ func buildResponsesInput(ctx context.Context, msgs []core.Message, loader core.I
 		}
 	}
 	return instructions, out, hasImages, nil
+}
+
+func sanitizeResponsesNativeItem(item json.RawMessage) any {
+	var obj map[string]any
+	if json.Unmarshal(item, &obj) != nil {
+		return item
+	}
+	if obj["type"] == "function_call" {
+		if args, ok := obj["arguments"].(string); ok {
+			sanitized := core.SanitizeToolArguments(args)
+			if sanitized != args {
+				obj["arguments"] = sanitized
+				return obj
+			}
+		}
+	}
+	return item
 }
 
 func buildResponsesTools(tools []core.ToolSpec) ([]map[string]any, error) {
