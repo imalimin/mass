@@ -177,10 +177,11 @@ button.send-button:disabled { background: var(--hover); }
 .agent-action-column { width: clamp(46px, 8vw, 112px); }
 .agent-table :is(th, td):nth-child(n+5) { padding-inline: 2px; text-align: center; }
 .skill-table :is(th, td):nth-child(4) { padding-inline: 2px; text-align: center; }
-.skill-source-tabs { display: inline-flex; align-items: center; gap: 2px; padding: 3px; margin: -6px 0 18px; border-radius: 999px; background: color-mix(in srgb, var(--bg) 82%, #000); border: 1px solid color-mix(in srgb, var(--border) 75%, transparent); }
-.skill-source-tab { display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 14px; border-radius: 999px; border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 13.5px; font-weight: 500; line-height: 1; white-space: nowrap; transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease; }
-.skill-source-tab:enabled:hover { filter: none; color: var(--text); }
-.skill-source-tab[aria-selected="true"] { background: var(--surface-raised); border-color: color-mix(in srgb, var(--border) 85%, transparent); color: var(--text); }
+.skill-source-tabs { display: inline-flex; align-items: center; gap: 3px; padding: 3px; margin: -6px 0 16px; border-radius: 10px; background: var(--surface); border: 1px solid color-mix(in srgb, var(--border) 55%, transparent); }
+.skill-source-tab { display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 13px; border-radius: 7px; border: 0; background: transparent; color: var(--muted); font-size: 13.5px; font-weight: 500; line-height: 1; white-space: nowrap; transition: background 0.16s ease, color 0.16s ease; }
+.skill-source-tab:enabled:hover { filter: none; }
+.skill-source-tab:not([aria-selected="true"]):enabled:hover { color: var(--text); background: var(--hover); }
+.skill-source-tab[aria-selected="true"] { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
 .builtin-skill-table { min-width: 640px; }
 .builtin-skill-name-column { width: 220px; }
 .builtin-skill-version-column { width: 110px; }
