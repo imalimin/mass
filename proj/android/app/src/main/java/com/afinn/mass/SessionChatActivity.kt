@@ -52,10 +52,10 @@ class SessionChatActivity : ComponentActivity() {
         val config = MassConfigStore.load(this)
         val spaceId = intent.getStringExtra(EXTRA_SPACE_ID)
             ?.takeIf { it.isNotBlank() }
-            ?: config.spaceId.trim().ifBlank { MassConfig.DEFAULT_SPACE_ID }
+            ?: config.spaceId.trim()
         val agentId = intent.getStringExtra(EXTRA_AGENT_ID)
             ?.takeIf { it.isNotBlank() }
-            ?: config.agentId.trim().ifBlank { MassConfig.DEFAULT_AGENT_ID }
+            ?: config.agentId.trim()
         val initialSession = intent.getStringExtra(EXTRA_SESSION_JSON)
             ?.takeIf { it.isNotBlank() }
             ?.let { decodeSession(it) }

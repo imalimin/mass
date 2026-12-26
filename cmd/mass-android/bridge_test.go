@@ -147,3 +147,85 @@ func TestServerManagerVMImageStatusAndConfigPropagation(t *testing.T) {
 		t.Fatalf("default Android config failed ValidateService: %v", err)
 	}
 }
+
+func TestBuildConfigFromMassYAMLWithAndroidSection(t *testing.T) {
+	yamlText := `
+http:
+  listen: "127.0.0.1:8080"
+  public_url: "https://mass.example.com"
+  shutdown_timeout: "10s"
+database:
+  dsn: "user:pass@tcp(127.0.0.1:3306)/mass"
+skills:
+  builtin_manifest: "./nonexistent-builtin-skills.json"
+tos:
+  endpoint: "https://tos.example.com"
+  region: "cn-guangzhou"
+  bucket: "mass-bucket"
+  prefix: "custom-prefix/"
+  access_key: "ak"
+  secret_key: "sk"
+storage:
+  max_object_bytes: 2097152
+  max_workspace_bytes: 134217728
+auth:
+  session_ttl: "24h"
+  cookie_secure: true
+llm:
+  max_attempts: 2
+  timeout: "30m"
+  framework: "eino"
+  provider: "ark"
+secrets:
+  master_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+runtime:
+  workspace_temp_root: "/tmp/mass-workspaces"
+  snapshot_timeout: "60s"
+tools:
+  code:
+    timeout: "10m"
+    max_concurrent: 1
+    max_source_bytes: 65536
+    max_input_bytes: 2097152
+    max_output_bytes: 2097152
+    max_log_bytes: 65536
+    max_file_operations: 100
+    max_network_requests: 10
+    max_network_body_bytes: 2097152
+android:
+  openapi_token: "tok-123"
+  space_id: "4lca4gankkuxip2p"
+  agent_id: "szqcoir3iaxi6ay4"
+`
+	wsDir := filepath.Join(t.TempDir(), "ws")
+	vmDir := filepath.Join(t.TempDir(), "vm")
+	cfg, err := buildConfig(startRequest{
+		Mode:              modeFull,
+		Listen:            "127.0.0.1:15336",
+		PublicURL:         "http://127.0.0.1:15336",
+		WorkspaceTempRoot: wsDir,
+		NativeLibDir:      "/data/app/lib/arm64",
+		VMDir:             vmDir,
+		VMMemoryMB:        512,
+		VMIdleTimeoutSec:  600,
+		ConfigYAML:        yamlText,
+	})
+	if err != nil {
+		t.Fatalf("buildConfig from mass.yaml failed: %v", err)
+	}
+	if cfg.Android.OpenAPIToken != "tok-123" || cfg.Android.SpaceID != "4lca4gankkuxip2p" || cfg.Android.AgentID != "szqcoir3iaxi6ay4" {
+		t.Fatalf("unexpected android config: %+v", cfg.Android)
+	}
+	if cfg.TOS.Prefix != "custom-prefix/" {
+		t.Fatalf("expected tos.prefix preserved from mass.yaml, got %q", cfg.TOS.Prefix)
+	}
+	if cfg.Skills.BuiltinManifest != "" {
+		t.Fatalf("expected missing builtin_manifest cleared on Android, got %q", cfg.Skills.BuiltinManifest)
+	}
+	if cfg.Auth.CookieSecure {
+		t.Fatal("expected cookie_secure cleared for local loopback HTTP on Android")
+	}
+	if err := cfg.ValidateService(); err != nil {
+		t.Fatalf("mass.yaml Android config failed ValidateService: %v", err)
+	}
+}

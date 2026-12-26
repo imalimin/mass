@@ -69,6 +69,19 @@ class MassServerService : Service() {
                 promoteToForeground("Starting local MASS server…")
                 DeviceControlServer.start(applicationContext)
                 val config = MassConfigStore.load(applicationContext)
+                if (!config.canStartLocalServer()) {
+                    releaseExecutionLocks("config_invalid")
+                    _status.value = MassStatus(
+                        ok = false,
+                        state = MassStatus.STATE_ERROR,
+                        mode = config.mode,
+                        error = config.configError.ifBlank { "mass.yaml 配置不完整，无法启动本地服务端" }
+                    )
+                    updateNotification(_status.value)
+                    stopForegroundCompat()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 if (config.mode == MassStatus.MODE_FULL) {
                     acquireOrRenewExecutionLocks(forceRenew = true)
                 } else {
@@ -332,8 +345,7 @@ class MassServerService : Service() {
             _status.value = MassBridge.status()
         }
 
-        fun start(context: Context, config: MassConfig) {
-            MassConfigStore.save(context, config)
+        fun start(context: Context) {
             val intent = Intent(context, MassServerService::class.java).apply {
                 action = ACTION_START
             }

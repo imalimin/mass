@@ -21,6 +21,13 @@ for arg in "$@"; do
   esac
 done
 
+if [ "$BUILD_APK" -eq 1 ]; then
+  if [ ! -f "$ROOT/mass.yaml" ]; then
+    echo "Error: required mass.yaml not found at $ROOT/mass.yaml" >&2
+    exit 1
+  fi
+fi
+
 if [ "$BUILD_FRONTEND" -eq 1 ] || [ ! -f "$ROOT/internal/transport/http/ui/dist/index.html" ]; then
   echo "==> Building embedded frontend..."
   (cd "$ROOT" && npm --prefix frontend run build && node scripts/embed.mjs)

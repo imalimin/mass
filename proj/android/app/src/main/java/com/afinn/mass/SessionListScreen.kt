@@ -64,7 +64,7 @@ private val RowTimeColor = Color(0xFF7A7682)
 
 data class SessionListUiState(
     val loadedKey: String = "",
-    val spaceId: String = MassConfig.DEFAULT_SPACE_ID,
+    val spaceId: String = "",
     val sessions: List<SessionSummary> = emptyList(),
     val agentMap: Map<String, AgentSummary> = emptyMap(),
     val nextCursor: String = "",
@@ -84,7 +84,8 @@ fun SessionListScreen(
     onLoadMore: () -> Unit,
     onSelectSession: (spaceId: String, session: SessionSummary, agentDisplayName: String) -> Unit,
     onNewSession: (spaceId: String, agentId: String, agentDisplayName: String) -> Unit,
-    onOpenSettings: () -> Unit,
+    onRetryStartServer: () -> Unit,
+    onOpenDiagnostics: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -101,10 +102,10 @@ fun SessionListScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    val backendReady = config.useRemoteServer || serverStatus.isRunning
-    val effectiveAgentId = config.agentId.trim().ifBlank { MassConfig.DEFAULT_AGENT_ID }
+    val backendReady = config.configError.isBlank() && (config.useRemoteServer || serverStatus.isRunning)
+    val effectiveAgentId = config.agentId.trim()
     val effectiveSpaceId = uiState.spaceId.ifBlank {
-        config.spaceId.trim().ifBlank { MassConfig.DEFAULT_SPACE_ID }
+        config.spaceId.trim()
     }
 
     val pullRefreshState = rememberPullToRefreshState()
@@ -140,10 +141,23 @@ fun SessionListScreen(
             .nestedScroll(pullRefreshState.nestedScrollConnection)
     ) {
         when {
+            config.configError.isNotBlank() -> {
+                LocalServerNotReadyPlaceholder(
+                    configError = config.configError,
+                    serverStatus = serverStatus,
+                    canRetryStart = false,
+                    onRetryStartServer = onRetryStartServer,
+                    onOpenDiagnostics = onOpenDiagnostics
+                )
+            }
+
             !backendReady && !config.useRemoteServer && (uiState.sessions.isEmpty() || serverStatus.state == MassStatus.STATE_ERROR) -> {
                 LocalServerNotReadyPlaceholder(
+                    configError = "",
                     serverStatus = serverStatus,
-                    onOpenSettings = onOpenSettings
+                    canRetryStart = config.canStartLocalServer(),
+                    onRetryStartServer = onRetryStartServer,
+                    onOpenDiagnostics = onOpenDiagnostics
                 )
             }
 
@@ -209,8 +223,8 @@ fun SessionListScreen(
                         ) {
                             Text("重试")
                         }
-                        TextButton(onClick = onOpenSettings) {
-                            Text("配置后端 / Token", color = MassColors.Muted)
+                        TextButton(onClick = onOpenDiagnostics) {
+                            Text("查看诊断", color = MassColors.Muted)
                         }
                     }
                 }
@@ -471,8 +485,11 @@ fun SessionListScreen(
 
 @Composable
 private fun LocalServerNotReadyPlaceholder(
+    configError: String,
     serverStatus: MassStatus,
-    onOpenSettings: () -> Unit
+    canRetryStart: Boolean,
+    onRetryStartServer: () -> Unit,
+    onOpenDiagnostics: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -481,7 +498,7 @@ private fun LocalServerNotReadyPlaceholder(
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        if (serverStatus.isStarting) {
+        if (configError.isBlank() && serverStatus.isStarting) {
             CircularProgressIndicator(
                 color = MassColors.Focus,
                 strokeWidth = 2.5.dp,
@@ -500,20 +517,25 @@ private fun LocalServerNotReadyPlaceholder(
                 color = MassColors.Muted
             )
         } else {
+            val errorText = configError.ifBlank { serverStatus.error }
             Text(
-                text = if (serverStatus.isError) "本地服务端启动失败" else "尚未连接 MASS 后端",
+                text = when {
+                    configError.isNotBlank() -> "内置 mass.yaml 配置无效"
+                    serverStatus.isError -> "本地服务端启动失败"
+                    else -> "尚未连接 MASS 后端"
+                },
                 style = MaterialTheme.typography.titleMedium,
                 color = MassColors.Text
             )
             Spacer(modifier = Modifier.height(10.dp))
-            if (serverStatus.error.isNotBlank()) {
+            if (errorText.isNotBlank()) {
                 Surface(
                     color = MassColors.ErrorBg,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = serverStatus.error,
+                        text = errorText,
                         color = MassColors.Danger,
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
@@ -523,21 +545,28 @@ private fun LocalServerNotReadyPlaceholder(
                 Spacer(modifier = Modifier.height(14.dp))
             } else {
                 Text(
-                    text = "请在设置中配置形态 A 本地服务端（MariaDB + TOS），或填写远端 MASS 后端地址。",
+                    text = "请检查打包进 APK 的根目录 mass.yaml 配置后重新构建安装。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MassColors.Muted
                 )
                 Spacer(modifier = Modifier.height(18.dp))
             }
-            Button(
-                onClick = onOpenSettings,
-                shape = RoundedCornerShape(999.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MassColors.Accent,
-                    contentColor = Color.White
-                )
-            ) {
-                Text("前往配置")
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (canRetryStart) {
+                    Button(
+                        onClick = onRetryStartServer,
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MassColors.Accent,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text("重试启动")
+                    }
+                }
+                TextButton(onClick = onOpenDiagnostics) {
+                    Text("查看诊断", color = MassColors.Muted)
+                }
             }
         }
     }

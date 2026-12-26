@@ -53,9 +53,10 @@ type startRequest struct {
 }
 
 type vmImageDownloadRequest struct {
-	VMDir     string            `json:"vm_dir"`
-	TOSPrefix string            `json:"tos_prefix"`
-	Env       map[string]string `json:"env"`
+	VMDir      string            `json:"vm_dir"`
+	TOSPrefix  string            `json:"tos_prefix"`
+	ConfigYAML string            `json:"config_yaml"`
+	Env        map[string]string `json:"env"`
 }
 
 type statusResponse struct {
@@ -275,22 +276,49 @@ func (m *serverManager) VMImageDownload(rawJSON string) string {
 			Error: fmt.Sprintf("invalid vm download request JSON: %v", err),
 		})
 	}
+	var endpoint, region, bucket, accessKey, secretKey, prefix string
+	if strings.TrimSpace(req.ConfigYAML) != "" {
+		cfg, err := bootstrap.ParseConfig([]byte(req.ConfigYAML))
+		if err != nil {
+			return marshalVMStatus(command.VMImageStatus{
+				OK:    false,
+				State: "error",
+				Error: fmt.Sprintf("parse mass.yaml failed: %v", err),
+			})
+		}
+		endpoint = strings.TrimSpace(cfg.TOS.Endpoint)
+		region = strings.TrimSpace(cfg.TOS.Region)
+		bucket = strings.TrimSpace(cfg.TOS.Bucket)
+		accessKey = strings.TrimSpace(cfg.TOS.AccessKey)
+		secretKey = strings.TrimSpace(cfg.TOS.SecretKey)
+		prefix = strings.TrimSpace(cfg.TOS.Prefix)
+	}
 	lookup := func(key string) string {
 		if v := strings.TrimSpace(req.Env[key]); v != "" {
 			return v
 		}
 		return strings.TrimSpace(os.Getenv(key))
 	}
-	endpoint := lookup("MASS_TOS_ENDPOINT")
-	region := lookup("MASS_TOS_REGION")
-	bucket := lookup("MASS_TOS_BUCKET")
-	accessKey := lookup("MASS_TOS_ACCESS_KEY")
-	secretKey := lookup("MASS_TOS_SECRET_KEY")
+	if endpoint == "" {
+		endpoint = lookup("MASS_TOS_ENDPOINT")
+	}
+	if region == "" {
+		region = lookup("MASS_TOS_REGION")
+	}
+	if bucket == "" {
+		bucket = lookup("MASS_TOS_BUCKET")
+	}
+	if accessKey == "" {
+		accessKey = lookup("MASS_TOS_ACCESS_KEY")
+	}
+	if secretKey == "" {
+		secretKey = lookup("MASS_TOS_SECRET_KEY")
+	}
 	if endpoint == "" || region == "" || bucket == "" || accessKey == "" || secretKey == "" {
 		return marshalVMStatus(command.VMImageStatus{
 			OK:    false,
 			State: "error",
-			Error: "TOS credentials (MASS_TOS_ENDPOINT/REGION/BUCKET/ACCESS_KEY/SECRET_KEY) are required to download the Linux VM image",
+			Error: "TOS credentials (tos.endpoint/region/bucket/access_key/secret_key in mass.yaml) are required to download the Linux VM image",
 		})
 	}
 	store, err := tos.New(endpoint, region, bucket, accessKey, secretKey)
@@ -301,7 +329,9 @@ func (m *serverManager) VMImageDownload(rawJSON string) string {
 			Error: err.Error(),
 		})
 	}
-	prefix := strings.TrimSpace(req.TOSPrefix)
+	if prefix == "" {
+		prefix = strings.TrimSpace(req.TOSPrefix)
+	}
 	if prefix == "" {
 		prefix = "mass/"
 	}
@@ -426,11 +456,20 @@ func buildConfig(req startRequest) (bootstrap.Config, error) {
 	if strings.TrimSpace(req.PublicURL) != "" {
 		cfg.HTTP.PublicURL = strings.TrimSpace(req.PublicURL)
 	}
+	// Android embedded server always binds local loopback HTTP.
+	if strings.HasPrefix(cfg.HTTP.PublicURL, "http://") {
+		cfg.Auth.CookieSecure = false
+	}
 	if strings.TrimSpace(req.WorkspaceTempRoot) != "" {
 		cfg.Runtime.WorkspaceTempRoot = filepath.Clean(req.WorkspaceTempRoot)
 	}
-	if strings.TrimSpace(req.TOSPrefix) != "" {
+	if strings.TrimSpace(cfg.TOS.Prefix) == "" && strings.TrimSpace(req.TOSPrefix) != "" {
 		cfg.TOS.Prefix = strings.TrimSpace(req.TOSPrefix)
+	}
+	if manifestPath := cfg.ResolveBuiltinManifestPath(); manifestPath != "" {
+		if _, statErr := os.Stat(manifestPath); statErr != nil {
+			cfg.Skills.BuiltinManifest = ""
+		}
 	}
 	if strings.TrimSpace(req.NativeLibDir) != "" {
 		cfg.Tools.Command.AndroidVM.NativeLibDir = filepath.Clean(req.NativeLibDir)

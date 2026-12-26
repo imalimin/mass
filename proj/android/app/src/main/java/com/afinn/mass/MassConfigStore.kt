@@ -2,18 +2,16 @@ package com.afinn.mass
 
 import android.content.Context
 import android.net.ConnectivityManager
-import android.util.Base64
 import org.json.JSONObject
 import java.io.File
 import java.net.Inet4Address
-import java.security.SecureRandom
 
 data class MassConfig(
     val mode: String = MassStatus.MODE_FULL,
     val port: Int = DEFAULT_PORT,
-    val openapiToken: String = DEFAULT_OPENAPI_TOKEN,
-    val spaceId: String = DEFAULT_SPACE_ID,
-    val agentId: String = DEFAULT_AGENT_ID,
+    val openapiToken: String = "",
+    val spaceId: String = "",
+    val agentId: String = "",
     val remoteBaseUrl: String = "",
     val mariadbDsn: String = "",
     val tosEndpoint: String = "",
@@ -22,7 +20,9 @@ data class MassConfig(
     val tosPrefix: String = "mass/",
     val tosAccessKey: String = "",
     val tosSecretKey: String = "",
-    val masterKey: String = ""
+    val masterKey: String = "",
+    val rawYaml: String = "",
+    val configError: String = ""
 ) {
     val listenAddress: String get() = "127.0.0.1:$port"
     val publicUrl: String get() = "http://127.0.0.1:$port"
@@ -52,20 +52,23 @@ data class MassConfig(
             masterKey.isNotBlank()
     }
 
+    fun hasAndroidClientConfig(): Boolean {
+        return openapiToken.isNotBlank() &&
+            spaceId.isNotBlank() &&
+            agentId.isNotBlank()
+    }
+
+    fun canStartLocalServer(): Boolean {
+        return !useRemoteServer && configError.isBlank() && hasFullBackendCredentials()
+    }
+
     fun vmDir(context: Context): File = File(context.filesDir, "mass-vm")
 
     fun toVmImageDownloadRequestJson(context: Context): String {
-        val env = JSONObject().apply {
-            put("MASS_TOS_ENDPOINT", tosEndpoint.trim())
-            put("MASS_TOS_REGION", tosRegion.trim())
-            put("MASS_TOS_BUCKET", tosBucket.trim())
-            put("MASS_TOS_ACCESS_KEY", tosAccessKey.trim())
-            put("MASS_TOS_SECRET_KEY", tosSecretKey.trim())
-        }
         return JSONObject().apply {
             put("vm_dir", vmDir(context).absolutePath)
             put("tos_prefix", tosPrefix.trim().ifEmpty { "mass/" })
-            put("env", env)
+            put("config_yaml", rawYaml)
         }.toString()
     }
 
@@ -73,13 +76,6 @@ data class MassConfig(
         val workspaceDir = File(context.filesDir, "mass-workspaces")
         val tmpDir = File(context.cacheDir, "mass-tmp")
         val env = JSONObject().apply {
-            put("MASS_MARIADB_DSN", mariadbDsn.trim())
-            put("MASS_TOS_ENDPOINT", tosEndpoint.trim())
-            put("MASS_TOS_REGION", tosRegion.trim())
-            put("MASS_TOS_BUCKET", tosBucket.trim())
-            put("MASS_TOS_ACCESS_KEY", tosAccessKey.trim())
-            put("MASS_TOS_SECRET_KEY", tosSecretKey.trim())
-            put("MASS_MASTER_KEY", masterKey.trim())
             val hostDns = detectHostIpv4DnsServers(context)
             if (hostDns.isNotEmpty()) {
                 put("MASS_ANDROID_VM_DNS", hostDns)
@@ -96,15 +92,14 @@ data class MassConfig(
             put("vm_memory_mb", 512)
             put("vm_idle_timeout_sec", 600)
             put("tos_prefix", tosPrefix.trim().ifEmpty { "mass/" })
+            put("config_yaml", rawYaml)
             put("env", env)
         }.toString()
     }
 
     companion object {
         const val DEFAULT_PORT = 15336
-        const val DEFAULT_OPENAPI_TOKEN = "em20AY9FDKesjPOgWPyLVzWrJah8Hy2cq_wvHdPJFHU"
-        const val DEFAULT_SPACE_ID = "4lca4gankkuxip2p"
-        const val DEFAULT_AGENT_ID = "szqcoir3iaxi6ay4"
+        const val ASSET_MASS_YAML = "mass.yaml"
 
         fun detectHostIpv4DnsServers(context: Context): String {
             return runCatching {
@@ -122,116 +117,202 @@ data class MassConfig(
             }.getOrDefault("")
         }
 
-        fun generateMasterKey(): String {
-            val bytes = ByteArray(32)
-            SecureRandom().nextBytes(bytes)
-            return Base64.encodeToString(bytes, Base64.NO_WRAP)
+        fun parseYaml(yamlText: String): MassConfig {
+            val values = parseFlatYamlMappings(yamlText)
+            val port = values["android.port"]?.toIntOrNull()?.takeIf { it in 1024..65535 } ?: DEFAULT_PORT
+            val remoteBaseUrl = values["android.remote_base_url"].orEmpty().trim()
+            val config = MassConfig(
+                mode = MassStatus.MODE_FULL,
+                port = port,
+                openapiToken = values["android.openapi_token"].orEmpty().trim(),
+                spaceId = values["android.space_id"].orEmpty().trim(),
+                agentId = values["android.agent_id"].orEmpty().trim(),
+                remoteBaseUrl = remoteBaseUrl,
+                mariadbDsn = values["database.dsn"].orEmpty().trim(),
+                tosEndpoint = values["tos.endpoint"].orEmpty().trim(),
+                tosRegion = values["tos.region"].orEmpty().trim(),
+                tosBucket = values["tos.bucket"].orEmpty().trim(),
+                tosPrefix = values["tos.prefix"].orEmpty().trim().ifEmpty { "mass/" },
+                tosAccessKey = values["tos.access_key"].orEmpty().trim(),
+                tosSecretKey = values["tos.secret_key"].orEmpty().trim(),
+                masterKey = values["secrets.master_key"].orEmpty().trim(),
+                rawYaml = yamlText
+            )
+            val missing = buildList {
+                if (config.openapiToken.isBlank()) add("android.openapi_token")
+                if (config.spaceId.isBlank()) add("android.space_id")
+                if (config.agentId.isBlank()) add("android.agent_id")
+                if (!config.useRemoteServer) {
+                    if (config.mariadbDsn.isBlank()) add("database.dsn")
+                    if (config.tosEndpoint.isBlank()) add("tos.endpoint")
+                    if (config.tosRegion.isBlank()) add("tos.region")
+                    if (config.tosBucket.isBlank()) add("tos.bucket")
+                    if (config.tosAccessKey.isBlank()) add("tos.access_key")
+                    if (config.tosSecretKey.isBlank()) add("tos.secret_key")
+                    if (config.masterKey.isBlank()) add("secrets.master_key")
+                }
+            }
+            val err = if (missing.isNotEmpty()) {
+                "mass.yaml 缺少必要配置项：${missing.joinToString(", ")}"
+            } else {
+                ""
+            }
+            return config.copy(configError = err)
         }
 
-        fun applyEnvText(base: MassConfig, text: String): MassConfig {
-            val parsed = mutableMapOf<String, String>()
-            text.lineSequence().forEach { rawLine ->
-                val line = rawLine.trim().removePrefix("export ").trim()
-                if (line.isEmpty() || line.startsWith("#")) return@forEach
-                val idx = line.indexOf('=')
-                if (idx <= 0) return@forEach
-                val key = line.substring(0, idx).trim()
-                var value = line.substring(idx + 1).trim()
-                if ((value.startsWith("\"") && value.endsWith("\"") && value.length >= 2) ||
-                    (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
-                ) {
-                    value = value.substring(1, value.length - 1)
+        internal fun parseFlatYamlMappings(yamlText: String): Map<String, String> {
+            val result = mutableMapOf<String, String>()
+            val stack = mutableListOf<Pair<Int, String>>()
+            yamlText.lineSequence().forEach { rawLine ->
+                val withoutBom = rawLine.removePrefix("\uFEFF")
+                val stripped = stripYamlComment(withoutBom)
+                if (stripped.isBlank()) return@forEach
+                val trimmedStart = stripped.trimStart(' ')
+                if (trimmedStart.startsWith("-")) return@forEach
+                val indent = stripped.length - trimmedStart.length
+                val colonIdx = findMappingColon(trimmedStart)
+                if (colonIdx <= 0) return@forEach
+                val key = trimmedStart.substring(0, colonIdx).trim().trim('"', '\'')
+                if (key.isEmpty()) return@forEach
+                val rawValue = trimmedStart.substring(colonIdx + 1).trim()
+                while (stack.isNotEmpty() && stack.last().first >= indent) {
+                    stack.removeAt(stack.lastIndex)
                 }
-                parsed[key] = value
+                if (rawValue.isEmpty()) {
+                    stack.add(indent to key)
+                } else {
+                    val fullKey = if (stack.isEmpty()) {
+                        key
+                    } else {
+                        stack.joinToString(".") { it.second } + "." + key
+                    }
+                    result[fullKey] = unquoteYamlScalar(rawValue)
+                }
             }
-            return base.copy(
-                openapiToken = parsed["MASS_OPENAPI_TOKEN"] ?: parsed["BEARER_TOKEN"] ?: base.openapiToken,
-                spaceId = parsed["MASS_SPACE_ID"] ?: parsed["SPACE_ID"] ?: base.spaceId,
-                agentId = parsed["MASS_AGENT_ID"] ?: parsed["AGENT_ID"] ?: base.agentId,
-                remoteBaseUrl = parsed["MASS_API_URL"] ?: parsed["MASS_URL"] ?: base.remoteBaseUrl,
-                mariadbDsn = parsed["MASS_MARIADB_DSN"] ?: base.mariadbDsn,
-                tosEndpoint = parsed["MASS_TOS_ENDPOINT"] ?: base.tosEndpoint,
-                tosRegion = parsed["MASS_TOS_REGION"] ?: base.tosRegion,
-                tosBucket = parsed["MASS_TOS_BUCKET"] ?: base.tosBucket,
-                tosPrefix = parsed["MASS_TOS_PREFIX"] ?: base.tosPrefix,
-                tosAccessKey = parsed["MASS_TOS_ACCESS_KEY"] ?: base.tosAccessKey,
-                tosSecretKey = parsed["MASS_TOS_SECRET_KEY"] ?: base.tosSecretKey,
-                masterKey = parsed["MASS_MASTER_KEY"] ?: base.masterKey,
-                port = parsed["MASS_ANDROID_PORT"]?.toIntOrNull()?.takeIf { it in 1024..65535 } ?: base.port
-            )
+            return result
+        }
+
+        private fun stripYamlComment(line: String): String {
+            var inSingle = false
+            var inDouble = false
+            var escaped = false
+            for (i in line.indices) {
+                val ch = line[i]
+                if (inDouble) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inDouble = false
+                    }
+                    continue
+                }
+                if (inSingle) {
+                    if (ch == '\'') {
+                        if (i + 1 < line.length && line[i + 1] == '\'') {
+                            continue
+                        }
+                        inSingle = false
+                    }
+                    continue
+                }
+                when (ch) {
+                    '"' -> inDouble = true
+                    '\'' -> inSingle = true
+                    '#' -> {
+                        if (i == 0 || line[i - 1].isWhitespace()) {
+                            return line.substring(0, i).trimEnd()
+                        }
+                    }
+                }
+            }
+            return line.trimEnd()
+        }
+
+        private fun findMappingColon(s: String): Int {
+            var inSingle = false
+            var inDouble = false
+            var escaped = false
+            for (i in s.indices) {
+                val ch = s[i]
+                if (inDouble) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inDouble = false
+                    }
+                    continue
+                }
+                if (inSingle) {
+                    if (ch == '\'') inSingle = false
+                    continue
+                }
+                when (ch) {
+                    '"' -> inDouble = true
+                    '\'' -> inSingle = true
+                    ':' -> {
+                        if (i + 1 == s.length || s[i + 1].isWhitespace()) {
+                            return i
+                        }
+                    }
+                }
+            }
+            return -1
+        }
+
+        private fun unquoteYamlScalar(raw: String): String {
+            if (raw.length >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
+                val inner = raw.substring(1, raw.length - 1)
+                val sb = StringBuilder(inner.length)
+                var i = 0
+                while (i < inner.length) {
+                    val ch = inner[i]
+                    if (ch == '\\' && i + 1 < inner.length) {
+                        when (val next = inner[i + 1]) {
+                            '\\' -> sb.append('\\')
+                            '"' -> sb.append('"')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            else -> sb.append(next)
+                        }
+                        i += 2
+                    } else {
+                        sb.append(ch)
+                        i++
+                    }
+                }
+                return sb.toString()
+            }
+            if (raw.length >= 2 && raw.startsWith("'") && raw.endsWith("'")) {
+                return raw.substring(1, raw.length - 1).replace("''", "'")
+            }
+            return raw
         }
     }
 }
 
 object MassConfigStore {
-    private const val PREF_NAME = "mass_android_config"
-    private const val KEY_MODE = "mode"
-    private const val KEY_PORT = "port"
-    private const val KEY_OPENAPI_TOKEN = "openapi_token"
-    private const val KEY_SPACE_ID = "space_id"
-    private const val KEY_AGENT_ID = "agent_id"
-    private const val KEY_REMOTE_BASE_URL = "remote_base_url"
-    private const val KEY_DSN = "mariadb_dsn"
-    private const val KEY_TOS_ENDPOINT = "tos_endpoint"
-    private const val KEY_TOS_REGION = "tos_region"
-    private const val KEY_TOS_BUCKET = "tos_bucket"
-    private const val KEY_TOS_PREFIX = "tos_prefix"
-    private const val KEY_TOS_ACCESS_KEY = "tos_access_key"
-    private const val KEY_TOS_SECRET_KEY = "tos_secret_key"
-    private const val KEY_MASTER_KEY = "master_key"
+    @Volatile
+    private var cached: MassConfig? = null
 
     fun load(context: Context): MassConfig {
-        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val hasSaved = prefs.contains(KEY_MODE)
-        var config = MassConfig(
-            mode = prefs.getString(KEY_MODE, MassStatus.MODE_FULL) ?: MassStatus.MODE_FULL,
-            port = prefs.getInt(KEY_PORT, MassConfig.DEFAULT_PORT),
-            openapiToken = prefs.getString(KEY_OPENAPI_TOKEN, MassConfig.DEFAULT_OPENAPI_TOKEN)
-                ?.takeIf { it.isNotBlank() }
-                ?: MassConfig.DEFAULT_OPENAPI_TOKEN,
-            spaceId = prefs.getString(KEY_SPACE_ID, MassConfig.DEFAULT_SPACE_ID)
-                ?.takeIf { it.isNotBlank() }
-                ?: MassConfig.DEFAULT_SPACE_ID,
-            agentId = prefs.getString(KEY_AGENT_ID, MassConfig.DEFAULT_AGENT_ID)
-                ?.takeIf { it.isNotBlank() }
-                ?: MassConfig.DEFAULT_AGENT_ID,
-            remoteBaseUrl = prefs.getString(KEY_REMOTE_BASE_URL, "") ?: "",
-            mariadbDsn = prefs.getString(KEY_DSN, "") ?: "",
-            tosEndpoint = prefs.getString(KEY_TOS_ENDPOINT, "") ?: "",
-            tosRegion = prefs.getString(KEY_TOS_REGION, "") ?: "",
-            tosBucket = prefs.getString(KEY_TOS_BUCKET, "") ?: "",
-            tosPrefix = prefs.getString(KEY_TOS_PREFIX, "mass/") ?: "mass/",
-            tosAccessKey = prefs.getString(KEY_TOS_ACCESS_KEY, "") ?: "",
-            tosSecretKey = prefs.getString(KEY_TOS_SECRET_KEY, "") ?: "",
-            masterKey = prefs.getString(KEY_MASTER_KEY, "") ?: ""
-        )
-        if (!hasSaved) {
-            val bundledEnv = runCatching {
-                context.assets.open("mass_defaults.env").bufferedReader().use { it.readText() }
-            }.getOrNull()
-            if (!bundledEnv.isNullOrBlank()) {
-                config = MassConfig.applyEnvText(config, bundledEnv)
+        cached?.let { return it }
+        synchronized(this) {
+            cached?.let { return it }
+            val loaded = runCatching {
+                val yamlText = context.assets.open(MassConfig.ASSET_MASS_YAML)
+                    .bufferedReader(Charsets.UTF_8)
+                    .use { it.readText() }
+                MassConfig.parseYaml(yamlText)
+            }.getOrElse { err ->
+                MassConfig(configError = "无法读取内置 mass.yaml：${err.message ?: err.javaClass.simpleName}")
             }
+            cached = loaded
+            return loaded
         }
-        return config
-    }
-
-    fun save(context: Context, config: MassConfig) {
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
-            .putString(KEY_MODE, config.mode)
-            .putInt(KEY_PORT, config.port)
-            .putString(KEY_OPENAPI_TOKEN, config.openapiToken.trim())
-            .putString(KEY_SPACE_ID, config.spaceId.trim().ifEmpty { MassConfig.DEFAULT_SPACE_ID })
-            .putString(KEY_AGENT_ID, config.agentId.trim().ifEmpty { MassConfig.DEFAULT_AGENT_ID })
-            .putString(KEY_REMOTE_BASE_URL, config.remoteBaseUrl.trim())
-            .putString(KEY_DSN, config.mariadbDsn.trim())
-            .putString(KEY_TOS_ENDPOINT, config.tosEndpoint.trim())
-            .putString(KEY_TOS_REGION, config.tosRegion.trim())
-            .putString(KEY_TOS_BUCKET, config.tosBucket.trim())
-            .putString(KEY_TOS_PREFIX, config.tosPrefix.trim().ifEmpty { "mass/" })
-            .putString(KEY_TOS_ACCESS_KEY, config.tosAccessKey.trim())
-            .putString(KEY_TOS_SECRET_KEY, config.tosSecretKey.trim())
-            .putString(KEY_MASTER_KEY, config.masterKey.trim())
-            .apply()
     }
 }

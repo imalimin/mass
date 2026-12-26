@@ -1,11 +1,41 @@
+import org.gradle.api.GradleException
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.jetbrains.kotlin.android)
 }
 
+val repoRootMassYaml = rootProject.projectDir.resolve("../../mass.yaml").canonicalFile
+val generatedMassAssetsDir = layout.buildDirectory.dir("generated/massAssets")
+
+val bundleMassYaml = tasks.register("bundleMassYaml") {
+    inputs.file(repoRootMassYaml).optional()
+    outputs.dir(generatedMassAssetsDir)
+    outputs.upToDateWhen {
+        repoRootMassYaml.isFile && generatedMassAssetsDir.get().file("mass.yaml").asFile.isFile
+    }
+    doLast {
+        if (!repoRootMassYaml.isFile || !repoRootMassYaml.canRead()) {
+            throw GradleException(
+                "Required mass.yaml not found at ${repoRootMassYaml.absolutePath}. " +
+                    "Please place mass.yaml in the repository root before building the APK."
+            )
+        }
+        val outDir = generatedMassAssetsDir.get().asFile
+        outDir.mkdirs()
+        repoRootMassYaml.copyTo(outDir.resolve("mass.yaml"), overwrite = true)
+    }
+}
+
 android {
     namespace = "com.afinn.mass"
     compileSdk = 34
+
+    sourceSets {
+        getByName("main") {
+            assets.srcDir(generatedMassAssetsDir)
+        }
+    }
 
     defaultConfig {
         applicationId = "com.afinn.mass"
@@ -72,4 +102,12 @@ dependencies {
     androidTestImplementation(libs.androidx.ui.test.junit4)
     debugImplementation(libs.androidx.ui.tooling)
     debugImplementation(libs.androidx.ui.test.manifest)
+}
+
+tasks.matching {
+    it.name == "preBuild" ||
+        (it.name.startsWith("merge") && it.name.endsWith("Assets")) ||
+        (it.name.startsWith("generate") && it.name.endsWith("Assets"))
+}.configureEach {
+    dependsOn(bundleMassYaml)
 }

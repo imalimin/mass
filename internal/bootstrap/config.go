@@ -140,6 +140,13 @@ type Config struct {
 			MaxResponseBytes int64         `yaml:"max_response_bytes"`
 		} `yaml:"web"`
 	} `yaml:"tools"`
+	Android struct {
+		OpenAPIToken  string `yaml:"openapi_token"`
+		SpaceID       string `yaml:"space_id"`
+		AgentID       string `yaml:"agent_id"`
+		Port          int    `yaml:"port"`
+		RemoteBaseURL string `yaml:"remote_base_url"`
+	} `yaml:"android"`
 }
 
 func LoadConfig(path string) (Config, error) {
@@ -403,6 +410,9 @@ func (c Config) ValidateService() error {
 		if err := catalog.ValidateBuiltinManifest(manifestPath); err != nil {
 			return fmt.Errorf("skills.builtin_manifest: %w", err)
 		}
+	}
+	if c.Android.Port != 0 && (c.Android.Port < 1024 || c.Android.Port > 65535) {
+		return errors.New("android.port must be between 1024 and 65535")
 	}
 	return nil
 }

@@ -29,12 +29,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -44,12 +42,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -68,10 +63,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -88,6 +81,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -104,18 +98,17 @@ class MainActivity : ComponentActivity() {
         MassServerService.refreshStatus()
 
         val initialConfig = MassConfigStore.load(this)
-        if (!initialConfig.useRemoteServer &&
+        if (initialConfig.canStartLocalServer() &&
             !MassServerService.status.value.isRunning &&
-            !MassServerService.status.value.isStarting &&
-            initialConfig.hasFullBackendCredentials()
+            !MassServerService.status.value.isStarting
         ) {
-            MassServerService.start(this, initialConfig.copy(mode = MassStatus.MODE_FULL))
+            MassServerService.start(this)
             BatteryOptimizationHelper.maybePromptOnceForLocalServer(this)
         }
 
         setContent {
             MassTheme {
-                MassHomeApp(initialConfig = initialConfig)
+                MassHomeApp(config = initialConfig)
             }
         }
     }
@@ -136,14 +129,12 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MassHomeApp(
-    initialConfig: MassConfig
+    config: MassConfig
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val status by MassServerService.status.collectAsState()
     val listUiState by SessionListCache.state.collectAsState()
-
-    var config by remember { mutableStateOf(initialConfig) }
     var showSettings by remember { mutableStateOf(false) }
 
     BackHandler(enabled = showSettings) {
@@ -151,18 +142,33 @@ private fun MassHomeApp(
     }
 
     val baseUrl = config.effectiveApiBaseUrl(status)
-    val backendReady = config.useRemoteServer || status.isRunning
-    val effectiveSpaceId = config.spaceId.trim().ifBlank { MassConfig.DEFAULT_SPACE_ID }
-    val effectiveAgentId = config.agentId.trim().ifBlank { MassConfig.DEFAULT_AGENT_ID }
+    val backendReady = config.configError.isBlank() && (config.useRemoteServer || status.isRunning)
+    val effectiveSpaceId = config.spaceId.trim()
+    val effectiveAgentId = config.agentId.trim()
     val listKey = "$baseUrl|${config.openapiToken}|$effectiveSpaceId|$effectiveAgentId"
     val cacheKey = "${config.useRemoteServer}|$effectiveSpaceId|$effectiveAgentId"
 
+    val openDiagnostics = remember(context, effectiveSpaceId, effectiveAgentId, baseUrl) {
+        {
+            DiagnosticsActivity.start(
+                context = context,
+                spaceId = effectiveSpaceId,
+                sessionId = "",
+                agentId = effectiveAgentId,
+                runId = "",
+                baseUrl = baseUrl
+            )
+        }
+    }
+
     LaunchedEffect(cacheKey) {
-        SessionListCache.hydrateFromDisk(context, cacheKey, effectiveSpaceId)
+        if (effectiveSpaceId.isNotBlank()) {
+            SessionListCache.hydrateFromDisk(context, cacheKey, effectiveSpaceId)
+        }
     }
 
     fun fetchSessions(isPullRefresh: Boolean) {
-        if (!backendReady) return
+        if (!backendReady || !config.hasAndroidClientConfig()) return
         // Fetch agent names asynchronously so they never block rendering the session list.
         scope.launch {
             val agents = withContext(Dispatchers.IO) {
@@ -226,7 +232,7 @@ private fun MassHomeApp(
 
     fun loadMoreSessions() {
         val cursor = listUiState.nextCursor
-        if (!backendReady || cursor.isBlank() || listUiState.loadingMore) return
+        if (!backendReady || !config.hasAndroidClientConfig() || cursor.isBlank() || listUiState.loadingMore) return
         scope.launch {
             SessionListCache.update { it.copy(loadingMore = true) }
             try {
@@ -240,9 +246,9 @@ private fun MassHomeApp(
                         limit = 50
                     )
                 }
+                val existingIds = listUiState.sessions.map { it.id }.toSet()
+                val appended = page.items.filterNot { it.hide || it.id in existingIds }
                 SessionListCache.update { cur ->
-                    val existingIds = cur.sessions.map { it.id }.toSet()
-                    val appended = page.items.filterNot { it.hide || it.id in existingIds }
                     val merged = (cur.sessions + appended)
                         .sortedWith(SessionSummary.BY_UPDATED_DESC)
                     cur.copy(
@@ -262,7 +268,7 @@ private fun MassHomeApp(
         }
     }
 
-    // Load only on first readiness or when connection/space/agent settings change.
+    // Load only on first readiness or when connection/space/agent changes.
     // Returning from SessionChatActivity does NOT trigger an automatic refresh.
     LaunchedEffect(backendReady, listKey) {
         if (backendReady && listUiState.loadedKey != listKey) {
@@ -300,7 +306,11 @@ private fun MassHomeApp(
                         } else {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 StatusDot(
-                                    state = if (config.useRemoteServer) MassStatus.STATE_RUNNING else status.state
+                                    state = when {
+                                        config.configError.isNotBlank() -> MassStatus.STATE_ERROR
+                                        config.useRemoteServer -> MassStatus.STATE_RUNNING
+                                        else -> status.state
+                                    }
                                 )
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Text(
@@ -315,18 +325,7 @@ private fun MassHomeApp(
                         }
                     },
                     actions = {
-                        IconButton(
-                            onClick = {
-                                DiagnosticsActivity.start(
-                                    context = context,
-                                    spaceId = effectiveSpaceId,
-                                    sessionId = "",
-                                    agentId = effectiveAgentId,
-                                    runId = "",
-                                    baseUrl = baseUrl
-                                )
-                            }
-                        ) {
+                        IconButton(onClick = openDiagnostics) {
                             Icon(
                                 painter = painterResource(id = R.drawable.ic_mass_activity),
                                 contentDescription = "诊断信息",
@@ -350,27 +349,14 @@ private fun MassHomeApp(
                 .padding(innerPadding)
         ) {
             if (showSettings) {
-                ConfigScreen(
+                RuntimeSettingsScreen(
                     config = config,
                     status = status,
-                    onConfigChange = { config = it },
-                    onSaveAndApply = { updated ->
-                        val normalized = updated.copy(mode = MassStatus.MODE_FULL)
-                        config = normalized
-                        MassConfigStore.save(context, normalized)
-                        SessionListCache.update { it.copy(loadedKey = "") }
-                        if (normalized.useRemoteServer) {
-                            if (status.isRunning || status.isStarting) {
-                                MassServerService.stop(context)
-                            }
-                        } else if (normalized.hasFullBackendCredentials()) {
-                            MassServerService.start(context, normalized)
+                    onStartOrRestartLocalServer = {
+                        if (config.canStartLocalServer()) {
+                            MassServerService.start(context)
                             BatteryOptimizationHelper.maybePromptOnceForLocalServer(context)
                         }
-                        showSettings = false
-                    },
-                    onStopLocalServer = {
-                        MassServerService.stop(context)
                     }
                 )
             } else {
@@ -398,7 +384,12 @@ private fun MassHomeApp(
                             session = null
                         )
                     },
-                    onOpenSettings = { showSettings = true }
+                    onRetryStartServer = {
+                        if (config.canStartLocalServer()) {
+                            MassServerService.start(context)
+                        }
+                    },
+                    onOpenDiagnostics = openDiagnostics
                 )
             }
         }
@@ -422,34 +413,50 @@ private fun StatusDot(state: String) {
 }
 
 @Composable
-private fun massTextFieldColors() = OutlinedTextFieldDefaults.colors(
-    focusedTextColor = MassColors.Text,
-    unfocusedTextColor = MassColors.Text,
-    focusedContainerColor = MassColors.SurfaceRaised,
-    unfocusedContainerColor = MassColors.SurfaceRaised,
-    focusedBorderColor = MassColors.Focus,
-    unfocusedBorderColor = MassColors.Border,
-    focusedLabelColor = MassColors.AccentText,
-    unfocusedLabelColor = MassColors.Muted,
-    cursorColor = MassColors.Focus,
-    focusedPlaceholderColor = MassColors.Subtle,
-    unfocusedPlaceholderColor = MassColors.Subtle
-)
-
-@Composable
-private fun ConfigScreen(
+private fun RuntimeSettingsScreen(
     config: MassConfig,
     status: MassStatus,
-    onConfigChange: (MassConfig) -> Unit,
-    onSaveAndApply: (MassConfig) -> Unit,
-    onStopLocalServer: () -> Unit
+    onStartOrRestartLocalServer: () -> Unit
 ) {
-    var showImportDialog by remember { mutableStateOf(false) }
-    var showSecretKey by remember { mutableStateOf(false) }
-    var envInput by remember { mutableStateOf("") }
-    var portText by remember(config.port) { mutableStateOf(config.port.toString()) }
-    val fieldColors = massTextFieldColors()
-    val fieldShape = RoundedCornerShape(10.dp)
+    val settingsContext = LocalContext.current
+    val settingsScope = rememberCoroutineScope()
+    val cardShape = RoundedCornerShape(10.dp)
+
+    val vmDirPath = remember(settingsContext) { config.vmDir(settingsContext).absolutePath }
+    val qemuReady = remember(settingsContext) {
+        val libDir = settingsContext.applicationInfo.nativeLibraryDir.orEmpty()
+        libDir.isNotBlank() && File(libDir, "libqemu-system-aarch64.so").isFile
+    }
+    var vmStatus by remember { mutableStateOf(MassBridge.vmImageStatus(vmDirPath)) }
+
+    LaunchedEffect(vmStatus.isActive, vmDirPath) {
+        while (vmStatus.isActive) {
+            delay(500L)
+            vmStatus = withContext(Dispatchers.IO) { MassBridge.vmImageStatus(vmDirPath) }
+        }
+    }
+
+    val a11yConnected by MassAccessibilityService.isConnected.collectAsState()
+    val controlServerRunning by DeviceControlServer.isRunning.collectAsState()
+    val authGrantCount by DeviceControlAuthorizer.authorizedCount.collectAsState()
+    val wakeLockHeld by MassServerService.wakeLockHeld.collectAsState()
+    var a11yEnabledInSystem by remember(settingsContext) {
+        mutableStateOf(MassAccessibilityService.isEnabledInSettings(settingsContext))
+    }
+    var batteryOptExempt by remember(settingsContext) {
+        mutableStateOf(BatteryOptimizationHelper.isIgnoringBatteryOptimizations(settingsContext))
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, settingsContext) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                a11yEnabledInSystem = MassAccessibilityService.isEnabledInSettings(settingsContext)
+                batteryOptExempt = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(settingsContext)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     Column(
         modifier = Modifier
@@ -459,205 +466,65 @@ private fun ConfigScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "OpenAPI 访问配置",
-                style = MaterialTheme.typography.titleMedium,
-                color = MassColors.Text
-            )
-            TextButton(onClick = { showImportDialog = true }) {
-                Text("粘贴 .env", color = MassColors.AccentText)
-            }
-        }
-
-        OutlinedTextField(
-            value = config.openapiToken,
-            onValueChange = { onConfigChange(config.copy(openapiToken = it)) },
-            label = { Text("OpenAPI Bearer Token") },
-            singleLine = true,
-            shape = fieldShape,
-            colors = fieldColors,
-            modifier = Modifier.fillMaxWidth()
-        )
-        OutlinedTextField(
-            value = config.spaceId,
-            onValueChange = { onConfigChange(config.copy(spaceId = it)) },
-            label = { Text("Space ID（默认 ${MassConfig.DEFAULT_SPACE_ID}）") },
-            singleLine = true,
-            shape = fieldShape,
-            colors = fieldColors,
-            modifier = Modifier.fillMaxWidth()
-        )
-        OutlinedTextField(
-            value = config.agentId,
-            onValueChange = { onConfigChange(config.copy(agentId = it)) },
-            label = { Text("Agent ID（默认 ${MassConfig.DEFAULT_AGENT_ID}）") },
-            singleLine = true,
-            shape = fieldShape,
-            colors = fieldColors,
-            modifier = Modifier.fillMaxWidth()
-        )
-        OutlinedTextField(
-            value = config.remoteBaseUrl,
-            onValueChange = { onConfigChange(config.copy(remoteBaseUrl = it)) },
-            label = { Text("远端后端 URL（留空则使用本地内置 Go 服务端）") },
-            placeholder = { Text("例如 http://192.168.1.10:8080") },
-            singleLine = true,
-            shape = fieldShape,
-            colors = fieldColors,
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        HorizontalDivider(color = MassColors.Border)
         Text(
-            text = "本地内置 Go 服务端（形态 A）",
+            text = "服务状态（内置 mass.yaml）",
             style = MaterialTheme.typography.titleMedium,
             color = MassColors.Text
         )
         Text(
-            text = "当上方远端 URL 留空时，应用在本地 127.0.0.1 启动 MASS Go 服务端连接以下 MariaDB 与 TOS。",
+            text = "运行参数由打包进 APK 的根目录 mass.yaml 提供（只读）。如需调整连接或 Space/Agent，请修改根目录 mass.yaml 后重新编译安装。",
             style = MaterialTheme.typography.bodySmall,
             color = MassColors.Muted
         )
-
-        OutlinedTextField(
-            value = portText,
-            onValueChange = { raw ->
-                portText = raw.filter { it.isDigit() }.take(5)
-                portText.toIntOrNull()?.takeIf { it in 1024..65535 }?.let { valid ->
-                    onConfigChange(config.copy(port = valid))
+        Surface(
+            color = MassColors.Surface,
+            shape = cardShape,
+            border = BorderStroke(1.dp, MassColors.Border),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val modeText = if (config.useRemoteServer) {
+                    "远端服务 (${config.remoteBaseUrl})"
+                } else {
+                    "本地内置 Go 服务端 (${config.listenAddress})"
                 }
-            },
-            label = { Text("Local HTTP Port (127.0.0.1)") },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            singleLine = true,
-            shape = fieldShape,
-            colors = fieldColors,
-            modifier = Modifier.fillMaxWidth()
-        )
-        OutlinedTextField(
-            value = config.mariadbDsn,
-            onValueChange = { onConfigChange(config.copy(mariadbDsn = it)) },
-            label = { Text("MASS_MARIADB_DSN") },
-            placeholder = { Text("user:pass@tcp(192.168.1.10:3306)/mass") },
-            singleLine = true,
-            shape = fieldShape,
-            colors = fieldColors,
-            modifier = Modifier.fillMaxWidth()
-        )
-        OutlinedTextField(
-            value = config.tosEndpoint,
-            onValueChange = { onConfigChange(config.copy(tosEndpoint = it)) },
-            label = { Text("MASS_TOS_ENDPOINT") },
-            placeholder = { Text("https://tos-cn-guangzhou.volces.com") },
-            singleLine = true,
-            shape = fieldShape,
-            colors = fieldColors,
-            modifier = Modifier.fillMaxWidth()
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-                value = config.tosRegion,
-                onValueChange = { onConfigChange(config.copy(tosRegion = it)) },
-                label = { Text("MASS_TOS_REGION") },
-                singleLine = true,
-                shape = fieldShape,
-                colors = fieldColors,
-                modifier = Modifier.weight(1f)
-            )
-            OutlinedTextField(
-                value = config.tosPrefix,
-                onValueChange = { onConfigChange(config.copy(tosPrefix = it)) },
-                label = { Text("TOS Prefix") },
-                singleLine = true,
-                shape = fieldShape,
-                colors = fieldColors,
-                modifier = Modifier.weight(1f)
-            )
-        }
-        OutlinedTextField(
-            value = config.tosBucket,
-            onValueChange = { onConfigChange(config.copy(tosBucket = it)) },
-            label = { Text("MASS_TOS_BUCKET") },
-            singleLine = true,
-            shape = fieldShape,
-            colors = fieldColors,
-            modifier = Modifier.fillMaxWidth()
-        )
-        OutlinedTextField(
-            value = config.tosAccessKey,
-            onValueChange = { onConfigChange(config.copy(tosAccessKey = it)) },
-            label = { Text("MASS_TOS_ACCESS_KEY") },
-            singleLine = true,
-            shape = fieldShape,
-            colors = fieldColors,
-            modifier = Modifier.fillMaxWidth()
-        )
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = config.tosSecretKey,
-                onValueChange = { onConfigChange(config.copy(tosSecretKey = it)) },
-                label = { Text("MASS_TOS_SECRET_KEY (${config.tosSecretKey.trim().length} 字符)") },
-                visualTransformation = if (showSecretKey) VisualTransformation.None else PasswordVisualTransformation(),
-                singleLine = true,
-                shape = fieldShape,
-                colors = fieldColors,
-                modifier = Modifier.weight(1f)
-            )
-            OutlinedButton(
-                onClick = { showSecretKey = !showSecretKey },
-                shape = fieldShape,
-                border = BorderStroke(1.dp, MassColors.Border),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Text)
-            ) {
-                Text(if (showSecretKey) "隐藏" else "显示")
-            }
-        }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = config.masterKey,
-                onValueChange = { onConfigChange(config.copy(masterKey = it)) },
-                label = { Text("MASS_MASTER_KEY (32B Base64)") },
-                singleLine = true,
-                shape = fieldShape,
-                colors = fieldColors,
-                modifier = Modifier.weight(1f)
-            )
-            OutlinedButton(
-                onClick = {
-                    onConfigChange(config.copy(masterKey = MassConfig.generateMasterKey()))
-                },
-                shape = fieldShape,
-                border = BorderStroke(1.dp, MassColors.Border),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Text)
-            ) {
-                Text("生成")
-            }
-        }
-
-        val settingsContext = LocalContext.current
-        val settingsScope = rememberCoroutineScope()
-        val vmDirPath = remember(settingsContext) { config.vmDir(settingsContext).absolutePath }
-        val qemuReady = remember(settingsContext) {
-            val libDir = settingsContext.applicationInfo.nativeLibraryDir.orEmpty()
-            libDir.isNotBlank() && File(libDir, "libqemu-system-aarch64.so").isFile
-        }
-        var vmStatus by remember { mutableStateOf(MassBridge.vmImageStatus(vmDirPath)) }
-
-        LaunchedEffect(vmStatus.isActive, vmDirPath) {
-            while (vmStatus.isActive) {
-                delay(500L)
-                vmStatus = withContext(Dispatchers.IO) { MassBridge.vmImageStatus(vmDirPath) }
+                Text(
+                    text = "运行模式：$modeText\n" +
+                        "Space ID：${config.spaceId.ifBlank { "-" }}\n" +
+                        "Agent ID：${config.agentId.ifBlank { "-" }}\n" +
+                        "服务状态：${status.state}${if (status.version.isNotBlank()) " (${status.version})" else ""}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MassColors.Text
+                )
+                if (config.configError.isNotBlank()) {
+                    Text(
+                        text = config.configError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MassColors.Danger
+                    )
+                } else if (status.error.isNotBlank()) {
+                    Text(
+                        text = status.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MassColors.Danger
+                    )
+                }
+                if (!config.useRemoteServer && config.canStartLocalServer()) {
+                    Button(
+                        onClick = onStartOrRestartLocalServer,
+                        shape = cardShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MassColors.Accent,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text("重启本地服务")
+                    }
+                }
             }
         }
 
@@ -668,13 +535,13 @@ private fun ConfigScreen(
             color = MassColors.Text
         )
         Text(
-            text = "本地 run_command 在常驻 Alpine Linux 虚拟机（QEMU TCG）内执行，内置 Python3 / Node.js / Go。镜像从上方配置的火山引擎 TOS（${config.tosPrefix.trim().ifEmpty { "mass/" }}android-vm/）按需下载。",
+            text = "本地 run_command 在常驻 Alpine Linux 虚拟机（QEMU TCG）内执行，内置 Python3 / Node.js / Go。镜像从 mass.yaml 配置的火山引擎 TOS（${config.tosPrefix.trim().ifEmpty { "mass/" }}android-vm/）按需下载。",
             style = MaterialTheme.typography.bodySmall,
             color = MassColors.Muted
         )
         Surface(
             color = MassColors.Surface,
-            shape = fieldShape,
+            shape = cardShape,
             border = BorderStroke(1.dp, MassColors.Border),
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -719,7 +586,7 @@ private fun ConfigScreen(
                                     vmStatus = withContext(Dispatchers.IO) { MassBridge.vmImageCancel() }
                                 }
                             },
-                            shape = fieldShape,
+                            shape = cardShape,
                             border = BorderStroke(1.dp, MassColors.Border),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Danger)
                         ) {
@@ -734,7 +601,7 @@ private fun ConfigScreen(
                                     vmStatus = withContext(Dispatchers.IO) { MassBridge.vmImageDownload(req) }
                                 }
                             },
-                            shape = fieldShape,
+                            shape = cardShape,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MassColors.Accent,
                                 contentColor = Color.White
@@ -749,7 +616,7 @@ private fun ConfigScreen(
                                         vmStatus = withContext(Dispatchers.IO) { MassBridge.vmImageDelete(vmDirPath) }
                                     }
                                 },
-                                shape = fieldShape,
+                                shape = cardShape,
                                 border = BorderStroke(1.dp, MassColors.Border),
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Danger)
                             ) {
@@ -759,28 +626,6 @@ private fun ConfigScreen(
                     }
                 }
             }
-        }
-
-        val a11yConnected by MassAccessibilityService.isConnected.collectAsState()
-        val controlServerRunning by DeviceControlServer.isRunning.collectAsState()
-        val authGrantCount by DeviceControlAuthorizer.authorizedCount.collectAsState()
-        val wakeLockHeld by MassServerService.wakeLockHeld.collectAsState()
-        var a11yEnabledInSystem by remember(settingsContext) {
-            mutableStateOf(MassAccessibilityService.isEnabledInSettings(settingsContext))
-        }
-        var batteryOptExempt by remember(settingsContext) {
-            mutableStateOf(BatteryOptimizationHelper.isIgnoringBatteryOptimizations(settingsContext))
-        }
-        val lifecycleOwner = LocalLifecycleOwner.current
-        DisposableEffect(lifecycleOwner, settingsContext) {
-            val observer = LifecycleEventObserver { _, event ->
-                if (event == Lifecycle.Event.ON_RESUME) {
-                    a11yEnabledInSystem = MassAccessibilityService.isEnabledInSettings(settingsContext)
-                    batteryOptExempt = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(settingsContext)
-                }
-            }
-            lifecycleOwner.lifecycle.addObserver(observer)
-            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
         }
 
         HorizontalDivider(color = MassColors.Border)
@@ -796,7 +641,7 @@ private fun ConfigScreen(
         )
         Surface(
             color = MassColors.Surface,
-            shape = fieldShape,
+            shape = cardShape,
             border = BorderStroke(1.dp, MassColors.Border),
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -828,7 +673,7 @@ private fun ConfigScreen(
                                 BatteryOptimizationHelper.markPrompted(settingsContext)
                                 BatteryOptimizationHelper.requestIgnoreBatteryOptimizations(settingsContext)
                             },
-                            shape = fieldShape,
+                            shape = cardShape,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MassColors.Accent,
                                 contentColor = Color.White
@@ -841,7 +686,7 @@ private fun ConfigScreen(
                         onClick = {
                             BatteryOptimizationHelper.openAppDetailsSettings(settingsContext)
                         },
-                        shape = fieldShape,
+                        shape = cardShape,
                         border = BorderStroke(1.dp, MassColors.Border),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Text)
                     ) {
@@ -864,7 +709,7 @@ private fun ConfigScreen(
         )
         Surface(
             color = MassColors.Surface,
-            shape = fieldShape,
+            shape = cardShape,
             border = BorderStroke(1.dp, MassColors.Border),
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -905,7 +750,7 @@ private fun ConfigScreen(
                                 settingsContext.startActivity(intent)
                             }
                         },
-                        shape = fieldShape,
+                        shape = cardShape,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MassColors.Accent,
                             contentColor = Color.White
@@ -916,7 +761,7 @@ private fun ConfigScreen(
                     if (authGrantCount > 0) {
                         OutlinedButton(
                             onClick = { DeviceControlAuthorizer.clearAll() },
-                            shape = fieldShape,
+                            shape = cardShape,
                             border = BorderStroke(1.dp, MassColors.Border),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Danger)
                         ) {
@@ -926,93 +771,12 @@ private fun ConfigScreen(
                 }
             }
         }
-
         Spacer(modifier = Modifier.height(6.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Button(
-                onClick = { onSaveAndApply(config) },
-                shape = fieldShape,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MassColors.Accent,
-                    contentColor = Color.White
-                ),
-                modifier = Modifier.weight(1f)
-            ) {
-                Text(
-                    if (config.useRemoteServer) {
-                        "保存并连接远端"
-                    } else if (status.isRunning) {
-                        "保存并重启本地服务"
-                    } else {
-                        "保存并启动"
-                    }
-                )
-            }
-            if (status.isRunning || status.isStarting) {
-                OutlinedButton(
-                    onClick = onStopLocalServer,
-                    shape = fieldShape,
-                    border = BorderStroke(1.dp, MassColors.Border),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Danger)
-                ) {
-                    Text("停止")
-                }
-            }
-        }
-    }
-
-    if (showImportDialog) {
-        AlertDialog(
-            onDismissRequest = { showImportDialog = false },
-            containerColor = MassColors.SurfaceRaised,
-            titleContentColor = MassColors.Text,
-            textContentColor = MassColors.Text,
-            title = { Text("粘贴 .env 导入") },
-            text = {
-                OutlinedTextField(
-                    value = envInput,
-                    onValueChange = { envInput = it },
-                    placeholder = {
-                        Text(
-                            "MASS_OPENAPI_TOKEN=...\nMASS_SPACE_ID=...\nMASS_AGENT_ID=...\nMASS_API_URL=...\nMASS_MARIADB_DSN=...\nMASS_TOS_ENDPOINT=...\nMASS_TOS_REGION=...\nMASS_TOS_BUCKET=...\nMASS_TOS_ACCESS_KEY=...\nMASS_TOS_SECRET_KEY=...\nMASS_MASTER_KEY=..."
-                        )
-                    },
-                    minLines = 6,
-                    maxLines = 12,
-                    shape = fieldShape,
-                    colors = fieldColors,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onConfigChange(MassConfig.applyEnvText(config, envInput))
-                        showImportDialog = false
-                    },
-                    shape = fieldShape,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MassColors.Accent,
-                        contentColor = Color.White
-                    )
-                ) {
-                    Text("应用")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showImportDialog = false }) {
-                    Text("取消", color = MassColors.Muted)
-                }
-            }
-        )
     }
 }
 
 private fun formatBytesMB(bytes: Long): String {
     if (bytes <= 0L) return "0 MB"
     val mb = bytes.toDouble() / (1024.0 * 1024.0)
-    return String.format(java.util.Locale.US, "%.1f MB", mb)
+    return String.format(Locale.US, "%.1f MB", mb)
 }
