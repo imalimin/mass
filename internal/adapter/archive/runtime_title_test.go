@@ -172,6 +172,8 @@ func TestAcceptFirstRunPersistsTitleToDB(t *testing.T) {
 				return &coordRows{cols: []string{"id"}, data: [][]driver.Value{{spaceID}}}, nil
 			case strings.Contains(query, "FROM space_members"):
 				return &coordRows{cols: []string{"is_owner"}, data: [][]driver.Value{{true}}}, nil
+			case strings.Contains(query, "SELECT hide,log_seq,title,updated_at FROM sessions"):
+				return &coordRows{cols: []string{"hide", "log_seq", "title", "updated_at"}, data: [][]driver.Value{{false, int64(1), nil, nil}}}, nil
 			case strings.Contains(query, "SELECT hide,title FROM sessions"):
 				return &coordRows{cols: []string{"hide", "title"}, data: [][]driver.Value{{false, nil}}}, nil
 			case strings.Contains(query, "SELECT log_seq,title,updated_at FROM sessions"):

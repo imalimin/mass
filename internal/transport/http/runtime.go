@@ -66,6 +66,10 @@ type turnMessagesReader interface {
 	RuntimeMessagesBeforeTurns(context.Context, string, string, string, int64, int) ([]run.MessageView, bool, error)
 }
 
+type inlineContentReader interface {
+	ReadInlineRaw(space, id string) ([]byte, bool)
+}
+
 type runResponse struct {
 	run.View
 	BaseSnapshotID    *string `json:"base_workspace_snapshot_id,omitempty"`
@@ -496,10 +500,20 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		}
 		result := []item{}
 		next := after
+		inlineReader, _ := runtime.Repo.(inlineContentReader)
 		for _, m := range items {
-			raw, err := resource.ReadBytes(r.Context(), svc.Content, u.ID, r.PathValue("space_id"), m.ContentID, 4<<20)
-			if err != nil {
-				return err
+			var raw []byte
+			if inlineReader != nil {
+				if cached, ok := inlineReader.ReadInlineRaw(space, m.ContentID); ok {
+					raw = cached
+				}
+			}
+			if raw == nil {
+				var readErr error
+				raw, readErr = resource.ReadBytes(r.Context(), svc.Content, u.ID, space, m.ContentID, 4<<20)
+				if readErr != nil {
+					return readErr
+				}
 			}
 			text := string(raw)
 			var tools []agui.ToolState

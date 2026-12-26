@@ -161,6 +161,18 @@ func TestCrossDeviceWorkspaceRestoreAndBrowseDirectSessionLookup(t *testing.T) {
 			return &coordRows{cols: []string{"is_owner"}, data: [][]driver.Value{{true}}}, nil
 		case strings.Contains(query, "SELECT id FROM spaces"):
 			return &coordRows{cols: []string{"id"}, data: [][]driver.Value{{space}}}, nil
+		case strings.Contains(query, "SELECT hide,log_seq,title,updated_at FROM sessions"):
+			id := args[1].Value.(string)
+			switch id {
+			case missingSibling:
+				return &coordRows{cols: []string{"hide", "log_seq", "title", "updated_at"}, data: [][]driver.Value{{false, int64(0), nil, nil}}}, nil
+			case corruptSibling:
+				return &coordRows{cols: []string{"hide", "log_seq", "title", "updated_at"}, data: [][]driver.Value{{false, int64(1), nil, nil}}}, nil
+			case targetSession:
+				return &coordRows{cols: []string{"hide", "log_seq", "title", "updated_at"}, data: [][]driver.Value{{false, int64(3), "cross-device", now}}}, nil
+			default:
+				return &coordRows{}, nil
+			}
 		case strings.Contains(query, "SELECT hide,title FROM sessions"):
 			return &coordRows{cols: []string{"hide", "title"}, data: [][]driver.Value{{false, "cross-device"}}}, nil
 		case strings.Contains(query, "SELECT log_seq,title,updated_at FROM sessions"):

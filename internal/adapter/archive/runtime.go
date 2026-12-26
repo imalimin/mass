@@ -111,8 +111,26 @@ func (r *Runtime) access(ctx context.Context, actor, space string) error {
 }
 
 func (r *Runtime) StoreInline(_ context.Context, o storage.Object, raw []byte) error {
-	r.inline.Store(o.SpaceID+"/"+o.ID, inline{o, raw})
+	r.inline.Store(o.SpaceID+"/"+o.ID, inline{object: o, raw: raw})
 	return nil
+}
+
+// ReadInlineRaw returns the raw bytes of an already-loaded inline object
+// without re-checking space membership. Callers must authorize access to the
+// space/session once before reading a batch of objects.
+func (r *Runtime) ReadInlineRaw(space, id string) ([]byte, bool) {
+	raw, err := r.inlineBytes(space, id)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+// LocalResponseText reads a model reply's text directly from already-loaded
+// inline memory without issuing an extra DB access check. Intended for
+// agui.Projector.CatchUp, which already authorizes via LoadStream/ReadEvents.
+func (r *Runtime) LocalResponseText(ctx context.Context, actor, space, id string) (string, error) {
+	return r.localResponseText(ctx, actor, space, id)
 }
 
 func (r *Runtime) OpenInline(ctx context.Context, actor, space, id string) (storage.Object, io.ReadCloser, error) {
@@ -152,7 +170,7 @@ func (r *Runtime) remember(space, id, kind string, content any) storage.Ref {
 	}
 	hash := sha256.Sum256(raw)
 	o := storage.Object{SpaceID: space, ID: id, Kind: kind, State: "ready", Size: int64(len(raw)), SHA256: hex.EncodeToString(hash[:])}
-	r.inline.Store(space+"/"+id, inline{o, raw})
+	r.inline.Store(space+"/"+id, inline{object: o, raw: raw})
 	return storage.Ref{ObjectID: id, SHA256: o.SHA256}
 }
 
@@ -317,21 +335,30 @@ func (r *Runtime) loadConversation(ctx context.Context, s *conversation, space, 
 	return nil
 }
 
+type sessionMeta struct {
+	hide      bool
+	remoteSeq int64
+	title     sql.NullString
+	updatedAt sql.NullTime
+}
+
 // lock returns a conversation reconstructed from its log, with the write lock held.
 func (r *Runtime) lock(ctx context.Context, space, id string) (*conversation, error) {
+	return r.lockWithMeta(ctx, space, id, false, sessionMeta{})
+}
+
+func (r *Runtime) lockWithMeta(ctx context.Context, space, id string, hasMeta bool, meta sessionMeta) (*conversation, error) {
 	if !storage.ValidShortID(space) || !storage.ValidShortID(id) {
 		return nil, storage.ErrInvalid
 	}
-	var remoteSeq int64
-	var storedTitle sql.NullString
-	var storedUpdatedAt sql.NullTime
 	hasDB := r.DB != nil && r.DB.DB != nil
-	if hasDB {
-		err := r.DB.DB.QueryRowContext(ctx, "SELECT log_seq,title,updated_at FROM sessions WHERE space_id=? AND id=?", space, id).Scan(&remoteSeq, &storedTitle, &storedUpdatedAt)
+	if hasDB && !hasMeta {
+		err := r.DB.DB.QueryRowContext(ctx, "SELECT log_seq,title,updated_at FROM sessions WHERE space_id=? AND id=?", space, id).Scan(&meta.remoteSeq, &meta.title, &meta.updatedAt)
 		if err != nil {
 			return nil, notFound(err)
 		}
 	}
+	remoteSeq, storedTitle, storedUpdatedAt := meta.remoteSeq, meta.title, meta.updatedAt
 	key := space + "/" + id
 	var s *conversation
 	for {
@@ -537,14 +564,11 @@ func (r *Runtime) rehydrate(s *conversation, records []json.RawMessage) error {
 			}
 			r.restoreAccepted(s, d)
 		case sessionlog.ModelStep:
-			var d sessionlog.Step
+			var d rehydrateStep
 			if err := json.Unmarshal(raw, &d); err != nil {
 				return err
 			}
-			if d.SubagentID == "" {
-				summaries.Align(d.Context)
-			}
-			r.restoreStep(s, d)
+			r.restoreRehydratedStep(s, d, summaries)
 		case sessionlog.ContextSummary:
 			var d sessionlog.Summary
 			if err := json.Unmarshal(raw, &d); err != nil {
@@ -713,7 +737,70 @@ func stepUsage(u *trace.Usage) run.Usage {
 	return run.Usage{Input: ptr(u.InputTokens), Output: ptr(u.OutputTokens), CacheRead: ptr(u.InputCachedTokens)}
 }
 
+type contextSpecMeta struct {
+	Epoch              int          `json:"context_epoch,omitempty"`
+	ParentID           string       `json:"parent_projection_id,omitempty"`
+	SummaryRef         *storage.Ref `json:"summary_ref,omitempty"`
+	PrefixChangeReason string       `json:"prefix_change_reason,omitempty"`
+	Purpose            string       `json:"purpose"`
+	Through            int64        `json:"through_sequence,string"`
+	Counter            string       `json:"counter"`
+}
+
+type contextMeta struct {
+	ID          string          `json:"id"`
+	EventID     string          `json:"event_id"`
+	Fingerprint string          `json:"fingerprint"`
+	Spec        contextSpecMeta `json:"spec"`
+}
+
+type rehydrateStep struct {
+	sessionlog.Header
+	SubagentID        string            `json:"subagent_id,omitempty"`
+	ParentCallID      string            `json:"parent_call_id,omitempty"`
+	Step              int               `json:"step"`
+	AttemptID         string            `json:"attempt_id"`
+	RetryOf           string            `json:"retry_of,omitempty"`
+	Purpose           string            `json:"purpose"`
+	StartedAt         time.Time         `json:"started_at"`
+	StartID           string            `json:"start_event_id"`
+	EventID           string            `json:"event_id"`
+	MessageID         string            `json:"message_id"`
+	ProjectionEventID string            `json:"projection_event_id"`
+	Component         string            `json:"component,omitempty"`
+	ContextRaw        json.RawMessage   `json:"context,omitempty"`
+	NativeMessage     json.RawMessage   `json:"native_message,omitempty"`
+	Model             trace.Model       `json:"model"`
+	Tools             []sessionlog.Tool `json:"tools"`
+}
+
 func (r *Runtime) restoreStep(s *conversation, d sessionlog.Step) {
+	var ctxRaw json.RawMessage
+	if d.Context != nil {
+		ctxRaw, _ = json.Marshal(d.Context)
+	}
+	r.restoreRehydratedStep(s, rehydrateStep{
+		Header:            d.Header,
+		SubagentID:        d.SubagentID,
+		ParentCallID:      d.ParentCallID,
+		Step:              d.Step,
+		AttemptID:         d.AttemptID,
+		RetryOf:           d.RetryOf,
+		Purpose:           d.Purpose,
+		StartedAt:         d.StartedAt,
+		StartID:           d.StartID,
+		EventID:           d.EventID,
+		MessageID:         d.MessageID,
+		ProjectionEventID: d.ProjectionEventID,
+		Component:         d.Component,
+		ContextRaw:        ctxRaw,
+		NativeMessage:     d.NativeMessage,
+		Model:             d.Model,
+		Tools:             d.Tools,
+	}, sessionlog.SummaryReplay{})
+}
+
+func (r *Runtime) restoreRehydratedStep(s *conversation, d rehydrateStep, summaries sessionlog.SummaryReplay) {
 	if d.SubagentID != "" {
 		for _, tool := range d.Tools {
 			r.recordSpilledOutputs(s, tool.CallID, tool.Result)
@@ -742,15 +829,28 @@ func (r *Runtime) restoreStep(s *conversation, d sessionlog.Step) {
 	if d.Step > state.view.StepsCompleted {
 		state.view.StepsCompleted = d.Step
 	}
-	if d.Context != nil {
-		v := d.Context
-		ref := r.rememberFor(s, s.session.SpaceID, stable(v.EventID, "projection"), "context.projection", v)
-		ref.Role = "projection"
-		e := journal.New(a, "context.projected", d.RunID, journal.ProjectionData{ID: v.ID, ContentID: ref.ObjectID,
-			Fingerprint: v.Fingerprint, Through: v.Spec.Through, Counter: v.Spec.Counter, Epoch: v.Spec.Epoch,
-			Purpose: v.Spec.Purpose, ParentID: v.Spec.ParentID, PrefixChangeReason: v.Spec.PrefixChangeReason}, ref)
-		e.EventID, e.OccurredAt = v.EventID, d.StartedAt
-		s.append(e)
+	if ctxRaw := bytes.TrimSpace(d.ContextRaw); len(ctxRaw) > 0 && !bytes.Equal(ctxRaw, []byte("null")) {
+		var meta contextMeta
+		if json.Unmarshal(ctxRaw, &meta) == nil && meta.EventID != "" {
+			needsAlign := summaries.Ref != nil && meta.Spec.SummaryRef != nil && meta.Spec.SummaryRef.ObjectID == summaries.Ref.ObjectID
+			rawBytes := slices.Clone(ctxRaw)
+			if needsAlign {
+				var prepared run.Prepared
+				if json.Unmarshal(rawBytes, &prepared) == nil {
+					summaries.Align(&prepared)
+					if aligned, err := json.Marshal(&prepared); err == nil {
+						rawBytes = aligned
+					}
+				}
+			}
+			ref := r.rememberFor(s, s.session.SpaceID, stable(meta.EventID, "projection"), "context.projection", rawBytes)
+			ref.Role = "projection"
+			e := journal.New(a, "context.projected", d.RunID, journal.ProjectionData{ID: meta.ID, ContentID: ref.ObjectID,
+				Fingerprint: meta.Fingerprint, Through: meta.Spec.Through, Counter: meta.Spec.Counter, Epoch: meta.Spec.Epoch,
+				Purpose: meta.Spec.Purpose, ParentID: meta.Spec.ParentID, PrefixChangeReason: meta.Spec.PrefixChangeReason}, ref)
+			e.EventID, e.OccurredAt = meta.EventID, d.StartedAt
+			s.append(e)
+		}
 	}
 	source := run.NormalizeModelSource(state.view.Definition.Model.Provider, run.ModelProviderArk)
 	start := journal.New(a, "model.attempt.started", d.RunID, journal.AttemptData{
@@ -1138,20 +1238,19 @@ func (r *Runtime) memberSession(ctx context.Context, actor, space, id string) (*
 	if err := r.access(ctx, actor, space); err != nil {
 		return nil, err
 	}
-	var hide bool
-	var title sql.NullString
-	err := r.DB.DB.QueryRowContext(ctx, "SELECT hide,title FROM sessions WHERE space_id=? AND id=?", space, id).Scan(&hide, &title)
+	var meta sessionMeta
+	err := r.DB.DB.QueryRowContext(ctx, "SELECT hide,log_seq,title,updated_at FROM sessions WHERE space_id=? AND id=?", space, id).Scan(&meta.hide, &meta.remoteSeq, &meta.title, &meta.updatedAt)
 	if err != nil {
 		return nil, notFound(err)
 	}
-	s, err := r.lock(ctx, space, id)
+	s, err := r.lockWithMeta(ctx, space, id, true, meta)
 	if err == nil {
-		s.session.Hide = hide
+		s.session.Hide = meta.hide
 		for _, state := range s.runs {
-			state.view.Hide = hide
+			state.view.Hide = meta.hide
 		}
-		if title.Valid {
-			s.session.Title = title.String
+		if meta.title.Valid {
+			s.session.Title = meta.title.String
 		}
 	}
 	return s, err

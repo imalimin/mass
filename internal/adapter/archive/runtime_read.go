@@ -668,7 +668,7 @@ func (r *Runtime) CommitStream(_ context.Context, _, space, id string, old, next
 }
 
 func (r *Runtime) ReadFrames(ctx context.Context, actor, space, id string, after int64, limit int) ([]agui.Frame, bool, error) {
-	p := &agui.Projector{Repo: r, Live: r.Live, ResponseText: r.ResponseText, ToolState: r.ToolState}
+	p := &agui.Projector{Repo: r, Live: r.Live, ResponseText: r.localResponseText, ToolState: r.ToolState}
 	if _, err := p.CatchUp(ctx, actor, space, id); err != nil {
 		return nil, false, err
 	}

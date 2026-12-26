@@ -24,15 +24,19 @@ import (
 	"github.com/imalimin/mass/internal/transport/agui"
 )
 
-type inlineMapContent map[string][]byte
+type inlineMapContent struct {
+	data      map[string][]byte
+	openCalls int
+}
 
-func (m inlineMapContent) StoreInline(_ context.Context, obj storage.Object, raw []byte) error {
-	m[obj.ID] = slices.Clone(raw)
+func (m *inlineMapContent) StoreInline(_ context.Context, obj storage.Object, raw []byte) error {
+	m.data[obj.ID] = slices.Clone(raw)
 	return nil
 }
 
-func (m inlineMapContent) OpenInline(_ context.Context, _, _, id string) (storage.Object, io.ReadCloser, error) {
-	raw, ok := m[id]
+func (m *inlineMapContent) OpenInline(_ context.Context, _, _, id string) (storage.Object, io.ReadCloser, error) {
+	m.openCalls++
+	raw, ok := m.data[id]
 	if !ok {
 		return storage.Object{}, nil, storage.ErrBlobNotFound
 	}
@@ -60,6 +64,7 @@ func (r *turnMessagesStubRepo) RuntimeMessagesBefore(_ context.Context, _, _, _ 
 
 type turnMessagesDirectStubRepo struct {
 	turnMessagesStubRepo
+	blobs map[string][]byte
 }
 
 func (r *turnMessagesDirectStubRepo) RuntimeMessagesBeforeTurns(_ context.Context, _, _, _ string, before int64, turnLimit int) ([]run.MessageView, bool, error) {
@@ -67,13 +72,18 @@ func (r *turnMessagesDirectStubRepo) RuntimeMessagesBeforeTurns(_ context.Contex
 	return items, hasMore, nil
 }
 
+func (r *turnMessagesDirectStubRepo) ReadInlineRaw(_, id string) ([]byte, bool) {
+	raw, ok := r.blobs[id]
+	return raw, ok
+}
+
 func TestGetMessagesTurnLimit(t *testing.T) {
 	spaceID := storage.NewShortID()
 	sessionID := storage.NewShortID()
 
-	buildFixture := func() ([]run.MessageView, inlineMapContent) {
+	buildFixture := func() ([]run.MessageView, *inlineMapContent) {
 		var msgs []run.MessageView
-		blobs := inlineMapContent{}
+		blobs := &inlineMapContent{data: map[string][]byte{}}
 		var seq int64
 		add := func(runID, role, text string) {
 			seq++
@@ -83,9 +93,9 @@ func TestGetMessagesTurnLimit(t *testing.T) {
 					MessageID: fmt.Sprintf("m-%d", seq),
 					Message:   run.Message{Role: "assistant", Content: text},
 				})
-				blobs[cid] = raw
+				blobs.data[cid] = raw
 			} else {
-				blobs[cid] = []byte(text)
+				blobs.data[cid] = []byte(text)
 			}
 			msgs = append(msgs, run.MessageView{
 				ID:            fmt.Sprintf("m-%d", seq),
@@ -138,7 +148,7 @@ func TestGetMessagesTurnLimit(t *testing.T) {
 
 		var rtRepo RuntimeRepository
 		if direct {
-			rtRepo = &turnMessagesDirectStubRepo{turnMessagesStubRepo: turnMessagesStubRepo{messages: msgs}}
+			rtRepo = &turnMessagesDirectStubRepo{turnMessagesStubRepo: turnMessagesStubRepo{messages: msgs}, blobs: blobs.data}
 		} else {
 			rtRepo = &turnMessagesStubRepo{messages: msgs}
 		}
@@ -198,6 +208,9 @@ func TestGetMessagesTurnLimit(t *testing.T) {
 		}
 		if page1.Items[len(page1.Items)-1].RunID != "run-7" || page1.Items[len(page1.Items)-1].Content != "run-7 step 25" {
 			t.Fatalf("page 1 should end at run-7 step 25, got %+v", page1.Items[len(page1.Items)-1])
+		}
+		if direct && blobs.openCalls != 0 {
+			t.Fatalf("expected direct inline reader to avoid per-message OpenInline calls, got %d", blobs.openCalls)
 		}
 
 		// Page 2: older turns before page1.Items[0].Sequence (run-1..run-2 => 4 messages)

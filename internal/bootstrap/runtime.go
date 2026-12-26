@@ -206,7 +206,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		sessions = persisted[0]
 		diagnosticLog = sessions.DiagnosticLog
 		sessions.Lease, sessions.Live = lease, live
-		repo, coordinator, responseText, scope = sessions, sessions, sessions.ResponseText, sessions.Cleanup
+		repo, coordinator, responseText, scope = sessions, sessions, sessions.LocalResponseText, sessions.Cleanup
 	}
 	journalService := &journal.Journal{Repo: repo}
 	traceRoot := c.Runtime.WorkspaceTempRoot
