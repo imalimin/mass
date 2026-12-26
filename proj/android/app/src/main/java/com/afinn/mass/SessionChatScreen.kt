@@ -10,6 +10,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,6 +59,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -89,10 +91,13 @@ import com.afinn.mass.ui.theme.MassColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+
+private const val HISTORY_TURNS_PER_PAGE = 5
 
 internal data class LiveUiMessage(
     val id: String,
@@ -353,6 +358,10 @@ fun SessionChatScreen(
     var hasMoreOlder by remember(navKey) { mutableStateOf(false) }
     var loading by remember(navKey) { mutableStateOf(initialSession != null) }
     var loadingOlder by remember(navKey) { mutableStateOf(false) }
+    var skipNextAutoScroll by remember(navKey) { mutableStateOf(false) }
+    var pendingOlderAnchor by remember(navKey) { mutableStateOf<Pair<String, Int>?>(null) }
+    var initialScrollSettled by remember(navKey) { mutableStateOf(initialSession == null) }
+    var olderAutoLoadBlocked by remember(navKey) { mutableStateOf(false) }
     var errorMessage by remember(navKey) { mutableStateOf("") }
 
     var inputText by remember(navKey) { mutableStateOf("") }
@@ -403,13 +412,13 @@ fun SessionChatScreen(
                 val detail = runCatching {
                     MassOpenApiClient.getSession(baseUrl, token, spaceId, targetSessionId)
                 }.getOrNull()
-                val msgPage = MassOpenApiClient.listMessages(
+                val msgPage = MassOpenApiClient.listMessagesByTurns(
                     baseUrl = baseUrl,
                     token = token,
                     spaceId = spaceId,
                     sessionId = targetSessionId,
                     beforeSequence = "0",
-                    limit = 50
+                    turnLimit = HISTORY_TURNS_PER_PAGE
                 )
                 val updatedRuns = runCatching {
                     MassOpenApiClient.listRuns(baseUrl, token, spaceId, targetSessionId, limit = 20)
@@ -424,8 +433,9 @@ fun SessionChatScreen(
             onTitleUpdated(detail.displayTitle)
             onSessionUpserted(detail)
         }
-        messages = msgPage.items
-        hasMoreOlder = msgPage.hasMore
+        val (mergedMessages, mergedHasMore) = mergeRefreshedMessages(messages, hasMoreOlder, msgPage)
+        messages = mergedMessages
+        hasMoreOlder = mergedHasMore
         if (updatedRuns != null) {
             runs = updatedRuns
         }
@@ -586,13 +596,13 @@ fun SessionChatScreen(
                 val detail = runCatching {
                     MassOpenApiClient.getSession(baseUrl, token, spaceId, currentSession.id)
                 }.getOrDefault(currentSession)
-                val msgPage = MassOpenApiClient.listMessages(
+                val msgPage = MassOpenApiClient.listMessagesByTurns(
                     baseUrl = baseUrl,
                     token = token,
                     spaceId = spaceId,
                     sessionId = currentSession.id,
                     beforeSequence = "0",
-                    limit = 50
+                    turnLimit = HISTORY_TURNS_PER_PAGE
                 )
                 val runList = runCatching {
                     MassOpenApiClient.listRuns(baseUrl, token, spaceId, currentSession.id, limit = 20)
@@ -949,7 +959,79 @@ fun SessionChatScreen(
         "${turns.size}:${liveState?.messages?.size}:${liveState?.messages?.lastOrNull()?.text?.length}:${liveState?.tools?.size}:${liveState?.subagents?.size}:${liveState?.subagents?.lastOrNull()?.stepsCompleted}:${pendingDraft != null}"
     }
 
-    LaunchedEffect(scrollSignature) {
+    fun loadOlderMessages() {
+        val currentId = session?.id.orEmpty()
+        val firstSeq = messages.firstOrNull()?.sequence.orEmpty()
+        if (currentId.isBlank() || firstSeq.isBlank() || loadingOlder || !hasMoreOlder) return
+        olderAutoLoadBlocked = false
+        scope.launch {
+            loadingOlder = true
+            try {
+                val older = withContext(Dispatchers.IO) {
+                    MassOpenApiClient.listMessagesByTurns(
+                        baseUrl = baseUrl,
+                        token = token,
+                        spaceId = spaceId,
+                        sessionId = currentId,
+                        beforeSequence = firstSeq,
+                        turnLimit = HISTORY_TURNS_PER_PAGE
+                    )
+                }
+                val existing = messages.map { it.id }.toSet()
+                val prepended = older.items.filterNot { it.id in existing }
+                if (prepended.isNotEmpty()) {
+                    // Capture the visible anchor right before mutating messages so
+                    // momentum scrolling during network IO does not make it stale.
+                    val anchor = run {
+                        val turnKeys = turns.mapTo(HashSet()) { it.key }
+                        val visibleTurn = listState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
+                            (info.key as? String) in turnKeys
+                        }
+                        if (visibleTurn != null) {
+                            (visibleTurn.key as String) to visibleTurn.offset
+                        } else {
+                            turns.firstOrNull()?.let { it.key to 0 }
+                        }
+                    }
+                    skipNextAutoScroll = true
+                    pendingOlderAnchor = anchor
+                    messages = prepended + messages
+                }
+                hasMoreOlder = older.hasMore
+            } catch (t: Throwable) {
+                olderAutoLoadBlocked = true
+                errorMessage = t.message ?: "加载历史消息失败"
+            } finally {
+                loadingOlder = false
+            }
+        }
+    }
+
+    LaunchedEffect(scrollSignature, pendingOlderAnchor) {
+        val anchor = pendingOlderAnchor
+        if (skipNextAutoScroll || anchor != null) {
+            skipNextAutoScroll = false
+            pendingOlderAnchor = null
+            if (anchor != null) {
+                val (anchorKey, savedOffset) = anchor
+                val currentVisible = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == anchorKey }
+                if (currentVisible != null && kotlin.math.abs(currentVisible.offset - savedOffset) <= 2) {
+                    return@LaunchedEffect
+                }
+                val turnIndex = turns.indexOfFirst { it.key == anchorKey }
+                if (turnIndex >= 0) {
+                    val headerCount = if (hasMoreOlder && session != null) 1 else 0
+                    val targetIndex = headerCount + turnIndex
+                    if (savedOffset <= 0) {
+                        listState.scrollToItem(targetIndex, -savedOffset)
+                    } else {
+                        listState.scrollToItem(targetIndex, 0)
+                        listState.scrollBy(-savedOffset.toFloat())
+                    }
+                }
+            }
+            return@LaunchedEffect
+        }
         val totalItems = turns.size +
             (if (hasMoreOlder && session != null) 1 else 0) +
             (if (liveState?.plan != null) 1 else 0) +
@@ -958,6 +1040,33 @@ fun SessionChatScreen(
             (if (pendingDraft != null) 1 else 0)
         if (totalItems > 0) {
             listState.scrollToItem(totalItems - 1)
+            if (!loading) {
+                initialScrollSettled = true
+            }
+        }
+    }
+
+    LaunchedEffect(navKey, session?.id) {
+        snapshotFlow {
+            val nearTop = listState.firstVisibleItemIndex == 0 ||
+                (listState.firstVisibleItemIndex == 1 && listState.firstVisibleItemScrollOffset <= 120)
+            val scrollable = listState.canScrollForward
+            Triple(nearTop, scrollable, listState.firstVisibleItemIndex > 1)
+        }.distinctUntilChanged().collect { (nearTop, scrollable, awayFromTop) ->
+            if (awayFromTop) {
+                olderAutoLoadBlocked = false
+            } else if (
+                nearTop &&
+                scrollable &&
+                initialScrollSettled &&
+                hasMoreOlder &&
+                !loading &&
+                !loadingOlder &&
+                !olderAutoLoadBlocked &&
+                pendingOlderAnchor == null
+            ) {
+                loadOlderMessages()
+            }
         }
     }
 
@@ -1065,33 +1174,7 @@ fun SessionChatScreen(
                                             modifier = Modifier.size(22.dp)
                                         )
                                     } else {
-                                        TextButton(onClick = {
-                                            val currentId = session?.id.orEmpty()
-                                            val firstSeq = messages.firstOrNull()?.sequence.orEmpty()
-                                            if (currentId.isBlank() || firstSeq.isBlank() || loadingOlder) return@TextButton
-                                            scope.launch {
-                                                loadingOlder = true
-                                                try {
-                                                    val older = withContext(Dispatchers.IO) {
-                                                        MassOpenApiClient.listMessages(
-                                                            baseUrl = baseUrl,
-                                                            token = token,
-                                                            spaceId = spaceId,
-                                                            sessionId = currentId,
-                                                            beforeSequence = firstSeq,
-                                                            limit = 50
-                                                        )
-                                                    }
-                                                    val existing = messages.map { it.id }.toSet()
-                                                    messages = older.items.filterNot { it.id in existing } + messages
-                                                    hasMoreOlder = older.hasMore
-                                                } catch (t: Throwable) {
-                                                    errorMessage = t.message ?: "加载历史消息失败"
-                                                } finally {
-                                                    loadingOlder = false
-                                                }
-                                            }
-                                        }) {
+                                        TextButton(onClick = { loadOlderMessages() }) {
                                             Text("加载更早的消息", color = MassColors.AccentText, fontSize = 12.sp)
                                         }
                                     }

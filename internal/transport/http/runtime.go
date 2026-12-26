@@ -62,6 +62,10 @@ type forceStaleCanceller interface {
 	CancelRuntimeRunWithOptions(context.Context, string, string, string, bool) (run.View, error)
 }
 
+type turnMessagesReader interface {
+	RuntimeMessagesBeforeTurns(context.Context, string, string, string, int64, int) ([]run.MessageView, bool, error)
+}
+
 type runResponse struct {
 	run.View
 	BaseSnapshotID    *string `json:"base_workspace_snapshot_id,omitempty"`
@@ -411,26 +415,78 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		}
 		space, session := r.PathValue("space_id"), r.PathValue("session_id")
 		beforeSequence := r.URL.Query().Get("before_sequence")
+		turnLimitRaw := r.URL.Query().Get("turn_limit")
 		var items []run.MessageView
-		if beforeSequence != "" {
+		var more bool
+		if turnLimitRaw != "" {
+			turnLimit, parseErr := strconv.Atoi(turnLimitRaw)
+			if parseErr != nil || turnLimit < 1 || turnLimit > 50 || beforeSequence == "" || r.URL.Query().Has("after_sequence") {
+				return storage.ErrInvalid
+			}
+			before, parseErr := agui.ParseCursor(beforeSequence)
+			if parseErr != nil {
+				return storage.ErrInvalid
+			}
+			if reader, ok := runtime.Repo.(turnMessagesReader); ok {
+				items, more, err = reader.RuntimeMessagesBeforeTurns(r.Context(), u.ID, space, session, before, turnLimit)
+				if err != nil {
+					return err
+				}
+			} else {
+				const batchSize = 100
+				cursor := before
+				var collected []run.MessageView
+				var exhausted bool
+				for {
+					batch, batchErr := runtime.Repo.RuntimeMessagesBefore(r.Context(), u.ID, space, session, cursor, batchSize)
+					if batchErr != nil {
+						return batchErr
+					}
+					batchMore := len(batch) > batchSize
+					if batchMore {
+						batch = batch[:batchSize]
+					}
+					if len(batch) == 0 {
+						exhausted = true
+						break
+					}
+					collected = append(collected, batch...)
+					cursor = batch[len(batch)-1].Sequence
+					chron := slices.Clone(collected)
+					slices.Reverse(chron)
+					selected, hasOlder := run.SelectTurnsBefore(chron, before, turnLimit)
+					if hasOlder || !batchMore {
+						items = selected
+						more = hasOlder || batchMore
+						exhausted = true
+						break
+					}
+				}
+				if !exhausted {
+					slices.Reverse(collected)
+					items, more = run.SelectTurnsBefore(collected, before, turnLimit)
+				}
+			}
+		} else if beforeSequence != "" {
 			before, parseErr := agui.ParseCursor(beforeSequence)
 			if parseErr != nil || r.URL.Query().Has("after_sequence") {
 				return storage.ErrInvalid
 			}
 			items, err = runtime.Repo.RuntimeMessagesBefore(r.Context(), u.ID, space, session, before, limit)
-		} else {
-			items, err = svc.Repo.RuntimeMessages(r.Context(), u.ID, space, session, after, limit)
-		}
-		if err != nil {
-			return err
-		}
-		more := len(items) == limit
-		if beforeSequence != "" {
+			if err != nil {
+				return err
+			}
 			more = len(items) > limit
 			if more {
 				items = items[:limit]
 			}
 			slices.Reverse(items)
+		} else {
+			items, err = svc.Repo.RuntimeMessages(r.Context(), u.ID, space, session, after, limit)
+			if err != nil {
+				return err
+			}
+			more = len(items) == limit
 		}
 		type item struct {
 			run.MessageView

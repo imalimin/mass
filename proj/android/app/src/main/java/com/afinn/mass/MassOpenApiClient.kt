@@ -401,15 +401,26 @@ object MassOpenApiClient {
         }
     }
 
+    private const val HISTORY_FALLBACK_LIMIT = 100
+    private const val MAX_TURN_FALLBACK_PAGES = 6
+
     fun listMessages(
         baseUrl: String,
         token: String,
         spaceId: String,
         sessionId: String,
         beforeSequence: String = "0",
-        limit: Int = 50
+        limit: Int = 50,
+        turnLimit: Int? = null
     ): MessagesPage {
-        val query = "?before_sequence=${enc(beforeSequence)}&limit=$limit"
+        val params = buildList {
+            add("before_sequence=${enc(beforeSequence)}")
+            if (turnLimit != null && turnLimit > 0) {
+                add("turn_limit=$turnLimit")
+            }
+            add("limit=$limit")
+        }.joinToString("&")
+        val query = "?$params"
         val json = requestJson(
             baseUrl = baseUrl,
             token = token,
@@ -428,6 +439,29 @@ object MassOpenApiClient {
             items = items,
             nextAfter = json.optString("next_after"),
             hasMore = json.optBoolean("has_more", false)
+        )
+    }
+
+    fun listMessagesByTurns(
+        baseUrl: String,
+        token: String,
+        spaceId: String,
+        sessionId: String,
+        beforeSequence: String = "0",
+        turnLimit: Int = 5
+    ): MessagesPage = loadMessageTurns(
+        turnLimit = turnLimit,
+        initialBeforeSequence = beforeSequence,
+        maxFallbackPages = MAX_TURN_FALLBACK_PAGES
+    ) { cursor ->
+        listMessages(
+            baseUrl = baseUrl,
+            token = token,
+            spaceId = spaceId,
+            sessionId = sessionId,
+            beforeSequence = cursor,
+            limit = HISTORY_FALLBACK_LIMIT,
+            turnLimit = turnLimit
         )
     }
 

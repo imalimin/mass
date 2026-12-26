@@ -84,6 +84,31 @@ const toolStatuses: Record<string, string> = {
 const isActive = (status?: string) => status === 'queued' || status === 'running'
 const isNonTerminal = (status?: string) => isActive(status) || status === 'waiting_input'
 const atBottom = (viewport: HTMLElement) => viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 56
+const AUTO_LOAD_TOP_PX = 80
+const PREPEND_SETTLE_MS = 1500
+const captureTurnAnchor = (node: HTMLElement, body: HTMLElement): { key: string; offsetInContent: number } | null => {
+  const viewTop = node.getBoundingClientRect().top
+  const bodyTop = body.getBoundingClientRect().top
+  const nodes = body.querySelectorAll<HTMLElement>('[data-turn-key]')
+  for (const el of nodes) {
+    const rect = el.getBoundingClientRect()
+    if (rect.bottom > viewTop + 1) {
+      const key = el.dataset.turnKey
+      if (key) return { key, offsetInContent: rect.top - bodyTop }
+    }
+  }
+  const first = nodes[0]
+  if (first?.dataset.turnKey) {
+    return { key: first.dataset.turnKey, offsetInContent: first.getBoundingClientRect().top - bodyTop }
+  }
+  return null
+}
+const findTurnElement = (body: HTMLElement, key: string): HTMLElement | null => {
+  for (const el of body.querySelectorAll<HTMLElement>('[data-turn-key]')) {
+    if (el.dataset.turnKey === key) return el
+  }
+  return null
+}
 
 export type ConversationWorkspaceState = { sessionID: string; busy: boolean; committedSnapshotID: string }
 
@@ -109,7 +134,13 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
   const sessionKey = ['private', space, sessionID], runsKey = [...sessionKey, 'runs'], messagesKey = [...sessionKey, 'messages']
   const viewport = useRef<HTMLDivElement>(null), content = useRef<HTMLDivElement>(null), follow = useRef(true)
   const [showJump, setShowJump] = useState(false)
-  const olderScroll = useRef<{ top: number; height: number; pageCount: number } | null>(null)
+  const olderAnchor = useRef<{ key: string; offsetInContent: number; pageCount: number; phase: 'fetching' | 'settling'; settleUntil: number } | null>(null)
+  const programmaticScrollTop = useRef<number | null>(null)
+  const initialBottomSettled = useRef(false)
+  const loadingOlderRef = useRef(false)
+  const olderErrorBlocked = useRef(false)
+  const lastScrollTop = useRef(0)
+  const prevRunState = useRef<{ id?: string; ended: boolean } | null>(null)
   const composer = useRef<HTMLTextAreaElement>(null), fileInput = useRef<HTMLInputElement>(null)
   const requestKey = useRef<{ text: string; files: File[]; version?: string; key: string } | null>(null)
   const initialAttempted = useRef(false)
@@ -194,7 +225,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
   const messages = useInfiniteQuery({
     queryKey: messagesKey,
     initialPageParam: '0',
-    queryFn: ({ signal, pageParam }) => request<Schema['RuntimeMessages']>(`${sessionURL}/messages?before_sequence=${pageParam}&limit=20`, 'GET', undefined, signal),
+    queryFn: ({ signal, pageParam }) => request<Schema['RuntimeMessages']>(`${sessionURL}/messages?before_sequence=${pageParam}&turn_limit=5`, 'GET', undefined, signal),
     getNextPageParam: page => page.has_more ? page.items[0]?.sequence : undefined,
     enabled: ownsSession,
   })
@@ -215,14 +246,20 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     client.setQueryData(['private', space, 'run', runID, 'plan'], liveState.plan)
   }, [client, space, runID, ended, liveState?.plan])
   useEffect(() => {
-    if (!runID) return
+    if (!runs.isSuccess) return
+    const prev = prevRunState.current
+    prevRunState.current = { id: runID, ended }
+    // Skip the first hydration when opening a session so we do not trigger a
+    // redundant second /messages fetch immediately after initial load.
+    if (!prev || !runID) return
+    if (prev.id === runID && prev.ended === ended) return
     void client.invalidateQueries({ queryKey: ['private', space, sessionID, 'messages'] })
     if (ended) {
       void client.invalidateQueries({ queryKey: ['private', space, sessionID, 'session'] })
       void client.invalidateQueries({ queryKey: ['private', space, 'sessions', agent.id] })
       void client.invalidateQueries({ queryKey: ['private', space, sessionID, 'workspace-files'] })
     }
-  }, [client, space, sessionID, agent.id, runID, ended])
+  }, [client, space, sessionID, agent.id, runs.isSuccess, runID, ended])
 
   const [fileError, setFileError] = useState('')
   const [draggingImages, setDraggingImages] = useState(false)
@@ -416,33 +453,106 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
   }
   const jumpToLatest = () => {
     follow.current = true
-    if (viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight
+    olderAnchor.current = null
+    if (viewport.current) {
+      viewport.current.scrollTop = viewport.current.scrollHeight
+      programmaticScrollTop.current = viewport.current.scrollTop
+      lastScrollTop.current = viewport.current.scrollTop
+    }
     setShowJump(false)
   }
   const pageCount = messages.data?.pages.length ?? 0
+  const reconcileOlderAnchor = (
+    node: HTMLElement,
+    body: HTMLElement,
+    anchor: { key: string; offsetInContent: number },
+  ): number | null => {
+    const el = findTurnElement(body, anchor.key)
+    if (!el) return null
+    const nextOffset = el.getBoundingClientRect().top - body.getBoundingClientRect().top
+    const delta = nextOffset - anchor.offsetInContent
+    if (Math.abs(delta) > 0.5) {
+      node.scrollTop = Math.max(0, node.scrollTop + delta)
+      programmaticScrollTop.current = node.scrollTop
+      lastScrollTop.current = node.scrollTop
+    }
+    return nextOffset
+  }
   const loadOlder = async () => {
-    const node = viewport.current
-    if (!node || messages.isFetching) return
-    olderScroll.current = { top: node.scrollTop, height: node.scrollHeight, pageCount }
+    const node = viewport.current, body = content.current
+    if (!node || !body || loadingOlderRef.current || messages.isFetching || !messages.hasNextPage) return
+    loadingOlderRef.current = true
+    olderErrorBlocked.current = false
+    const anchor = captureTurnAnchor(node, body)
+    olderAnchor.current = anchor ? { ...anchor, pageCount, phase: 'fetching', settleUntil: 0 } : null
     follow.current = false
-    const result = await messages.fetchNextPage({ cancelRefetch: false })
-    if (result.isError || result.data?.pages.length === pageCount) olderScroll.current = null
+    try {
+      const result = await messages.fetchNextPage({ cancelRefetch: false })
+      if (result.isError) {
+        olderAnchor.current = null
+        olderErrorBlocked.current = true
+      } else if (result.data?.pages.length === pageCount) {
+        olderAnchor.current = null
+      }
+    } finally {
+      loadingOlderRef.current = false
+    }
   }
   useLayoutEffect(() => {
-    const node = viewport.current, older = olderScroll.current
-    if (node && older && older.pageCount !== pageCount) {
-      node.scrollTop = older.top + node.scrollHeight - older.height
-      olderScroll.current = null
+    const node = viewport.current, body = content.current, anchor = olderAnchor.current
+    if (node && body && anchor && anchor.phase === 'fetching' && anchor.pageCount !== pageCount) {
+      if (follow.current) {
+        node.scrollTop = node.scrollHeight
+        programmaticScrollTop.current = node.scrollTop
+        lastScrollTop.current = node.scrollTop
+        olderAnchor.current = null
+        return
+      }
+      const nextOffset = reconcileOlderAnchor(node, body, anchor)
+      olderAnchor.current = nextOffset === null ? null : {
+        key: anchor.key,
+        offsetInContent: nextOffset,
+        pageCount,
+        phase: 'settling',
+        settleUntil: performance.now() + PREPEND_SETTLE_MS,
+      }
     }
   }, [pageCount])
   useLayoutEffect(() => {
+    const node = viewport.current
+    if (!node || !follow.current || pageCount === 0) return
+    node.scrollTop = node.scrollHeight
+    programmaticScrollTop.current = node.scrollTop
+    lastScrollTop.current = node.scrollTop
+    initialBottomSettled.current = true
+  }, [sessionID, ownsSession, pageCount])
+  useLayoutEffect(() => {
     const node = viewport.current, body = content.current
     if (!node || !body) return
-    const observer = new ResizeObserver(() => { if (follow.current) node.scrollTop = node.scrollHeight })
+    const observer = new ResizeObserver(() => {
+      if (follow.current) {
+        node.scrollTop = node.scrollHeight
+        programmaticScrollTop.current = node.scrollTop
+        lastScrollTop.current = node.scrollTop
+        if (pageCount > 0) initialBottomSettled.current = true
+        return
+      }
+      const anchor = olderAnchor.current
+      if (anchor?.phase === 'settling') {
+        if (performance.now() < anchor.settleUntil) {
+          const nextOffset = reconcileOlderAnchor(node, body, anchor)
+          if (nextOffset !== null) {
+            anchor.offsetInContent = nextOffset
+          }
+        } else {
+          olderAnchor.current = null
+        }
+      }
+    })
     observer.observe(body)
     observer.observe(node)
     return () => observer.disconnect()
-  }, [sessionID, ownsSession])
+  }, [sessionID, ownsSession, pageCount])
   useLayoutEffect(() => {
     const node = composer.current
     if (!node) return
@@ -452,27 +562,31 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     node.style.overflowY = node.scrollHeight > COMPOSER_MAX_HEIGHT ? 'auto' : 'hidden'
   }, [text, sessionID, ownsSession])
 
+  const historyPending = !!sessionID && messages.isPending
   const history = messages.data?.pages.slice().reverse().flatMap(page => page.items) ?? []
   const runsByOrigin = new Map(sorted.map(run => [run.user_event_id, run.id]))
   const runsByID = new Map(sorted.map(run => [run.id, run]))
   const turns: Turn[] = []
-  for (const message of history) {
-    const id = message.run_id || runsByOrigin.get(message.source_event_id)
-    let turn = turns.at(-1)
-    if (!turn || !id || turn.runID !== id || message.role === 'user') {
-      turn = { key: id ?? message.id, runID: id, assistant: [] }
-      turns.push(turn)
+  if (!historyPending) {
+    for (const message of history) {
+      const id = message.run_id || runsByOrigin.get(message.source_event_id)
+      let turn = turns.at(-1)
+      if (!turn || !id || turn.runID !== id || message.role === 'user') {
+        turn = { key: id ?? message.id, runID: id, assistant: [] }
+        turns.push(turn)
+      }
+      if (message.role === 'user') turn.user = message
+      else turn.assistant.push(message)
     }
-    if (message.role === 'user') turn.user = message
-    else turn.assistant.push(message)
+    const showAcceptedHere = accepted && !history.some(m => m.source_event_id === accepted.run.user_event_id)
+    if (showAcceptedHere && !turns.some(turn => turn.runID === accepted.run.id)) {
+      turns.push({ key: accepted.run.id, runID: accepted.run.id, assistant: [] })
+    }
+    if (latest && !turns.some(turn => turn.runID === latest.id)) {
+      turns.push({ key: latest.id, runID: latest.id, assistant: [] })
+    }
   }
-  const showAccepted = accepted && !history.some(m => m.source_event_id === accepted.run.user_event_id)
-  if (showAccepted && !turns.some(turn => turn.runID === accepted.run.id)) {
-    turns.push({ key: accepted.run.id, runID: accepted.run.id, assistant: [] })
-  }
-  if (latest && !turns.some(turn => turn.runID === latest.id)) {
-    turns.push({ key: latest.id, runID: latest.id, assistant: [] })
-  }
+  const showAccepted = !historyPending && !!accepted && !history.some(m => m.source_event_id === accepted.run.user_event_id)
   const pending = submit.isPending ? submit.variables : undefined
   const liveMessage = liveState?.messages.some(m => m.text && !m.closed)
   const errors = [runs.error, current.error, remoteActive ? remoteSnapshot.error : null, messages.error, publishedVersions.error, debugSnapshots.error, submit.error, cancel.error, workspaceAction.error].filter(Boolean)
@@ -513,9 +627,44 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
       </div>
     </header>
     <div className="conversation-body" ref={viewport} tabIndex={0} aria-label="对话记录" onScroll={event => {
-      const bottom = atBottom(event.currentTarget)
+      const node = event.currentTarget
+      if (programmaticScrollTop.current !== null && Math.abs(node.scrollTop - programmaticScrollTop.current) <= 2) {
+        programmaticScrollTop.current = null
+        lastScrollTop.current = node.scrollTop
+        if (follow.current) {
+          if (!atBottom(node)) {
+            node.scrollTop = node.scrollHeight
+            programmaticScrollTop.current = node.scrollTop
+            lastScrollTop.current = node.scrollTop
+          }
+          setShowJump(false)
+        } else {
+          setShowJump(!atBottom(node))
+        }
+        return
+      }
+      programmaticScrollTop.current = null
+      const bottom = atBottom(node)
+      const prevTop = lastScrollTop.current
+      lastScrollTop.current = node.scrollTop
       follow.current = bottom
       setShowJump(!bottom)
+      if (bottom && olderAnchor.current?.phase !== 'fetching') {
+        olderAnchor.current = null
+      }
+      if (node.scrollTop > AUTO_LOAD_TOP_PX) {
+        olderErrorBlocked.current = false
+      } else if (
+        initialBottomSettled.current
+        && !bottom
+        && node.scrollTop < prevTop
+        && messages.hasNextPage
+        && !messages.isFetching
+        && !loadingOlderRef.current
+        && !olderErrorBlocked.current
+      ) {
+        void loadOlder()
+      }
     }}>
       <div className="conversation-content chat-history" ref={content}>
         {messages.hasNextPage && <div className="older-messages">
@@ -533,7 +682,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
           const run = runID ? (isLatest ? currentRun : runsByID.get(runID)) : undefined
           const previous = runID && !isLatest ? runsByID.get(runID) : undefined
           const draft = showAccepted && accepted.run.id === runID ? accepted : undefined
-          return <div key={key}>
+          return <div key={key} data-turn-key={key}>
             {user && (user.content || !!user.attachments?.length) && <ChatMessage role="user" text={user.content} attachments={user.attachments} space={space} sessionID={sessionID}
               contentID={user.truncated ? user.content_id : undefined} timestamp={run?.created_at} />}
             {draft && <ChatMessage role="user" text={draft.text} attachments={draft.attachments} space={space} sessionID={sessionID} timestamp={draft.run.created_at} />}
@@ -545,7 +694,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
             </div>}
           </div>
         })}
-        {latest && <>
+        {!historyPending && latest && <>
           <RunActivity key={latest.id} state={liveState} />
           {!readOnly && waiting && pendingInteraction && (
             <AskUserCard

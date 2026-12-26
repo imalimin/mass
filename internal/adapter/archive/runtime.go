@@ -1331,3 +1331,16 @@ func (r *Runtime) RuntimeMessagesBefore(ctx context.Context, actor, space, sessi
 	slices.Reverse(items)
 	return items[:min(limit+1, len(items))], nil
 }
+
+func (r *Runtime) RuntimeMessagesBeforeTurns(ctx context.Context, actor, space, session string, before int64, turnLimit int) ([]run.MessageView, bool, error) {
+	if before < 0 || turnLimit < 1 || turnLimit > 50 {
+		return nil, false, storage.ErrInvalid
+	}
+	s, err := r.memberSession(ctx, actor, space, session)
+	if err != nil {
+		return nil, false, err
+	}
+	defer s.Unlock()
+	items, hasMore := run.SelectTurnsBefore(r.sessionViews(s, ""), before, turnLimit)
+	return items, hasMore, nil
+}

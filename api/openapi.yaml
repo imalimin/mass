@@ -3850,6 +3850,13 @@ paths:
             type: integer
             minimum: 1
             maximum: 100
+        - name: turn_limit
+          in: query
+          description: Return up to this many complete conversation turns before before_sequence (requires before_sequence, cannot be combined with after_sequence). When set, takes precedence over limit so a turn's intermediate steps are never split across pages.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
       responses:
         '200':
           description: Successful operation.

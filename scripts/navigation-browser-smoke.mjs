@@ -22,7 +22,8 @@ const skillMarkdown = '# Report writer\n\n- **Weekly highlights**\n'
 const runs = ['run-one', 'run-two'].map((id, i) => ({ id, session_id: 'session-one', created_at: `2026-10-25T00:00:0${i}Z`, status: 'succeeded', usage, error: '', workspace_snapshot_id: '' }))
 const messages = Array.from({ length: 32 }, (_, index) => {
   const sequence = String(index + 1)
-  return { id: `message-${sequence}`, run_id: '', source_event_id: `event-${sequence}`, sequence, role: index % 2 ? 'assistant' : 'user', content: `会话消息 ${sequence}`, truncated: false }
+  const turn = Math.floor(index / 4) + 1
+  return { id: `message-${sequence}`, run_id: `run-turn-${turn}`, source_event_id: `event-${sequence}`, sequence, role: index % 4 === 0 ? 'user' : 'assistant', content: `会话消息 ${sequence}`, truncated: false }
 })
 const pageOf = items => ({ items, next_cursor: null, has_more: false, next_after: '0' })
 const dataset = { id: 'dataset-fixture', name: '回归评测集', version: 2, case_count: 1, saved_at: '2026-10-28T09:08:07Z',
@@ -154,7 +155,19 @@ const server = createServer(async (req, res) => {
     if (path.endsWith('/sessions')) return json(pageOf(sessions.filter(s => s.space_id === path.split('/')[4] && s.definition_id === path.split('/').at(-2))))
     if (path.endsWith('/messages')) {
       const all = path.includes('session-one') ? messages : [], before = Number(url.searchParams.get('before_sequence'))
-      const eligible = all.filter(m => !before || Number(m.sequence) < before), limit = Number(url.searchParams.get('limit')) || 20
+      const eligible = all.filter(m => !before || Number(m.sequence) < before)
+      const turnLimit = Number(url.searchParams.get('turn_limit'))
+      if (turnLimit > 0) {
+        const spans = []
+        for (let i = 0; i < eligible.length; i++) {
+          const m = eligible[i]
+          if (!spans.length || m.role === 'user' || !m.run_id || spans.at(-1).runID !== m.run_id) spans.push({ start: i, runID: m.run_id })
+        }
+        const hasMore = spans.length > turnLimit
+        const items = hasMore ? eligible.slice(spans[spans.length - turnLimit].start) : eligible
+        return json({ items, has_more: hasMore, next_after: items.at(-1)?.sequence ?? '0' })
+      }
+      const limit = Number(url.searchParams.get('limit')) || 20
       const items = eligible.slice(-limit)
       return json({ items, has_more: eligible.length > limit, next_after: items.at(-1)?.sequence ?? '0' })
     }
@@ -659,7 +672,7 @@ try {
   await page.getByRole('button', { name: '关闭预览', exact: true }).click()
   await expect(page.getByText('会话消息 32', { exact: true })).toBeVisible()
   await expect(page.getByText('会话消息 1', { exact: true })).toHaveCount(0)
-  await page.getByRole('button', { name: '加载更早的消息', exact: true }).click()
+  await page.locator('.conversation-body').evaluate(node => { node.scrollTop = 0 })
   await expect(page.getByText('会话消息 1', { exact: true })).toHaveCount(1)
   await expect(page.locator('.chat-history article').last()).toContainText('会话消息 32')
   await expect(page.getByRole('button', { name: /回到最新消息/ })).toBeVisible()

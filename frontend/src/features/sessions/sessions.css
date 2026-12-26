@@ -362,6 +362,7 @@ button.conversation-copy-id { width: 30px; height: 32px; flex: none; }
   min-width: 0;
   overflow: auto;
   overflow-anchor: none;
+  overscroll-behavior-y: contain;
   scrollbar-gutter: stable;
 }
 .conversation-body:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 12px; }

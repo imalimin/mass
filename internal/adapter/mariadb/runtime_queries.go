@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/imalimin/mass/internal/app/identity"
 	"github.com/imalimin/mass/internal/domain/run"
@@ -176,6 +177,68 @@ func (s *Store) RuntimeMessagesBefore(ctx context.Context, actor, space, session
 		return nil, storage.ErrInvalid
 	}
 	return s.runtimeMessages(ctx, actor, space, session, before, limit+1, true)
+}
+
+func (s *Store) RuntimeMessagesBeforeTurns(ctx context.Context, actor, space, session string, before int64, turnLimit int) (items []run.MessageView, hasMore bool, err error) {
+	if before < 0 || turnLimit < 1 || turnLimit > 50 {
+		return nil, false, storage.ErrInvalid
+	}
+	items = []run.MessageView{}
+	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+		var exists string
+		if e := tx.QueryRowContext(ctx, "SELECT id FROM sessions WHERE space_id=? AND id=?", space, session).Scan(&exists); e != nil {
+			return e
+		}
+		const baseQuery = "SELECT m.id,COALESCE(NULLIF(m.run_id,''),r.id,''),m.role,m.content_id,m.source_event_id,m.sequence,m.complete,m.attachments FROM messages m LEFT JOIN runs r ON r.space_id=m.space_id AND r.user_event_id=m.source_event_id WHERE m.space_id=? AND m.session_id=?"
+		const batchSize = 200
+		cursor := before
+		var collected []run.MessageView
+		for {
+			var (
+				rows *sql.Rows
+				e    error
+			)
+			if cursor == 0 {
+				rows, e = tx.QueryContext(ctx, baseQuery+" ORDER BY m.sequence DESC LIMIT ?", space, session, batchSize)
+			} else {
+				rows, e = tx.QueryContext(ctx, baseQuery+" AND m.sequence<? ORDER BY m.sequence DESC LIMIT ?", space, session, cursor, batchSize)
+			}
+			if e != nil {
+				return e
+			}
+			batchCount := 0
+			for rows.Next() {
+				var m run.MessageView
+				var raw []byte
+				if e = rows.Scan(&m.ID, &m.RunID, &m.Role, &m.ContentID, &m.SourceEventID, &m.Sequence, &m.Complete, &raw); e != nil {
+					rows.Close()
+					return e
+				}
+				if len(raw) > 0 && json.Unmarshal(raw, &m.Attachments) != nil {
+					rows.Close()
+					return storage.ErrIntegrity
+				}
+				collected = append(collected, m)
+				cursor = m.Sequence
+				batchCount++
+			}
+			if e = rows.Err(); e != nil {
+				rows.Close()
+				return e
+			}
+			rows.Close()
+
+			chron := slices.Clone(collected)
+			slices.Reverse(chron)
+			selected, more := run.SelectTurnsBefore(chron, before, turnLimit)
+			if more || batchCount < batchSize {
+				items = selected
+				hasMore = more
+				return nil
+			}
+		}
+	})
+	return
 }
 
 func (s *Store) runtimeMessages(ctx context.Context, actor, space, session string, cursor int64, limit int, descending bool) (items []run.MessageView, err error) {

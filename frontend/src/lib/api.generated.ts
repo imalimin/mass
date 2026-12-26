@@ -6907,6 +6907,8 @@ export interface operations {
                 /** @description Return messages before this sequence, or the latest page when set to 0. Items are in chronological order. When has_more is true, use the first item's sequence for the preceding page. Cannot be combined with after_sequence. */
                 before_sequence?: string;
                 limit?: number;
+                /** @description Return up to this many complete conversation turns before before_sequence (requires before_sequence, cannot be combined with after_sequence). When set, takes precedence over limit so a turn's intermediate steps are never split across pages. */
+                turn_limit?: number;
             };
             header?: never;
             path: {
