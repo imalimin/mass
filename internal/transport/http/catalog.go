@@ -2,7 +2,6 @@ package httptransport
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -297,10 +296,12 @@ func registerCatalog(register func(string, bool, endpoint), registerMedia func(s
 			if kind == "skill" && !debug {
 				registerResourceBearer("GET "+path+"/{version_id}/package", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 					space := r.PathValue("space_id")
-					if err := options.Service.CheckAccess(r.Context(), u.ID, space); err != nil {
+					ctx, release, err := options.Service.WatchSessionAccess(r.Context(), sessionCookieToken(r), u.ID, space)
+					if err != nil {
 						return err
 					}
-					exported, err := svc.ExportSkillVersionPackage(r.Context(), u.ID, space, r.PathValue("id"), r.PathValue("version_id"))
+					defer release()
+					exported, err := svc.ExportSkillVersionPackage(ctx, u.ID, space, r.PathValue("id"), r.PathValue("version_id"))
 					if err != nil {
 						return err
 					}
@@ -319,9 +320,7 @@ func registerCatalog(register func(string, bool, endpoint), registerMedia func(s
 						w.Header().Set("X-Mass-Skill-Version", exported.Label)
 					}
 					w.WriteHeader(200)
-					_ = copyAuthorized(r.Context(), w, exported.File, func(ctx context.Context) error {
-						return options.Service.CheckAccess(ctx, u.ID, space)
-					})
+					_ = copyAuthorized(ctx, w, exported.File)
 					return nil
 				})
 			}
@@ -386,10 +385,12 @@ func registerCatalog(register func(string, bool, endpoint), registerMedia func(s
 		if kind == "agent" {
 			register("GET "+base+"/{id}/package", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 				space := r.PathValue("space_id")
-				if err := options.Service.CheckAccess(r.Context(), u.ID, space); err != nil {
+				ctx, release, err := options.Service.WatchSessionAccess(r.Context(), sessionCookieToken(r), u.ID, space)
+				if err != nil {
 					return err
 				}
-				exported, err := svc.ExportAgentPackage(r.Context(), u.ID, space, r.PathValue("id"))
+				defer release()
+				exported, err := svc.ExportAgentPackage(ctx, u.ID, space, r.PathValue("id"))
 				if err != nil {
 					return err
 				}
@@ -401,9 +402,7 @@ func registerCatalog(register func(string, bool, endpoint), registerMedia func(s
 				w.Header().Set("X-Mass-Agent-Id", exported.AgentID)
 				w.Header().Set("X-Mass-Agent-Name", exported.Name)
 				w.WriteHeader(200)
-				_ = copyAuthorized(r.Context(), w, exported.File, func(ctx context.Context) error {
-					return options.Service.CheckAccess(ctx, u.ID, space)
-				})
+				_ = copyAuthorized(ctx, w, exported.File)
 				return nil
 			})
 			register("PUT "+base+"/{id}/visibility", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {

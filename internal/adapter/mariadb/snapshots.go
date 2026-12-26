@@ -18,8 +18,8 @@ func (s *Store) RunBaseSnapshot(ctx context.Context, snapshot run.Snapshot) (sto
 
 const snapshotColumns = "id,space_id,session_id,source_run_id,COALESCE(base_snapshot_id,''),object_id,manifest_ref,tos_uri,archive_sha256,format_version"
 
-func snapshotInTx(ctx context.Context, tx *sql.Tx, space, id string) (v storage.Snapshot, err error) {
-	err = tx.QueryRowContext(ctx, "SELECT "+snapshotColumns+" FROM workspace_snapshots WHERE space_id=? AND id=?", space, id).Scan(&v.ID, &v.SpaceID, &v.SessionID, &v.SourceRunID, &v.BaseSnapshotID, &v.ObjectID, &v.ManifestRef, &v.URI, &v.SHA256, &v.FormatVersion)
+func snapshotInTx(ctx context.Context, q sqlQuerier, space, id string) (v storage.Snapshot, err error) {
+	err = q.QueryRowContext(ctx, "SELECT "+snapshotColumns+" FROM workspace_snapshots WHERE space_id=? AND id=?", space, id).Scan(&v.ID, &v.SpaceID, &v.SessionID, &v.SourceRunID, &v.BaseSnapshotID, &v.ObjectID, &v.ManifestRef, &v.URI, &v.SHA256, &v.FormatVersion)
 	return
 }
 func saveSnapshot(ctx context.Context, tx *sql.Tx, space, session string, e journal.Proposed, v storage.Snapshot, seq int64) error {
@@ -79,7 +79,7 @@ func snapshotRun(ctx context.Context, tx *sql.Tx, space, session, run string) er
 	return nil
 }
 func (s *Store) Snapshot(ctx context.Context, actor, space, id string) (v storage.Snapshot, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error { var e error; v, e = snapshotInTx(ctx, tx, space, id); return e })
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error { var e error; v, e = snapshotInTx(ctx, q, space, id); return e })
 	return
 }
 func (s *Store) SnapshotBase(ctx context.Context, actor, space, session, run string) (base string, err error) {
@@ -104,8 +104,8 @@ func (s *Store) SnapshotBase(ctx context.Context, actor, space, session, run str
 	return
 }
 func (s *Store) SnapshotEvent(ctx context.Context, actor, space, session, eventID string) (v storage.Snapshot, found bool, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		e := tx.QueryRowContext(ctx, "SELECT "+snapshotColumns+" FROM workspace_snapshots WHERE space_id=? AND session_id=? AND source_event_id=?", space, session, eventID).Scan(&v.ID, &v.SpaceID, &v.SessionID, &v.SourceRunID, &v.BaseSnapshotID, &v.ObjectID, &v.ManifestRef, &v.URI, &v.SHA256, &v.FormatVersion)
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
+		e := q.QueryRowContext(ctx, "SELECT "+snapshotColumns+" FROM workspace_snapshots WHERE space_id=? AND session_id=? AND source_event_id=?", space, session, eventID).Scan(&v.ID, &v.SpaceID, &v.SessionID, &v.SourceRunID, &v.BaseSnapshotID, &v.ObjectID, &v.ManifestRef, &v.URI, &v.SHA256, &v.FormatVersion)
 		found = e == nil
 		if e == sql.ErrNoRows {
 			return nil

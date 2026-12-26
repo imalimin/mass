@@ -52,7 +52,7 @@ func datasetRow(scan func(...any) error) (v evaluation.Dataset, err error) {
 const datasetColumns = "space_id,id,version,name,saved_at,cases"
 
 func (s *Store) EvaluationDataset(ctx context.Context, actor, space, id string, version int64) (v evaluation.Dataset, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		query := "SELECT " + datasetColumns + " FROM evaluation_datasets WHERE space_id=? AND id=?"
 		args := []any{space, id}
 		if version > 0 {
@@ -60,15 +60,15 @@ func (s *Store) EvaluationDataset(ctx context.Context, actor, space, id string, 
 			args = append(args, version)
 		}
 		var e error
-		v, e = datasetRow(tx.QueryRowContext(ctx, query+" ORDER BY version DESC LIMIT 1", args...).Scan)
+		v, e = datasetRow(q.QueryRowContext(ctx, query+" ORDER BY version DESC LIMIT 1", args...).Scan)
 		return e
 	})
 	return
 }
 func (s *Store) EvaluationDatasets(ctx context.Context, actor, space string, q identity.Query) (items []evaluation.Dataset, err error) {
 	items = []evaluation.Dataset{}
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		rows, e := tx.QueryContext(ctx, "SELECT d.space_id,d.id,d.version,d.name,d.saved_at,JSON_LENGTH(d.cases) FROM evaluation_datasets d JOIN (SELECT id,MAX(version) AS version FROM evaluation_datasets WHERE space_id=? AND id>? GROUP BY id ORDER BY id LIMIT ?) latest ON latest.id=d.id AND latest.version=d.version WHERE d.space_id=? ORDER BY d.id", space, q.After, q.Limit, space)
+	err = s.scopedRead(ctx, actor, space, false, func(qr sqlQuerier) error {
+		rows, e := qr.QueryContext(ctx, "SELECT d.space_id,d.id,d.version,d.name,d.saved_at,JSON_LENGTH(d.cases) FROM evaluation_datasets d JOIN (SELECT id,MAX(version) AS version FROM evaluation_datasets WHERE space_id=? AND id>? GROUP BY id ORDER BY id LIMIT ?) latest ON latest.id=d.id AND latest.version=d.version WHERE d.space_id=? ORDER BY d.id", space, q.After, q.Limit, space)
 		if e != nil {
 			return e
 		}
@@ -97,9 +97,9 @@ func experimentRow(scan func(...any) error) (v evaluation.Experiment, err error)
 	return
 }
 func (s *Store) FindEvaluationRequest(ctx context.Context, actor, space, key, digest string) (v evaluation.Experiment, found bool, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var e error
-		v, e = experimentRow(tx.QueryRowContext(ctx, "SELECT "+experimentColumns+experimentFrom+" WHERE e.space_id=? AND e.actor_id=? AND e.idempotency_key=?", space, actor, key).Scan)
+		v, e = experimentRow(q.QueryRowContext(ctx, "SELECT "+experimentColumns+experimentFrom+" WHERE e.space_id=? AND e.actor_id=? AND e.idempotency_key=?", space, actor, key).Scan)
 		if errors.Is(e, sql.ErrNoRows) {
 			return nil
 		}
@@ -145,9 +145,9 @@ func (s *Store) CreateEvaluationExperiment(ctx context.Context, in evaluation.Ex
 	return
 }
 func (s *Store) EvaluationExperiment(ctx context.Context, actor, space, id string) (v evaluation.Experiment, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var e error
-		v, e = experimentRow(tx.QueryRowContext(ctx, "SELECT "+experimentColumns+experimentFrom+" WHERE e.space_id=? AND e.id=?", space, id).Scan)
+		v, e = experimentRow(q.QueryRowContext(ctx, "SELECT "+experimentColumns+experimentFrom+" WHERE e.space_id=? AND e.id=?", space, id).Scan)
 		return e
 	})
 	return
@@ -170,8 +170,8 @@ func (s *Store) CompletedEvaluationExperiments(ctx context.Context, actor, space
 
 func (s *Store) evaluationExperimentRows(ctx context.Context, actor, space, filter string, args ...any) (items []evaluation.Experiment, err error) {
 	items = []evaluation.Experiment{}
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		rows, e := tx.QueryContext(ctx, "SELECT "+experimentColumns+experimentFrom+" WHERE "+filter, args...)
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
+		rows, e := q.QueryContext(ctx, "SELECT "+experimentColumns+experimentFrom+" WHERE "+filter, args...)
 		if e != nil {
 			return e
 		}

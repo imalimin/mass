@@ -67,20 +67,26 @@ func journalQuery(r *http.Request) (int64, *int64, int, error) {
 	return after, through, limit, nil
 }
 
-// After headers, a failed authorization stops bytes instead of appending JSON
-// to the download. The client can recheck access using the ordinary API.
-func copyAuthorized(ctx context.Context, w io.Writer, r io.Reader, check func(context.Context) error) error {
+func sessionCookieToken(r *http.Request) string {
+	c, err := r.Cookie("mass_session")
+	if err != nil {
+		return ""
+	}
+	return c.Value
+}
+
+// After headers, a cancelled context (from client disconnect or in-process
+// revocation) stops bytes instead of appending JSON to the download. The
+// client can recheck access using the ordinary API.
+func copyAuthorized(ctx context.Context, w io.Writer, r io.Reader) error {
 	buffer := make([]byte, 32<<10)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := check(ctx); err != nil {
-			return err
-		}
 		n, err := r.Read(buffer)
 		if n > 0 {
-			if e := check(ctx); e != nil {
+			if e := ctx.Err(); e != nil {
 				return e
 			}
 			if _, e := w.Write(buffer[:n]); e != nil {

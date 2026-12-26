@@ -13,9 +13,9 @@ import (
 	"github.com/imalimin/mass/internal/journal"
 )
 
-func findRuntimeRequest(ctx context.Context, tx *sql.Tx, actor, space, operation, key, digest string) (session, id string, found bool, err error) {
+func findRuntimeRequest(ctx context.Context, q sqlQuerier, actor, space, operation, key, digest string) (session, id string, found bool, err error) {
 	var hash string
-	err = tx.QueryRowContext(ctx, "SELECT session_id,COALESCE(run_id,''),request_digest FROM runtime_requests WHERE space_id=? AND actor_id=? AND operation=? AND request_key=?", space, actor, operation, key).Scan(&session, &id, &hash)
+	err = q.QueryRowContext(ctx, "SELECT session_id,COALESCE(run_id,''),request_digest FROM runtime_requests WHERE space_id=? AND actor_id=? AND operation=? AND request_key=?", space, actor, operation, key).Scan(&session, &id, &hash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", false, nil
 	}
@@ -28,9 +28,9 @@ func findRuntimeRequest(ctx context.Context, tx *sql.Tx, actor, space, operation
 	return session, id, true, nil
 }
 func (s *Store) FindRuntimeRequest(ctx context.Context, actor, space, operation, key, digest string) (session, id string, found bool, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var e error
-		session, id, found, e = findRuntimeRequest(ctx, tx, actor, space, operation, key, digest)
+		session, id, found, e = findRuntimeRequest(ctx, q, actor, space, operation, key, digest)
 		return e
 	})
 	return
@@ -70,23 +70,23 @@ func scanSession(scan func(...any) error) (v run.Session, err error) {
 	return
 }
 func (s *Store) RuntimeSession(ctx context.Context, actor, space, id string) (v run.Session, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var e error
-		v, e = scanSession(tx.QueryRowContext(ctx, "SELECT "+sessionColumns+" FROM sessions s LEFT JOIN content_objects o ON o.space_id=s.space_id AND o.id=s.definition_ref WHERE s.space_id=? AND s.id=? AND s.definition_ref IS NOT NULL", space, id).Scan)
+		v, e = scanSession(q.QueryRowContext(ctx, "SELECT "+sessionColumns+" FROM sessions s LEFT JOIN content_objects o ON o.space_id=s.space_id AND o.id=s.definition_ref WHERE s.space_id=? AND s.id=? AND s.definition_ref IS NOT NULL", space, id).Scan)
 		return e
 	})
 	return
 }
 func (s *Store) RuntimeSessions(ctx context.Context, actor, space, agent string, q identity.Query) (items []run.Session, err error) {
 	items = []run.Session{}
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(qr sqlQuerier) error {
 		query := "SELECT " + sessionColumns + " FROM sessions s JOIN content_objects o ON o.space_id=s.space_id AND o.id=s.definition_ref WHERE s.space_id=? AND s.id>?"
 		args := []any{space, q.After}
 		if agent != "" {
 			query += " AND s.definition_id=?"
 			args = append(args, agent)
 		}
-		rows, e := tx.QueryContext(ctx, query+" ORDER BY s.id LIMIT ?", append(args, q.Limit)...)
+		rows, e := qr.QueryContext(ctx, query+" ORDER BY s.id LIMIT ?", append(args, q.Limit)...)
 		if e != nil {
 			return e
 		}
@@ -105,9 +105,9 @@ func (s *Store) RuntimeSessions(ctx context.Context, actor, space, agent string,
 
 const runColumns = "snapshot,status,cancel_requested,COALESCE(final_response_event_id,''),error_code,snapshot_error,COALESCE(workspace_snapshot_id,''),started_at,finished_at,heartbeat_at,COALESCE(owner_id,''),trace_uploaded_at IS NOT NULL"
 
-func runInTx(ctx context.Context, tx *sql.Tx, space, id string) (v run.View, err error) {
+func runInTx(ctx context.Context, q sqlQuerier, space, id string) (v run.View, err error) {
 	var raw []byte
-	err = tx.QueryRowContext(ctx, "SELECT "+runColumns+" FROM runs WHERE space_id=? AND id=? AND snapshot IS NOT NULL", space, id).Scan(&raw, &v.Status, &v.CancelRequested, &v.FinalResponseEventID, &v.Error, &v.SnapshotError, &v.WorkspaceSnapshotID, &v.StartedAt, &v.FinishedAt, &v.HeartbeatAt, &v.OwnerID, &v.TraceUploaded)
+	err = q.QueryRowContext(ctx, "SELECT "+runColumns+" FROM runs WHERE space_id=? AND id=? AND snapshot IS NOT NULL", space, id).Scan(&raw, &v.Status, &v.CancelRequested, &v.FinalResponseEventID, &v.Error, &v.SnapshotError, &v.WorkspaceSnapshotID, &v.StartedAt, &v.FinishedAt, &v.HeartbeatAt, &v.OwnerID, &v.TraceUploaded)
 	if err != nil {
 		return v, err
 	}
@@ -116,7 +116,7 @@ func runInTx(ctx context.Context, tx *sql.Tx, space, id string) (v run.View, err
 		return v, err
 	}
 	var input, output, cacheRead, cacheWrite sql.NullInt64
-	err = tx.QueryRowContext(ctx, "SELECT IF(COUNT(*)=COUNT(input_tokens),SUM(input_tokens),NULL),IF(COUNT(*)=COUNT(output_tokens),SUM(output_tokens),NULL),IF(COUNT(*)=COUNT(cache_read_tokens),SUM(cache_read_tokens),NULL),IF(COUNT(*)=COUNT(cache_write_tokens),SUM(cache_write_tokens),NULL) FROM model_attempts WHERE space_id=? AND run_id=?", space, id).Scan(&input, &output, &cacheRead, &cacheWrite)
+	err = q.QueryRowContext(ctx, "SELECT IF(COUNT(*)=COUNT(input_tokens),SUM(input_tokens),NULL),IF(COUNT(*)=COUNT(output_tokens),SUM(output_tokens),NULL),IF(COUNT(*)=COUNT(cache_read_tokens),SUM(cache_read_tokens),NULL),IF(COUNT(*)=COUNT(cache_write_tokens),SUM(cache_write_tokens),NULL) FROM model_attempts WHERE space_id=? AND run_id=?", space, id).Scan(&input, &output, &cacheRead, &cacheWrite)
 	for _, pair := range []struct {
 		n sql.NullInt64
 		p **int64
@@ -129,7 +129,7 @@ func runInTx(ctx context.Context, tx *sql.Tx, space, id string) (v run.View, err
 	return
 }
 func (s *Store) RuntimeRun(ctx context.Context, actor, space, id string) (v run.View, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error { var e error; v, e = runInTx(ctx, tx, space, id); return e })
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error { var e error; v, e = runInTx(ctx, q, space, id); return e })
 	return
 }
 
@@ -184,9 +184,9 @@ func (s *Store) RuntimeMessagesBeforeTurns(ctx context.Context, actor, space, se
 		return nil, false, storage.ErrInvalid
 	}
 	items = []run.MessageView{}
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var exists string
-		if e := tx.QueryRowContext(ctx, "SELECT id FROM sessions WHERE space_id=? AND id=?", space, session).Scan(&exists); e != nil {
+		if e := q.QueryRowContext(ctx, "SELECT id FROM sessions WHERE space_id=? AND id=?", space, session).Scan(&exists); e != nil {
 			return e
 		}
 		const baseQuery = "SELECT m.id,COALESCE(NULLIF(m.run_id,''),r.id,''),m.role,m.content_id,m.source_event_id,m.sequence,m.complete,m.attachments FROM messages m LEFT JOIN runs r ON r.space_id=m.space_id AND r.user_event_id=m.source_event_id WHERE m.space_id=? AND m.session_id=?"
@@ -199,9 +199,9 @@ func (s *Store) RuntimeMessagesBeforeTurns(ctx context.Context, actor, space, se
 				e    error
 			)
 			if cursor == 0 {
-				rows, e = tx.QueryContext(ctx, baseQuery+" ORDER BY m.sequence DESC LIMIT ?", space, session, batchSize)
+				rows, e = q.QueryContext(ctx, baseQuery+" ORDER BY m.sequence DESC LIMIT ?", space, session, batchSize)
 			} else {
-				rows, e = tx.QueryContext(ctx, baseQuery+" AND m.sequence<? ORDER BY m.sequence DESC LIMIT ?", space, session, cursor, batchSize)
+				rows, e = q.QueryContext(ctx, baseQuery+" AND m.sequence<? ORDER BY m.sequence DESC LIMIT ?", space, session, cursor, batchSize)
 			}
 			if e != nil {
 				return e
@@ -243,9 +243,9 @@ func (s *Store) RuntimeMessagesBeforeTurns(ctx context.Context, actor, space, se
 
 func (s *Store) runtimeMessages(ctx context.Context, actor, space, session string, cursor int64, limit int, descending bool) (items []run.MessageView, err error) {
 	items = []run.MessageView{}
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var exists string
-		if e := tx.QueryRowContext(ctx, "SELECT id FROM sessions WHERE space_id=? AND id=?", space, session).Scan(&exists); e != nil {
+		if e := q.QueryRowContext(ctx, "SELECT id FROM sessions WHERE space_id=? AND id=?", space, session).Scan(&exists); e != nil {
 			return e
 		}
 		const query = "SELECT m.id,COALESCE(m.run_id,''),m.role,m.content_id,m.source_event_id,m.sequence,m.complete,m.attachments FROM messages m WHERE m.space_id=? AND m.session_id=?"
@@ -254,11 +254,11 @@ func (s *Store) runtimeMessages(ctx context.Context, actor, space, session strin
 			e    error
 		)
 		if !descending {
-			rows, e = tx.QueryContext(ctx, query+" AND m.sequence>? ORDER BY m.sequence LIMIT ?", space, session, cursor, limit)
+			rows, e = q.QueryContext(ctx, query+" AND m.sequence>? ORDER BY m.sequence LIMIT ?", space, session, cursor, limit)
 		} else if cursor == 0 {
-			rows, e = tx.QueryContext(ctx, query+" ORDER BY m.sequence DESC LIMIT ?", space, session, limit)
+			rows, e = q.QueryContext(ctx, query+" ORDER BY m.sequence DESC LIMIT ?", space, session, limit)
 		} else {
-			rows, e = tx.QueryContext(ctx, query+" AND m.sequence<? ORDER BY m.sequence DESC LIMIT ?", space, session, cursor, limit)
+			rows, e = q.QueryContext(ctx, query+" AND m.sequence<? ORDER BY m.sequence DESC LIMIT ?", space, session, cursor, limit)
 		}
 		if e != nil {
 			return e
@@ -319,11 +319,11 @@ func (s *Store) CancelRuntimeRun(ctx context.Context, actor, space, id string) (
 }
 func (s *Store) RuntimeArtifacts(ctx context.Context, actor, space, id string) (items []run.Artifact, err error) {
 	items = []run.Artifact{}
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		if _, e := runInTx(ctx, tx, space, id); e != nil {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
+		if _, e := runInTx(ctx, q, space, id); e != nil {
 			return e
 		}
-		rows, e := tx.QueryContext(ctx, "SELECT metadata FROM artifacts WHERE space_id=? AND run_id=? ORDER BY id", space, id)
+		rows, e := q.QueryContext(ctx, "SELECT metadata FROM artifacts WHERE space_id=? AND run_id=? ORDER BY id", space, id)
 		if e != nil {
 			return e
 		}
@@ -344,9 +344,9 @@ func (s *Store) RuntimeArtifacts(ctx context.Context, actor, space, id string) (
 	return
 }
 func (s *Store) RuntimeArtifact(ctx context.Context, actor, space, id string) (v run.Artifact, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var raw []byte
-		if e := tx.QueryRowContext(ctx, "SELECT metadata FROM artifacts WHERE space_id=? AND id=?", space, id).Scan(&raw); e != nil {
+		if e := q.QueryRowContext(ctx, "SELECT metadata FROM artifacts WHERE space_id=? AND id=?", space, id).Scan(&raw); e != nil {
 			return e
 		}
 		return json.Unmarshal(raw, &v)
@@ -356,12 +356,12 @@ func (s *Store) RuntimeArtifact(ctx context.Context, actor, space, id string) (v
 
 func (s *Store) RuntimeRuns(ctx context.Context, actor, space, session string, q identity.Query) (items []run.View, err error) {
 	items = []run.View{}
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(qr sqlQuerier) error {
 		var exists string
-		if e := tx.QueryRowContext(ctx, "SELECT id FROM sessions WHERE space_id=? AND id=?", space, session).Scan(&exists); e != nil {
+		if e := qr.QueryRowContext(ctx, "SELECT id FROM sessions WHERE space_id=? AND id=?", space, session).Scan(&exists); e != nil {
 			return e
 		}
-		rows, e := tx.QueryContext(ctx, "SELECT id FROM runs WHERE space_id=? AND session_id=? AND snapshot IS NOT NULL AND id>? ORDER BY id LIMIT ?", space, session, q.After, q.Limit)
+		rows, e := qr.QueryContext(ctx, "SELECT id FROM runs WHERE space_id=? AND session_id=? AND snapshot IS NOT NULL AND id>? ORDER BY id LIMIT ?", space, session, q.After, q.Limit)
 		if e != nil {
 			return e
 		}
@@ -380,7 +380,7 @@ func (s *Store) RuntimeRuns(ctx context.Context, actor, space, session string, q
 			return e
 		}
 		for _, id := range ids {
-			v, e := runInTx(ctx, tx, space, id)
+			v, e := runInTx(ctx, qr, space, id)
 			if e != nil {
 				return e
 			}
@@ -394,13 +394,13 @@ func (s *Store) RuntimeTrace(ctx context.Context, actor, space, id string, after
 	if after < 0 || limit < 1 || limit > 100 {
 		return page, run.ErrCursor
 	}
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		v, e := runInTx(ctx, tx, space, id)
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
+		v, e := runInTx(ctx, q, space, id)
 		if e != nil {
 			return e
 		}
 		var last int64
-		if e = tx.QueryRowContext(ctx, "SELECT last_sequence FROM sessions WHERE space_id=? AND id=?", space, v.SessionID).Scan(&last); e != nil {
+		if e = q.QueryRowContext(ctx, "SELECT last_sequence FROM sessions WHERE space_id=? AND id=?", space, v.SessionID).Scan(&last); e != nil {
 			return e
 		}
 		page.Through = last
@@ -410,7 +410,7 @@ func (s *Store) RuntimeTrace(ctx context.Context, actor, space, id string, after
 		if page.Through > last || page.Through < after {
 			return run.ErrCursor
 		}
-		items, e := readEvents(ctx, tx, space, v.SessionID, after, page.Through, limit+1, id)
+		items, e := readEvents(ctx, q, space, v.SessionID, after, page.Through, limit+1, id)
 		if e != nil {
 			return e
 		}
@@ -428,9 +428,9 @@ func (s *Store) RuntimeTrace(ctx context.Context, actor, space, id string, after
 	return
 }
 func (s *Store) RuntimeCleanupPlan(ctx context.Context, actor, space, id string) (plan run.CleanupPlan, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var raw []byte
-		if e := tx.QueryRowContext(ctx, "SELECT cleanup_plan FROM runs WHERE space_id=? AND id=?", space, id).Scan(&raw); e != nil {
+		if e := q.QueryRowContext(ctx, "SELECT cleanup_plan FROM runs WHERE space_id=? AND id=?", space, id).Scan(&raw); e != nil {
 			return e
 		}
 		if len(raw) == 0 {
@@ -442,12 +442,12 @@ func (s *Store) RuntimeCleanupPlan(ctx context.Context, actor, space, id string)
 }
 func (s *Store) RuntimeSnapshots(ctx context.Context, actor, space, session string) (items []storage.Snapshot, err error) {
 	items = []storage.Snapshot{}
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var exists string
-		if e := tx.QueryRowContext(ctx, "SELECT id FROM sessions WHERE space_id=? AND id=?", space, session).Scan(&exists); e != nil {
+		if e := q.QueryRowContext(ctx, "SELECT id FROM sessions WHERE space_id=? AND id=?", space, session).Scan(&exists); e != nil {
 			return e
 		}
-		rows, e := tx.QueryContext(ctx, "SELECT "+snapshotColumns+" FROM workspace_snapshots WHERE space_id=? AND session_id=? ORDER BY created_at DESC LIMIT 100", space, session)
+		rows, e := q.QueryContext(ctx, "SELECT "+snapshotColumns+" FROM workspace_snapshots WHERE space_id=? AND session_id=? ORDER BY created_at DESC LIMIT 100", space, session)
 		if e != nil {
 			return e
 		}
@@ -489,13 +489,13 @@ func (s *Store) EndWorkspaceMaintenance(ctx context.Context, actor, space, sessi
 	})
 }
 func (s *Store) RuntimeLastRun(ctx context.Context, actor, space, session string) (v run.View, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var id string
-		if err := tx.QueryRowContext(ctx, "SELECT id FROM runs WHERE space_id=? AND session_id=? AND snapshot IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 1", space, session).Scan(&id); err != nil {
+		if err := q.QueryRowContext(ctx, "SELECT id FROM runs WHERE space_id=? AND session_id=? AND snapshot IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 1", space, session).Scan(&id); err != nil {
 			return err
 		}
 		var e error
-		v, e = runInTx(ctx, tx, space, id)
+		v, e = runInTx(ctx, q, space, id)
 		return e
 	})
 	return

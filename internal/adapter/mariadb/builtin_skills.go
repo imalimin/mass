@@ -10,8 +10,8 @@ import (
 
 func (s *Store) ListBuiltinSkillStates(ctx context.Context, actor, space string) (map[string]catalog.BuiltinSkillState, error) {
 	states := make(map[string]catalog.BuiltinSkillState)
-	err := s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx,
+	err := s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
+		rows, err := q.QueryContext(ctx,
 			"SELECT skill_id, enabled, updated_at FROM space_builtin_skills WHERE space_id=?",
 			space)
 		if err != nil {

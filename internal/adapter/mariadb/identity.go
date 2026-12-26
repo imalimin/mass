@@ -99,8 +99,8 @@ func (s *Store) Spaces(ctx context.Context, actor string, q identity.Query) ([]i
 }
 func (s *Store) Members(ctx context.Context, actor, space string, q identity.Query) (items []identity.Member, err error) {
 	items = []identity.Member{}
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		rows, e := tx.QueryContext(ctx, "SELECT u.id,u.username,m.is_owner FROM space_members m JOIN users u ON u.id=m.user_id WHERE m.space_id=? AND u.id>? ORDER BY u.id LIMIT ?", space, q.After, q.Limit)
+	err = s.scopedRead(ctx, actor, space, false, func(qr sqlQuerier) error {
+		rows, e := qr.QueryContext(ctx, "SELECT u.id,u.username,m.is_owner FROM space_members m JOIN users u ON u.id=m.user_id WHERE m.space_id=? AND u.id>? ORDER BY u.id LIMIT ?", space, q.After, q.Limit)
 		if e != nil {
 			return e
 		}

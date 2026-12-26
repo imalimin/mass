@@ -2,7 +2,6 @@ package httptransport
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"net/http"
 	"strconv"
@@ -54,30 +53,23 @@ func registerEvaluation(register func(string, bool, endpoint), options IdentityO
 	})
 	register("GET "+base+"/images/{filename}", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		space := r.PathValue("space_id")
-		reader, mediaType, err := svc.OpenImage(r.Context(), u.ID, space, r.PathValue("filename"))
-		if err != nil {
-			return err
-		}
-		defer reader.Close()
 		sessionCookie := ""
 		if c, cookieErr := r.Cookie("mass_session"); cookieErr == nil {
 			sessionCookie = c.Value
 		}
-		check := func(ctx context.Context) error {
-			if _, err := options.Service.Me(ctx, sessionCookie); err != nil {
-				return err
-			}
-			return options.Service.CheckAccess(ctx, u.ID, space)
-		}
-		if err = check(r.Context()); err != nil {
+		ctx, release := options.Service.SubscribeSessionAccess(r.Context(), sessionCookie, u.ID, space)
+		defer release()
+		reader, mediaType, err := svc.OpenImage(ctx, u.ID, space, r.PathValue("filename"))
+		if err != nil {
 			return err
 		}
+		defer reader.Close()
 		w.Header().Set("Content-Type", mediaType)
 		w.Header().Set("Content-Disposition", "inline")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "private, max-age=86400")
 		w.WriteHeader(200)
-		_ = copyAuthorized(r.Context(), w, reader, check)
+		_ = copyAuthorized(ctx, w, reader)
 		return nil
 	})
 	register("GET "+base+"/datasets", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {

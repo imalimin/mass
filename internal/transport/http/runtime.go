@@ -298,31 +298,24 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 	})
 	register("GET "+base+"/sessions/{session_id}/workspace/download", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		space, session := r.PathValue("space_id"), r.PathValue("session_id")
-		viewSession, err := svc.Repo.RuntimeSession(r.Context(), u.ID, space, session)
+		ctx, release := options.Service.SubscribeSessionAccess(r.Context(), token(r), u.ID, space)
+		defer release()
+		viewSession, err := svc.Repo.RuntimeSession(ctx, u.ID, space, session)
 		if err != nil {
 			return err
 		}
-		if err := svc.PrepareIteration(r.Context(), u.ID, viewSession); err != nil {
+		if err := svc.PrepareIteration(ctx, u.ID, viewSession); err != nil {
 			return err
 		}
-		archive, err := runtime.Workspaces.Archive(r.Context(), u.ID, viewSession, runtime.Snapshots)
+		archive, err := runtime.Workspaces.Archive(ctx, u.ID, viewSession, runtime.Snapshots)
 		if err != nil {
 			return err
 		}
 		defer archive.Close()
-		check := func(ctx context.Context) error {
-			if _, err := options.Service.Me(ctx, token(r)); err != nil {
-				return err
-			}
-			return options.Service.CheckAccess(ctx, u.ID, space)
-		}
-		if err = check(r.Context()); err != nil {
-			return err
-		}
 		w.Header().Set("Content-Type", "application/zip")
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": "workspace-" + session + ".zip"}))
 		w.Header().Set("Content-Length", strconv.FormatInt(archive.Size, 10))
-		_ = copyAuthorized(r.Context(), w, archive, check)
+		_ = copyAuthorized(ctx, w, archive)
 		return nil
 	})
 	registerBearer("POST "+base+"/sessions/{session_id}/runs", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
@@ -647,6 +640,8 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		if sessionID != "" && !storage.ValidShortID(sessionID) {
 			return identity.ErrInvalid
 		}
+		ctx, release := options.Service.SubscribeSessionAccess(r.Context(), token(r), u.ID, space)
+		defer release()
 		var (
 			artifact run.Artifact
 			err      error
@@ -655,30 +650,21 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 			if scoped, ok := svc.Repo.(interface {
 				SessionArtifact(context.Context, string, string, string, string) (run.Artifact, error)
 			}); ok {
-				artifact, err = scoped.SessionArtifact(r.Context(), u.ID, space, sessionID, r.PathValue("id"))
+				artifact, err = scoped.SessionArtifact(ctx, u.ID, space, sessionID, r.PathValue("id"))
 			} else {
-				artifact, err = svc.Repo.RuntimeArtifact(r.Context(), u.ID, space, r.PathValue("id"))
+				artifact, err = svc.Repo.RuntimeArtifact(ctx, u.ID, space, r.PathValue("id"))
 			}
 		} else {
-			artifact, err = svc.Repo.RuntimeArtifact(r.Context(), u.ID, space, r.PathValue("id"))
+			artifact, err = svc.Repo.RuntimeArtifact(ctx, u.ID, space, r.PathValue("id"))
 		}
 		if err != nil {
 			return err
 		}
-		_, file, err := svc.Content.ReadInSession(r.Context(), u.ID, space, artifact.SessionID, artifact.ObjectID)
+		_, file, err := svc.Content.ReadInSession(ctx, u.ID, space, artifact.SessionID, artifact.ObjectID)
 		if err != nil {
 			return err
 		}
 		defer file.Close()
-		check := func(ctx context.Context) error {
-			if _, err := options.Service.Me(ctx, token(r)); err != nil {
-				return err
-			}
-			return options.Service.CheckAccess(ctx, u.ID, space)
-		}
-		if err = check(r.Context()); err != nil {
-			return err
-		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": artifact.Name}))
 		info, err := file.Stat()
@@ -686,7 +672,7 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 			return err
 		}
 		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
-		_ = copyAuthorized(r.Context(), w, file, check)
+		_ = copyAuthorized(ctx, w, file)
 		return nil
 	})
 	register("GET "+base+"/sessions/{session_id}/workspace-snapshots", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
@@ -804,7 +790,6 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 			user    identity.User
 			ctx     context.Context
 			unwatch func()
-			check   func() error
 			err     error
 		)
 		if hasAuth {
@@ -824,26 +809,16 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 				apiError(w, err, logger)
 				return
 			}
-			check = func() error {
-				_, e := options.Service.AuthenticateBearer(ctx, bearer, space, identity.BearerScopeOpenAPI)
-				return e
-			}
 		} else {
 			user, err = options.Service.Me(r.Context(), token(r))
 			if err != nil {
 				apiError(w, err, logger)
 				return
 			}
-			ctx, unwatch, err = options.Service.WatchAccess(r.Context(), user.ID, space)
+			ctx, unwatch, err = options.Service.WatchSessionAccess(r.Context(), token(r), user.ID, space)
 			if err != nil {
 				apiError(w, err, logger)
 				return
-			}
-			check = func() error {
-				if _, e := options.Service.Me(ctx, token(r)); e != nil {
-					return e
-				}
-				return options.Service.CheckAccess(ctx, user.ID, space)
 			}
 		}
 		defer unwatch()
@@ -887,11 +862,20 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		ticker := time.NewTicker(300 * time.Millisecond)
 		defer ticker.Stop()
 		heartbeat := time.Now()
+		authorizedReader, hasAuthorizedReader := runtime.UI.Repo.(agui.AuthorizedFrameReader)
 		for {
-			if err := check(); err != nil {
+			if ctx.Err() != nil {
 				return
 			}
-			frames, closed, err := runtime.UI.Repo.ReadFrames(ctx, user.ID, space, id, cursor, 100)
+			var (
+				frames []agui.Frame
+				closed bool
+			)
+			if hasAuthorizedReader && cp.SessionID != "" {
+				frames, closed, err = authorizedReader.ReadAuthorizedFrames(ctx, user.ID, space, cp.SessionID, id, cursor, 100)
+			} else {
+				frames, closed, err = runtime.UI.Repo.ReadFrames(ctx, user.ID, space, id, cursor, 100)
+			}
 			if err != nil {
 				return
 			}

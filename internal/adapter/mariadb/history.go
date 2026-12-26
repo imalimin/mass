@@ -2,22 +2,21 @@ package mariadb
 
 import (
 	"context"
-	"database/sql"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/journal"
 )
 
 func (s *Store) ReadRunEvents(ctx context.Context, actor, space, session, runID string, after int64, through *int64, limit int) (page journal.Page, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var actual string
-		if e := tx.QueryRowContext(ctx, "SELECT session_id FROM runs WHERE space_id=? AND id=?", space, runID).Scan(&actual); e != nil {
+		if e := q.QueryRowContext(ctx, "SELECT session_id FROM runs WHERE space_id=? AND id=?", space, runID).Scan(&actual); e != nil {
 			return e
 		}
 		if actual != session {
 			return storage.ErrInvalid
 		}
 		var last int64
-		if e := tx.QueryRowContext(ctx, "SELECT last_sequence FROM sessions WHERE space_id=? AND id=?", space, session).Scan(&last); e != nil {
+		if e := q.QueryRowContext(ctx, "SELECT last_sequence FROM sessions WHERE space_id=? AND id=?", space, session).Scan(&last); e != nil {
 			return e
 		}
 		page.Through = last
@@ -27,7 +26,7 @@ func (s *Store) ReadRunEvents(ctx context.Context, actor, space, session, runID 
 		if after < 0 || page.Through < after || page.Through > last || limit < 1 || limit > 100 {
 			return storage.ErrInvalid
 		}
-		items, e := readEvents(ctx, tx, space, session, after, page.Through, limit+1, runID)
+		items, e := readEvents(ctx, q, space, session, after, page.Through, limit+1, runID)
 		if e != nil {
 			return e
 		}

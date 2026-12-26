@@ -192,7 +192,11 @@ func (s *Service) Logout(ctx context.Context, token string) error {
 	if e != nil {
 		return nil
 	}
-	return s.Repo.DeleteSession(ctx, h)
+	if err := s.Repo.DeleteSession(ctx, h); err != nil {
+		return err
+	}
+	s.notifyWatchers("session:"+hex.EncodeToString(h), ErrUnauthenticated)
+	return nil
 }
 func (s *Service) CreateSpace(ctx context.Context, actor, name string) (Space, error) {
 	if !validName(name) {
@@ -237,6 +241,31 @@ func (s *Service) WatchAccess(parent context.Context, actor, space string) (cont
 // checks access after subscribing so a concurrent revocation is observed.
 func (s *Service) SubscribeAccess(parent context.Context, actor, space string) (context.Context, func()) {
 	return s.subscribeKey(parent, space+":"+actor)
+}
+
+// SubscribeSessionAccess supplies in-process revocation notifications for both
+// space membership removal and cookie session logout.
+func (s *Service) SubscribeSessionAccess(parent context.Context, rawToken, actor, space string) (context.Context, func()) {
+	ctx, releaseAccess := s.SubscribeAccess(parent, actor, space)
+	if h, err := tokenHash(rawToken); err == nil {
+		ctx, releaseSession := s.subscribeKey(ctx, "session:"+hex.EncodeToString(h))
+		return ctx, func() {
+			releaseSession()
+			releaseAccess()
+		}
+	}
+	return ctx, releaseAccess
+}
+
+// WatchSessionAccess registers in-process membership and session logout watchers
+// before checking space membership once.
+func (s *Service) WatchSessionAccess(parent context.Context, rawToken, actor, space string) (context.Context, func(), error) {
+	ctx, release := s.SubscribeSessionAccess(parent, rawToken, actor, space)
+	if err := s.CheckAccess(ctx, actor, space); err != nil {
+		release()
+		return nil, nil, err
+	}
+	return ctx, release, nil
 }
 func (s *Service) CheckAccess(ctx context.Context, actor, space string) error {
 	return s.Repo.CheckAccess(ctx, actor, space, false)

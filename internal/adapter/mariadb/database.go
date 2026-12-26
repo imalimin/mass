@@ -110,8 +110,13 @@ func (s *Store) transaction(ctx context.Context, fn func(*sql.Tx) error) error {
 	return dbError(tx.Commit())
 }
 
+type sqlQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 // Lock order: space, membership, resource. This serializes revocation with
-// resource reads/writes. The callback cannot execute model or other network I/O.
+// resource writes. The callback cannot execute model or other network I/O.
 func authorize(ctx context.Context, tx *sql.Tx, actor, space string, owner bool) error {
 	var id string
 	if err := tx.QueryRowContext(ctx, "SELECT id FROM spaces WHERE id=? FOR UPDATE", space).Scan(&id); err != nil {
@@ -120,8 +125,12 @@ func authorize(ctx context.Context, tx *sql.Tx, actor, space string, owner bool)
 		}
 		return checkError("lock_space", err)
 	}
+	return authorizeRead(ctx, tx, actor, space, owner)
+}
+
+func authorizeRead(ctx context.Context, q sqlQuerier, actor, space string, owner bool) error {
 	var isOwner bool
-	if err := tx.QueryRowContext(ctx, "SELECT is_owner FROM space_members WHERE space_id=? AND user_id=?", space, actor).Scan(&isOwner); err != nil {
+	if err := q.QueryRowContext(ctx, "SELECT is_owner FROM space_members WHERE space_id=? AND user_id=?", space, actor).Scan(&isOwner); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			err = identity.ErrForbidden
 		}
@@ -132,6 +141,7 @@ func authorize(ctx context.Context, tx *sql.Tx, actor, space string, owner bool)
 	}
 	return nil
 }
+
 func (s *Store) scoped(ctx context.Context, actor, space string, owner bool, fn func(*sql.Tx) error) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		check := authorize
@@ -144,12 +154,28 @@ func (s *Store) scoped(ctx context.Context, actor, space string, owner bool, fn 
 		return fn(tx)
 	})
 }
+
+func (s *Store) scopedRead(ctx context.Context, actor, space string, owner bool, fn func(sqlQuerier) error) error {
+	if s.scopeOverride != nil {
+		return s.scoped(ctx, actor, space, owner, func(tx *sql.Tx) error {
+			return fn(tx)
+		})
+	}
+	if err := authorizeRead(ctx, s.DB, actor, space, owner); err != nil {
+		return err
+	}
+	return dbError(fn(s.DB))
+}
+
 func audit(ctx context.Context, tx *sql.Tx, actor, space, action, target string) error {
 	_, err := tx.ExecContext(ctx, "INSERT INTO audit_logs(space_id,actor_id,action,target_id) VALUES(?,?,?,?)", space, actor, action, target)
 	return err
 }
 func (s *Store) CheckAccess(ctx context.Context, actor, space string, owner bool) error {
-	return s.scoped(ctx, actor, space, owner, func(*sql.Tx) error { return nil })
+	if s.scopeOverride != nil {
+		return s.scoped(ctx, actor, space, owner, func(*sql.Tx) error { return nil })
+	}
+	return authorizeRead(ctx, s.DB, actor, space, owner)
 }
 
 func (s *Store) Audit(ctx context.Context, actor, space, action, target string) error {

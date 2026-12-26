@@ -75,12 +75,12 @@ WITH scope AS (SELECT ? AS space,? AS session,? AS run),
  SELECT id,run_id,seq,kind,at,actor,COALESCE(operation,''),COALESCE(cause,''),data
  FROM history WHERE id IS NOT NULL AND seq>? AND seq<=? ORDER BY seq LIMIT ?`
 
-func readEvents(ctx context.Context, tx *sql.Tx, space, session string, after, through int64, limit int, runIDs ...string) ([]journal.Event, error) {
+func readEvents(ctx context.Context, q sqlQuerier, space, session string, after, through int64, limit int, runIDs ...string) ([]journal.Event, error) {
 	var runID string
 	if len(runIDs) > 0 {
 		runID = runIDs[0]
 	}
-	rows, err := tx.QueryContext(ctx, businessHistory, space, session, runID, after, through, limit)
+	rows, err := q.QueryContext(ctx, businessHistory, space, session, runID, after, through, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -102,20 +102,20 @@ func readEvents(ctx context.Context, tx *sql.Tx, space, session string, after, t
 		return nil, err
 	}
 	for i := range events {
-		if err := businessReferences(ctx, tx, &events[i]); err != nil {
+		if err := businessReferences(ctx, q, &events[i]); err != nil {
 			return nil, err
 		}
 	}
 	return events, nil
 }
 
-func businessReferences(ctx context.Context, tx *sql.Tx, e *journal.Event) error {
+func businessReferences(ctx context.Context, q sqlQuerier, e *journal.Event) error {
 	add := func(role, id string) error {
 		if id == "" {
 			return nil
 		}
 		ref := storage.Ref{Role: role, ObjectID: id}
-		if err := tx.QueryRowContext(ctx, "SELECT sha256 FROM content_objects WHERE space_id=? AND id=?", e.SpaceID, id).Scan(&ref.SHA256); err != nil {
+		if err := q.QueryRowContext(ctx, "SELECT sha256 FROM content_objects WHERE space_id=? AND id=?", e.SpaceID, id).Scan(&ref.SHA256); err != nil {
 			return err
 		}
 		e.Refs = append(e.Refs, ref)
@@ -125,7 +125,7 @@ func businessReferences(ctx context.Context, tx *sql.Tx, e *journal.Event) error
 	case "session.created":
 		var d journal.SessionData
 		var def, version, snapshot, digest, definition sql.NullString
-		err := tx.QueryRowContext(ctx, `SELECT s.definition_id,s.version_id,s.source_snapshot_id,o.sha256,s.definition_ref
+		err := q.QueryRowContext(ctx, `SELECT s.definition_id,s.version_id,s.source_snapshot_id,o.sha256,s.definition_ref
 			FROM sessions s LEFT JOIN content_objects o ON o.space_id=s.space_id AND o.id=s.definition_ref
 			WHERE s.space_id=? AND s.id=?`, e.SpaceID, e.SessionID).Scan(&def, &version, &snapshot, &digest, &definition)
 		if err != nil {
@@ -138,7 +138,7 @@ func businessReferences(ctx context.Context, tx *sql.Tx, e *journal.Event) error
 		if definition.Valid {
 			d.DefinitionRef = &storage.Ref{Role: "definition", ObjectID: definition.String, SHA256: digest.String}
 			e.Refs = append(e.Refs, *d.DefinitionRef)
-			rows, err := tx.QueryContext(ctx, `SELECT 'agent_version',0,v.content_id,o.sha256
+			rows, err := q.QueryContext(ctx, `SELECT 'agent_version',0,v.content_id,o.sha256
 				FROM definition_versions v JOIN content_objects o ON o.space_id=v.space_id AND o.id=v.content_id WHERE v.space_id=? AND v.id=?
 				UNION ALL SELECT 'skill_version',d.ordinal,v.content_id,o.sha256 FROM definition_dependencies d
 				JOIN skill_versions v ON v.space_id=d.space_id AND v.id=d.skill_version_id

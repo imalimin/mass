@@ -56,7 +56,7 @@ func (s *Store) ReadyObject(ctx context.Context, actor string, o storage.Object)
 	})
 }
 func (s *Store) Object(ctx context.Context, actor, space, id string, referenced bool) (o storage.Object, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		query := "SELECT " + objectColumns + " FROM content_objects WHERE space_id=? AND id=? AND state='ready'"
 		if referenced {
 			query += ` AND (
@@ -74,7 +74,7 @@ func (s *Store) Object(ctx context.Context, actor, space, id string, referenced 
  OR EXISTS(SELECT 1 FROM skill_versions v WHERE v.space_id=content_objects.space_id AND v.content_id=content_objects.id))`
 		}
 		var e error
-		o, e = scanObject(tx.QueryRowContext(ctx, query, space, id).Scan)
+		o, e = scanObject(q.QueryRowContext(ctx, query, space, id).Scan)
 		return e
 	})
 	return

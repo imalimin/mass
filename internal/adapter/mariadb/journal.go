@@ -263,9 +263,9 @@ func reduce(ctx context.Context, tx *sql.Tx, space, session string, e journal.Pr
 	return reduceRuntime(ctx, tx, space, session, e, seq)
 }
 func (s *Store) ReadEvents(ctx context.Context, actor, space, session string, after int64, through *int64, limit int) (page journal.Page, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var last int64
-		if e := tx.QueryRowContext(ctx, "SELECT last_sequence FROM sessions WHERE space_id=? AND id=?", space, session).Scan(&last); e != nil {
+		if e := q.QueryRowContext(ctx, "SELECT last_sequence FROM sessions WHERE space_id=? AND id=?", space, session).Scan(&last); e != nil {
 			return e
 		}
 		page.Through = last
@@ -278,7 +278,7 @@ func (s *Store) ReadEvents(ctx context.Context, actor, space, session string, af
 		if after > page.Through {
 			return storage.ErrInvalid
 		}
-		events, e := readEvents(ctx, tx, space, session, after, page.Through, limit+1)
+		events, e := readEvents(ctx, q, space, session, after, page.Through, limit+1)
 		if e != nil {
 			return e
 		}

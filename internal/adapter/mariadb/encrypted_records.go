@@ -27,9 +27,9 @@ func (s *Store) SaveEncryptedRecord(ctx context.Context, actor, space string, re
 }
 
 func (s *Store) EncryptedRecordMeta(ctx context.Context, actor, space, ownerID, name string) (meta identity.EncryptedRecordMeta, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var raw []byte
-		if e := tx.QueryRowContext(ctx,
+		if e := q.QueryRowContext(ctx,
 			"SELECT space_id,owner_id,name,metadata,updated_at FROM encrypted_records WHERE space_id=? AND owner_id=? AND name=?",
 			space, ownerID, name,
 		).Scan(&meta.SpaceID, &meta.OwnerID, &meta.Name, &raw, &meta.UpdatedAt); e != nil {
@@ -44,16 +44,16 @@ func (s *Store) EncryptedRecordMeta(ctx context.Context, actor, space, ownerID, 
 
 func (s *Store) EncryptedRecordMetas(ctx context.Context, actor, space, ownerID, namePrefix string) (items []identity.EncryptedRecordMeta, err error) {
 	items = []identity.EncryptedRecordMeta{}
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var rows *sql.Rows
 		var e error
 		if namePrefix == "" {
-			rows, e = tx.QueryContext(ctx,
+			rows, e = q.QueryContext(ctx,
 				"SELECT space_id,owner_id,name,metadata,updated_at FROM encrypted_records WHERE space_id=? AND owner_id=? ORDER BY name",
 				space, ownerID,
 			)
 		} else {
-			rows, e = tx.QueryContext(ctx,
+			rows, e = q.QueryContext(ctx,
 				"SELECT space_id,owner_id,name,metadata,updated_at FROM encrypted_records WHERE space_id=? AND owner_id=? AND name LIKE ? ESCAPE '\\\\' ORDER BY name",
 				space, ownerID, escapeLikePrefix(namePrefix),
 			)
@@ -78,9 +78,9 @@ func (s *Store) EncryptedRecordMetas(ctx context.Context, actor, space, ownerID,
 }
 
 func (s *Store) ResolveEncryptedRecord(ctx context.Context, actor, space, ownerID, name string) (rec identity.EncryptedRecord, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var raw []byte
-		if e := tx.QueryRowContext(ctx,
+		if e := q.QueryRowContext(ctx,
 			"SELECT space_id,owner_id,name,key_id,ciphertext,metadata,updated_at FROM encrypted_records WHERE space_id=? AND owner_id=? AND name=?",
 			space, ownerID, name,
 		).Scan(&rec.SpaceID, &rec.OwnerID, &rec.Name, &rec.KeyID, &rec.Ciphertext, &raw, &rec.UpdatedAt); e != nil {
@@ -94,9 +94,9 @@ func (s *Store) ResolveEncryptedRecord(ctx context.Context, actor, space, ownerI
 }
 
 func (s *Store) ResolveSharedEncryptedRecord(ctx context.Context, actor, space, sourceSpace, ownerID, name string) (rec identity.EncryptedRecord, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
 		var raw []byte
-		if e := tx.QueryRowContext(ctx,
+		if e := q.QueryRowContext(ctx,
 			"SELECT space_id,owner_id,name,key_id,ciphertext,metadata,updated_at FROM encrypted_records WHERE space_id=? AND owner_id=? AND name=?",
 			sourceSpace, ownerID, name,
 		).Scan(&rec.SpaceID, &rec.OwnerID, &rec.Name, &rec.KeyID, &rec.Ciphertext, &raw, &rec.UpdatedAt); e != nil {

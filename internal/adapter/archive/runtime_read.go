@@ -679,6 +679,76 @@ func (r *Runtime) ReadFrames(ctx context.Context, actor, space, id string, after
 	return frames, closed, nil
 }
 
+// ReadAuthorizedFrames serves frames for an already-authorized SSE stream
+// without re-querying space membership or DB metadata on every poll tick.
+func (r *Runtime) ReadAuthorizedFrames(ctx context.Context, actor, space, session, id string, after int64, limit int) ([]agui.Frame, bool, error) {
+	repo := authorizedStreamRepo{r: r, session: session}
+	p := &agui.Projector{Repo: repo, Live: r.Live, ResponseText: r.localResponseText, ToolState: r.ToolState}
+	if _, err := p.CatchUp(ctx, actor, space, id); err != nil {
+		return nil, false, err
+	}
+	frames, closed, ok := r.Live.Frames(space+"/"+id, after, limit)
+	if !ok {
+		return nil, false, run.ErrCursor
+	}
+	return frames, closed, nil
+}
+
+type authorizedStreamRepo struct {
+	r       *Runtime
+	session string
+}
+
+func (w authorizedStreamRepo) LoadStream(_ context.Context, _, space, id string) (agui.Checkpoint, error) {
+	cp := w.r.Live.Checkpoint(space + "/" + id)
+	if cp.SessionID == "" {
+		cp.SessionID, cp.Profile, cp.Mapper, cp.Parser = w.session, agui.Profile, 1, 1
+	}
+	return cp, nil
+}
+
+func (w authorizedStreamRepo) CommitStream(ctx context.Context, actor, space, id string, old, next agui.Checkpoint, frames []agui.Frame) error {
+	return w.r.CommitStream(ctx, actor, space, id, old, next, frames)
+}
+
+func (w authorizedStreamRepo) lockLoaded(ctx context.Context, space, session string) (*conversation, error) {
+	if value, ok := w.r.sessions.Load(space + "/" + session); ok {
+		s := value.(*conversation)
+		s.Lock()
+		if !s.evicted && s.loaded {
+			s.lastAccess = time.Now()
+			return s, nil
+		}
+		s.Unlock()
+	}
+	return w.r.lock(ctx, space, session)
+}
+
+func (w authorizedStreamRepo) ReadEvents(ctx context.Context, _, space, session string, after int64, through *int64, limit int) (journal.Page, error) {
+	s, err := w.lockLoaded(ctx, space, session)
+	if err != nil {
+		return journal.Page{}, err
+	}
+	defer s.Unlock()
+	return sequencePage(s.events, "", after, through, limit)
+}
+
+func (w authorizedStreamRepo) ReadRunEvents(ctx context.Context, _, space, session, id string, after int64, through *int64, limit int) (journal.Page, error) {
+	s, err := w.lockLoaded(ctx, space, session)
+	if err != nil {
+		return journal.Page{}, err
+	}
+	defer s.Unlock()
+	if s.runs[id] == nil {
+		return journal.Page{}, identity.ErrNotFound
+	}
+	return sequencePage(s.events, id, after, through, limit)
+}
+
+func (w authorizedStreamRepo) ReadFrames(ctx context.Context, actor, space, id string, after int64, limit int) ([]agui.Frame, bool, error) {
+	return w.r.ReadAuthorizedFrames(ctx, actor, space, w.session, id, after, limit)
+}
+
 func (r *Runtime) ToolState(id, call string) trace.Tool {
 	if v, ok := r.tools.Load(id + "/" + call); ok {
 		return v.(trace.Tool)

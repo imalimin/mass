@@ -647,7 +647,6 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 			var (
 				ctx     context.Context
 				release func()
-				check   func(context.Context) error
 				err     error
 			)
 			if hasAuth {
@@ -663,20 +662,10 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 				if err != nil {
 					return err
 				}
-				check = func(ctx context.Context) error {
-					_, e := svc.AuthenticateBearer(ctx, bearer, space, identity.BearerScopeOpenAPI)
-					return e
-				}
 			} else {
-				ctx, release, err = svc.WatchAccess(r.Context(), u.ID, space)
+				ctx, release, err = svc.WatchSessionAccess(r.Context(), token(r), u.ID, space)
 				if err != nil {
 					return err
-				}
-				check = func(ctx context.Context) error {
-					if _, err := svc.Me(ctx, token(r)); err != nil {
-						return err
-					}
-					return svc.CheckAccess(ctx, u.ID, space)
 				}
 			}
 			defer release()
@@ -710,9 +699,6 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 				defer file.Close()
 				reader, size, mediaType = file, object.Size, object.MediaType
 			}
-			if err = check(ctx); err != nil {
-				return err
-			}
 			if r.URL.Query().Get("inline") == "1" {
 				if canonical, _, ok := run.NormalizeImageMediaType(mediaType); ok {
 					w.Header().Set("Content-Type", canonical)
@@ -729,7 +715,7 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 			}
 			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 			w.WriteHeader(200)
-			_ = copyAuthorized(ctx, w, reader, check)
+			_ = copyAuthorized(ctx, w, reader)
 			return nil
 		})
 	}

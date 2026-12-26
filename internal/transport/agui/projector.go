@@ -71,6 +71,12 @@ type Repository interface {
 	ReadEvents(context.Context, string, string, string, int64, *int64, int) (journal.Page, error)
 	ReadFrames(context.Context, string, string, string, int64, int) ([]Frame, bool, error)
 }
+
+// AuthorizedFrameReader reads frames for an already-authorized SSE stream
+// without re-checking space membership on every poll tick.
+type AuthorizedFrameReader interface {
+	ReadAuthorizedFrames(ctx context.Context, actor, space, session, id string, after int64, limit int) ([]Frame, bool, error)
+}
 type Projector struct {
 	Repo         Repository
 	Live         *Live

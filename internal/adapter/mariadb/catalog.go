@@ -23,20 +23,26 @@ func scanDefinition(scan func(...any) error) (v catalog.Definition, err error) {
 	err = scan(&v.ID, &v.Kind, &v.Name, &v.Archived)
 	return
 }
-func catalogDefinition(ctx context.Context, tx *sql.Tx, space, kind, id string) (catalog.Definition, error) {
-	return scanDefinition(tx.QueryRowContext(ctx, "SELECT "+definitionColumns+" FROM definitions d WHERE d.space_id=? AND d.kind=? AND d.id=?", space, kind, id).Scan)
+func catalogDefinition(ctx context.Context, q sqlQuerier, space, kind, id string) (catalog.Definition, error) {
+	return scanDefinition(q.QueryRowContext(ctx, "SELECT "+definitionColumns+" FROM definitions d WHERE d.space_id=? AND d.kind=? AND d.id=?", space, kind, id).Scan)
+}
+func catalogDraftRead(ctx context.Context, q sqlQuerier, space, kind, id string) (d catalog.Draft, err error) {
+	return catalogDraftQuery(ctx, q, space, kind, id, "")
 }
 func catalogDraft(ctx context.Context, tx *sql.Tx, space, kind, id string) (d catalog.Draft, err error) {
-	d.Definition, err = catalogDefinition(ctx, tx, space, kind, id)
+	return catalogDraftQuery(ctx, tx, space, kind, id, " FOR UPDATE")
+}
+func catalogDraftQuery(ctx context.Context, q sqlQuerier, space, kind, id, lockSuffix string) (d catalog.Draft, err error) {
+	d.Definition, err = catalogDefinition(ctx, q, space, kind, id)
 	if err != nil {
 		return
 	}
 	if kind == "skill" {
-		err = tx.QueryRowContext(ctx, "SELECT revision,content_id FROM skill_drafts WHERE space_id=? AND definition_id=? FOR UPDATE", space, id).Scan(&d.Revision, &d.ContentID)
+		err = q.QueryRowContext(ctx, "SELECT revision,content_id FROM skill_drafts WHERE space_id=? AND definition_id=?"+lockSuffix, space, id).Scan(&d.Revision, &d.ContentID)
 		return
 	}
 	var raw []byte
-	err = tx.QueryRowContext(ctx, "SELECT revision,document FROM definition_drafts WHERE space_id=? AND definition_id=? FOR UPDATE", space, id).Scan(&d.Revision, &raw)
+	err = q.QueryRowContext(ctx, "SELECT revision,document FROM definition_drafts WHERE space_id=? AND definition_id=?"+lockSuffix, space, id).Scan(&d.Revision, &raw)
 	if err == nil {
 		err = json.Unmarshal(raw, &d.Document)
 	}
@@ -74,8 +80,8 @@ func (s *Store) CatalogList(ctx context.Context, actor, space, kind string, q id
 	if kind == "skill" {
 		latestSubquery = "COALESCE((SELECT v.label FROM skill_versions v WHERE v.space_id=d.space_id AND v.definition_id=d.id AND v.archived=FALSE ORDER BY v.created_at DESC, v.id DESC LIMIT 1),'')"
 	}
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		rows, e := tx.QueryContext(ctx, "SELECT "+definitionColumns+","+latestSubquery+" FROM definitions d WHERE d.space_id=? AND d.kind=? AND d.id>? ORDER BY d.id LIMIT ?", space, kind, q.After, q.Limit)
+	err = s.scopedRead(ctx, actor, space, false, func(qr sqlQuerier) error {
+		rows, e := qr.QueryContext(ctx, "SELECT "+definitionColumns+","+latestSubquery+" FROM definitions d WHERE d.space_id=? AND d.kind=? AND d.id>? ORDER BY d.id LIMIT ?", space, kind, q.After, q.Limit)
 		if e != nil {
 			return e
 		}
@@ -103,8 +109,8 @@ func (s *Store) DefinitionUpdateTimes(ctx context.Context, actor, space string, 
 		args = append(args, id)
 	}
 	placeholders := strings.Repeat("?,", len(ids)-1) + "?"
-	err := s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT target_id, MAX(created_at) FROM audit_logs
+	err := s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
+		rows, err := q.QueryContext(ctx, `SELECT target_id, MAX(created_at) FROM audit_logs
 			WHERE space_id=? AND target_id IN (`+placeholders+`)
 			AND action IN ('definition.created','draft.saved','definition.published','definition.default',
 				'definition.visibility','definition.archive','definition.version.archive') GROUP BY target_id`, args...)
@@ -126,7 +132,7 @@ func (s *Store) DefinitionUpdateTimes(ctx context.Context, actor, space string, 
 }
 
 func (s *Store) CatalogDraft(ctx context.Context, actor, space, kind, id string) (d catalog.Draft, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error { var e error; d, e = catalogDraft(ctx, tx, space, kind, id); return e })
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error { var e error; d, e = catalogDraftRead(ctx, q, space, kind, id); return e })
 	return
 }
 func (s *Store) CatalogSave(ctx context.Context, actor, space string, d catalog.Draft) error {
@@ -330,8 +336,8 @@ func (s *Store) CatalogVersions(ctx context.Context, actor, space, kind, id stri
 
 func (s *Store) CatalogVersionsWithOptions(ctx context.Context, actor, space, kind, id string, debug bool, q identity.Query, opt catalog.VersionListOptions) (items []catalog.Version, err error) {
 	items = []catalog.Version{}
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		if _, e := catalogDefinition(ctx, tx, space, kind, id); e != nil {
+	err = s.scopedRead(ctx, actor, space, false, func(qr sqlQuerier) error {
+		if _, e := catalogDefinition(ctx, qr, space, kind, id); e != nil {
 			return e
 		}
 		var rows *sql.Rows
@@ -348,7 +354,7 @@ func (s *Store) CatalogVersionsWithOptions(ctx context.Context, actor, space, ki
 			}
 			query += " AND v.id>? ORDER BY v.id LIMIT ?"
 			args = append(args, q.After, q.Limit)
-			rows, e = tx.QueryContext(ctx, query, args...)
+			rows, e = qr.QueryContext(ctx, query, args...)
 		} else {
 			selectClause := agentVersionSelect
 			if !opt.IncludeBundle {
@@ -362,7 +368,7 @@ func (s *Store) CatalogVersionsWithOptions(ctx context.Context, actor, space, ki
 			}
 			query += " AND v.id>? ORDER BY v.id LIMIT ?"
 			args = append(args, q.After, q.Limit)
-			rows, e = tx.QueryContext(ctx, query, args...)
+			rows, e = qr.QueryContext(ctx, query, args...)
 		}
 		if e != nil {
 			return e
@@ -380,8 +386,8 @@ func (s *Store) CatalogVersionsWithOptions(ctx context.Context, actor, space, ki
 	return
 }
 func (s *Store) CatalogVersion(ctx context.Context, actor, space, kind, id, version string) (v catalog.Version, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		if _, e := catalogDefinition(ctx, tx, space, kind, id); e != nil {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
+		if _, e := catalogDefinition(ctx, q, space, kind, id); e != nil {
 			return e
 		}
 		var e error
@@ -389,36 +395,36 @@ func (s *Store) CatalogVersion(ctx context.Context, actor, space, kind, id, vers
 		if kind == "skill" {
 			query = skillVersionSelect
 		}
-		v, e = scanVersion(tx.QueryRowContext(ctx, query+" WHERE v.space_id=? AND v.definition_id=? AND v.id=?", space, id, version).Scan)
+		v, e = scanVersion(q.QueryRowContext(ctx, query+" WHERE v.space_id=? AND v.definition_id=? AND v.id=?", space, id, version).Scan)
 		return e
 	})
 	return
 }
 func (s *Store) LatestFormalVersion(ctx context.Context, actor, space, kind, id string) (v catalog.Version, published bool, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		d, e := catalogDefinition(ctx, tx, space, kind, id)
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
+		d, e := catalogDefinition(ctx, q, space, kind, id)
 		if e != nil {
 			return e
 		}
 		var count int
 		if kind == "skill" {
-			if e = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM skill_versions WHERE space_id=? AND definition_id=?", space, id).Scan(&count); e != nil {
+			if e = q.QueryRowContext(ctx, "SELECT COUNT(*) FROM skill_versions WHERE space_id=? AND definition_id=?", space, id).Scan(&count); e != nil {
 				return e
 			}
 			published = count > 0
 			if d.Archived || !published {
 				return nil
 			}
-			v, e = scanVersion(tx.QueryRowContext(ctx, skillVersionSelect+" WHERE v.space_id=? AND v.definition_id=? AND v.archived=FALSE ORDER BY v.created_at DESC, v.id DESC LIMIT 1", space, id).Scan)
+			v, e = scanVersion(q.QueryRowContext(ctx, skillVersionSelect+" WHERE v.space_id=? AND v.definition_id=? AND v.archived=FALSE ORDER BY v.created_at DESC, v.id DESC LIMIT 1", space, id).Scan)
 		} else {
-			if e = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM definition_versions WHERE space_id=? AND definition_id=? AND debug=FALSE", space, id).Scan(&count); e != nil {
+			if e = q.QueryRowContext(ctx, "SELECT COUNT(*) FROM definition_versions WHERE space_id=? AND definition_id=? AND debug=FALSE", space, id).Scan(&count); e != nil {
 				return e
 			}
 			published = count > 0
 			if !published {
 				return nil
 			}
-			v, e = scanVersion(tx.QueryRowContext(ctx, agentVersionSelect+" WHERE v.space_id=? AND v.definition_id=? AND v.debug=FALSE AND v.archived=FALSE ORDER BY v.created_at DESC, v.id DESC LIMIT 1", space, id).Scan)
+			v, e = scanVersion(q.QueryRowContext(ctx, agentVersionSelect+" WHERE v.space_id=? AND v.definition_id=? AND v.debug=FALSE AND v.archived=FALSE ORDER BY v.created_at DESC, v.id DESC LIMIT 1", space, id).Scan)
 		}
 		if errors.Is(e, sql.ErrNoRows) {
 			return nil
@@ -429,15 +435,15 @@ func (s *Store) LatestFormalVersion(ctx context.Context, actor, space, kind, id 
 }
 func (s *Store) CatalogReferences(ctx context.Context, actor, space, kind, id, version string, q identity.Query) (items []catalog.Reference, err error) {
 	items = []catalog.Reference{}
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		if _, e := catalogDefinition(ctx, tx, space, kind, id); e != nil {
+	err = s.scopedRead(ctx, actor, space, false, func(qr sqlQuerier) error {
+		if _, e := catalogDefinition(ctx, qr, space, kind, id); e != nil {
 			return e
 		}
 		var found string
-		if e := tx.QueryRowContext(ctx, "SELECT id FROM "+versionTable(kind)+" WHERE space_id=? AND definition_id=? AND id=?", space, id, version).Scan(&found); e != nil {
+		if e := qr.QueryRowContext(ctx, "SELECT id FROM "+versionTable(kind)+" WHERE space_id=? AND definition_id=? AND id=?", space, id, version).Scan(&found); e != nil {
 			return e
 		}
-		rows, e := tx.QueryContext(ctx, "SELECT v.id,d.id,d.name,COALESCE(v.label,''),v.debug FROM definition_dependencies dep JOIN definition_versions v ON v.space_id=dep.space_id AND v.id=dep.version_id JOIN definitions d ON d.space_id=v.space_id AND d.id=v.definition_id WHERE dep.space_id=? AND dep.skill_version_id=? AND v.id>? ORDER BY v.id LIMIT ?", space, version, q.After, q.Limit)
+		rows, e := qr.QueryContext(ctx, "SELECT v.id,d.id,d.name,COALESCE(v.label,''),v.debug FROM definition_dependencies dep JOIN definition_versions v ON v.space_id=dep.space_id AND v.id=dep.version_id JOIN definitions d ON d.space_id=v.space_id AND d.id=v.definition_id WHERE dep.space_id=? AND dep.skill_version_id=? AND v.id>? ORDER BY v.id LIMIT ?", space, version, q.After, q.Limit)
 		if e != nil {
 			return e
 		}

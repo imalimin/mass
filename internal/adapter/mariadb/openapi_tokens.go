@@ -11,12 +11,12 @@ import (
 
 func (s *Store) OpenAPITokens(ctx context.Context, actor, space string, q identity.Query) (items []identity.OpenAPIToken, err error) {
 	items = []identity.OpenAPIToken{}
-	err = s.scoped(ctx, actor, space, true, func(tx *sql.Tx) error {
+	err = s.scopedRead(ctx, actor, space, true, func(qr sqlQuerier) error {
 		var dbNow time.Time
-		if e := tx.QueryRowContext(ctx, "SELECT UTC_TIMESTAMP(6)").Scan(&dbNow); e != nil {
+		if e := qr.QueryRowContext(ctx, "SELECT UTC_TIMESTAMP(6)").Scan(&dbNow); e != nil {
 			return e
 		}
-		rows, e := tx.QueryContext(ctx, "SELECT id,space_id,issuer_id,name,created_at,expires_at,revoked_at FROM space_openapi_tokens WHERE space_id=? AND id>? ORDER BY id LIMIT ?", space, q.After, q.Limit)
+		rows, e := qr.QueryContext(ctx, "SELECT id,space_id,issuer_id,name,created_at,expires_at,revoked_at FROM space_openapi_tokens WHERE space_id=? AND id>? ORDER BY id LIMIT ?", space, q.After, q.Limit)
 		if e != nil {
 			return e
 		}

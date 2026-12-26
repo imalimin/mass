@@ -7,19 +7,27 @@ import (
 	"testing"
 )
 
+type cancelAfterFirstWrite struct {
+	buf    bytes.Buffer
+	cancel func()
+}
+
+func (w *cancelAfterFirstWrite) Write(p []byte) (int, error) {
+	n, err := w.buf.Write(p)
+	if w.cancel != nil {
+		w.cancel()
+		w.cancel = nil
+	}
+	return n, err
+}
+
 func TestDownloadStopsOnRevocation(t *testing.T) {
-	var output bytes.Buffer
-	checks := 0
+	ctx, cancel := context.WithCancelCause(context.Background())
 	denied := errors.New("forbidden")
-	err := copyAuthorized(context.Background(), &output, bytes.NewReader(make([]byte, 100000)), func(context.Context) error {
-		checks++
-		if checks >= 3 {
-			return denied
-		}
-		return nil
-	})
-	if !errors.Is(err, denied) || output.Len() != 32<<10 {
-		t.Fatalf("stream continued after revocation: %d %v", output.Len(), err)
+	output := &cancelAfterFirstWrite{cancel: func() { cancel(denied) }}
+	err := copyAuthorized(ctx, output, bytes.NewReader(make([]byte, 100000)))
+	if !errors.Is(err, context.Canceled) || !errors.Is(context.Cause(ctx), denied) || output.buf.Len() != 32<<10 {
+		t.Fatalf("stream continued after revocation: len=%d err=%v cause=%v", output.buf.Len(), err, context.Cause(ctx))
 	}
 }
 func TestReadinessCache(t *testing.T) {

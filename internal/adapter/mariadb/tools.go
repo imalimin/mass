@@ -26,26 +26,26 @@ func (s *Store) RegisterAttachment(ctx context.Context, actor, space string, a r
 		return err
 	})
 }
-func attachmentInTx(ctx context.Context, tx *sql.Tx, space, session, id string) (a run.Attachment, err error) {
+func attachmentInTx(ctx context.Context, q sqlQuerier, space, session, id string) (a run.Attachment, err error) {
 	var raw []byte
-	err = tx.QueryRowContext(ctx, "SELECT metadata FROM attachments WHERE space_id=? AND session_id=? AND id=?", space, session, id).Scan(&raw)
+	err = q.QueryRowContext(ctx, "SELECT metadata FROM attachments WHERE space_id=? AND session_id=? AND id=?", space, session, id).Scan(&raw)
 	if err == nil {
 		err = json.Unmarshal(raw, &a)
 	}
 	return
 }
 func (s *Store) RuntimeAttachment(ctx context.Context, actor, space, session, id string) (a run.Attachment, err error) {
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error { var e error; a, e = attachmentInTx(ctx, tx, space, session, id); return e })
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error { var e error; a, e = attachmentInTx(ctx, q, space, session, id); return e })
 	return
 }
 func (s *Store) RuntimePlan(ctx context.Context, actor, space, id string) (plan run.Plan, err error) {
 	plan = run.Plan{Steps: []run.PlanStep{}}
-	err = s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
-		if _, e := runInTx(ctx, tx, space, id); e != nil {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
+		if _, e := runInTx(ctx, q, space, id); e != nil {
 			return e
 		}
 		var raw []byte
-		e := tx.QueryRowContext(ctx, "SELECT plan FROM run_plans WHERE space_id=? AND run_id=?", space, id).Scan(&raw)
+		e := q.QueryRowContext(ctx, "SELECT plan FROM run_plans WHERE space_id=? AND run_id=?", space, id).Scan(&raw)
 		if e == sql.ErrNoRows {
 			return nil
 		}
