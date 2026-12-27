@@ -13,8 +13,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,15 +33,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -420,7 +416,6 @@ private fun RuntimeSettingsScreen(
 ) {
     val settingsContext = LocalContext.current
     val settingsScope = rememberCoroutineScope()
-    val cardShape = RoundedCornerShape(10.dp)
 
     val vmDirPath = remember(settingsContext) { config.vmDir(settingsContext).absolutePath }
     val qemuReady = remember(settingsContext) {
@@ -428,6 +423,7 @@ private fun RuntimeSettingsScreen(
         libDir.isNotBlank() && File(libDir, "libqemu-system-aarch64.so").isFile
     }
     var vmStatus by remember { mutableStateOf(MassBridge.vmImageStatus(vmDirPath)) }
+    var configExpanded by remember { mutableStateOf(false) }
 
     LaunchedEffect(vmStatus.isActive, vmDirPath) {
         while (vmStatus.isActive) {
@@ -458,321 +454,376 @@ private fun RuntimeSettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    val dividerColor = MassColors.Border.copy(alpha = 0.45f)
+    val serviceDotColor = when {
+        config.configError.isNotBlank() || status.isError -> MassColors.Danger
+        config.useRemoteServer || status.isRunning -> MassColors.Success
+        status.isStarting || status.state == MassStatus.STATE_STOPPING -> MassColors.Warning
+        else -> MassColors.Subtle
+    }
+    val serviceStateText = when {
+        config.configError.isNotBlank() -> "配置无效"
+        config.useRemoteServer -> "远端连接"
+        status.isRunning -> "运行中"
+        status.isStarting -> "启动中"
+        status.state == MassStatus.STATE_STOPPING -> "停止中"
+        status.isError -> "异常"
+        else -> "未启动"
+    }
+    val serviceSub = if (config.useRemoteServer) {
+        config.remoteBaseUrl
+    } else {
+        buildList {
+            add(serviceStateText)
+            if (status.version.isNotBlank()) add(status.version)
+            add(config.listenAddress)
+        }.joinToString(" · ")
+    }
+    val serviceError = config.configError.ifBlank { status.error }
+
+    val vmDotColor = when (vmStatus.state) {
+        VmImageStatus.STATE_READY -> MassColors.Success
+        VmImageStatus.STATE_DOWNLOADING, VmImageStatus.STATE_VERIFYING -> MassColors.Focus
+        VmImageStatus.STATE_CANCELED -> MassColors.Warning
+        VmImageStatus.STATE_ERROR -> MassColors.Danger
+        else -> MassColors.Subtle
+    }
+    val vmSub = when (vmStatus.state) {
+        VmImageStatus.STATE_READY -> "已就绪 · ${vmStatus.version.ifBlank { "v1" }} · ${formatBytesMB(vmStatus.totalBytes)}"
+        VmImageStatus.STATE_DOWNLOADING -> "下载中 ${(vmStatus.progressFraction * 100).toInt()}% · ${formatBytesMB(vmStatus.downloadedBytes)} / ${formatBytesMB(vmStatus.totalBytes)}"
+        VmImageStatus.STATE_VERIFYING -> "校验中（${vmStatus.phase}）"
+        VmImageStatus.STATE_CANCELED -> "已取消 · 支持断点续传"
+        VmImageStatus.STATE_ERROR -> "下载失败：${vmStatus.error}"
+        else -> "未下载 · Alpine ARM64"
+    }
+
+    val batteryDotColor = if (batteryOptExempt) MassColors.Success else MassColors.Warning
+    val batterySub = if (batteryOptExempt) {
+        if (wakeLockHeld) "已豁免 · 防休眠锁已持有" else "已豁免"
+    } else {
+        "未豁免 · 锁屏后本地任务可能中断"
+    }
+
+    val a11yDotColor = when {
+        a11yConnected -> MassColors.Success
+        a11yEnabledInSystem -> MassColors.Warning
+        else -> MassColors.Subtle
+    }
+    val a11ySub = buildList {
+        add(
+            when {
+                a11yConnected -> "已连接"
+                a11yEnabledInSystem -> "等待系统绑定"
+                else -> "未开启"
+            }
+        )
+        if (controlServerRunning) add("控机端口就绪")
+        if (authGrantCount > 0) add("$authGrantCount 项授权")
+    }.joinToString(" · ")
+
+    val openAccessibilitySettings = {
+        runCatching {
+            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            settingsContext.startActivity(intent)
+        }
+        Unit
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MassColors.Bg)
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = 16.dp, vertical = 4.dp)
     ) {
-        Text(
-            text = "服务状态（内置 mass.yaml）",
-            style = MaterialTheme.typography.titleMedium,
-            color = MassColors.Text
-        )
-        Text(
-            text = "运行参数由打包进 APK 的根目录 mass.yaml 提供（只读）。如需调整连接或 Space/Agent，请修改根目录 mass.yaml 后重新编译安装。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MassColors.Muted
-        )
-        Surface(
-            color = MassColors.Surface,
-            shape = cardShape,
-            border = BorderStroke(1.dp, MassColors.Border),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                val modeText = if (config.useRemoteServer) {
-                    "远端服务 (${config.remoteBaseUrl})"
-                } else {
-                    "本地内置 Go 服务端 (${config.listenAddress})"
-                }
-                Text(
-                    text = "运行模式：$modeText\n" +
-                        "Space ID：${config.spaceId.ifBlank { "-" }}\n" +
-                        "Agent ID：${config.agentId.ifBlank { "-" }}\n" +
-                        "服务状态：${status.state}${if (status.version.isNotBlank()) " (${status.version})" else ""}",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = MassColors.Text
-                )
-                if (config.configError.isNotBlank()) {
+        // 1. Local / Remote Service
+        SettingsFlatRow(
+            title = if (config.useRemoteServer) "远端服务" else "本地服务",
+            subtitle = serviceSub,
+            subtitleMonospace = true,
+            dotColor = serviceDotColor,
+            extraContent = if (serviceError.isNotBlank()) {
+                {
                     Text(
-                        text = config.configError,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MassColors.Danger
-                    )
-                } else if (status.error.isNotBlank()) {
-                    Text(
-                        text = status.error,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MassColors.Danger
+                        text = serviceError,
+                        color = MassColors.Danger,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        modifier = Modifier.padding(top = 4.dp)
                     )
                 }
+            } else null,
+            trailing = {
                 if (!config.useRemoteServer && config.canStartLocalServer()) {
-                    Button(
-                        onClick = onStartOrRestartLocalServer,
-                        shape = cardShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MassColors.Accent,
-                            contentColor = Color.White
-                        )
+                    Surface(
+                        color = MassColors.AccentSoft,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onStartOrRestartLocalServer)
                     ) {
-                        Text("重启本地服务")
+                        Text(
+                            text = "重启",
+                            color = MassColors.AccentText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
                     }
                 }
             }
-        }
+        )
+        HorizontalDivider(color = dividerColor, thickness = 0.5.dp)
 
-        HorizontalDivider(color = MassColors.Border)
-        Text(
-            text = "Linux 沙箱镜像（ARM64 Alpine VM）",
-            style = MaterialTheme.typography.titleMedium,
-            color = MassColors.Text
-        )
-        Text(
-            text = "本地 run_command 在常驻 Alpine Linux 虚拟机（QEMU TCG）内执行，内置 Python3 / Node.js / Go。镜像从 mass.yaml 配置的火山引擎 TOS（${config.tosPrefix.trim().ifEmpty { "mass/" }}android-vm/）按需下载。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MassColors.Muted
-        )
-        Surface(
-            color = MassColors.Surface,
-            shape = cardShape,
-            border = BorderStroke(1.dp, MassColors.Border),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                val statusSummary = when (vmStatus.state) {
-                    VmImageStatus.STATE_READY -> "已就绪（${vmStatus.version.ifBlank { "v1" }}，${formatBytesMB(vmStatus.totalBytes)}）"
-                    VmImageStatus.STATE_DOWNLOADING -> "下载中（${vmStatus.phase}）${formatBytesMB(vmStatus.downloadedBytes)} / ${formatBytesMB(vmStatus.totalBytes)}"
-                    VmImageStatus.STATE_VERIFYING -> "校验中（${vmStatus.phase}）"
-                    VmImageStatus.STATE_CANCELED -> "已取消（支持断点续传）"
-                    VmImageStatus.STATE_ERROR -> "下载失败：${vmStatus.error}"
-                    else -> "未下载"
-                }
-                Text(
-                    text = "镜像状态：$statusSummary",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (vmStatus.state == VmImageStatus.STATE_ERROR) MassColors.Danger else MassColors.Text
-                )
-                if (!qemuReady) {
-                    Text(
-                        text = "提示：当前 APK 尚未打包 libqemu-system-aarch64.so（请先构建并放入 jniLibs/arm64-v8a/）。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MassColors.Muted
-                    )
-                }
-                if (vmStatus.isActive) {
-                    LinearProgressIndicator(
-                        progress = { vmStatus.progressFraction },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+        // 2. Linux Sandbox VM Image
+        SettingsFlatRow(
+            title = "Linux 沙箱镜像",
+            subtitle = vmSub,
+            subtitleColor = if (vmStatus.state == VmImageStatus.STATE_ERROR) MassColors.Danger else MassColors.Subtle,
+            dotColor = vmDotColor,
+            extraContent = if (vmStatus.isActive || !qemuReady) {
+                {
                     if (vmStatus.isActive) {
-                        OutlinedButton(
-                            onClick = {
-                                settingsScope.launch {
-                                    vmStatus = withContext(Dispatchers.IO) { MassBridge.vmImageCancel() }
-                                }
-                            },
-                            shape = cardShape,
-                            border = BorderStroke(1.dp, MassColors.Border),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Danger)
-                        ) {
-                            Text("取消下载")
+                        LinearProgressIndicator(
+                            progress = { vmStatus.progressFraction },
+                            color = MassColors.Focus,
+                            trackColor = Color.White.copy(alpha = 0.08f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 7.dp)
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                        )
+                    }
+                    if (!qemuReady) {
+                        Text(
+                            text = "当前 APK 未包含内置 QEMU 运行库",
+                            color = MassColors.Warning,
+                            fontSize = 11.5.sp,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                }
+            } else null,
+            trailing = {
+                if (vmStatus.isActive) {
+                    SettingsTextAction(
+                        label = "取消",
+                        color = MassColors.Danger,
+                        onClick = {
+                            settingsScope.launch {
+                                vmStatus = withContext(Dispatchers.IO) { MassBridge.vmImageCancel() }
+                            }
                         }
-                    } else {
-                        Button(
+                    )
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        SettingsTextAction(
+                            label = if (vmStatus.isReady) "更新" else "下载",
+                            color = if (config.hasTosCredentials()) MassColors.AccentText else MassColors.Subtle.copy(alpha = 0.5f),
                             enabled = config.hasTosCredentials(),
                             onClick = {
                                 settingsScope.launch {
                                     val req = config.toVmImageDownloadRequestJson(settingsContext)
                                     vmStatus = withContext(Dispatchers.IO) { MassBridge.vmImageDownload(req) }
                                 }
-                            },
-                            shape = cardShape,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MassColors.Accent,
-                                contentColor = Color.White
-                            )
-                        ) {
-                            Text(if (vmStatus.isReady) "更新镜像" else "从 TOS 下载镜像")
-                        }
+                            }
+                        )
                         if (vmStatus.isReady || vmStatus.downloadedBytes > 0L) {
-                            OutlinedButton(
+                            SettingsTextAction(
+                                label = "删除",
+                                color = MassColors.Danger,
                                 onClick = {
                                     settingsScope.launch {
                                         vmStatus = withContext(Dispatchers.IO) { MassBridge.vmImageDelete(vmDirPath) }
                                     }
-                                },
-                                shape = cardShape,
-                                border = BorderStroke(1.dp, MassColors.Border),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Danger)
-                            ) {
-                                Text("删除镜像")
-                            }
+                                }
+                            )
                         }
                     }
                 }
             }
-        }
+        )
+        HorizontalDivider(color = dividerColor, thickness = 0.5.dp)
 
-        HorizontalDivider(color = MassColors.Border)
-        Text(
-            text = "后台保活与防休眠",
-            style = MaterialTheme.typography.titleMedium,
-            color = MassColors.Text
-        )
-        Text(
-            text = "本地服务运行期间会自动持有 CPU/Wi-Fi 唤醒锁。为防止锁屏后被系统冻结导致心跳超时或任务中断，建议关闭电池优化并在应用详情中将省电策略设为“无限制”。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MassColors.Muted
-        )
-        Surface(
-            color = MassColors.Surface,
-            shape = cardShape,
-            border = BorderStroke(1.dp, MassColors.Border),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = if (batteryOptExempt) {
-                        "电池优化：已豁免（后台运行不受 Doze 限制）"
-                    } else {
-                        "电池优化：未豁免（锁屏后可能被系统冻结）"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (batteryOptExempt) MassColors.Success else MassColors.Warning
-                )
-                Text(
-                    text = "防休眠唤醒锁：${if (wakeLockHeld) "已持有（本地服务运行中）" else "未持有"}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MassColors.Muted
-                )
+        // 3. Battery optimization & WakeLock
+        SettingsFlatRow(
+            title = "电池优化与保活",
+            subtitle = batterySub,
+            subtitleColor = if (batteryOptExempt) MassColors.Subtle else MassColors.Warning,
+            dotColor = batteryDotColor,
+            onRowClick = {
+                if (!batteryOptExempt) {
+                    BatteryOptimizationHelper.markPrompted(settingsContext)
+                    BatteryOptimizationHelper.requestIgnoreBatteryOptimizations(settingsContext)
+                } else {
+                    BatteryOptimizationHelper.openAppDetailsSettings(settingsContext)
+                }
+            },
+            trailing = {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     if (!batteryOptExempt) {
-                        Button(
+                        SettingsTextAction(
+                            label = "去关闭",
+                            color = MassColors.Warning,
                             onClick = {
                                 BatteryOptimizationHelper.markPrompted(settingsContext)
                                 BatteryOptimizationHelper.requestIgnoreBatteryOptimizations(settingsContext)
-                            },
-                            shape = cardShape,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MassColors.Accent,
-                                contentColor = Color.White
-                            )
-                        ) {
-                            Text("关闭电池优化")
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            BatteryOptimizationHelper.openAppDetailsSettings(settingsContext)
-                        },
-                        shape = cardShape,
-                        border = BorderStroke(1.dp, MassColors.Border),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Text)
-                    ) {
-                        Text("应用详情（无限制/自启动）")
-                    }
-                }
-            }
-        }
-
-        HorizontalDivider(color = MassColors.Border)
-        Text(
-            text = "本机自控（无障碍服务）",
-            style = MaterialTheme.typography.titleMedium,
-            color = MassColors.Text
-        )
-        Text(
-            text = "允许绑定了 android-control Skill 的 Agent 在你弹窗授权后读取屏幕结构、截图并代为操作其他应用。按会话与目标应用隔离授权，仅保存在内存中。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MassColors.Muted
-        )
-        Surface(
-            color = MassColors.Surface,
-            shape = cardShape,
-            border = BorderStroke(1.dp, MassColors.Border),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                val a11yText = when {
-                    a11yConnected -> "已连接（无障碍服务就绪）"
-                    a11yEnabledInSystem -> "已开启（等待系统绑定）"
-                    else -> "未开启"
-                }
-                Text(
-                    text = "无障碍服务：$a11yText",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (a11yConnected) MassColors.Success else MassColors.Text
-                )
-                Text(
-                    text = "控机端口：${if (controlServerRunning) "监听中 (127.0.0.1:${DeviceControlServer.DEFAULT_PORT})" else "未启动（启动本地服务后自动监听）"}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MassColors.Muted
-                )
-                Text(
-                    text = "当前内存会话授权：$authGrantCount 项（切应用或重启自动失效）",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MassColors.Muted
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = {
-                            runCatching {
-                                val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                                settingsContext.startActivity(intent)
                             }
-                        },
-                        shape = cardShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MassColors.Accent,
-                            contentColor = Color.White
                         )
-                    ) {
-                        Text(if (a11yConnected) "查看无障碍设置" else "前往开启无障碍")
                     }
-                    if (authGrantCount > 0) {
-                        OutlinedButton(
-                            onClick = { DeviceControlAuthorizer.clearAll() },
-                            shape = cardShape,
-                            border = BorderStroke(1.dp, MassColors.Border),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MassColors.Danger)
-                        ) {
-                            Text("清空授权")
-                        }
-                    }
+                    SettingsTextAction(
+                        label = if (batteryOptExempt) "应用详情 ›" else "详情 ›",
+                        color = MassColors.Subtle,
+                        onClick = { BatteryOptimizationHelper.openAppDetailsSettings(settingsContext) }
+                    )
                 }
             }
-        }
-        Spacer(modifier = Modifier.height(6.dp))
+        )
+        HorizontalDivider(color = dividerColor, thickness = 0.5.dp)
+
+        // 4. Accessibility & Device control
+        SettingsFlatRow(
+            title = "无障碍自控",
+            subtitle = a11ySub,
+            dotColor = a11yDotColor,
+            onRowClick = openAccessibilitySettings,
+            trailing = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (authGrantCount > 0) {
+                        SettingsTextAction(
+                            label = "清空",
+                            color = MassColors.Danger,
+                            onClick = { DeviceControlAuthorizer.clearAll() }
+                        )
+                    }
+                    SettingsTextAction(
+                        label = if (a11yConnected) "设置 ›" else "去开启 ›",
+                        color = if (a11yConnected) MassColors.Subtle else MassColors.AccentText,
+                        onClick = openAccessibilitySettings
+                    )
+                }
+            }
+        )
+        HorizontalDivider(color = dividerColor, thickness = 0.5.dp)
+
+        // 5. Collapsible bundled mass.yaml details
+        SettingsFlatRow(
+            title = "内置配置（mass.yaml）",
+            titleColor = MassColors.Muted,
+            subtitle = if (configExpanded) {
+                "Space: ${config.spaceId.ifBlank { "-" }}\nAgent: ${config.agentId.ifBlank { "-" }}\nTOS Prefix: ${config.tosPrefix.trim().ifEmpty { "mass/" }}"
+            } else {
+                "只读 · 点击查看 Space / Agent 参数"
+            },
+            subtitleMonospace = configExpanded,
+            subtitleMaxLines = if (configExpanded) 4 else 1,
+            onRowClick = { configExpanded = !configExpanded },
+            trailing = {
+                Text(
+                    text = if (configExpanded) "▾" else "▸",
+                    color = MassColors.Subtle,
+                    fontSize = 14.sp,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+            }
+        )
+
+        Spacer(modifier = Modifier.height(16.dp))
     }
+}
+
+@Composable
+private fun SettingsFlatRow(
+    title: String,
+    subtitle: String,
+    titleColor: Color = MassColors.Text,
+    subtitleColor: Color = MassColors.Subtle,
+    subtitleMonospace: Boolean = false,
+    subtitleMaxLines: Int = 2,
+    dotColor: Color? = null,
+    onRowClick: (() -> Unit)? = null,
+    extraContent: (@Composable () -> Unit)? = null,
+    trailing: @Composable () -> Unit
+) {
+    val rowModifier = Modifier
+        .fillMaxWidth()
+        .then(if (onRowClick != null) Modifier.clickable(onClick = onRowClick) else Modifier)
+        .padding(vertical = 15.dp)
+
+    Row(
+        modifier = rowModifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (dotColor != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(dotColor)
+                    )
+                }
+                Text(
+                    text = title,
+                    color = titleColor,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = subtitle,
+                color = subtitleColor,
+                fontSize = if (subtitleMonospace) 12.sp else 12.5.sp,
+                lineHeight = 18.sp,
+                fontFamily = if (subtitleMonospace) FontFamily.Monospace else FontFamily.Default,
+                maxLines = subtitleMaxLines,
+                overflow = TextOverflow.Ellipsis
+            )
+            extraContent?.invoke()
+        }
+        trailing()
+    }
+}
+
+@Composable
+private fun SettingsTextAction(
+    label: String,
+    color: Color,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    Text(
+        text = label,
+        color = color,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Medium,
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 4.dp, vertical = 4.dp)
+    )
 }
 
 private fun formatBytesMB(bytes: Long): String {
