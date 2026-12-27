@@ -8,10 +8,16 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -19,6 +25,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -26,10 +33,13 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -68,6 +78,9 @@ class SessionChatActivity : ComponentActivity() {
                 var title by remember { mutableStateOf(initialSession?.displayTitle ?: "新会话") }
                 var currentSessionId by remember { mutableStateOf(initialSession?.id.orEmpty()) }
                 var latestRunId by remember { mutableStateOf("") }
+                var isCompanionDisplay by remember { mutableStateOf(initialSession?.isCompanionPrimary == true) }
+                var activeEpisodeCount by remember { mutableIntStateOf(0) }
+                var episodesSheetTrigger by remember { mutableIntStateOf(0) }
 
                 LaunchedEffect(currentSessionId) {
                     if (currentSessionId.isNotBlank()) {
@@ -101,16 +114,69 @@ class SessionChatActivity : ComponentActivity() {
                                     }
                                 },
                                 title = {
-                                    Text(
-                                        text = title,
-                                        fontSize = 17.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MassColors.Text,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = title,
+                                            fontSize = 17.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MassColors.Text,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (isCompanionDisplay) {
+                                            Surface(
+                                                color = MassColors.AccentSoft,
+                                                shape = RoundedCornerShape(999.dp)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Icon(
+                                                        painter = painterResource(id = R.drawable.ic_mass_sparkle),
+                                                        contentDescription = null,
+                                                        tint = MassColors.AccentText,
+                                                        modifier = Modifier.size(12.dp)
+                                                    )
+                                                    Text(
+                                                        text = "伴随会话",
+                                                        color = MassColors.AccentText,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 },
                                 actions = {
+                                    if (currentSessionId.isNotBlank()) {
+                                        Box {
+                                            IconButton(onClick = { episodesSheetTrigger++ }) {
+                                                Icon(
+                                                    painter = painterResource(id = R.drawable.ic_mass_layers),
+                                                    contentDescription = "后台任务",
+                                                    tint = if (activeEpisodeCount > 0) MassColors.AccentText else MassColors.Muted
+                                                )
+                                            }
+                                            if (activeEpisodeCount > 0) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .padding(top = 10.dp, end = 10.dp)
+                                                        .size(7.dp)
+                                                        .clip(CircleShape)
+                                                        .background(MassColors.Focus)
+                                                )
+                                            }
+                                        }
+                                    }
                                     IconButton(
                                         onClick = {
                                             DiagnosticsActivity.start(
@@ -151,12 +217,15 @@ class SessionChatActivity : ComponentActivity() {
                             agentId = agentId,
                             initialSession = initialSession,
                             refreshTrigger = 0,
+                            episodesSheetTrigger = episodesSheetTrigger,
                             onTitleUpdated = { title = it },
                             onSessionUpserted = { updated ->
                                 currentSessionId = updated.id
                                 SessionListCache.upsertSession(updated)
                             },
                             onLatestRunChanged = { latestRunId = it },
+                            onCompanionDisplayChanged = { isCompanionDisplay = it },
+                            onActiveEpisodesChanged = { activeEpisodeCount = it },
                             onBack = { finish() }
                         )
                     }
@@ -212,6 +281,8 @@ class SessionChatActivity : ComponentActivity() {
                 put("created_at", s.createdAt)
                 put("updated_at", s.updatedAt)
                 put("hide", s.hide)
+                put("kind", s.kind)
+                put("actor_id", s.actorId)
             }.toString()
         }
 
@@ -230,7 +301,9 @@ class SessionChatActivity : ComponentActivity() {
                     lastSequence = obj.optString("last_sequence", "0"),
                     createdAt = obj.optString("created_at"),
                     updatedAt = obj.optString("updated_at"),
-                    hide = obj.optBoolean("hide", false)
+                    hide = obj.optBoolean("hide", false),
+                    kind = obj.optString("kind").ifBlank { "standard" },
+                    actorId = obj.optString("actor_id")
                 )
             }.getOrNull()
         }

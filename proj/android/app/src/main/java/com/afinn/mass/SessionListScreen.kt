@@ -48,6 +48,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.res.painterResource
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.TextStyle
@@ -397,6 +398,7 @@ fun SessionListScreen(
                             SessionListItemRow(
                                 title = item.displayTitle,
                                 timeLabel = timeLabel,
+                                isCompanion = item.isCompanionPrimary,
                                 onClick = {
                                     if (!backendReady) {
                                         Toast.makeText(context, "本地服务启动中，请稍候…", Toast.LENGTH_SHORT).show()
@@ -576,6 +578,7 @@ private fun LocalServerNotReadyPlaceholder(
 private fun SessionListItemRow(
     title: String,
     timeLabel: String,
+    isCompanion: Boolean = false,
     onClick: () -> Unit
 ) {
     Row(
@@ -588,15 +591,44 @@ private fun SessionListItemRow(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(
-            text = title,
-            color = RowTitleColor,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Normal,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            if (isCompanion) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_mass_sparkle),
+                    contentDescription = "伴随会话",
+                    tint = MassColors.AccentText,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+            Text(
+                text = title,
+                color = RowTitleColor,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            if (isCompanion) {
+                Surface(
+                    color = MassColors.AccentSoft,
+                    shape = RoundedCornerShape(999.dp)
+                ) {
+                    Text(
+                        text = "伴随",
+                        color = MassColors.AccentText,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
+                }
+            }
+        }
         Spacer(modifier = Modifier.width(12.dp))
         Text(
             text = timeLabel,

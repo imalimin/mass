@@ -166,4 +166,36 @@ class MassSyncUnitTest {
         assertEquals(1, model.toolCount)
         assertEquals("思考与工具过程 · 1 段思考 · 1 次工具调用", processSummaryLabel(model.reasoningCount, model.toolCount))
     }
+
+    @Test
+    fun companionEpisodeSettlementDetectionAndLabels() {
+        val epRunning = EpisodeSummary(
+            sessionId = "ep_sess_1",
+            parentSessionId = "primary_1",
+            runId = "ep_run_1",
+            title = "后台编译任务",
+            status = "running"
+        )
+        assertTrue(epRunning.isActive)
+        assertEquals("运行中", episodeStatusLabel(epRunning.status))
+        assertEquals("已完成", episodeStatusLabel("succeeded"))
+        assertEquals("等待回复", episodeStatusLabel("waiting_input"))
+
+        val (sig1, settled1) = detectNewlySettledEpisodes("", listOf(epRunning))
+        assertFalse(settled1)
+        assertEquals("ep_run_1:running", sig1)
+
+        val (sig2, settled2) = detectNewlySettledEpisodes(sig1, listOf(epRunning))
+        assertFalse(settled2)
+        assertEquals(sig1, sig2)
+
+        val epDone = epRunning.copy(status = "succeeded")
+        assertFalse(epDone.isActive)
+        val (sig3, settled3) = detectNewlySettledEpisodes(sig2, listOf(epDone))
+        assertTrue(settled3)
+        assertEquals("ep_run_1:succeeded", sig3)
+
+        val (_, settledAgain) = detectNewlySettledEpisodes(sig3, listOf(epDone))
+        assertFalse(settledAgain)
+    }
 }

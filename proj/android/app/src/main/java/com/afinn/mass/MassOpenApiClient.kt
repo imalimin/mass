@@ -46,16 +46,35 @@ data class SessionSummary(
     val lastSequence: String,
     val createdAt: String,
     val updatedAt: String = "",
-    val hide: Boolean
+    val hide: Boolean,
+    val kind: String = "standard",
+    val actorId: String = ""
 ) {
     val displayTitle: String get() = title.ifBlank { id }
     val effectiveUpdatedAt: String get() = updatedAt.ifBlank { createdAt }
+    val isCompanionPrimary: Boolean get() = kind == "companion_primary"
 
     companion object {
         val BY_UPDATED_DESC: Comparator<SessionSummary> =
             compareByDescending<SessionSummary> { normalizeIsoTimestampForSort(it.effectiveUpdatedAt) }
                 .thenByDescending { it.id }
     }
+}
+
+data class EpisodeSummary(
+    val sessionId: String,
+    val parentSessionId: String,
+    val runId: String,
+    val title: String,
+    val status: String,
+    val error: String = "",
+    val createdAt: String = "",
+    val startedAt: String = "",
+    val finishedAt: String = "",
+    val updatedAt: String = ""
+) {
+    val displayTitle: String get() = title.ifBlank { runId }
+    val isActive: Boolean get() = status == "queued" || status == "running" || status == "waiting_input"
 }
 
 data class SessionPage(
@@ -200,6 +219,8 @@ data class ChatMessage(
     val sequence: String,
     val content: String,
     val sourceEventId: String = "",
+    val sourceRunId: String = "",
+    val proactive: Boolean = false,
     val complete: Boolean = true,
     val truncated: Boolean = false,
     val attachments: List<AttachmentInfo> = emptyList(),
@@ -340,6 +361,51 @@ object MassOpenApiClient {
             body = body
         )
         return parseSession(json)
+    }
+
+    fun openCompanionSession(
+        baseUrl: String,
+        token: String,
+        spaceId: String,
+        agentId: String,
+        title: String = ""
+    ): SessionSummary {
+        val body = JSONObject().apply {
+            if (title.isNotBlank()) {
+                put("title", title.trim())
+            }
+        }
+        val json = requestJson(
+            baseUrl = baseUrl,
+            token = token,
+            method = "POST",
+            path = "/api/v1/spaces/${enc(spaceId)}/agents/${enc(agentId)}/companion/session",
+            body = body
+        )
+        return parseSession(json)
+    }
+
+    fun listEpisodes(
+        baseUrl: String,
+        token: String,
+        spaceId: String,
+        sessionId: String,
+        limit: Int = 20
+    ): List<EpisodeSummary> {
+        val json = requestJson(
+            baseUrl = baseUrl,
+            token = token,
+            method = "GET",
+            path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}/episodes?limit=$limit",
+            readTimeoutMs = SESSION_READ_TIMEOUT_MS
+        )
+        val arr = json.optJSONArray("items") ?: JSONArray()
+        return buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                parseEpisode(obj)?.let { add(it) }
+            }
+        }
     }
 
     fun startSession(
@@ -840,7 +906,7 @@ object MassOpenApiClient {
         return OpenApiException(statusCode, code, "$message ($code / HTTP $statusCode)")
     }
 
-    private fun parseSession(obj: JSONObject): SessionSummary {
+    internal fun parseSession(obj: JSONObject): SessionSummary {
         return SessionSummary(
             id = obj.optString("id"),
             spaceId = obj.optString("space_id"),
@@ -853,7 +919,28 @@ object MassOpenApiClient {
             lastSequence = obj.optString("last_sequence", "0"),
             createdAt = obj.optString("created_at"),
             updatedAt = obj.optString("updated_at"),
-            hide = obj.optBoolean("hide", false)
+            hide = obj.optBoolean("hide", false),
+            kind = obj.optString("kind").ifBlank { "standard" },
+            actorId = obj.optString("actor_id")
+        )
+    }
+
+    internal fun parseEpisode(obj: JSONObject?): EpisodeSummary? {
+        if (obj == null) return null
+        val runId = obj.optString("run_id")
+        val sessionId = obj.optString("session_id")
+        if (runId.isBlank() && sessionId.isBlank()) return null
+        return EpisodeSummary(
+            sessionId = sessionId,
+            parentSessionId = obj.optString("parent_session_id"),
+            runId = runId,
+            title = obj.optString("title"),
+            status = obj.optString("status"),
+            error = obj.optString("error"),
+            createdAt = obj.optString("created_at"),
+            startedAt = obj.optString("started_at"),
+            finishedAt = obj.optString("finished_at"),
+            updatedAt = obj.optString("updated_at")
         )
     }
 
@@ -1037,6 +1124,8 @@ object MassOpenApiClient {
             sequence = obj.optString("sequence", "0"),
             content = obj.optString("content"),
             sourceEventId = obj.optString("source_event_id"),
+            sourceRunId = obj.optString("source_run_id"),
+            proactive = obj.optBoolean("proactive", false),
             complete = obj.optBoolean("complete", true),
             truncated = obj.optBoolean("truncated", false),
             attachments = attachments,

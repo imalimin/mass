@@ -73,6 +73,8 @@ object SessionListCache {
                     put("created_at", item.createdAt)
                     put("updated_at", item.updatedAt)
                     put("hide", item.hide)
+                    put("kind", item.kind)
+                    put("actor_id", item.actorId)
                 }
             )
         }
@@ -99,7 +101,9 @@ object SessionListCache {
                         lastSequence = obj.optString("last_sequence", "0"),
                         createdAt = obj.optString("created_at"),
                         updatedAt = obj.optString("updated_at"),
-                        hide = obj.optBoolean("hide", false)
+                        hide = obj.optBoolean("hide", false),
+                        kind = obj.optString("kind").ifBlank { "standard" },
+                        actorId = obj.optString("actor_id")
                     )
                 )
             }

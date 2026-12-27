@@ -54,6 +54,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -336,9 +337,12 @@ fun SessionChatScreen(
     agentId: String,
     initialSession: SessionSummary?,
     refreshTrigger: Int,
+    episodesSheetTrigger: Int = 0,
     onTitleUpdated: (String) -> Unit,
     onSessionUpserted: (SessionSummary) -> Unit,
     onLatestRunChanged: (String) -> Unit = {},
+    onCompanionDisplayChanged: (Boolean) -> Unit = {},
+    onActiveEpisodesChanged: (Int) -> Unit = {},
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -379,6 +383,21 @@ fun SessionChatScreen(
     var answering by remember(navKey) { mutableStateOf(false) }
     var answerError by remember(navKey) { mutableStateOf("") }
     var cancelling by remember(navKey) { mutableStateOf(false) }
+
+    val cachedSessionsState by SessionListCache.state.collectAsState()
+    val existingCompanion = remember(cachedSessionsState.sessions, agentId) {
+        cachedSessionsState.sessions.firstOrNull {
+            it.isCompanionPrimary && (agentId.isBlank() || it.definitionId == agentId)
+        }
+    }
+    var companionMode by remember(navKey) { mutableStateOf(false) }
+    var episodes by remember(navKey) { mutableStateOf<List<EpisodeSummary>>(emptyList()) }
+    var episodesLoading by remember(navKey) { mutableStateOf(false) }
+    var episodesError by remember(navKey) { mutableStateOf("") }
+    var showEpisodesSheet by remember(navKey) { mutableStateOf(false) }
+    var inspectingEpisode by remember(navKey) { mutableStateOf<EpisodeSummary?>(null) }
+    var cancellingEpisodeRunId by remember(navKey) { mutableStateOf("") }
+    var prevEpisodeSnapshot by remember(navKey) { mutableStateOf("") }
 
     BackHandler {
         onBack()
@@ -710,6 +729,67 @@ fun SessionChatScreen(
     val stopRequested = (liveState?.cancelRequested == true) || (latestRun?.cancelRequested == true)
     val activeRunId = liveState?.runId ?: latestRun?.takeIf { it.isActive }?.id.orEmpty()
     val reportedRunId = liveState?.runId ?: latestRun?.id.orEmpty()
+    val isCompanionSession = session?.isCompanionPrimary == true
+    val showCompanionToggle = session == null && !waiting
+    val reusingCompanion = showCompanionToggle && companionMode && existingCompanion != null
+    val activeEpisodeCount = remember(episodes) { episodes.count { it.isActive } }
+
+    suspend fun refreshEpisodes(targetSessionId: String, showSpinner: Boolean = false) {
+        if (targetSessionId.isBlank()) return
+        if (showSpinner) episodesLoading = true
+        runCatching {
+            withContext(Dispatchers.IO) {
+                MassOpenApiClient.listEpisodes(baseUrl, token, spaceId, targetSessionId, limit = 20)
+            }
+        }.onSuccess { list ->
+            episodes = list
+            episodesError = ""
+            val (nextSig, newlySettled) = detectNewlySettledEpisodes(prevEpisodeSnapshot, list)
+            prevEpisodeSnapshot = nextSig
+            if (newlySettled) {
+                refreshSessionSnapshot(targetSessionId)
+            }
+        }.onFailure { err ->
+            if (showSpinner || episodes.isEmpty()) {
+                episodesError = err.message ?: "读取后台任务失败"
+            }
+        }
+        if (showSpinner) episodesLoading = false
+    }
+
+    fun cancelBackgroundEpisode(episode: EpisodeSummary) {
+        val currentSessionId = session?.id.orEmpty()
+        if (cancellingEpisodeRunId.isNotBlank()) return
+        scope.launch {
+            cancellingEpisodeRunId = episode.runId
+            episodesError = ""
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    MassOpenApiClient.cancelRun(baseUrl, token, spaceId, episode.runId)
+                }
+            }.onSuccess {
+                if (currentSessionId.isNotBlank()) {
+                    refreshEpisodes(currentSessionId, showSpinner = false)
+                }
+            }.onFailure { err ->
+                episodesError = err.message ?: "取消后台任务失败"
+            }
+            cancellingEpisodeRunId = ""
+        }
+    }
+
+    LaunchedEffect(isCompanionSession, showCompanionToggle, companionMode) {
+        onCompanionDisplayChanged(isCompanionSession || (showCompanionToggle && companionMode))
+    }
+    LaunchedEffect(activeEpisodeCount) {
+        onActiveEpisodesChanged(activeEpisodeCount)
+    }
+    LaunchedEffect(episodesSheetTrigger) {
+        if (episodesSheetTrigger > 0 && session != null) {
+            showEpisodesSheet = true
+            refreshEpisodes(session!!.id, showSpinner = episodes.isEmpty())
+        }
+    }
 
     fun submitAnswer(
         answers: List<InteractionAnswerItem> = emptyList(),
@@ -846,6 +926,22 @@ fun SessionChatScreen(
             )
         } else if (!waiting) {
             MassInteractionNotifier.cancel(context, clearDedup = true)
+        }
+    }
+
+    LaunchedEffect(session?.id, isCompanionSession, isActivityResumed, showEpisodesSheet, latestRun?.id, busy) {
+        val sid = session?.id.orEmpty()
+        if (sid.isBlank()) {
+            episodes = emptyList()
+            prevEpisodeSnapshot = ""
+            return@LaunchedEffect
+        }
+        refreshEpisodes(sid, showSpinner = false)
+        while (isActive && isActivityResumed) {
+            val shouldPoll = isCompanionSession || episodes.any { it.isActive } || showEpisodesSheet
+            if (!shouldPoll) break
+            delay(3_000L)
+            refreshEpisodes(sid, showSpinner = false)
         }
     }
 
@@ -1207,6 +1303,20 @@ fun SessionChatScreen(
                                     run = turnRun,
                                     isLatest = isLatestTurn
                                 )
+                                val proactiveMsg = turn.assistant.firstOrNull {
+                                    it.proactive && it.sourceRunId.isNotBlank()
+                                }
+                                if (proactiveMsg != null) {
+                                    val matchedEp = episodes.firstOrNull { it.runId == proactiveMsg.sourceRunId }
+                                    ProactiveDeliveryBar(
+                                        hasEpisode = matchedEp != null,
+                                        onInspect = {
+                                            if (matchedEp != null) {
+                                                inspectingEpisode = matchedEp
+                                            }
+                                        }
+                                    )
+                                }
                             }
                         }
 
@@ -1496,6 +1606,35 @@ fun SessionChatScreen(
             }
         }
 
+        if (reusingCompanion) {
+            Surface(
+                color = MassColors.AccentSoft,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 2.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_mass_sparkle),
+                        contentDescription = null,
+                        tint = MassColors.AccentText,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "该 Agent 已有专属伴随会话，发送后将自动续接并保留既有版本。",
+                        color = MassColors.AccentText,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp
+                    )
+                }
+            }
+        }
+
         // Composer matching frontend .chat-composer
         val composerShape = RoundedCornerShape(20.dp)
         val composerBorder = if (inputFocused) MassColors.Focus else MassColors.Border.copy(alpha = 0.7f)
@@ -1554,8 +1693,14 @@ fun SessionChatScreen(
                 contentAlignment = Alignment.CenterStart
             ) {
                 if (inputText.isEmpty()) {
+                    val placeholder = when {
+                        waiting -> "也可以直接在这里输入回复，继续当前任务…"
+                        reusingCompanion -> "输入消息，发送后将续接已有伴随会话…"
+                        showCompanionToggle && companionMode -> "开启伴随模式，发送消息以创建伴随主会话…"
+                        else -> "输入任务，或添加图片…"
+                    }
                     Text(
-                        text = if (waiting) "也可以直接在这里输入回复，继续当前任务…" else "输入任务，或添加图片…",
+                        text = placeholder,
                         color = MassColors.Subtle,
                         fontSize = 14.5.sp
                     )
@@ -1575,6 +1720,27 @@ fun SessionChatScreen(
                         .focusRequester(composerFocusRequester)
                         .onFocusChanged { inputFocused = it.isFocused }
                 )
+            }
+
+            if (showCompanionToggle) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (companionMode) MassColors.AccentSoft else Color.Transparent,
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    IconButton(
+                        enabled = !sending,
+                        onClick = { companionMode = !companionMode },
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_mass_sparkle),
+                            contentDescription = if (companionMode) "伴随会话模式已开启" else "开启伴随会话模式",
+                            tint = if (companionMode) MassColors.AccentText else MassColors.Muted.copy(alpha = 0.72f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
             }
 
             if (busy && activeRunId.isNotBlank()) {
@@ -1644,7 +1810,38 @@ fun SessionChatScreen(
                                     val uploadedAttachments = mutableListOf<AttachmentInfo>()
                                     var startedRun: RunSummary? = null
 
-                                    if (ensuredSession == null && updatedImages.isEmpty()) {
+                                    if (ensuredSession == null && companionMode) {
+                                        val opened = withContext(Dispatchers.IO) {
+                                            MassOpenApiClient.openCompanionSession(
+                                                baseUrl = baseUrl,
+                                                token = token,
+                                                spaceId = spaceId,
+                                                agentId = agentId
+                                            )
+                                        }
+                                        ensuredSession = opened
+                                        session = opened
+                                        onTitleUpdated(opened.displayTitle)
+                                        onSessionUpserted(opened)
+                                        if (opened.lastSequence.isNotBlank() && opened.lastSequence != "0") {
+                                            val existingPage = runCatching {
+                                                withContext(Dispatchers.IO) {
+                                                    MassOpenApiClient.listMessagesByTurns(
+                                                        baseUrl = baseUrl,
+                                                        token = token,
+                                                        spaceId = spaceId,
+                                                        sessionId = opened.id,
+                                                        beforeSequence = "0",
+                                                        turnLimit = HISTORY_TURNS_PER_PAGE
+                                                    )
+                                                }
+                                            }.getOrNull()
+                                            if (existingPage != null) {
+                                                messages = existingPage.items
+                                                hasMoreOlder = existingPage.hasMore
+                                            }
+                                        }
+                                    } else if (ensuredSession == null && updatedImages.isEmpty()) {
                                         val started = try {
                                             withContext(Dispatchers.IO) {
                                                 MassOpenApiClient.startSession(
@@ -1787,6 +1984,50 @@ fun SessionChatScreen(
             onDismiss = { lightboxImage = null }
         )
     }
+
+    if (showEpisodesSheet && session != null) {
+        val currentSessionId = session!!.id
+        BackgroundEpisodesSheet(
+            episodes = episodes,
+            loading = episodesLoading,
+            errorMessage = episodesError,
+            cancellingRunId = cancellingEpisodeRunId,
+            onRefresh = {
+                scope.launch {
+                    refreshEpisodes(currentSessionId, showSpinner = true)
+                }
+            },
+            onInspect = { ep ->
+                showEpisodesSheet = false
+                inspectingEpisode = ep
+            },
+            onCancel = { ep -> cancelBackgroundEpisode(ep) },
+            onDismiss = { showEpisodesSheet = false }
+        )
+    }
+
+    val episodeToInspect = inspectingEpisode
+    if (episodeToInspect != null) {
+        EpisodeProcessSheet(
+            baseUrl = baseUrl,
+            token = token,
+            spaceId = spaceId,
+            episode = episodeToInspect,
+            cancelling = cancellingEpisodeRunId == episodeToInspect.runId,
+            onCancel = { cancelBackgroundEpisode(episodeToInspect) },
+            onOpenDiagnostics = {
+                DiagnosticsActivity.start(
+                    context = context,
+                    spaceId = spaceId,
+                    sessionId = episodeToInspect.sessionId,
+                    agentId = agentId,
+                    runId = episodeToInspect.runId,
+                    baseUrl = baseUrl
+                )
+            },
+            onDismiss = { inspectingEpisode = null }
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1908,7 +2149,7 @@ private fun UserMessageBubble(
 }
 
 @Composable
-private fun AssistantTurnView(
+internal fun AssistantTurnView(
     messages: List<ChatMessage>,
     liveState: LiveRunState?,
     run: RunSummary?,
