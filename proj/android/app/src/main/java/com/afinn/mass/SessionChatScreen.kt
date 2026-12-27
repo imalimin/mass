@@ -2131,8 +2131,8 @@ private fun UserMessageBubble(
                         Text(
                             text = message.content.ifEmpty { "(空消息)" },
                             color = MassColors.Text,
-                            fontSize = 14.5.sp,
-                            lineHeight = 23.sp
+                            fontSize = 16.sp,
+                            lineHeight = 25.sp
                         )
                     }
                 }
@@ -2260,8 +2260,8 @@ private fun AssistantStepBlock(
                     Text(
                         text = if (showCursor) "${step.text} ▍" else step.text,
                         color = MassColors.Text,
-                        fontSize = 14.5.sp,
-                        lineHeight = 23.sp
+                        fontSize = 16.sp,
+                        lineHeight = 25.sp
                     )
                 }
             } else {

@@ -79,10 +79,10 @@ fun MassMarkdown(
                 when (block) {
                     is MdBlock.Heading -> {
                         val size = when (block.level) {
-                            1 -> 18.sp
-                            2 -> 16.sp
-                            3 -> 14.5.sp
-                            else -> 13.5.sp
+                            1 -> 20.sp
+                            2 -> 18.sp
+                            3 -> 16.5.sp
+                            else -> 16.sp
                         }
                         MarkdownInlineText(
                             raw = block.text,
@@ -101,8 +101,8 @@ fun MassMarkdown(
                             raw = block.text,
                             style = TextStyle(
                                 color = MassColors.Text,
-                                fontSize = 14.5.sp,
-                                lineHeight = 23.sp
+                                fontSize = 16.sp,
+                                lineHeight = 25.sp
                             ),
                             onOpenUrl = { openExternalUrl(context, it) }
                         )
@@ -129,8 +129,8 @@ fun MassMarkdown(
                                 raw = block.lines.joinToString("\n"),
                                 style = TextStyle(
                                     color = MassColors.Muted,
-                                    fontSize = 14.sp,
-                                    lineHeight = 22.sp
+                                    fontSize = 15.5.sp,
+                                    lineHeight = 24.sp
                                 ),
                                 onOpenUrl = { openExternalUrl(context, it) }
                             )
@@ -147,16 +147,16 @@ fun MassMarkdown(
                             Text(
                                 text = block.marker,
                                 color = MassColors.AccentText,
-                                fontSize = 14.sp,
-                                lineHeight = 22.sp,
+                                fontSize = 15.5.sp,
+                                lineHeight = 24.5.sp,
                                 modifier = Modifier.padding(end = 8.dp)
                             )
                             MarkdownInlineText(
                                 raw = block.text,
                                 style = TextStyle(
                                     color = MassColors.Text,
-                                    fontSize = 14.5.sp,
-                                    lineHeight = 22.5.sp
+                                    fontSize = 16.sp,
+                                    lineHeight = 25.sp
                                 ),
                                 onOpenUrl = { openExternalUrl(context, it) },
                                 modifier = Modifier.weight(1f)
@@ -232,8 +232,8 @@ private fun MarkdownCodeBlock(language: String, code: String) {
                 Text(
                     text = code,
                     color = MassColors.Text,
-                    fontSize = 12.5.sp,
-                    lineHeight = 20.sp,
+                    fontSize = 13.5.sp,
+                    lineHeight = 21.sp,
                     fontFamily = FontFamily.Monospace
                 )
             }
@@ -265,7 +265,7 @@ private fun MarkdownTable(headers: List<String>, rows: List<List<String>>) {
                         Text(
                             text = headers.getOrElse(c) { "" },
                             color = MassColors.Text,
-                            fontSize = 12.5.sp,
+                            fontSize = 13.5.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
@@ -283,8 +283,8 @@ private fun MarkdownTable(headers: List<String>, rows: List<List<String>>) {
                             Text(
                                 text = row.getOrElse(c) { "" },
                                 color = MassColors.Text,
-                                fontSize = 12.5.sp,
-                                lineHeight = 18.sp
+                                fontSize = 13.5.sp,
+                                lineHeight = 20.sp
                             )
                         }
                     }
@@ -501,7 +501,7 @@ private fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotatedS
                         color = MassColors.AccentText,
                         background = MassColors.SurfaceRaised,
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 13.sp
+                        fontSize = 14.5.sp
                     )
                 )
                 append(" $code ")

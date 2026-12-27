@@ -16,7 +16,11 @@ val bundleMassYaml = tasks.register("bundleMassYaml") {
     outputs.upToDateWhen {
         val outDir = generatedMassAssetsDir.get().asFile
         val yamlOk = repoRootMassYaml.isFile && outDir.resolve("mass.yaml").isFile
-        val builtinOk = !repoRootBuiltinSkillsJson.isFile || outDir.resolve("builtin-skills.json").isFile
+        val builtinOk = if (repoRootBuiltinSkillsJson.isFile) {
+            outDir.resolve("builtin-skills.json").isFile
+        } else {
+            !outDir.resolve("builtin-skills.json").exists()
+        }
         yamlOk && builtinOk
     }
     doLast {
