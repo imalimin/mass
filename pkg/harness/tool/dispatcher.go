@@ -71,6 +71,7 @@ func (d *Dispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) 
 	var result core.ToolResult
 	var actionErr error
 	var elapsed *int64
+	var isReadOnly bool
 
 	if limitReject, rejected := core.RejectToolLimit(ctx); rejected {
 		detail := fmt.Sprintf("Tool call rejected: exceeded the maximum of %d tool calls per step (call %d of %d). This call was not executed; invoke remaining tools in the next step.",
@@ -106,6 +107,7 @@ func (d *Dispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) 
 			}
 		} else {
 			spec := handler.Spec()
+			isReadOnly = spec.Capabilities.ReadOnly
 			var args any
 			var argErr error
 			if len(spec.Schema) > 0 {
@@ -176,6 +178,9 @@ func (d *Dispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) 
 	if actionErr != nil && result.Status == "" {
 		code := "tool_failed"
 		effect := "unknown"
+		if isReadOnly {
+			effect = "none"
+		}
 		detailText := ""
 		if errors.Is(actionErr, fs.ErrNotExist) {
 			code = "file_not_found"
@@ -187,6 +192,10 @@ func (d *Dispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) 
 		}
 		if errors.Is(actionErr, core.ErrInvalid) {
 			code = "invalid_tool_input"
+			effect = "none"
+		}
+		if errors.Is(actionErr, core.ErrIntegrity) {
+			code = "content_unavailable"
 			effect = "none"
 		}
 		var te *core.ToolError

@@ -451,6 +451,30 @@ func (r *BuiltinRegistry) Files(skillID, digest string) (map[string][]byte, bool
 	return out, true
 }
 
+// LatestFiles returns the current SHA-256 digest and a defensive copy of the
+// validated file contents for a configured built-in Skill regardless of any
+// older digest pinned in a historical session.
+func (r *BuiltinRegistry) LatestFiles(skillID string) (string, map[string][]byte, bool) {
+	s, ok := r.Get(skillID)
+	if !ok || s.SHA256 == "" || len(s.files) == 0 {
+		return "", nil, false
+	}
+	out := make(map[string][]byte, len(s.files))
+	for name, data := range s.files {
+		out[name] = slices.Clone(data)
+	}
+	return s.SHA256, out, true
+}
+
+// LatestRunSkill returns the current run.Skill metadata for a configured built-in Skill.
+func (r *BuiltinRegistry) LatestRunSkill(skillID string) (run.Skill, bool) {
+	s, ok := r.Get(skillID)
+	if !ok || s.SHA256 == "" {
+		return run.Skill{}, false
+	}
+	return s.ToRunSkill(), true
+}
+
 // ToRunSkill converts a built-in Skill into a run.Skill value for session attachment.
 func (s *BuiltinSkill) ToRunSkill() run.Skill {
 	resources := make([]run.SkillResource, 0, len(s.Assets))

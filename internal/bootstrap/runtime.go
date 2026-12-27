@@ -286,9 +286,11 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		skillCacheRoot = androidSkillRoot
 	}
 	skillCache := &resource.SkillCache{
-		Root:               skillCacheRoot,
-		SharedSkillPackage: catalogue.OpenPublicAgentSkillPackage,
-		BuiltinSkillFiles:  catalogue.BuiltinSkillFiles,
+		Root:                    skillCacheRoot,
+		SharedSkillPackage:      catalogue.OpenPublicAgentSkillPackage,
+		BuiltinSkillFiles:       catalogue.BuiltinSkillFiles,
+		LatestBuiltinSkillFiles: catalogue.LatestBuiltinSkillFiles,
+		Logger:                  logger,
 	}
 	toolOutputRoot := filepath.Join(traceRoot, ".sessions")
 	toolOutputPrefix := content.Prefix

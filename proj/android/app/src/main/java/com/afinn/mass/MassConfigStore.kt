@@ -75,6 +75,7 @@ data class MassConfig(
     fun toStartRequestJson(context: Context): String {
         val workspaceDir = File(context.filesDir, "mass-workspaces")
         val tmpDir = File(context.cacheDir, "mass-tmp")
+        val builtinManifestFile = syncBundledBuiltinManifest(context)
         val env = JSONObject().apply {
             val hostDns = detectHostIpv4DnsServers(context)
             if (hostDns.isNotEmpty()) {
@@ -92,6 +93,9 @@ data class MassConfig(
             put("vm_memory_mb", 512)
             put("vm_idle_timeout_sec", 600)
             put("tos_prefix", tosPrefix.trim().ifEmpty { "mass/" })
+            if (builtinManifestFile != null) {
+                put("builtin_manifest_path", builtinManifestFile.absolutePath)
+            }
             put("config_yaml", rawYaml)
             put("env", env)
         }.toString()
@@ -100,6 +104,19 @@ data class MassConfig(
     companion object {
         const val DEFAULT_PORT = 15336
         const val ASSET_MASS_YAML = "mass.yaml"
+        const val ASSET_BUILTIN_SKILLS_JSON = "builtin-skills.json"
+
+        fun syncBundledBuiltinManifest(context: Context): File? {
+            return runCatching {
+                val target = File(context.filesDir, ASSET_BUILTIN_SKILLS_JSON)
+                context.assets.open(ASSET_BUILTIN_SKILLS_JSON).use { input ->
+                    target.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                target
+            }.getOrNull()
+        }
 
         fun detectHostIpv4DnsServers(context: Context): String {
             return runCatching {

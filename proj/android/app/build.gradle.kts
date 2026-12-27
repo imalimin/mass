@@ -6,13 +6,18 @@ plugins {
 }
 
 val repoRootMassYaml = rootProject.projectDir.resolve("../../mass.yaml").canonicalFile
+val repoRootBuiltinSkillsJson = rootProject.projectDir.resolve("../../builtin-skills.json").canonicalFile
 val generatedMassAssetsDir = layout.buildDirectory.dir("generated/massAssets")
 
 val bundleMassYaml = tasks.register("bundleMassYaml") {
     inputs.file(repoRootMassYaml).optional()
+    inputs.file(repoRootBuiltinSkillsJson).optional()
     outputs.dir(generatedMassAssetsDir)
     outputs.upToDateWhen {
-        repoRootMassYaml.isFile && generatedMassAssetsDir.get().file("mass.yaml").asFile.isFile
+        val outDir = generatedMassAssetsDir.get().asFile
+        val yamlOk = repoRootMassYaml.isFile && outDir.resolve("mass.yaml").isFile
+        val builtinOk = !repoRootBuiltinSkillsJson.isFile || outDir.resolve("builtin-skills.json").isFile
+        yamlOk && builtinOk
     }
     doLast {
         if (!repoRootMassYaml.isFile || !repoRootMassYaml.canRead()) {
@@ -24,6 +29,12 @@ val bundleMassYaml = tasks.register("bundleMassYaml") {
         val outDir = generatedMassAssetsDir.get().asFile
         outDir.mkdirs()
         repoRootMassYaml.copyTo(outDir.resolve("mass.yaml"), overwrite = true)
+        val bundledBuiltin = outDir.resolve("builtin-skills.json")
+        if (repoRootBuiltinSkillsJson.isFile && repoRootBuiltinSkillsJson.canRead()) {
+            repoRootBuiltinSkillsJson.copyTo(bundledBuiltin, overwrite = true)
+        } else if (bundledBuiltin.exists()) {
+            bundledBuiltin.delete()
+        }
     }
 }
 

@@ -374,9 +374,14 @@ func (r *Runner) Run(ctx context.Context, spec RunSpec) (RunResult, error) {
 			errCode = "run_cancelled"
 			fatalErr = execErr
 		case errors.Is(execErr, core.ErrUnknownEffect) || sideEffect == "unknown":
-			errCode = "tool_effect_unknown"
-			sideEffect = "unknown"
-			fatalErr = core.ErrUnknownEffect
+			if mode == core.SubagentModeReadOnly {
+				errCode = "subagent_tool_failed"
+				errDetail = "Read-only Sub-Agent encountered a tool failure."
+			} else {
+				errCode = "tool_effect_unknown"
+				sideEffect = "unknown"
+				fatalErr = core.ErrUnknownEffect
+			}
 		case errors.Is(execErr, core.ErrBudget):
 			if r.ParentBudget != nil && (r.ParentBudget.Check(ctx) != nil || r.ParentBudget.TokenBudgetExceeded() || r.ParentBudget.OutputBudgetExceeded()) {
 				errCode = "budget_exceeded"

@@ -278,7 +278,7 @@ func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, er
 	_, err := resource.WalkHistory(ctx, s.Journal, s.Snapshot.ActorID, s.Snapshot.SpaceID, s.Snapshot.SessionID, func(e journal.Event) error {
 		keep := false
 		switch e.Type {
-		case "session.created", "user.message.accepted", "context.projected", "context.summary.created",
+		case "session.created", "user.message.accepted", "system.reminder.recorded", "context.projected", "context.summary.created",
 			"model.attempt.started", "model.response.completed", "tool.execution.completed",
 			"run.finished", "workspace.snapshot.created":
 			keep = true
@@ -383,6 +383,27 @@ func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, er
 				OccurredAt:     e.OccurredAt,
 				Kind:           harness.RecordContextSummary,
 				ContextSummary: &harness.ContextSummaryRecord{Summary: runSummaryToHarness(sm)},
+			})
+
+		case "system.reminder.recorded":
+			var d journal.SystemReminderData
+			if err := journal.Decode(e.Data, &d); err != nil {
+				return nil, harness.ErrIntegrity
+			}
+			if strings.TrimSpace(d.Content) == "" {
+				continue
+			}
+			records = append(records, harness.Record{
+				Sequence:   e.Sequence,
+				EventID:    e.EventID,
+				RunID:      e.RunID,
+				OccurredAt: e.OccurredAt,
+				Kind:       harness.RecordSystemNotice,
+				Transient:  false,
+				SystemNotice: &harness.SystemNoticeRecord{
+					Kind: d.Kind,
+					Text: d.Content,
+				},
 			})
 
 		case "user.message.accepted":

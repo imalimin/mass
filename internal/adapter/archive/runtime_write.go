@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/google/uuid"
 	"github.com/imalimin/mass/internal/app/identity"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
@@ -339,14 +340,36 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 		}
 		v := d.Snapshot
 		needTitle := len(s.runs) == 0 && s.session.Title == ""
-		entry := sessionlog.Accepted{Header: sessionlog.Header{Seq: int64(len(s.records)) + 1, Type: sessionlog.RunAccepted, Role: "user", RunID: v.ID},
+		upgrades := r.detectBuiltinSkillUpgrades(s)
+		var reminder *sessionlog.Reminder
+		nextSeq := int64(len(s.records)) + 1
+		if len(upgrades) > 0 {
+			rem := sessionlog.Reminder{
+				Header:     sessionlog.Header{Seq: nextSeq, Type: sessionlog.SystemReminder, Role: "user", RunID: v.ID},
+				EventID:    uuid.NewString(),
+				OccurredAt: v.CreatedAt,
+				Kind:       "builtin_skill_upgraded",
+				Content:    formatBuiltinSkillUpgradeReminder(upgrades),
+				Skills:     upgrades,
+			}
+			reminder = &rem
+			nextSeq++
+		}
+		entry := sessionlog.Accepted{Header: sessionlog.Header{Seq: nextSeq, Type: sessionlog.RunAccepted, Role: "user", RunID: v.ID},
 			ActorID: actor, EventID: runEvent.EventID, MessageID: message.ID, UserEventID: msgEvent.EventID,
 			AcceptedAt: v.CreatedAt, RequestKey: key, RequestDigest: digest, BaseSnapshotID: orNil(v.BaseSnapshotID),
 			Interactive: v.Interactive, InteractionTimeoutSeconds: v.InteractionTimeoutSeconds, WorkspaceCleanup: v.WorkspaceCleanup,
 			Message:   sessionlog.Message{Text: string(body), Attachments: message.Attachments},
 			Execution: sessionlog.Execution{Build: v.Build, Model: v.Definition.Model, Tools: v.Definition.Tools, ToolPolicy: v.Definition.ToolPolicy, ModelAttempts: v.Definition.ModelAttempts}}
-		err = r.commit(ctx, s, v.ID, entry)
+		if reminder != nil {
+			err = r.commit(ctx, s, v.ID, *reminder, entry)
+		} else {
+			err = r.commit(ctx, s, v.ID, entry)
+		}
 		if int64(len(s.records)) == entry.Seq {
+			if reminder != nil {
+				r.restoreSystemReminder(s, *reminder)
+			}
 			r.restoreAccepted(s, entry)
 		}
 		if err != nil {

@@ -14,6 +14,11 @@ type UserMessageData struct {
 	ContentID   string           `json:"content_id"`
 	Attachments []run.Attachment `json:"attachments,omitempty"`
 }
+type SystemReminderData struct {
+	Kind    string                    `json:"kind"`
+	Content string                    `json:"content"`
+	Skills  []run.BuiltinSkillUpgrade `json:"skills,omitempty"`
+}
 type RunData struct {
 	Snapshot *run.Snapshot `json:"snapshot,omitempty"`
 }
@@ -135,6 +140,12 @@ func validateRuntime(e Proposed) (bool, error) {
 				return bad()
 			}
 			seen[a.ID] = true
+		}
+		requiredRun = false
+	case "system.reminder.recorded":
+		var d SystemReminderData
+		if Decode(e.Data, &d) != nil || d.Kind == "" || len(d.Kind) > 64 || d.Content == "" || len(d.Content) > 65536 {
+			return bad()
 		}
 		requiredRun = false
 	case "run.cancel.requested":

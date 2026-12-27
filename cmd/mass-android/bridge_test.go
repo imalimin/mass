@@ -228,4 +228,27 @@ android:
 	if err := cfg.ValidateService(); err != nil {
 		t.Fatalf("mass.yaml Android config failed ValidateService: %v", err)
 	}
+
+	manifestPath := filepath.Join(t.TempDir(), "builtin-skills.json")
+	if err := os.WriteFile(manifestPath, []byte(`{"schema_version":1,"skills":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgWithManifest, err := buildConfig(startRequest{
+		Mode:                modeFull,
+		Listen:              "127.0.0.1:15336",
+		PublicURL:           "http://127.0.0.1:15336",
+		WorkspaceTempRoot:   wsDir,
+		NativeLibDir:        "/data/app/lib/arm64",
+		VMDir:               vmDir,
+		VMMemoryMB:          512,
+		VMIdleTimeoutSec:    600,
+		BuiltinManifestPath: manifestPath,
+		ConfigYAML:          yamlText,
+	})
+	if err != nil {
+		t.Fatalf("buildConfig with builtin_manifest_path failed: %v", err)
+	}
+	if cfgWithManifest.Skills.BuiltinManifest != manifestPath {
+		t.Fatalf("expected builtin_manifest=%q, got %q", manifestPath, cfgWithManifest.Skills.BuiltinManifest)
+	}
 }

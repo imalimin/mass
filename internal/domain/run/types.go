@@ -40,6 +40,7 @@ const (
 	DefaultToolCacheTTL             = 24 * time.Hour
 	ToolOutputDirName               = "tool-outputs"
 	SessionDirEnv                   = "MASS_SESSION_DIR"
+	SkillsDirEnv                    = "MASS_SKILLS_DIR"
 	DefaultSubagentMaxSummaryTokens = 4000
 	PlatformVersion                 = "mass-platform-v2"
 )
@@ -125,6 +126,17 @@ type Skill struct {
 	Version     string          `json:"version"`
 	SHA256      string          `json:"sha256"`
 	Markdown    string          `json:"markdown"`
+	Resources   []SkillResource `json:"resources,omitempty"`
+}
+
+// BuiltinSkillUpgrade records a durable upgrade of a built-in Skill detected
+// when accepting a new Run on an existing session.
+type BuiltinSkillUpgrade struct {
+	ID          string          `json:"id"`
+	Name        string          `json:"name"`
+	FromVersion string          `json:"from_version,omitempty"`
+	Version     string          `json:"version"`
+	SHA256      string          `json:"sha256"`
 	Resources   []SkillResource `json:"resources,omitempty"`
 }
 

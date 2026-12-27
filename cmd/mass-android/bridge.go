@@ -47,8 +47,9 @@ type startRequest struct {
 	VMDir             string            `json:"vm_dir"`
 	VMMemoryMB        int               `json:"vm_memory_mb"`
 	VMIdleTimeoutSec  int               `json:"vm_idle_timeout_sec"`
-	TOSPrefix         string            `json:"tos_prefix"`
-	ConfigYAML        string            `json:"config_yaml"`
+	TOSPrefix           string            `json:"tos_prefix"`
+	BuiltinManifestPath string            `json:"builtin_manifest_path"`
+	ConfigYAML          string            `json:"config_yaml"`
 	Env               map[string]string `json:"env"`
 }
 
@@ -465,6 +466,9 @@ func buildConfig(req startRequest) (bootstrap.Config, error) {
 	}
 	if strings.TrimSpace(cfg.TOS.Prefix) == "" && strings.TrimSpace(req.TOSPrefix) != "" {
 		cfg.TOS.Prefix = strings.TrimSpace(req.TOSPrefix)
+	}
+	if strings.TrimSpace(req.BuiltinManifestPath) != "" {
+		cfg.Skills.BuiltinManifest = filepath.Clean(req.BuiltinManifestPath)
 	}
 	if manifestPath := cfg.ResolveBuiltinManifestPath(); manifestPath != "" {
 		if _, statErr := os.Stat(manifestPath); statErr != nil {

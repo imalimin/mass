@@ -97,3 +97,57 @@ func TestDispatcherValidationWaitingInputAndUnknownEffect(t *testing.T) {
 		t.Fatalf("expected ErrUnknownEffect, got %v", err)
 	}
 }
+
+func TestDispatcherIntegrityAndReadOnlyErrorsHaveNoUnknownEffect(t *testing.T) {
+	ctx := context.Background()
+	store := memstore.New()
+	reg := NewRegistry(
+		funcTool{
+			spec: core.ToolSpec{
+				Name:         "read_integrity",
+				Schema:       json.RawMessage(`{"type":"object"}`),
+				Capabilities: core.ToolCapabilities{ReadOnly: true, SubagentAllowed: true},
+			},
+			fn: func(_ context.Context, _ core.ToolCall, _ map[string]any) (core.ToolResult, error) {
+				return core.ToolResult{}, core.ErrIntegrity
+			},
+		},
+		funcTool{
+			spec: core.ToolSpec{
+				Name:         "read_generic_err",
+				Schema:       json.RawMessage(`{"type":"object"}`),
+				Capabilities: core.ToolCapabilities{ReadOnly: true, SubagentAllowed: true},
+			},
+			fn: func(_ context.Context, _ core.ToolCall, _ map[string]any) (core.ToolResult, error) {
+				return core.ToolResult{}, errors.New("read failed")
+			},
+		},
+	)
+	disp := &Dispatcher{Registry: reg, Store: store, SessionID: "s1", RunID: "r1"}
+
+	res, err := disp.DispatchAndRecord(ctx, core.ToolCall{
+		ID:              "c1",
+		Name:            "read_integrity",
+		Arguments:       `{}`,
+		ResponseEventID: "resp1",
+	})
+	if err != nil {
+		t.Fatalf("expected nil fatal err for core.ErrIntegrity, got %v", err)
+	}
+	if res.Error != "content_unavailable" || res.SideEffect != "none" {
+		t.Fatalf("unexpected ToolResult for ErrIntegrity: %+v", res)
+	}
+
+	res, err = disp.DispatchAndRecord(ctx, core.ToolCall{
+		ID:              "c2",
+		Name:            "read_generic_err",
+		Arguments:       `{}`,
+		ResponseEventID: "resp1",
+	})
+	if err != nil {
+		t.Fatalf("expected nil fatal err for ReadOnly tool error, got %v", err)
+	}
+	if res.Error != "tool_failed" || res.SideEffect != "none" {
+		t.Fatalf("unexpected ToolResult for ReadOnly error: %+v", res)
+	}
+}

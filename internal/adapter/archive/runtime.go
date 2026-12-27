@@ -29,15 +29,16 @@ import (
 )
 
 type Runtime struct {
-	DB               *mariadb.Store
-	Lease            *mariadb.RuntimeLease
-	Objects          *Objects
-	Log              *sessionlog.Store
-	DiagnosticLog    *diagnostic.Store
-	Recorder         *trace.Recorder
-	Live             *agui.Live
-	CatalogObject    ObjectLookup
-	SessionIdleTTL   time.Duration
+	DB                 *mariadb.Store
+	Lease              *mariadb.RuntimeLease
+	Objects            *Objects
+	Log                *sessionlog.Store
+	DiagnosticLog      *diagnostic.Store
+	Recorder           *trace.Recorder
+	Live               *agui.Live
+	CatalogObject      ObjectLookup
+	LatestBuiltinSkill func(skillID string) (run.Skill, bool)
+	SessionIdleTTL     time.Duration
 	sessions         sync.Map
 	inline           sync.Map
 	tools            sync.Map
@@ -57,16 +58,22 @@ type conversation struct {
 	conversationState
 }
 
+type builtinSkillState struct {
+	Version string
+	SHA256  string
+}
+
 type conversationState struct {
-	loaded         bool
-	persisted      bool
-	syncedSeq      int64
-	cacheReady     bool
-	cacheConflict  bool
-	records        []json.RawMessage
-	session        run.Session
-	definition     run.Definition
-	runs           map[string]*runState
+	loaded                 bool
+	persisted              bool
+	syncedSeq              int64
+	cacheReady             bool
+	cacheConflict          bool
+	records                []json.RawMessage
+	session                run.Session
+	definition             run.Definition
+	effectiveBuiltinSkills map[string]builtinSkillState
+	runs                   map[string]*runState
 	events         []journal.Event
 	attachments    map[string]run.Attachment
 	blobs          map[string]Ref
@@ -635,6 +642,12 @@ func (r *Runtime) rehydrate(s *conversation, records []json.RawMessage) error {
 			e := journal.New(s.session.ActorID, "workspace.restored", d.RunID, journal.RestoreData{SnapshotID: d.SnapshotID, Reason: d.Reason})
 			e.EventID, e.OccurredAt = d.EventID, d.OccurredAt
 			s.append(e)
+		case sessionlog.SystemReminder:
+			var d sessionlog.Reminder
+			if err := json.Unmarshal(raw, &d); err != nil {
+				return err
+			}
+			r.restoreSystemReminder(s, d)
 		case sessionlog.PublishPlanned:
 			var entry sessionlog.Planned
 			if err := json.Unmarshal(raw, &entry); err != nil {
@@ -674,6 +687,12 @@ func (r *Runtime) restoreCreated(s *conversation, d sessionlog.Created) {
 		}
 	}
 	s.definition = d.Definition.Runtime(d.AgentID, d.VersionID)
+	s.effectiveBuiltinSkills = make(map[string]builtinSkillState)
+	for _, sk := range s.definition.Skills {
+		if sk.ObjectID == "" && sk.ID != "" {
+			s.effectiveBuiltinSkills[sk.ID] = builtinSkillState{Version: sk.Version, SHA256: sk.SHA256}
+		}
+	}
 	ref := r.rememberFor(s, d.SpaceID, stable(d.SessionID, "definition"), "session.definition", s.definition)
 	ref.Role = "definition"
 	s.session = run.Session{ID: d.SessionID, SpaceID: d.SpaceID, ActorID: d.ActorID, Title: d.Title, Creativity: d.Creativity, DraftRevision: d.DraftRevision,
@@ -686,6 +705,86 @@ func (r *Runtime) restoreCreated(s *conversation, d sessionlog.Created) {
 		DefinitionID: d.AgentID, VersionID: d.VersionID, VersionLabel: d.VersionLabel, Title: d.Title}, ref)
 	e.EventID, e.OccurredAt = d.EventID, d.CreatedAt
 	s.append(e)
+}
+
+func (r *Runtime) restoreSystemReminder(s *conversation, d sessionlog.Reminder) {
+	if d.Kind == "builtin_skill_upgraded" && len(d.Skills) > 0 {
+		if s.effectiveBuiltinSkills == nil {
+			s.effectiveBuiltinSkills = make(map[string]builtinSkillState)
+		}
+		for _, sk := range d.Skills {
+			if sk.ID != "" && sk.SHA256 != "" {
+				s.effectiveBuiltinSkills[sk.ID] = builtinSkillState{Version: sk.Version, SHA256: sk.SHA256}
+			}
+		}
+	}
+	e := journal.New(s.session.ActorID, "system.reminder.recorded", d.RunID, journal.SystemReminderData{
+		Kind:    d.Kind,
+		Content: d.Content,
+		Skills:  d.Skills,
+	})
+	e.EventID, e.OccurredAt = d.EventID, d.OccurredAt
+	s.append(e)
+}
+
+func (r *Runtime) detectBuiltinSkillUpgrades(s *conversation) []run.BuiltinSkillUpgrade {
+	if r == nil || r.LatestBuiltinSkill == nil || len(s.definition.Skills) == 0 {
+		return nil
+	}
+	names := run.SkillMountNames(s.definition.Skills)
+	var upgrades []run.BuiltinSkillUpgrade
+	for i, sk := range s.definition.Skills {
+		if sk.ObjectID != "" || sk.ID == "" {
+			continue
+		}
+		latest, ok := r.LatestBuiltinSkill(sk.ID)
+		if !ok || latest.SHA256 == "" {
+			continue
+		}
+		eff, hasEff := s.effectiveBuiltinSkills[sk.ID]
+		if !hasEff {
+			eff = builtinSkillState{Version: sk.Version, SHA256: sk.SHA256}
+		}
+		if latest.SHA256 == eff.SHA256 {
+			continue
+		}
+		upgrades = append(upgrades, run.BuiltinSkillUpgrade{
+			ID:          sk.ID,
+			Name:        names[i],
+			FromVersion: eff.Version,
+			Version:     latest.Version,
+			SHA256:      latest.SHA256,
+			Resources:   slices.Clone(latest.Resources),
+		})
+	}
+	return upgrades
+}
+
+func formatBuiltinSkillUpgradeReminder(upgrades []run.BuiltinSkillUpgrade) string {
+	var b strings.Builder
+	b.WriteString("<system-reminder>\n")
+	for i, u := range upgrades {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		if u.FromVersion != "" && u.Version != "" && u.FromVersion != u.Version {
+			fmt.Fprintf(&b, "Built-in skill %q has been upgraded from %s to %s.\n", u.Name, u.FromVersion, u.Version)
+		} else if u.Version != "" {
+			fmt.Fprintf(&b, "Built-in skill %q has been updated (version %s).\n", u.Name, u.Version)
+		} else {
+			fmt.Fprintf(&b, "Built-in skill %q has been updated.\n", u.Name)
+		}
+		if len(u.Resources) > 0 {
+			b.WriteString("Updated resources:")
+			for _, res := range u.Resources {
+				fmt.Fprintf(&b, "\n- $%s/%s/%s (%d bytes)", run.SkillsDirEnv, u.Name, res.Path, res.Size)
+			}
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "If this task uses %q, re-read \"$%s/%s/SKILL.md\" with read_file before using it.\n", u.Name, run.SkillsDirEnv, u.Name)
+	}
+	b.WriteString("</system-reminder>")
+	return b.String()
 }
 
 func (r *Runtime) restoreAccepted(s *conversation, d sessionlog.Accepted) {

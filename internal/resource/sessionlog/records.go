@@ -22,6 +22,7 @@ const (
 	WorkspaceSnapshotAttached = "workspace_snapshot_attached"
 	AttachmentAdded           = "attachment_added"
 	WorkspaceRestored         = "workspace_restored"
+	SystemReminder            = "system_reminder"
 	PublishPlanned            = "creativity_publish_planned"
 	PublishCompleted          = "creativity_publish_completed"
 )
@@ -113,6 +114,18 @@ type Restored struct {
 	OccurredAt time.Time `json:"occurred_at"`
 	SnapshotID string    `json:"snapshot_id"`
 	Reason     string    `json:"reason"`
+}
+
+// Reminder persists a role="user" <system-reminder> record in session.jsonl so
+// that replays preserve exact prefix-cache bytes and upgrades are only reminded
+// once per version change.
+type Reminder struct {
+	Header
+	EventID    string                    `json:"event_id"`
+	OccurredAt time.Time                 `json:"occurred_at"`
+	Kind       string                    `json:"kind"`
+	Content    string                    `json:"content"`
+	Skills     []run.BuiltinSkillUpgrade `json:"skills,omitempty"`
 }
 
 type Planned struct {
@@ -284,7 +297,7 @@ func (r Header) valid() bool {
 	switch r.Type {
 	case SessionCreated, SubagentRun, RunWaiting, RunFinished, WorkspaceSnapshotAttached, AttachmentAdded, WorkspaceRestored, PublishPlanned, PublishCompleted:
 		role = "system"
-	case RunAccepted:
+	case RunAccepted, SystemReminder:
 		role = "user"
 	case ModelStep, ContextSummary:
 		role = "assistant"
@@ -294,7 +307,7 @@ func (r Header) valid() bool {
 	switch r.Type {
 	case SessionCreated, AttachmentAdded, PublishPlanned, PublishCompleted:
 		return r.Role == role && r.RunID == ""
-	case WorkspaceRestored:
+	case WorkspaceRestored, SystemReminder:
 		return r.Role == role && (r.RunID == "" || storage.ValidShortID(r.RunID))
 	default:
 		return r.Role == role && storage.ValidShortID(r.RunID)

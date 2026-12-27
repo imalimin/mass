@@ -757,6 +757,22 @@ func (s *Service) BuiltinSkillFiles(skillID, digest string) (map[string][]byte, 
 	return s.BuiltinRegistry.Files(skillID, digest)
 }
 
+// LatestBuiltinSkillFiles returns the latest configured digest and files for a built-in Skill.
+func (s *Service) LatestBuiltinSkillFiles(skillID string) (string, map[string][]byte, bool) {
+	if s == nil || s.BuiltinRegistry == nil {
+		return "", nil, false
+	}
+	return s.BuiltinRegistry.LatestFiles(skillID)
+}
+
+// LatestBuiltinSkill returns the latest configured run.Skill metadata for a built-in Skill.
+func (s *Service) LatestBuiltinSkill(skillID string) (run.Skill, bool) {
+	if s == nil || s.BuiltinRegistry == nil {
+		return run.Skill{}, false
+	}
+	return s.BuiltinRegistry.LatestRunSkill(skillID)
+}
+
 func (s *Service) builtinStates(ctx context.Context, actor, space string) (map[string]BuiltinSkillState, error) {
 	if s.BuiltinStateStore == nil {
 		return nil, nil

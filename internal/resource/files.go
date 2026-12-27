@@ -329,11 +329,10 @@ func (f *FileService) readSkillFile(ctx context.Context, s run.Snapshot, in Read
 	if f.Skills == nil {
 		return run.ToolResult{}, run.ToolFailure("skill_not_bound", "none")
 	}
-	mounts, err := f.Skills.Mounts(ctx, f.Content, s)
+	mountDir, ok, err := f.Skills.MountOne(ctx, f.Content, s, skillName)
 	if err != nil {
 		return run.ToolResult{}, err
 	}
-	mountDir, ok := mounts[skillName]
 	if !ok {
 		return run.ToolResult{}, run.ToolFailure("skill_not_bound", "none")
 	}

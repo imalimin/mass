@@ -230,11 +230,10 @@ func (f *FileService) withSearchRoot(ctx context.Context, s run.Snapshot, rawPat
 		if f.Skills == nil {
 			return run.ToolFailure("skill_not_bound", "none")
 		}
-		mounts, err := f.Skills.Mounts(ctx, f.Content, s)
+		mountDir, ok, err := f.Skills.MountOne(ctx, f.Content, s, skillName)
 		if err != nil {
 			return err
 		}
-		mountDir, ok := mounts[skillName]
 		if !ok {
 			return run.ToolFailure("skill_not_bound", "none")
 		}

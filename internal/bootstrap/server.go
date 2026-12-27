@@ -105,6 +105,7 @@ func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) e
 		BuiltinRegistry:   builtinRegistry,
 		BuiltinStateStore: store,
 	}
+	sessions.LatestBuiltinSkill = catalogue.LatestBuiltinSkill
 	runtimeOptions, lifecycle, err := StartRuntime(ctx, c, store, service, catalogue, content, workspaces, snapshots, version, logger, nil, sessions)
 	if err != nil {
 		return err
