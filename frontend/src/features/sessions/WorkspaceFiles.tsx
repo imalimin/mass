@@ -41,16 +41,18 @@ function WorkspaceDirectory({ scope, path, visible, expanded, toggle, selected, 
   if (query.isError) return <p role="alert">{query.error.message}</p>
   if (query.isPending) return <p role="status">正在读取…</p>
   if (!query.data.directory || !query.data.entries.length) return <p className="muted">暂无文件</p>
-  return <ul>{query.data.entries.map(entry => {
+  return <ul className="workspace-dir-list">{query.data.entries.map(entry => {
     const childPath = path === '.' ? entry.name : `${path}/${entry.name}`
     const open = expanded.has(childPath)
     return <li key={childPath}>
       <button type="button" title={entry.name} aria-expanded={entry.directory ? open : undefined}
         aria-current={selected === childPath ? 'true' : undefined}
         onClick={event => entry.directory ? toggle(childPath) : select(childPath, event.currentTarget)}>
-        {entry.directory && <Icon name="chevron" size={13} className="directory-chevron" />}
-        <Icon name={entry.directory ? 'folder' : 'file'} size={16} />
-        <span>{entry.name}</span>
+        {entry.directory
+          ? <Icon name="chevron" size={12} className="directory-chevron" />
+          : <span className="directory-chevron-spacer" aria-hidden="true" />}
+        <Icon name={entry.directory ? 'folder' : 'file'} size={15} className={entry.directory ? 'workspace-node-icon is-folder' : 'workspace-node-icon is-file'} />
+        <span className="workspace-node-name">{entry.name}</span>
       </button>
       {entry.directory && open && <WorkspaceDirectory scope={scope} path={childPath} visible={visible} expanded={expanded}
         toggle={toggle} selected={selected} select={select} />}
@@ -192,16 +194,19 @@ function EpisodesList({ scope, isCompanion }: { scope: WorkspaceScope; isCompani
       {items.map(item => <li key={item.run_id} className="episode-card" data-status={item.status}>
         <div className="episode-card-head">
           <strong title={item.title || item.run_id}>{item.title || item.run_id}</strong>
-          <span className="episode-status" data-status={item.status}>{episodeStatusLabels[item.status] ?? item.status}</span>
+          <span className="episode-status" data-status={item.status}>
+            <span className="episode-status-dot" aria-hidden="true" />
+            {episodeStatusLabels[item.status] ?? item.status}
+          </span>
         </div>
         {item.error && <p className="episode-error">{item.error}</p>}
         <div className="episode-actions">
-          <button type="button" className="text-link" onClick={() => setInspecting(item)}>
-            <Icon name="activity" size={14} />查看过程
+          <button type="button" className="text-link episode-action-btn" onClick={() => setInspecting(item)}>
+            <Icon name="activity" size={13} />查看过程
           </button>
-          {isEpisodeActive(item.status) && <button type="button" className="text-link episode-cancel"
+          {isEpisodeActive(item.status) && <button type="button" className="text-link episode-action-btn episode-cancel"
             disabled={cancelEpisode.isPending} onClick={() => cancelEpisode.mutate(item.run_id)}>
-            <Icon name="stop" size={13} />取消
+            <Icon name="stop" size={12} />取消
           </button>}
         </div>
       </li>)}
@@ -215,6 +220,7 @@ function WorkspacePanes({ scope, isCompanion, id, open }: { scope: WorkspaceScop
   const [selected, select] = useState('')
   const [expanded, setExpanded] = useState(() => new Set<string>())
   const selectedTrigger = useRef<HTMLButtonElement>(null)
+  const rootEntry = useEntry(scope, '.', open && tab === 'files' && !!scope.sessionID)
   const episodesSummary = useQuery({
     queryKey: ['private', scope.space, scope.sessionID, 'episodes'],
     queryFn: ({ signal }) => request<Schema['EpisodeList']>(`/spaces/${scope.space}/sessions/${scope.sessionID}/episodes?limit=20`, 'GET', undefined, signal),
@@ -229,6 +235,16 @@ function WorkspacePanes({ scope, isCompanion, id, open }: { scope: WorkspaceScop
   })
   const activeCount = (episodesSummary.data?.items ?? []).filter(item => isEpisodeActive(item.status)).length
   const totalEpisodes = episodesSummary.data?.items?.length ?? 0
+  const rootItemCount = rootEntry.isSuccess && rootEntry.data.directory ? rootEntry.data.entries.length : null
+  const subbarMeta = tab === 'files'
+    ? (!scope.sessionID ? '工作区'
+      : rootItemCount === null ? '工作区根目录'
+      : rootItemCount === 0 ? '根目录 · 空'
+      : `根目录 · ${rootItemCount} 项`)
+    : (!scope.sessionID ? '后台任务'
+      : activeCount > 0 ? `${activeCount} 运行中 · 共 ${totalEpisodes} 项`
+      : totalEpisodes > 0 ? `共 ${totalEpisodes} 项记录`
+      : '暂无记录')
   const toggle = (path: string) => setExpanded(previous => {
     const next = new Set(previous)
     if (!next.delete(path)) next.add(path)
@@ -241,23 +257,25 @@ function WorkspacePanes({ scope, isCompanion, id, open }: { scope: WorkspaceScop
     }} />}
     <aside className="workspace-tree" id={id} aria-label="工作区与后台任务" hidden={!open}>
       <header className="workspace-tabs-header">
-        <div className="workspace-tabs" role="tablist">
+        <div className="workspace-tabs" role="tablist" aria-label="工作区视图">
           <button type="button" role="tab" aria-selected={tab === 'files'} className={tab === 'files' ? 'is-active' : ''}
             onClick={() => setTab('files')}>
-            <Icon name="folder" size={16} />工作目录
+            <Icon name="folder" size={14} /><span>工作目录</span>
           </button>
           <button type="button" role="tab" aria-selected={tab === 'episodes'} className={tab === 'episodes' ? 'is-active' : ''}
             onClick={() => setTab('episodes')}>
-            <Icon name="activity" size={16} />后台任务
-            {activeCount > 0 ? <span className="episode-badge is-running">{activeCount}</span>
-              : totalEpisodes > 0 ? <span className="episode-badge">{totalEpisodes}</span> : null}
+            <Icon name="layers" size={14} /><span>后台任务</span>
+            {activeCount > 0 && <span className="workspace-tab-dot" aria-label={`${activeCount} 个运行中`} />}
           </button>
         </div>
+      </header>
+      <div className="workspace-subbar">
+        <span className="workspace-subbar-meta">{subbarMeta}</span>
         {tab === 'files' && scope.sessionID && <a className="workspace-download-link" href={workspaceDownloadURL(scope)} download
           aria-label="下载工作区" title="打包下载整个工作区 (.zip)">
-          <Icon name="download" size={14} />下载
+          <Icon name="download" size={13} />下载 ZIP
         </a>}
-      </header>
+      </div>
       <div className="workspace-pane-body">
         {tab === 'files'
           ? (scope.sessionID ? <WorkspaceDirectory scope={scope} path="." visible={open} expanded={expanded} toggle={toggle}
