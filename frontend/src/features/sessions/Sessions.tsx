@@ -46,16 +46,21 @@ function AgentConversations({ space, agentID, sessionID }: { space: string; agen
     ? { id: agentID, name: current.data.agent_name ?? agentID, archived: false }
     : undefined
   const conversationAgent = sharedAgent ?? fixedDraftAgent ?? agent.data
+  const me = useQuery({
+    queryKey: ['me'],
+    queryFn: ({ signal }) => request<Schema['User']>('/auth/me', 'GET', undefined, signal),
+    retry: false,
+  })
   const sessions = useQuery({
-    queryKey: ['private', space, 'sessions', agentID],
+    queryKey: ['private', space, 'sessions', agentID, me.data?.id ?? ''],
     queryFn: ({ signal }) => list<Schema['RuntimeSession']>(`/spaces/${space}/agents/${agentID}/sessions`, signal),
-    enabled: !creativitySessionID,
+    enabled: !creativitySessionID && me.isSuccess,
     refetchInterval: q => q.state.error ? false : 5000,
   })
   const recent = [...(sessions.data ?? [])].sort((a, b) =>
     compareTimestampDesc(a.updated_at || a.created_at, b.updated_at || b.created_at) || b.id.localeCompare(a.id),
   )
-  const existingCompanion = recent.find(s => s.kind === 'companion_primary')
+  const existingCompanion = me.data ? recent.find(s => s.kind === 'companion_primary' && s.actor_id === me.data.id) : undefined
   const allowCompanion = !creativitySessionID && !sharedAgent && !!agent.data && !agent.data.archived
   if (sessionID && !creativitySessionID && current.data?.creativity) {
     return <Navigate replace to={creativitySessionPath(space, sessionID)} />

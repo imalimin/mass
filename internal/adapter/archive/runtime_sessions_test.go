@@ -145,6 +145,9 @@ func TestRuntimeSessionsListsFromDBWithoutDownloadingTOS(t *testing.T) {
 	if stubDB.queries.Load() != 1 {
 		t.Fatalf("expected exactly 1 sessions SQL query (no N+1), got %d", stubDB.queries.Load())
 	}
+	if !strings.Contains(stubDB.lastQuery, "AND actor_id=?") {
+		t.Fatalf("expected per-actor isolation predicate, got query: %s", stubDB.lastQuery)
+	}
 	if !strings.Contains(stubDB.lastQuery, "ORDER BY updated_at DESC, id DESC LIMIT ?") {
 		t.Fatalf("expected ORDER BY updated_at DESC, id DESC, got query: %s", stubDB.lastQuery)
 	}
@@ -164,18 +167,81 @@ func TestRuntimeSessionsListsFromDBWithoutDownloadingTOS(t *testing.T) {
 	if !strings.Contains(stubDB.lastQuery, "AND (updated_at<? OR (updated_at=? AND id<?))") {
 		t.Fatalf("expected descending keyset predicate, got query: %s", stubDB.lastQuery)
 	}
-	if len(stubDB.lastArgs) != 5 {
-		t.Fatalf("expected 5 query args, got %d: %+v", len(stubDB.lastArgs), stubDB.lastArgs)
+	if len(stubDB.lastArgs) != 6 {
+		t.Fatalf("expected 6 query args, got %d: %+v", len(stubDB.lastArgs), stubDB.lastArgs)
 	}
-	if gotTime, ok := stubDB.lastArgs[1].Value.(time.Time); !ok || !gotTime.Equal(t1Updated) {
-		t.Fatalf("expected cursor time %v, got %#v", t1Updated, stubDB.lastArgs[1].Value)
+	if gotActor, ok := stubDB.lastArgs[1].Value.(string); !ok || gotActor != actorID {
+		t.Fatalf("expected actor arg %q, got %#v", actorID, stubDB.lastArgs[1].Value)
 	}
-	if gotID, ok := stubDB.lastArgs[3].Value.(string); !ok || gotID != "aa22222222222222" {
-		t.Fatalf("expected cursor id aa22222222222222, got %#v", stubDB.lastArgs[3].Value)
+	if gotTime, ok := stubDB.lastArgs[2].Value.(time.Time); !ok || !gotTime.Equal(t1Updated) {
+		t.Fatalf("expected cursor time %v, got %#v", t1Updated, stubDB.lastArgs[2].Value)
+	}
+	if gotID, ok := stubDB.lastArgs[4].Value.(string); !ok || gotID != "aa22222222222222" {
+		t.Fatalf("expected cursor id aa22222222222222, got %#v", stubDB.lastArgs[4].Value)
 	}
 
 	// Malformed cursor must fail with identity.ErrInvalid.
 	if _, err := rt.RuntimeSessions(context.Background(), actorID, spaceID, "", identity.Query{After: "not-a-cursor", Limit: 20}); !errors.Is(err, identity.ErrInvalid) {
 		t.Fatalf("expected identity.ErrInvalid for malformed cursor, got %v", err)
 	}
+}
+
+func TestCompanionPrimarySessionIsolatedPerActor(t *testing.T) {
+	spaceID := "4lca4gankkuxip2p"
+	sessionID := "cc22222222222222"
+	ownerID := "11111111-1111-1111-1111-111111111111"
+	otherID := "22222222-2222-2222-2222-222222222222"
+
+	stubDB := &companionOwnerStubDB{
+		spaceID: spaceID,
+		now:     time.Now().UTC(),
+	}
+	db := sql.OpenDB(stubDB)
+	defer db.Close()
+
+	rt := &Runtime{
+		DB:  &mariadb.Store{DB: db},
+		Log: &sessionlog.Store{Root: t.TempDir(), Prefix: "mass", Blobs: &failingBlobReader{}},
+	}
+	conv := newConversation()
+	conv.loaded = true
+	conv.syncedSeq = 1
+	conv.session = run.Session{
+		ID:      sessionID,
+		SpaceID: spaceID,
+		ActorID: ownerID,
+		Kind:    run.SessionKindCompanionPrimary,
+	}
+	rt.sessions.Store(spaceID+"/"+sessionID, conv)
+
+	if _, err := rt.RuntimeSession(context.Background(), otherID, spaceID, sessionID); !errors.Is(err, identity.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for another actor accessing companion_primary, got %v", err)
+	}
+	got, err := rt.RuntimeSession(context.Background(), ownerID, spaceID, sessionID)
+	if err != nil || got.ID != sessionID {
+		t.Fatalf("expected owner to access own companion_primary, got %+v err=%v", got, err)
+	}
+}
+
+type companionOwnerStubDB struct {
+	spaceID string
+	now     time.Time
+}
+
+func (s *companionOwnerStubDB) Connect(context.Context) (driver.Conn, error) { return s, nil }
+func (s *companionOwnerStubDB) Driver() driver.Driver                        { return nil }
+func (s *companionOwnerStubDB) Prepare(string) (driver.Stmt, error)          { return nil, errors.New("unused") }
+func (s *companionOwnerStubDB) Close() error                                 { return nil }
+func (s *companionOwnerStubDB) Begin() (driver.Tx, error)                    { return nil, errors.New("unused") }
+func (s *companionOwnerStubDB) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "FROM space_members") {
+		return &stubRows{cols: []string{"is_owner"}, rows: [][]driver.Value{{false}}}, nil
+	}
+	if strings.Contains(query, "SELECT hide,log_seq,title,updated_at FROM sessions") {
+		return &stubRows{
+			cols: []string{"hide", "log_seq", "title", "updated_at"},
+			rows: [][]driver.Value{{false, int64(1), "Owner Companion", s.now}},
+		}, nil
+	}
+	return nil, errors.New("unexpected query: " + query)
 }

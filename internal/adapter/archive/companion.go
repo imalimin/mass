@@ -98,12 +98,8 @@ func (r *Runtime) ListEpisodes(ctx context.Context, actor, space, parentSessionI
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
-	var exists string
-	if err := r.DB.DB.QueryRowContext(ctx,
-		"SELECT id FROM sessions WHERE space_id=? AND id=?",
-		space, parentSessionID,
-	).Scan(&exists); err != nil {
-		return nil, notFound(err)
+	if _, err := r.authorizeSessionAccessByID(ctx, actor, space, parentSessionID); err != nil {
+		return nil, err
 	}
 	rows, err := r.DB.DB.QueryContext(ctx,
 		`SELECT s.id, COALESCE(s.parent_session_id,''), r.id, COALESCE(s.title,''),

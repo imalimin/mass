@@ -1354,6 +1354,15 @@ func (r *Runtime) memberSession(ctx context.Context, actor, space, id string) (*
 	}
 	s, err := r.lockWithMeta(ctx, space, id, true, meta)
 	if err == nil {
+		allowed, accessErr := r.canAccessSession(ctx, actor, space, s.session.ActorID, s.session.Kind, s.session.ParentSessionID, meta.hide)
+		if accessErr != nil {
+			s.Unlock()
+			return nil, accessErr
+		}
+		if !allowed {
+			s.Unlock()
+			return nil, identity.ErrNotFound
+		}
 		s.session.Hide = meta.hide
 		for _, state := range s.runs {
 			state.view.Hide = meta.hide
@@ -1402,7 +1411,35 @@ func (r *Runtime) runSession(ctx context.Context, actor, space, id string) (*con
 	if actual != space {
 		return nil, identity.ErrNotFound
 	}
-	return r.lock(ctx, space, session)
+	s, err := r.lock(ctx, space, session)
+	if err != nil {
+		return nil, err
+	}
+	if s.session.ActorID != "" && s.session.ActorID != actor {
+		// Non-owner read requires authoritative hide/kind lookup from MariaDB
+		// because session_created in session.jsonl does not store hide.
+		owner, kind, parentID := s.session.ActorID, s.session.Kind, s.session.ParentSessionID
+		s.Unlock()
+		rec, accessErr := r.authorizeSessionAccessByID(ctx, actor, space, session)
+		if accessErr != nil {
+			return nil, accessErr
+		}
+		if owner != rec.actorID || kind != rec.kind || parentID != rec.parentSessionID {
+			allowed, err := r.canAccessSession(ctx, actor, space, rec.actorID, rec.kind, rec.parentSessionID, rec.hide)
+			if err != nil {
+				return nil, err
+			}
+			if !allowed {
+				return nil, identity.ErrNotFound
+			}
+		}
+		s, err = r.lock(ctx, space, session)
+		if err != nil {
+			return nil, err
+		}
+		s.session.Hide = rec.hide
+	}
+	return s, nil
 }
 
 func (r *Runtime) LookupInSession(ctx context.Context, space, sessionID, id string) (Ref, error) {

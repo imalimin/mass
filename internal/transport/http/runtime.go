@@ -132,12 +132,19 @@ func publicSessionEvents(items []journal.Event) []journal.Event {
 	return result
 }
 
+type sessionWriteGuard interface {
+	EnsureSessionWritable(ctx context.Context, actor, space, sessionID string) error
+	EnsureRunCancellable(ctx context.Context, actor, space, runID string) error
+	EnsureRunAnswerable(ctx context.Context, actor, space, runID string) error
+}
+
 func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), registerBearerWithTimeout func(string, time.Duration, endpoint), options IdentityOptions, query func(*http.Request, identity.User) (identity.Query, int, string, error), token func(*http.Request) string, logger *slog.Logger) {
 	runtime := options.Runtime
 	if runtime == nil {
 		return
 	}
 	svc := runtime.Service
+	writeGuard, _ := runtime.Repo.(sessionWriteGuard)
 	base := "/api/v1/spaces/{space_id}"
 	const sessionReadTimeout = time.Minute
 	registerBearer := func(pattern string, fn endpoint) {
@@ -145,6 +152,12 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 	}
 	registerCreativity(register, options, base)
 	registerBearer("POST "+base+"/sessions/{session_id}/attachments", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		space, session := r.PathValue("space_id"), r.PathValue("session_id")
+		if writeGuard != nil {
+			if err := writeGuard.EnsureSessionWritable(r.Context(), u.ID, space, session); err != nil {
+				return err
+			}
+		}
 		var b struct {
 			Name      string `json:"name"`
 			MediaType string `json:"media_type"`
@@ -157,7 +170,7 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		if err != nil {
 			return identity.ErrInvalid
 		}
-		a, err := svc.UploadAttachment(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("session_id"), b.Name, b.MediaType, bytes.NewReader(raw))
+		a, err := svc.UploadAttachment(r.Context(), u.ID, space, session, b.Name, b.MediaType, bytes.NewReader(raw))
 		if err != nil {
 			return err
 		}
@@ -353,11 +366,17 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		return nil
 	})
 	registerBearer("POST "+base+"/sessions/{session_id}/runs", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		space, session := r.PathValue("space_id"), r.PathValue("session_id")
+		if writeGuard != nil {
+			if err := writeGuard.EnsureSessionWritable(r.Context(), u.ID, space, session); err != nil {
+				return err
+			}
+		}
 		var b sessionapp.SubmitInput
 		if err := decodeCatalog(w, r, &b, 1<<20); err != nil {
 			return err
 		}
-		v, err := svc.Submit(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("session_id"), b)
+		v, err := svc.Submit(r.Context(), u.ID, space, session, b)
 		if err != nil {
 			return err
 		}
@@ -397,6 +416,11 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 	register("GET /api/v1/diagnostic-logs", true, runtime.diagnosticLogs)
 	registerBearer("POST "+base+"/runs/{run_id}/cancel", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		space, id := r.PathValue("space_id"), r.PathValue("run_id")
+		if writeGuard != nil {
+			if err := writeGuard.EnsureRunCancellable(r.Context(), u.ID, space, id); err != nil {
+				return err
+			}
+		}
 		forceStale := false
 		if raw := r.URL.Query().Get("force_stale"); raw != "" {
 			parsed, parseErr := strconv.ParseBool(raw)
@@ -428,6 +452,11 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 	})
 	registerBearer("POST "+base+"/runs/{run_id}/answer", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		space, id := r.PathValue("space_id"), r.PathValue("run_id")
+		if writeGuard != nil {
+			if err := writeGuard.EnsureRunAnswerable(r.Context(), u.ID, space, id); err != nil {
+				return err
+			}
+		}
 		var b run.AnswerInput
 		if err := decodeCatalog(w, r, &b, 1<<20); err != nil {
 			return err
@@ -721,13 +750,19 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		return nil
 	})
 	register("POST "+base+"/sessions/{session_id}/workspace/cleanup", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		space, session := r.PathValue("space_id"), r.PathValue("session_id")
+		if writeGuard != nil {
+			if err := writeGuard.EnsureSessionWritable(r.Context(), u.ID, space, session); err != nil {
+				return err
+			}
+		}
 		var b struct {
 			Key string `json:"idempotency_key"`
 		}
 		if err := decodeBody(w, r, &b); err != nil {
 			return err
 		}
-		v, err := svc.SubmitWorkspaceCleanup(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("session_id"), b.Key)
+		v, err := svc.SubmitWorkspaceCleanup(r.Context(), u.ID, space, session, b.Key)
 		if err != nil {
 			return err
 		}
@@ -736,6 +771,11 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 	})
 	registerBearer("POST "+base+"/sessions/{session_id}/workspace-snapshots/retry", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		space, session := r.PathValue("space_id"), r.PathValue("session_id")
+		if writeGuard != nil {
+			if err := writeGuard.EnsureSessionWritable(r.Context(), u.ID, space, session); err != nil {
+				return err
+			}
+		}
 		if err := runtime.Repo.BeginWorkspaceMaintenance(r.Context(), u.ID, space, session); err != nil {
 			return err
 		}
@@ -779,6 +819,11 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 	})
 	registerBearer("POST "+base+"/sessions/{session_id}/workspace/restore", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		space, session := r.PathValue("space_id"), r.PathValue("session_id")
+		if writeGuard != nil {
+			if err := writeGuard.EnsureSessionWritable(r.Context(), u.ID, space, session); err != nil {
+				return err
+			}
+		}
 		if err := runtime.Repo.BeginWorkspaceMaintenance(r.Context(), u.ID, space, session); err != nil {
 			return err
 		}

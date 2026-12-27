@@ -416,12 +416,15 @@ func (r *Runtime) IsRemoteActiveRun(ctx context.Context, actor, space, runID str
 	if err := r.access(ctx, actor, space); err != nil {
 		return false, err
 	}
-	actual, _, err := r.locateRun(ctx, runID)
+	actual, session, err := r.locateRun(ctx, runID)
 	if err != nil {
 		return false, err
 	}
 	if actual != space {
 		return false, identity.ErrNotFound
+	}
+	if _, err := r.authorizeSessionAccessByID(ctx, actor, space, session); err != nil {
+		return false, err
 	}
 	info, ok, err := r.queryRunOwnership(ctx, runID)
 	if err != nil || !ok {
@@ -443,6 +446,9 @@ func (r *Runtime) RemoteProgressCheckpoint(ctx context.Context, actor, space, ru
 	}
 	if actual != space {
 		return agui.Checkpoint{}, false, identity.ErrNotFound
+	}
+	if _, err := r.authorizeSessionAccessByID(ctx, actor, space, session); err != nil {
+		return agui.Checkpoint{}, false, err
 	}
 	info, ok, err := r.queryRunOwnership(ctx, runID)
 	if err != nil || !ok {

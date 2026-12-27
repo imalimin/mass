@@ -277,6 +277,7 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 		s := newConversation()
 		s.loaded = true
 		r.restoreCreated(s, created)
+		s.session.Hide = d.Hide
 		if err := r.commit(ctx, s, "", created); err != nil {
 			return "", "", err
 		}

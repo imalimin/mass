@@ -52,8 +52,8 @@ func (r *Runtime) RuntimeSessions(ctx context.Context, actor, space, agent strin
 	if err != nil {
 		return nil, err
 	}
-	query := "SELECT id,space_id,agent_id,actor_id,created_at,updated_at,hide,title,kind,COALESCE(parent_session_id,'') FROM sessions WHERE space_id=? AND hide=FALSE"
-	args := []any{space}
+	query := "SELECT id,space_id,agent_id,actor_id,created_at,updated_at,hide,title,kind,COALESCE(parent_session_id,'') FROM sessions WHERE space_id=? AND hide=FALSE AND actor_id=?"
+	args := []any{space, actor}
 	if agent != "" {
 		query += " AND agent_id=?"
 		args = append(args, agent)
@@ -332,19 +332,32 @@ func (r *Runtime) RuntimeArtifact(ctx context.Context, actor, space, id string) 
 		}
 		s := value.(*conversation)
 		s.Lock()
-		if s.loaded {
-			for _, e := range s.events {
-				if e.Type == "artifact.published" {
-					a := fromJSON[run.Artifact](e.Data)
-					if a.ID == id {
-						found, ok = a, true
-						break
-					}
+		if !s.loaded {
+			s.Unlock()
+			return true
+		}
+		owner, kind, parentID, hide := s.session.ActorID, s.session.Kind, s.session.ParentSessionID, s.session.Hide
+		var candidate run.Artifact
+		var matched bool
+		for _, e := range s.events {
+			if e.Type == "artifact.published" {
+				a := fromJSON[run.Artifact](e.Data)
+				if a.ID == id {
+					candidate, matched = a, true
+					break
 				}
 			}
 		}
 		s.Unlock()
-		return !ok
+		if !matched {
+			return true
+		}
+		allowed, err := r.canAccessSession(ctx, actor, space, owner, kind, parentID, hide)
+		if err == nil && allowed {
+			found, ok = candidate, true
+			return false
+		}
+		return true
 	})
 	if ok {
 		return found, nil
@@ -463,6 +476,9 @@ func (r *Runtime) DiagnosticScope(ctx context.Context, actor, session, id string
 		}
 		return "", "", err
 	}
+	if err := r.authorizeDiagnosticSession(ctx, actor, space, session); err != nil {
+		return "", "", err
+	}
 	return space, session, nil
 }
 
@@ -470,14 +486,20 @@ func (r *Runtime) RuntimeDiagnosticSpace(ctx context.Context, actor, id, session
 	var space string
 	var err error
 	if id != "" {
-		space, _, err = r.locateRun(ctx, id)
+		space, session, err = r.locateRun(ctx, id)
 	} else {
 		err = r.DB.DB.QueryRowContext(ctx, "SELECT space_id FROM sessions WHERE id=?", session).Scan(&space)
 	}
 	if err != nil {
 		return "", notFound(err)
 	}
-	return space, r.access(ctx, actor, space)
+	if err := r.access(ctx, actor, space); err != nil {
+		return "", err
+	}
+	if err := r.authorizeDiagnosticSession(ctx, actor, space, session); err != nil {
+		return "", err
+	}
+	return space, nil
 }
 
 func (r *Runtime) RuntimeSnapshots(ctx context.Context, actor, space, id string) ([]storage.Snapshot, error) {

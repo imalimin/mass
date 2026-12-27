@@ -88,6 +88,7 @@ export function App() {
       return <Login onSuccess={() => {
         justLoggedIn.current = true
         dismissSnackbar()
+        client.removeQueries({ queryKey: ['private'] })
         void client.invalidateQueries({ queryKey: ['me'] })
         void client.invalidateQueries({ queryKey: ['spaces'] })
       }} />
