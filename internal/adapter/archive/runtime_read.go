@@ -679,6 +679,19 @@ func (r *Runtime) ReadFrames(ctx context.Context, actor, space, id string, after
 	return frames, closed, nil
 }
 
+// OpenAuthorizedStream authorizes access to the run once and returns a
+// session-scoped stream repository so CatchUp paginates across 100-event
+// batches without repeating space-membership checks or DB lookups per page.
+func (r *Runtime) OpenAuthorizedStream(ctx context.Context, actor, space, id string) (agui.Repository, error) {
+	s, err := r.runSession(ctx, actor, space, id)
+	if err != nil {
+		return nil, err
+	}
+	sessionID := s.session.ID
+	s.Unlock()
+	return authorizedStreamRepo{r: r, session: sessionID}, nil
+}
+
 // ReadAuthorizedFrames serves frames for an already-authorized SSE stream
 // without re-querying space membership or DB metadata on every poll tick.
 func (r *Runtime) ReadAuthorizedFrames(ctx context.Context, actor, space, session, id string, after int64, limit int) ([]agui.Frame, bool, error) {

@@ -47,6 +47,14 @@ func (s *Store) ReadFrames(ctx context.Context, actor, space, id string, after i
 	return frames, closed, nil
 }
 
+func (s *Store) OpenAuthorizedStream(ctx context.Context, actor, space, id string) (agui.Repository, error) {
+	cp, err := s.LoadStream(ctx, actor, space, id)
+	if err != nil {
+		return nil, err
+	}
+	return authorizedMariaStreamRepo{s: s, session: cp.SessionID}, nil
+}
+
 func (s *Store) ReadAuthorizedFrames(ctx context.Context, actor, space, session, id string, after int64, limit int) ([]agui.Frame, bool, error) {
 	if after < 0 || limit < 1 || limit > 100 {
 		return nil, false, run.ErrCursor

@@ -592,6 +592,123 @@ func (c *Catalog) CatalogReferences(ctx context.Context, actor, space, kind, id,
 	return catalogPage(items, q.Limit, func(r catalog.Reference) string { return r.ID }), nil
 }
 
+// CatalogSkillUsage scans all Agent drafts and versions once under a single
+// space-membership authorization and single catalog.json load.
+func (c *Catalog) CatalogSkillUsage(ctx context.Context, actor, space, skillID string) ([]catalog.SkillUsage, error) {
+	index, err := c.authorized(ctx, actor, space)
+	if err != nil {
+		return nil, err
+	}
+	skillDef, err := findDefinition(index, "skill", skillID)
+	if err != nil {
+		return nil, err
+	}
+	skillVersions := make(map[string]bool, len(skillDef.Versions))
+	for _, v := range skillDef.Versions {
+		if !v.Debug {
+			skillVersions[v.ID] = true
+		}
+	}
+
+	byAgent := map[string]*catalog.SkillUsage{}
+	seenVersion := map[string]map[string]bool{}
+	ensure := func(agentID, name string) *catalog.SkillUsage {
+		u := byAgent[agentID]
+		if u == nil {
+			u = &catalog.SkillUsage{AgentID: agentID, Name: name, Versions: []string{}}
+			byAgent[agentID] = u
+			seenVersion[agentID] = map[string]bool{}
+		}
+		if u.Name == "" && name != "" {
+			u.Name = name
+		}
+		return u
+	}
+
+	for _, d := range index {
+		if d == nil || d.Kind != "agent" {
+			continue
+		}
+		draft, err := c.draft(ctx, d)
+		if err != nil {
+			return nil, err
+		}
+		if catalog.DraftUsesSkill(draft.Document.ConfigYAML, skillID) {
+			ensure(d.ID, d.Name).InDraft = true
+		}
+		if len(skillVersions) == 0 {
+			continue
+		}
+		for _, v := range d.Versions {
+			if v.Object.Key == "" {
+				continue
+			}
+			var b struct {
+				Bindings         []catalog.Binding         `json:"bindings"`
+				SubagentBindings []catalog.SubagentBinding `json:"subagent_bindings"`
+			}
+			if err := readJSON(ctx, c.Blobs, v.Object.Key, &b); err != nil {
+				return nil, err
+			}
+			matched := slices.ContainsFunc(b.Bindings, func(binding catalog.Binding) bool {
+				return skillVersions[binding.VersionID]
+			}) || slices.ContainsFunc(b.SubagentBindings, func(binding catalog.SubagentBinding) bool {
+				return skillVersions[binding.VersionID]
+			})
+			if !matched {
+				continue
+			}
+			u := ensure(d.ID, d.Name)
+			label := catalog.FormatSkillUsageLabel(v.ID, v.Label, v.Debug)
+			if !seenVersion[d.ID][label] {
+				seenVersion[d.ID][label] = true
+				u.Versions = append(u.Versions, label)
+			}
+		}
+	}
+
+	result := make([]catalog.SkillUsage, 0, len(byAgent))
+	for _, u := range byAgent {
+		result = append(result, *u)
+	}
+	return catalog.SortSkillUsage(result), nil
+}
+
+// CatalogSkillDescriptionTargets resolves the latest formal version or draft
+// package object for a batch of Skills under a single authorization and single
+// catalog.json load.
+func (c *Catalog) CatalogSkillDescriptionTargets(ctx context.Context, actor, space string, ids []string) (map[string]catalog.SkillDescriptionTarget, error) {
+	targets := make(map[string]catalog.SkillDescriptionTarget, len(ids))
+	if len(ids) == 0 {
+		return targets, nil
+	}
+	index, err := c.authorized(ctx, actor, space)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		d, err := findDefinition(index, "skill", id)
+		if err != nil {
+			continue
+		}
+		target := catalog.SkillDescriptionTarget{ID: id}
+		if !d.Archived {
+			if latest, _ := latestFormal(d); latest.ID != "" {
+				v := latest
+				target.Version = &v
+			}
+		}
+		if d.Draft.Key != "" {
+			obj := d.Draft.Metadata()
+			target.DraftObj = &obj
+		} else if d.Draft.ID != "" {
+			target.DraftID = d.Draft.ID
+		}
+		targets[id] = target
+	}
+	return targets, nil
+}
+
 func (c *Catalog) CatalogState(ctx context.Context, actor, space, kind, id, versionID, action string, archived bool) error {
 	defer c.lock(space)()
 	index, err := c.authorized(ctx, actor, space)

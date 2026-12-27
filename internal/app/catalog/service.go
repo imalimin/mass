@@ -38,6 +38,55 @@ type versionQueryRepository interface {
 	CatalogVersionsWithOptions(context.Context, string, string, string, string, bool, identity.Query, VersionListOptions) ([]Version, error)
 }
 
+type skillUsageRepository interface {
+	CatalogSkillUsage(ctx context.Context, actor, space, skillID string) ([]SkillUsage, error)
+}
+
+// DraftUsesSkill reports whether an agent draft's config JSON references skillID.
+func DraftUsesSkill(configYAML, skillID string) bool {
+	if strings.TrimSpace(configYAML) == "" {
+		return false
+	}
+	var cfg struct {
+		Skills []SkillRef `json:"skills"`
+	}
+	if json.Unmarshal([]byte(configYAML), &cfg) != nil {
+		return false
+	}
+	for _, ref := range cfg.Skills {
+		if ref.ID == skillID {
+			return true
+		}
+	}
+	return false
+}
+
+// FormatSkillUsageLabel formats an agent version label consistently for SkillUsage views.
+func FormatSkillUsageLabel(versionID, label string, debug bool) string {
+	if debug || label == "" {
+		short := versionID
+		if len(short) > 8 {
+			short = short[:8]
+		}
+		return "调试快照 " + short
+	}
+	return label
+}
+
+// SortSkillUsage sorts SkillUsage entries and their version lists deterministically.
+func SortSkillUsage(items []SkillUsage) []SkillUsage {
+	for i := range items {
+		slices.Sort(items[i].Versions)
+	}
+	slices.SortFunc(items, func(a, b SkillUsage) int {
+		if cmp := strings.Compare(a.Name, b.Name); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.AgentID, b.AgentID)
+	})
+	return items
+}
+
 func (s *Service) cache() *BundleCache {
 	if s.BundleCache != nil {
 		return s.BundleCache
@@ -590,6 +639,9 @@ func newDefinition(kind, name string) Definition {
 // SkillUsage reports every Agent in the space whose draft or published/snapshot
 // versions currently reference the given Skill.
 func (s *Service) SkillUsage(ctx context.Context, actor, space, skillID string) ([]SkillUsage, error) {
+	if repo, ok := s.Repo.(skillUsageRepository); ok {
+		return repo.CatalogSkillUsage(ctx, actor, space, skillID)
+	}
 	if _, err := s.Repo.CatalogDraft(ctx, actor, space, "skill", skillID); err != nil {
 		return nil, err
 	}
@@ -619,16 +671,8 @@ func (s *Service) SkillUsage(ctx context.Context, actor, space, skillID string) 
 			if err != nil {
 				return nil, err
 			}
-			var cfg struct {
-				Skills []SkillRef `json:"skills"`
-			}
-			if strings.TrimSpace(draft.Document.ConfigYAML) != "" && json.Unmarshal([]byte(draft.Document.ConfigYAML), &cfg) == nil {
-				for _, ref := range cfg.Skills {
-					if ref.ID == skillID {
-						ensure(agent.ID, agent.Name).InDraft = true
-						break
-					}
-				}
+			if DraftUsesSkill(draft.Document.ConfigYAML, skillID) {
+				ensure(agent.ID, agent.Name).InDraft = true
 			}
 		}
 		if len(agents) < 200 {
@@ -651,14 +695,7 @@ func (s *Service) SkillUsage(ctx context.Context, actor, space, skillID string) 
 				}
 				for _, ref := range refs {
 					u := ensure(ref.DefinitionID, ref.Name)
-					label := ref.Label
-					if ref.Debug || label == "" {
-						short := ref.ID
-						if len(short) > 8 {
-							short = short[:8]
-						}
-						label = "调试快照 " + short
-					}
+					label := FormatSkillUsageLabel(ref.ID, ref.Label, ref.Debug)
 					if !seenVersion[ref.DefinitionID][label] {
 						seenVersion[ref.DefinitionID][label] = true
 						u.Versions = append(u.Versions, label)
@@ -678,16 +715,9 @@ func (s *Service) SkillUsage(ctx context.Context, actor, space, skillID string) 
 
 	result := make([]SkillUsage, 0, len(byAgent))
 	for _, u := range byAgent {
-		slices.Sort(u.Versions)
 		result = append(result, *u)
 	}
-	slices.SortFunc(result, func(a, b SkillUsage) int {
-		if cmp := strings.Compare(a.Name, b.Name); cmp != 0 {
-			return cmp
-		}
-		return strings.Compare(a.AgentID, b.AgentID)
-	})
-	return result, nil
+	return SortSkillUsage(result), nil
 }
 
 // Delete permanently removes an Agent or Skill definition from the space catalog.

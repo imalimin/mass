@@ -459,6 +459,181 @@ func (s *Store) CatalogReferences(ctx context.Context, actor, space, kind, id, v
 	})
 	return
 }
+
+// CatalogSkillUsage resolves all referencing Agent drafts and versions under a
+// single non-locking space membership check.
+func (s *Store) CatalogSkillUsage(ctx context.Context, actor, space, skillID string) (result []catalog.SkillUsage, err error) {
+	err = s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
+		if _, e := catalogDefinition(ctx, q, space, "skill", skillID); e != nil {
+			return e
+		}
+		byAgent := map[string]*catalog.SkillUsage{}
+		seenVersion := map[string]map[string]bool{}
+		ensure := func(agentID, name string) *catalog.SkillUsage {
+			u := byAgent[agentID]
+			if u == nil {
+				u = &catalog.SkillUsage{AgentID: agentID, Name: name, Versions: []string{}}
+				byAgent[agentID] = u
+				seenVersion[agentID] = map[string]bool{}
+			}
+			if u.Name == "" && name != "" {
+				u.Name = name
+			}
+			return u
+		}
+
+		draftRows, e := q.QueryContext(ctx,
+			"SELECT d.id,d.name,dd.document FROM definitions d JOIN definition_drafts dd ON dd.space_id=d.space_id AND dd.definition_id=d.id WHERE d.space_id=? AND d.kind='agent'",
+			space)
+		if e != nil {
+			return e
+		}
+		for draftRows.Next() {
+			var agentID, name string
+			var raw []byte
+			if e = draftRows.Scan(&agentID, &name, &raw); e != nil {
+				draftRows.Close()
+				return e
+			}
+			var doc catalog.Document
+			if len(raw) > 0 && json.Unmarshal(raw, &doc) == nil && catalog.DraftUsesSkill(doc.ConfigYAML, skillID) {
+				ensure(agentID, name).InDraft = true
+			}
+		}
+		if e = draftRows.Err(); e != nil {
+			draftRows.Close()
+			return e
+		}
+		draftRows.Close()
+
+		refRows, e := q.QueryContext(ctx,
+			`SELECT v.id,d.id,d.name,COALESCE(v.label,''),v.debug
+			 FROM definition_dependencies dep
+			 JOIN definition_versions v ON v.space_id=dep.space_id AND v.id=dep.version_id
+			 JOIN definitions d ON d.space_id=v.space_id AND d.id=v.definition_id
+			 WHERE dep.space_id=? AND dep.skill_id=?`,
+			space, skillID)
+		if e != nil {
+			return e
+		}
+		defer refRows.Close()
+		for refRows.Next() {
+			var verID, agentID, name, label string
+			var debug bool
+			if e = refRows.Scan(&verID, &agentID, &name, &label, &debug); e != nil {
+				return e
+			}
+			u := ensure(agentID, name)
+			formatted := catalog.FormatSkillUsageLabel(verID, label, debug)
+			if !seenVersion[agentID][formatted] {
+				seenVersion[agentID][formatted] = true
+				u.Versions = append(u.Versions, formatted)
+			}
+		}
+		if e = refRows.Err(); e != nil {
+			return e
+		}
+
+		result = make([]catalog.SkillUsage, 0, len(byAgent))
+		for _, u := range byAgent {
+			result = append(result, *u)
+		}
+		result = catalog.SortSkillUsage(result)
+		return nil
+	})
+	return
+}
+
+// CatalogSkillDescriptionTargets resolves latest formal skill versions and
+// fallback draft objects for a batch of Skill IDs under a single non-locking
+// space membership check.
+func (s *Store) CatalogSkillDescriptionTargets(ctx context.Context, actor, space string, ids []string) (map[string]catalog.SkillDescriptionTarget, error) {
+	targets := make(map[string]catalog.SkillDescriptionTarget, len(ids))
+	if len(ids) == 0 {
+		return targets, nil
+	}
+	args := make([]any, 1, len(ids)+1)
+	args[0] = space
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	placeholders := strings.Repeat("?,", len(ids)-1) + "?"
+	err := s.scopedRead(ctx, actor, space, false, func(q sqlQuerier) error {
+		// 1. Latest non-archived formal versions for non-archived skills.
+		verRows, e := q.QueryContext(ctx,
+			`SELECT v.id,v.definition_id,v.label,v.archived,v.content_id,v.created_at,`+
+				`o.space_id,o.id,o.kind,o.media_type,o.size,o.sha256,o.object_key,o.tos_uri,o.etag,o.version_id,o.state `+
+				`FROM skill_versions v `+
+				`JOIN definitions d ON d.space_id=v.space_id AND d.id=v.definition_id `+
+				`JOIN content_objects o ON o.space_id=v.space_id AND o.id=v.content_id `+
+				`WHERE v.space_id=? AND v.definition_id IN (`+placeholders+`) AND d.kind='skill' AND d.archived=FALSE AND v.archived=FALSE `+
+				`ORDER BY v.definition_id, v.created_at DESC, v.id DESC`,
+			args...)
+		if e != nil {
+			return e
+		}
+		for verRows.Next() {
+			var v catalog.Version
+			var o storage.Object
+			if e = verRows.Scan(
+				&v.ID, &v.DefinitionID, &v.Label, &v.Archived, &v.ContentID, &v.CreatedAt,
+				&o.SpaceID, &o.ID, &o.Kind, &o.MediaType, &o.Size, &o.SHA256, &o.Key, &o.URI, &o.ETag, &o.VersionID, &o.State,
+			); e != nil {
+				verRows.Close()
+				return e
+			}
+			if _, exists := targets[v.DefinitionID]; exists {
+				continue
+			}
+			v.SHA256 = o.SHA256
+			objCopy := o
+			v.Object = &objCopy
+			verCopy := v
+			targets[v.DefinitionID] = catalog.SkillDescriptionTarget{
+				ID:      v.DefinitionID,
+				Version: &verCopy,
+			}
+		}
+		if e = verRows.Err(); e != nil {
+			verRows.Close()
+			return e
+		}
+		verRows.Close()
+
+		// 2. Draft fallback objects for skills without a formal version (or archived).
+		draftRows, e := q.QueryContext(ctx,
+			`SELECT sd.definition_id,sd.content_id,`+
+				`o.space_id,o.id,o.kind,o.media_type,o.size,o.sha256,o.object_key,o.tos_uri,o.etag,o.version_id,o.state `+
+				`FROM skill_drafts sd `+
+				`JOIN definitions d ON d.space_id=sd.space_id AND d.id=sd.definition_id `+
+				`JOIN content_objects o ON o.space_id=sd.space_id AND o.id=sd.content_id `+
+				`WHERE sd.space_id=? AND sd.definition_id IN (`+placeholders+`) AND d.kind='skill'`,
+			args...)
+		if e != nil {
+			return e
+		}
+		defer draftRows.Close()
+		for draftRows.Next() {
+			var defID, contentID string
+			var o storage.Object
+			if e = draftRows.Scan(
+				&defID, &contentID,
+				&o.SpaceID, &o.ID, &o.Kind, &o.MediaType, &o.Size, &o.SHA256, &o.Key, &o.URI, &o.ETag, &o.VersionID, &o.State,
+			); e != nil {
+				return e
+			}
+			target := targets[defID]
+			target.ID = defID
+			objCopy := o
+			target.DraftObj = &objCopy
+			target.DraftID = contentID
+			targets[defID] = target
+		}
+		return draftRows.Err()
+	})
+	return targets, err
+}
+
 func (s *Store) CatalogState(ctx context.Context, actor, space, kind, id, version, action string, archived bool) error {
 	return s.scoped(ctx, actor, space, false, func(tx *sql.Tx) error {
 		if _, err := catalogDefinition(ctx, tx, space, kind, id); err != nil {

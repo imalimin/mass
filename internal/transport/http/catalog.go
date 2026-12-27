@@ -97,9 +97,14 @@ func registerCatalog(register func(string, bool, endpoint), registerMedia func(s
 				return e
 			}
 			page := identity.Paginate(options.Service, scope, items, n, func(v catalog.Definition) string { return v.ID })
-			if includeDescription {
+			if includeDescription && len(page.Items) > 0 {
+				ids := make([]string, len(page.Items))
 				for i := range page.Items {
-					desc := svc.SkillDescription(r.Context(), u.ID, space, page.Items[i].ID)
+					ids[i] = page.Items[i].ID
+				}
+				descs := svc.SkillDescriptions(r.Context(), u.ID, space, ids)
+				for i := range page.Items {
+					desc := descs[page.Items[i].ID]
 					page.Items[i].Description = &desc
 				}
 			}

@@ -77,6 +77,13 @@ type Repository interface {
 type AuthorizedFrameReader interface {
 	ReadAuthorizedFrames(ctx context.Context, actor, space, session, id string, after int64, limit int) ([]Frame, bool, error)
 }
+
+// AuthorizedStreamOpener authorizes access to a run stream once and returns a
+// session-scoped Repository that CatchUp paginates across 100-event batches
+// without repeating space-membership checks or run lookups on each page.
+type AuthorizedStreamOpener interface {
+	OpenAuthorizedStream(ctx context.Context, actor, space, runID string) (Repository, error)
+}
 type Projector struct {
 	Repo         Repository
 	Live         *Live
@@ -124,11 +131,19 @@ func (p *Projector) MessageTools(runID, messageID string, calls []run.Call) []To
 }
 
 func (p *Projector) CatchUp(ctx context.Context, actor, space, runID string) (Checkpoint, error) {
+	repo := p.Repo
+	if opener, ok := repo.(AuthorizedStreamOpener); ok {
+		opened, err := opener.OpenAuthorizedStream(ctx, actor, space, runID)
+		if err != nil {
+			return Checkpoint{}, err
+		}
+		repo = opened
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return Checkpoint{}, err
 		}
-		old, err := p.Repo.LoadStream(ctx, actor, space, runID)
+		old, err := repo.LoadStream(ctx, actor, space, runID)
 		if err != nil {
 			return old, err
 		}
@@ -139,10 +154,10 @@ func (p *Projector) CatchUp(ctx context.Context, actor, space, runID string) (Ch
 			return old, nil
 		}
 		var page journal.Page
-		if reader, ok := p.Repo.(journal.RunReader); ok {
+		if reader, ok := repo.(journal.RunReader); ok {
 			page, err = reader.ReadRunEvents(ctx, actor, space, old.SessionID, runID, old.Source, nil, 100)
 		} else {
-			page, err = p.Repo.ReadEvents(ctx, actor, space, old.SessionID, old.Source, nil, 100)
+			page, err = repo.ReadEvents(ctx, actor, space, old.SessionID, old.Source, nil, 100)
 		}
 		if err != nil {
 			return old, err
@@ -259,7 +274,7 @@ func (p *Projector) CatchUp(ctx context.Context, actor, space, runID string) (Ch
 		if next.Source == old.Source && next.Cursor == old.Cursor {
 			return next, nil
 		}
-		if err = p.Repo.CommitStream(ctx, actor, space, runID, old, next, frames); err != nil {
+		if err = repo.CommitStream(ctx, actor, space, runID, old, next, frames); err != nil {
 			if err == run.ErrState {
 				continue
 			}
