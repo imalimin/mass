@@ -130,6 +130,7 @@ func (s *Service) runCase(t *task, index int) {
 	}
 	p.SessionID = session.ID
 	s.record(t, key, p)
+	deliveredEpisodes := map[string]bool{}
 	for turnIndex, turn := range t.dataset.Cases[index].Turns {
 		text, imageURLs := turnParts(turn)
 		var attachmentIDs []string
@@ -194,8 +195,106 @@ func (s *Service) runCase(t *task, index int) {
 			s.record(t, key, p)
 			return
 		}
+		if err = s.drainEpisodes(t, p.SessionID, v, deliveredEpisodes); err != nil {
+			s.failed(t, key, p, "episode_drain", err)
+			return
+		}
 	}
 	p.Status = "succeeded"
 	p.Metrics = s.metrics(t, p.RunIDs, p.SessionID)
 	s.record(t, key, p)
+}
+
+// drainEpisodes waits for any background_episode runs spawned by an evaluation
+// case session to reach terminal state and settle their proactive_delivery
+// records into the parent session before the next turn or final metric rollup.
+// It is invoked exclusively inside evaluation runCase and never affects live
+// user conversations.
+func (s *Service) drainEpisodes(t *task, sessionID string, fgRun run.View, delivered map[string]bool) error {
+	if s.Calls.Episodes == nil {
+		return nil
+	}
+	e := t.experiment
+	epTimeout := time.Duration(fgRun.Definition.TimeoutSeconds) * time.Second
+	if epTimeout <= 0 {
+		epTimeout = 10 * time.Minute
+	}
+	for {
+		episodes, err := call(s, t.ctx, func(ctx context.Context) ([]run.EpisodeView, error) {
+			return s.Calls.Episodes(ctx, e.ActorID, e.SpaceID, sessionID)
+		})
+		if err != nil {
+			return err
+		}
+		if len(episodes) == 0 {
+			return nil
+		}
+		active := false
+		now := time.Now()
+		for _, ep := range episodes {
+			if run.Terminal(ep.Status) {
+				continue
+			}
+			active = true
+			expired := now.Sub(ep.CreatedAt) > s.queueTimeout
+			if ep.StartedAt != nil {
+				expired = now.Sub(*ep.StartedAt) > epTimeout+s.SnapshotTimeout+s.grace
+			}
+			if expired {
+				return errors.New("evaluation background episode wait deadline exceeded")
+			}
+		}
+		if active {
+			if err := sleep(t.ctx, s.pollInterval); err != nil {
+				return err
+			}
+			continue
+		}
+
+		var needDelivery []string
+		for _, ep := range episodes {
+			if ep.Status == "cancelled" || ep.RunID == "" || delivered[ep.RunID] {
+				continue
+			}
+			needDelivery = append(needDelivery, ep.RunID)
+		}
+		if len(needDelivery) == 0 || s.Calls.EpisodesDelivered == nil {
+			for _, id := range needDelivery {
+				delivered[id] = true
+			}
+			return nil
+		}
+
+		settleTimeout := 15 * time.Second
+		if s.grace > 0 && s.grace < settleTimeout {
+			settleTimeout = s.grace
+		}
+		settleStart := time.Now()
+		for {
+			ok, err := call(s, t.ctx, func(ctx context.Context) (bool, error) {
+				return s.Calls.EpisodesDelivered(ctx, e.SpaceID, sessionID, needDelivery)
+			})
+			if err != nil {
+				return err
+			}
+			if ok {
+				for _, id := range needDelivery {
+					delivered[id] = true
+				}
+				return nil
+			}
+			if time.Since(settleStart) >= settleTimeout {
+				if s.Logger != nil && t.ctx.Err() == nil {
+					s.Logger.Warn("evaluation episode delivery settle timed out", "experiment_id", e.ID, "session_id", sessionID, "episode_run_ids", needDelivery)
+				}
+				for _, id := range needDelivery {
+					delivered[id] = true
+				}
+				return nil
+			}
+			if err := sleep(t.ctx, s.pollInterval); err != nil {
+				return err
+			}
+		}
+	}
 }

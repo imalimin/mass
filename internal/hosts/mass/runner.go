@@ -29,6 +29,7 @@ type RunnerConfig struct {
 	Command                *resource.CommandService
 	ToolOutputs            *resource.ToolOutputStore
 	Web                    *resource.WebService
+	BackgroundTasks        BackgroundTaskService
 	SubagentHistory        SubagentHistoryLoader
 	ToolResultLookup       func(runID, callID string) json.RawMessage
 	Credentials            Credentials
@@ -121,6 +122,9 @@ func (r *runnerAdapter) Execute(ctx context.Context, s run.Snapshot) (run.Outcom
 		&updatePlanTool{journal: cfg.Journal, snapshot: s},
 		&webTool{service: cfg.Web, snapshot: s},
 	}
+	if cfg.BackgroundTasks != nil && s.SessionKind != run.SessionKindBackgroundEpisode {
+		hostTools = append(hostTools, &backgroundTaskTool{service: cfg.BackgroundTasks, snapshot: s})
+	}
 
 	gateCfg := gates.DefaultConfig()
 	if cfg.GatesEnabled != nil {
@@ -191,6 +195,12 @@ func loadDefinition(ctx context.Context, content *resource.ContentStore, s run.S
 func buildRunRequest(s run.Snapshot, def run.Definition, cfg RunnerConfig) harness.RunRequest {
 	tools := make([]string, 0, len(s.Definition.Tools))
 	for _, t := range s.Definition.Tools {
+		if t.Name == run.BackgroundTaskTool && (cfg.BackgroundTasks == nil || s.SessionKind == run.SessionKindBackgroundEpisode) {
+			continue
+		}
+		if t.Name == run.AskUserTool && s.SessionKind == run.SessionKindBackgroundEpisode {
+			continue
+		}
 		tools = append(tools, t.Name)
 	}
 	skills := make([]harness.SkillMeta, 0, len(def.Skills))

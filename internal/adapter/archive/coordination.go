@@ -87,6 +87,22 @@ func (r *Runtime) Candidates(ctx context.Context, limit int) ([]run.Snapshot, er
 	}
 	return r.candidates(ctx, "r.status='queued'", limit)
 }
+
+// CandidatesByLane selects queued runs belonging to a specific scheduling lane
+// ('interactive' or 'ambient') so foreground interactive chat never queues
+// behind background ambient tasks.
+func (r *Runtime) CandidatesByLane(ctx context.Context, lane string, limit int) ([]run.Snapshot, error) {
+	lane = run.NormalizeRunLane(lane)
+	if r.Lease != nil && r.Lease.ID != "" {
+		return r.candidates(
+			ctx,
+			"r.lane=? AND r.status='queued' AND (r.owner_node_id=? OR r.owner_node_id IS NULL OR r.lease_expires_at IS NULL OR r.lease_expires_at < UTC_TIMESTAMP(6))",
+			limit,
+			lane, r.Lease.ID,
+		)
+	}
+	return r.candidates(ctx, "r.lane=? AND r.status='queued'", limit, lane)
+}
 func (r *Runtime) RecoveryCandidates(ctx context.Context) ([]run.Snapshot, error) {
 	if r.Lease != nil && r.Lease.ID != "" {
 		return r.candidates(

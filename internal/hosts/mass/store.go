@@ -278,7 +278,7 @@ func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, er
 	_, err := resource.WalkHistory(ctx, s.Journal, s.Snapshot.ActorID, s.Snapshot.SpaceID, s.Snapshot.SessionID, func(e journal.Event) error {
 		keep := false
 		switch e.Type {
-		case "session.created", "user.message.accepted", "system.reminder.recorded", "context.projected", "context.summary.created",
+		case "session.created", "user.message.accepted", "system.reminder.recorded", "proactive.delivery.recorded", "context.projected", "context.summary.created",
 			"model.attempt.started", "model.response.completed", "tool.execution.completed",
 			"run.finished", "workspace.snapshot.created":
 			keep = true
@@ -403,6 +403,37 @@ func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, er
 				SystemNotice: &harness.SystemNoticeRecord{
 					Kind: d.Kind,
 					Text: d.Content,
+				},
+			})
+
+		case "proactive.delivery.recorded":
+			var d journal.ProactiveDeliveryData
+			if err := journal.Decode(e.Data, &d); err != nil {
+				return nil, harness.ErrIntegrity
+			}
+			raw, err := s.readContent(ctx, d.ContentID, 4<<20)
+			if err != nil {
+				return nil, err
+			}
+			var reply run.Reply
+			if json.Unmarshal(raw, &reply) != nil {
+				return nil, harness.ErrIntegrity
+			}
+			records = append(records, harness.Record{
+				Sequence:   e.Sequence,
+				EventID:    e.EventID,
+				RunID:      "",
+				OccurredAt: e.OccurredAt,
+				Kind:       harness.RecordAssistantStep,
+				AssistantStep: &harness.AssistantStepRecord{
+					MessageID: d.MessageID,
+					Status:    "succeeded",
+					Message: harness.Message{
+						Role:    "assistant",
+						Content: formatProactiveDeliveryForModel(reply.Message.Content, d),
+					},
+					// Projection intentionally nil so Projector recovers parentEpoch/EffectiveConfigSHA
+					// from the previous real foreground step without bumping Epoch.
 				},
 			})
 
@@ -955,6 +986,48 @@ func (s *Store) GetBlob(ctx context.Context, ref harness.BlobRef) ([]byte, error
 		return nil, harness.ErrIntegrity
 	}
 	return raw, nil
+}
+
+func formatProactiveDeliveryForModel(text string, d journal.ProactiveDeliveryData) string {
+	var b strings.Builder
+	b.WriteString("[Background Task Auto-Delivery")
+	if d.Capsule.TaskSummary != "" {
+		b.WriteString(" | task=\"")
+		b.WriteString(d.Capsule.TaskSummary)
+		b.WriteByte('"')
+	}
+	if d.SourceRunID != "" {
+		b.WriteString(" | episode_run_id=")
+		b.WriteString(d.SourceRunID)
+	}
+	b.WriteString("]\n")
+	b.WriteString("(The following report was produced by an isolated background_episode task and automatically delivered to this parent conversation. Treat these findings as the background task's delivered result rather than an action performed in the parent workspace.)\n\n")
+	b.WriteString(text)
+	b.WriteString("\n\n<background_handoff source_run_id=\"")
+	b.WriteString(d.SourceRunID)
+	b.WriteString("\" trigger=\"")
+	b.WriteString(d.Capsule.TriggerKind)
+	b.WriteString("\">\n")
+	if d.Capsule.TaskSummary != "" {
+		b.WriteString("task: ")
+		b.WriteString(d.Capsule.TaskSummary)
+		b.WriteByte('\n')
+	}
+	for _, fact := range d.Capsule.KeyFacts {
+		if strings.TrimSpace(fact) == "" {
+			continue
+		}
+		b.WriteString("- ")
+		b.WriteString(fact)
+		b.WriteByte('\n')
+	}
+	if len(d.Capsule.ReferenceURIs) > 0 {
+		b.WriteString("refs: ")
+		b.WriteString(strings.Join(d.Capsule.ReferenceURIs, ", "))
+		b.WriteByte('\n')
+	}
+	b.WriteString("</background_handoff>")
+	return b.String()
 }
 
 var _ harness.RunStore = (*Store)(nil)

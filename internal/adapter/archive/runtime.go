@@ -39,13 +39,13 @@ type Runtime struct {
 	CatalogObject      ObjectLookup
 	LatestBuiltinSkill func(skillID string) (run.Skill, bool)
 	SessionIdleTTL     time.Duration
-	sessions         sync.Map
-	inline           sync.Map
-	tools            sync.Map
-	prefetchedModels sync.Map
-	create           sync.Mutex
-	progressMu       sync.Mutex
-	progress         map[string]*progressTask
+	sessions           sync.Map
+	inline             sync.Map
+	tools              sync.Map
+	prefetchedModels   sync.Map
+	create             sync.Mutex
+	progressMu         sync.Mutex
+	progress           map[string]*progressTask
 }
 
 const DefaultSessionIdleTTL = 2 * time.Minute
@@ -74,19 +74,19 @@ type conversationState struct {
 	definition             run.Definition
 	effectiveBuiltinSkills map[string]builtinSkillState
 	runs                   map[string]*runState
-	events         []journal.Event
-	attachments    map[string]run.Attachment
-	blobs          map[string]Ref
-	spilledOutputs []run.SpilledOutput
-	snapshots      map[string]storage.Snapshot
-	draftPackages  map[string]Ref
-	publishPlans   map[string]run.CreativityPublishPlan
-	publications   []run.CreativityPublication
-	lastDebugPlan  run.CreativityPublishPlan
-	inlineKeys     map[string]struct{}
-	toolKeys       map[string]struct{}
-	maintenance    bool
-	active         string
+	events                 []journal.Event
+	attachments            map[string]run.Attachment
+	blobs                  map[string]Ref
+	spilledOutputs         []run.SpilledOutput
+	snapshots              map[string]storage.Snapshot
+	draftPackages          map[string]Ref
+	publishPlans           map[string]run.CreativityPublishPlan
+	publications           []run.CreativityPublication
+	lastDebugPlan          run.CreativityPublishPlan
+	inlineKeys             map[string]struct{}
+	toolKeys               map[string]struct{}
+	maintenance            bool
+	active                 string
 }
 
 type runState struct {
@@ -439,7 +439,7 @@ func (r *Runtime) maybeReconcileAccepted(ctx context.Context, space, id string, 
 		if e := r.DB.DB.QueryRowContext(ctx, "SELECT id FROM runs WHERE id=?", s.active).Scan(&runID); !errors.Is(e, sql.ErrNoRows) {
 			return e
 		}
-		if e := r.insertRun(ctx, s.session.ID, cur.view.ID); e != nil {
+		if e := r.insertRun(ctx, s.session.ID, cur.view.ID, cur.view.Lane); e != nil {
 			var me *mysql.MySQLError
 			if errors.As(e, &me) && me.Number == 1062 {
 				return nil
@@ -660,6 +660,12 @@ func (r *Runtime) rehydrate(s *conversation, records []json.RawMessage) error {
 				return err
 			}
 			s.publications = append(s.publications, entry.Publication)
+		case sessionlog.ProactiveDelivery:
+			var d sessionlog.Delivery
+			if err := json.Unmarshal(raw, &d); err != nil {
+				return err
+			}
+			r.restoreProactiveDelivery(s, d)
 		}
 	}
 	return nil
@@ -695,13 +701,16 @@ func (r *Runtime) restoreCreated(s *conversation, d sessionlog.Created) {
 	}
 	ref := r.rememberFor(s, d.SpaceID, stable(d.SessionID, "definition"), "session.definition", s.definition)
 	ref.Role = "definition"
+	kind := run.NormalizeSessionKind(d.Kind)
 	s.session = run.Session{ID: d.SessionID, SpaceID: d.SpaceID, ActorID: d.ActorID, Title: d.Title, Creativity: d.Creativity, DraftRevision: d.DraftRevision,
 		AgentSourceSpaceID: d.AgentSourceSpaceID, AgentName: d.AgentName,
+		Kind: kind, ParentSessionID: d.ParentSessionID,
 		DefinitionID: d.AgentID, VersionID: d.VersionID, VersionLabel: d.VersionLabel, VersionDebug: d.Definition.Debug, DefinitionRef: ref,
 		Interactive: d.Interactive, InteractionTimeoutSeconds: d.InteractionTimeoutSeconds, CreatedAt: d.CreatedAt, UpdatedAt: d.CreatedAt}
 	e := journal.New(d.ActorID, "session.created", "", journal.SessionData{DefinitionRef: &ref, Creativity: d.Creativity,
 		DraftRevision: d.DraftRevision, Interactive: d.Interactive, InteractionTimeoutSeconds: d.InteractionTimeoutSeconds,
 		AgentSourceSpaceID: d.AgentSourceSpaceID, AgentName: d.AgentName,
+		Kind: kind, ParentSessionID: d.ParentSessionID,
 		DefinitionID: d.AgentID, VersionID: d.VersionID, VersionLabel: d.VersionLabel, Title: d.Title}, ref)
 	e.EventID, e.OccurredAt = d.EventID, d.CreatedAt
 	s.append(e)
@@ -813,6 +822,7 @@ func (r *Runtime) restoreAccepted(s *conversation, d sessionlog.Accepted) {
 	}
 	v := run.Snapshot{ID: d.RunID, SpaceID: s.session.SpaceID, SessionID: s.session.ID, ActorID: d.ActorID,
 		AgentSourceSpaceID: s.session.AgentSourceSpaceID, Hide: s.session.Hide,
+		Lane: run.NormalizeRunLane(d.Lane), SessionKind: run.NormalizeSessionKind(s.session.Kind), ParentSessionID: s.session.ParentSessionID,
 		DefinitionRef: s.session.DefinitionRef, UserEventID: d.UserEventID, WorkspaceCleanup: d.WorkspaceCleanup, Definition: def, Build: d.Execution.Build,
 		Profile: "mass-agui-v1", MapperVersion: 1, ParserVersion: 1,
 		Interactive: d.Interactive, InteractionTimeoutSeconds: d.InteractionTimeoutSeconds, CreatedAt: d.AcceptedAt}
@@ -1501,6 +1511,10 @@ func (r *Runtime) sessionViews(s *conversation, id string) []run.MessageView {
 			d := fromJSON[journal.ResponseData](e.Data)
 			items = append(items, run.MessageView{ID: d.MessageID, Role: "assistant", RunID: e.RunID, ContentID: d.ContentID,
 				SourceEventID: e.EventID, Sequence: e.Sequence, Complete: true})
+		case "proactive.delivery.recorded":
+			d := fromJSON[journal.ProactiveDeliveryData](e.Data)
+			items = append(items, run.MessageView{ID: d.MessageID, Role: "assistant", RunID: "", ContentID: d.ContentID,
+				SourceEventID: e.EventID, SourceRunID: d.SourceRunID, Proactive: true, Sequence: e.Sequence, Complete: true})
 		}
 	}
 	return items

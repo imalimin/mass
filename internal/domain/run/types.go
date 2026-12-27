@@ -211,6 +211,7 @@ type Definition struct {
 	Skills          []Skill              `json:"skills"`
 	Subagents       []SubagentDefinition `json:"subagents,omitempty"`
 	Model           ModelConfig          `json:"model"`
+	EpisodeModel    *ModelConfig         `json:"episode_model,omitempty"`
 	Tools           []ToolSpec           `json:"tools"`
 	ToolPolicy      ToolPolicy           `json:"tool_policy,omitempty"`
 	Compression     string               `json:"compression,omitempty"`
@@ -263,6 +264,8 @@ type Session struct {
 	AgentSourceSpaceID        string      `json:"agent_source_space_id,omitempty"`
 	AgentName                 string      `json:"agent_name,omitempty"`
 	Hide                      bool        `json:"hide"`
+	Kind                      string      `json:"kind,omitempty"`
+	ParentSessionID           string      `json:"parent_session_id,omitempty"`
 	Creativity                *Creativity `json:"creativity,omitempty"`
 	ID                        string      `json:"id"`
 	SpaceID                   string      `json:"space_id"`
@@ -299,9 +302,12 @@ type Snapshot struct {
 	InteractionTimeoutSeconds int         `json:"interaction_timeout_seconds,omitempty"`
 	CreatedAt                 time.Time   `json:"created_at"`
 
-	WorkspaceCleanup bool `json:"workspace_cleanup,omitempty"`
-	Hide             bool `json:"-"`
-	StepsCompleted   int  `json:"-"`
+	WorkspaceCleanup bool   `json:"workspace_cleanup,omitempty"`
+	Lane             string `json:"lane,omitempty"`
+	SessionKind      string `json:"session_kind,omitempty"`
+	ParentSessionID  string `json:"parent_session_id,omitempty"`
+	Hide             bool   `json:"-"`
+	StepsCompleted   int    `json:"-"`
 }
 
 func CheckWorkspaceSubmission(workspaceError string, cleanup bool) error {
@@ -435,8 +441,30 @@ type MessageView struct {
 	Role          string       `json:"role"`
 	ContentID     string       `json:"content_id"`
 	SourceEventID string       `json:"source_event_id"`
+	SourceRunID   string       `json:"source_run_id,omitempty"`
+	Proactive     bool         `json:"proactive,omitempty"`
 	Sequence      int64        `json:"sequence,string"`
 	Complete      bool         `json:"complete"`
+}
+
+type HandoffCapsule struct {
+	TriggerKind   string   `json:"trigger_kind"`
+	TaskSummary   string   `json:"task_summary"`
+	KeyFacts      []string `json:"key_facts,omitempty"`
+	ReferenceURIs []string `json:"reference_uris,omitempty"`
+}
+
+type EpisodeView struct {
+	SessionID       string     `json:"session_id"`
+	ParentSessionID string     `json:"parent_session_id"`
+	RunID           string     `json:"run_id"`
+	Title           string     `json:"title"`
+	Status          string     `json:"status"`
+	Error           string     `json:"error,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	StartedAt       *time.Time `json:"started_at,omitempty"`
+	FinishedAt      *time.Time `json:"finished_at,omitempty"`
+	UpdatedAt       time.Time  `json:"updated_at"`
 }
 type SpilledOutput struct {
 	Field            string `json:"field"`

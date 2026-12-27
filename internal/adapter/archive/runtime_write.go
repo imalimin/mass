@@ -160,6 +160,8 @@ func (r *Runtime) AcceptSessionRun(ctx context.Context, actor, space, key, diges
 		AgentID:                   sd.DefinitionID,
 		VersionID:                 sd.VersionID,
 		VersionLabel:              sd.VersionLabel,
+		Kind:                      run.NormalizeSessionKind(sd.Kind),
+		ParentSessionID:           sd.ParentSessionID,
 		CreatedAt:                 sessionEvent.OccurredAt,
 		ActorID:                   actor,
 		Title:                     sd.Title,
@@ -179,6 +181,7 @@ func (r *Runtime) AcceptSessionRun(ctx context.Context, actor, space, key, diges
 		Interactive:               v.Interactive,
 		InteractionTimeoutSeconds: v.InteractionTimeoutSeconds,
 		WorkspaceCleanup:          v.WorkspaceCleanup,
+		Lane:                      run.NormalizeRunLane(v.Lane),
 		Message:                   sessionlog.Message{Text: string(body), Attachments: message.Attachments},
 		Execution:                 sessionlog.Execution{Build: v.Build, Model: v.Definition.Model, Tools: v.Definition.Tools, ToolPolicy: v.Definition.ToolPolicy, ModelAttempts: v.Definition.ModelAttempts},
 	}
@@ -198,11 +201,11 @@ func (r *Runtime) AcceptSessionRun(ctx context.Context, actor, space, key, diges
 		return run.Session{}, run.View{}, err
 	}
 	_, err = tx.ExecContext(ctx,
-		"INSERT INTO sessions(id,space_id,agent_id,actor_id,created_at,updated_at,request_key,request_digest,hide,title,log_seq) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-		batch.SessionID, space, sd.DefinitionID, actor, sessionEvent.OccurredAt, s.session.UpdatedAt, key, digest, sd.Hide, nullableTitle(s.session.Title), int64(len(s.records)),
+		"INSERT INTO sessions(id,space_id,agent_id,actor_id,created_at,updated_at,request_key,request_digest,hide,title,log_seq,kind,parent_session_id,primary_actor_slot) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+		batch.SessionID, space, sd.DefinitionID, actor, sessionEvent.OccurredAt, s.session.UpdatedAt, key, digest, sd.Hide, nullableTitle(s.session.Title), int64(len(s.records)), run.NormalizeSessionKind(sd.Kind), nullableParentSession(sd.ParentSessionID), nullablePrimaryActorSlot(run.NormalizeSessionKind(sd.Kind), actor),
 	)
 	if err == nil {
-		err = r.insertRunExec(ctx, tx, batch.SessionID, v.ID)
+		err = r.insertRunExec(ctx, tx, batch.SessionID, v.ID, v.Lane)
 	}
 	if err == nil {
 		err = tx.Commit()
@@ -262,12 +265,14 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 			return "", "", err
 		}
 		defer r.inline.Delete(space + "/" + d.DefinitionRef.ObjectID)
+		kind := run.NormalizeSessionKind(d.Kind)
 		created := sessionlog.Created{Header: sessionlog.Header{Seq: 1, Type: sessionlog.SessionCreated, Role: "system"},
 			DraftRevision: d.DraftRevision, DraftSkillPackages: d.DraftSkillPackages,
 			AgentSourceSpaceID: d.AgentSourceSpaceID, AgentName: d.AgentName,
 			Creativity:  d.Creativity,
 			Interactive: d.Interactive, InteractionTimeoutSeconds: d.InteractionTimeoutSeconds,
 			SchemaVersion: 1, SessionID: batch.SessionID, SpaceID: space, AgentID: d.DefinitionID, VersionID: d.VersionID, VersionLabel: d.VersionLabel,
+			Kind: kind, ParentSessionID: d.ParentSessionID,
 			CreatedAt: e.OccurredAt, ActorID: actor, Title: d.Title, EventID: e.EventID, Definition: sessionlog.FixedDefinition(fromJSON[run.Definition](raw))}
 		s := newConversation()
 		s.loaded = true
@@ -275,11 +280,16 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 		if err := r.commit(ctx, s, "", created); err != nil {
 			return "", "", err
 		}
-		_, err = r.DB.DB.ExecContext(ctx, "INSERT INTO sessions(id,space_id,agent_id,actor_id,created_at,updated_at,request_key,request_digest,hide,title,log_seq) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-			batch.SessionID, space, d.DefinitionID, actor, e.OccurredAt, e.OccurredAt, key, digest, d.Hide, nullableTitle(d.Title), int64(len(s.records)))
+		_, err = r.DB.DB.ExecContext(ctx, "INSERT INTO sessions(id,space_id,agent_id,actor_id,created_at,updated_at,request_key,request_digest,hide,title,log_seq,kind,parent_session_id,primary_actor_slot) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+			batch.SessionID, space, d.DefinitionID, actor, e.OccurredAt, e.OccurredAt, key, digest, d.Hide, nullableTitle(d.Title), int64(len(s.records)), kind, nullableParentSession(d.ParentSessionID), nullablePrimaryActorSlot(kind, actor))
 		if err != nil {
 			var me *mysql.MySQLError
 			if errors.As(err, &me) && me.Number == 1062 {
+				if kind == run.SessionKindCompanionPrimary {
+					if existingID, found, findErr := r.FindCompanionPrimarySession(ctx, actor, space, d.DefinitionID); findErr == nil && found {
+						return existingID, "", nil
+					}
+				}
 				existingID, ok, findErr := r.findSessionRequest(ctx, actor, space, key, digest)
 				if ok || findErr != nil {
 					return existingID, "", findErr
@@ -321,6 +331,11 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 		if s.active != "" || s.maintenance {
 			return storage.ErrActive
 		}
+		// Flush any pending background deliveries buffered before a prior node crash
+		// so they land strictly before the new user turn in session.jsonl.
+		if err := r.flushPendingDeliveriesLocked(ctx, s); err != nil {
+			return err
+		}
 		d := fromJSON[journal.RunData](runEvent.Data)
 		if d.Snapshot == nil || !storage.ValidShortID(d.Snapshot.ID) {
 			return storage.ErrInvalid
@@ -359,6 +374,7 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 			ActorID: actor, EventID: runEvent.EventID, MessageID: message.ID, UserEventID: msgEvent.EventID,
 			AcceptedAt: v.CreatedAt, RequestKey: key, RequestDigest: digest, BaseSnapshotID: orNil(v.BaseSnapshotID),
 			Interactive: v.Interactive, InteractionTimeoutSeconds: v.InteractionTimeoutSeconds, WorkspaceCleanup: v.WorkspaceCleanup,
+			Lane:      run.NormalizeRunLane(v.Lane),
 			Message:   sessionlog.Message{Text: string(body), Attachments: message.Attachments},
 			Execution: sessionlog.Execution{Build: v.Build, Model: v.Definition.Model, Tools: v.Definition.Tools, ToolPolicy: v.Definition.ToolPolicy, ModelAttempts: v.Definition.ModelAttempts}}
 		if reminder != nil {
@@ -375,7 +391,7 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 		if err != nil {
 			return err
 		}
-		if err := r.insertRun(ctx, s.session.ID, v.ID); err != nil {
+		if err := r.insertRun(ctx, s.session.ID, v.ID, v.Lane); err != nil {
 			return err
 		}
 		if needTitle && s.session.Title != "" {
@@ -403,7 +419,11 @@ func (r *Runtime) ensureRun(ctx context.Context, s *conversation, id string) err
 	if err := r.uploadLocal(ctx, s); err != nil {
 		return err
 	}
-	return r.insertRun(ctx, s.session.ID, id)
+	lane := run.RunLaneInteractive
+	if state := s.runs[id]; state != nil {
+		lane = state.view.Lane
+	}
+	return r.insertRun(ctx, s.session.ID, id, lane)
 }
 
 func (r *Runtime) uploadLocal(ctx context.Context, s *conversation) error {
@@ -432,20 +452,21 @@ type sqlExecer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
-func (r *Runtime) insertRun(ctx context.Context, session, id string) error {
-	return r.insertRunExec(ctx, r.DB.DB, session, id)
+func (r *Runtime) insertRun(ctx context.Context, session, id, lane string) error {
+	return r.insertRunExec(ctx, r.DB.DB, session, id, lane)
 }
 
-func (r *Runtime) insertRunExec(ctx context.Context, exec sqlExecer, session, id string) error {
+func (r *Runtime) insertRunExec(ctx context.Context, exec sqlExecer, session, id, lane string) error {
+	lane = run.NormalizeRunLane(lane)
 	if r.Lease != nil && r.Lease.ID != "" {
 		leaseSec := max(1, int(r.Lease.LeaseDuration()/time.Second))
 		_, err := exec.ExecContext(ctx,
-			"INSERT INTO runs(id,session_id,status,error_code,owner_node_id,lease_expires_at) VALUES(?,?,'queued','',?,DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND))",
-			id, session, r.Lease.ID, leaseSec,
+			"INSERT INTO runs(id,session_id,status,error_code,lane,owner_node_id,lease_expires_at) VALUES(?,?,'queued','',?,?,DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND))",
+			id, session, lane, r.Lease.ID, leaseSec,
 		)
 		return err
 	}
-	_, err := exec.ExecContext(ctx, "INSERT INTO runs(id,session_id,status,error_code) VALUES(?,?,'queued','')", id, session)
+	_, err := exec.ExecContext(ctx, "INSERT INTO runs(id,session_id,status,error_code,lane) VALUES(?,?,'queued','',?)", id, session, lane)
 	return err
 }
 
@@ -520,17 +541,49 @@ func (r *Runtime) appendEvents(ctx context.Context, batch journal.Batch) ([]jour
 func (r *Runtime) appendEventsWithLocker(ctx context.Context, batch journal.Batch, locker func(context.Context, string, string) (*conversation, error)) ([]journal.Event, error) {
 	var items []journal.Event
 	var err error
+	type episodeFinish struct {
+		snap   run.Snapshot
+		status string
+		err    string
+	}
+	var epDeliveries []episodeFinish
 	if batchPersistsSessionLog(batch) {
 		err = r.withSessionLock(ctx, batch.SessionID, func(ctx context.Context) error {
 			var e error
 			items, e = r.appendEventsLocked(ctx, batch, r.lock)
-			return e
+			if e != nil {
+				return e
+			}
+			for _, p := range batch.Events {
+				if p.Type == "run.finished" {
+					if val, ok := r.sessions.Load(batch.SpaceID + "/" + batch.SessionID); ok {
+						conv := val.(*conversation)
+						conv.Lock()
+						if conv.loaded && conv.session.Kind == run.SessionKindBackgroundEpisode && conv.session.ParentSessionID != "" {
+							if st := conv.runs[p.RunID]; st != nil && st.finished {
+								fd := fromJSON[journal.FinishData](p.Data)
+								epDeliveries = append(epDeliveries, episodeFinish{
+									snap:   st.view.Snapshot,
+									status: fd.Status,
+									err:    fd.Error,
+								})
+							}
+						}
+						conv.Unlock()
+					}
+				}
+			}
+			return nil
 		})
 	} else {
 		items, err = r.appendEventsLocked(ctx, batch, locker)
 	}
 	if err != nil {
 		return nil, err
+	}
+	// Run outside the child's distributed session lock to keep lock ordering strictly acyclic.
+	for _, ep := range epDeliveries {
+		_ = r.AutoDeliverEpisode(ctx, ep.snap, ep.status, ep.err)
 	}
 	var syncRunID, syncActor string
 	terminalOrWaiting := false
@@ -1066,6 +1119,11 @@ func (r *Runtime) updateSummary(ctx context.Context, s *conversation, state *run
 	}
 	if r.Live != nil {
 		r.Live.Finished(s.session.SpaceID, end.RunID)
+	}
+	// Flush any background deliveries buffered while this run was active, strictly
+	// after run_finished inside the same distributed session lock critical section.
+	if s.active == "" {
+		_ = r.flushPendingDeliveriesLocked(ctx, s)
 	}
 	return nil
 }

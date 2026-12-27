@@ -322,6 +322,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		AndroidVMMemoryMB:   c.Tools.Command.AndroidVM.MemoryMB,
 		AndroidVMIdle:       c.Tools.Command.AndroidVM.IdleTimeout,
 	})
+	var service *sessionapp.Service
 	supervisorService.NewRunner = func(ctx context.Context, s run.Snapshot, started time.Time, missingLocalFiles []string) (orchestrator.Runner, error) {
 		runJournal, runContent := journalService, content
 		if sessions != nil {
@@ -426,6 +427,10 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 				modelSource = "fake"
 			}
 		}
+		var bgTasks mass.BackgroundTaskService
+		if service != nil && sessions != nil {
+			bgTasks = backgroundTaskBridge{service: service, cancel: supervisorService.Cancel}
+		}
 		return mass.NewRunner(mass.RunnerConfig{
 			Snapshot:          s,
 			StartedAt:         started,
@@ -437,6 +442,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			Command:           commands,
 			ToolOutputs:       toolOutputs,
 			Web:               webService,
+			BackgroundTasks:   bgTasks,
 			SubagentHistory:   historyLoader,
 			ToolResultLookup:  toolResult,
 			Credentials:       credentials,
@@ -553,7 +559,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			return nil, nil, err
 		}
 	}
-	service := &sessionapp.Service{ModelAttempts: max(1, c.LLM.MaxAttempts), ContextExcerptBytes: c.Tools.Output.ContextExcerptBytes, ToolPolicy: policy, Repo: repo, Catalog: catalogue, Identity: auth, Content: content, Workspaces: workspaceService, Build: build, Ready: schedulerService.Ready, Notify: schedulerService.Notify, ResolveTools: mass.DescribeTools}
+	service = &sessionapp.Service{ModelAttempts: max(1, c.LLM.MaxAttempts), ContextExcerptBytes: c.Tools.Output.ContextExcerptBytes, ToolPolicy: policy, Repo: repo, Catalog: catalogue, Identity: auth, Content: content, Workspaces: workspaceService, Build: build, Ready: schedulerService.Ready, Notify: schedulerService.Notify, ResolveTools: mass.DescribeTools}
 	options = &httptransport.RuntimeOptions{Service: service, Repo: repo, UI: &agui.Projector{Repo: repo, Live: live, ResponseText: responseText, ToolState: toolState}, Trace: archive, Workspaces: workspaceService, Snapshots: snapshots, Finisher: finisher, Cancel: supervisorService.Cancel, DiagnosticLog: diagnosticLog}
 	options.CreativityAgentID = c.Creativity.AgentID
 	options.CreativityAgentSpace = c.Creativity.AgentWorkspaceID
@@ -704,4 +710,46 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 	}()
 	success = true
 	return options, lifecycle, nil
+}
+
+type backgroundTaskBridge struct {
+	service *sessionapp.Service
+	cancel  func(string)
+}
+
+func (b backgroundTaskBridge) Spawn(ctx context.Context, parent run.Snapshot, req mass.BackgroundSpawnRequest) (run.EpisodeView, error) {
+	return b.service.SpawnBackgroundEpisode(ctx, parent.ActorID, parent.SpaceID, parent.SessionID, sessionapp.SpawnEpisodeInput{
+		Title:         req.Title,
+		Task:          req.Task,
+		Subagent:      req.Subagent,
+		CopyWorkspace: req.CopyWorkspace,
+	})
+}
+
+func (b backgroundTaskBridge) List(ctx context.Context, parent run.Snapshot, status string) ([]run.EpisodeView, error) {
+	items, err := b.service.ListEpisodes(ctx, parent.ActorID, parent.SpaceID, parent.SessionID, 20)
+	if err != nil {
+		return nil, err
+	}
+	if status != "active" {
+		return items, nil
+	}
+	active := make([]run.EpisodeView, 0, len(items))
+	for _, item := range items {
+		if !run.Terminal(item.Status) {
+			active = append(active, item)
+		}
+	}
+	return active, nil
+}
+
+func (b backgroundTaskBridge) Cancel(ctx context.Context, parent run.Snapshot, episodeRunID string) (run.View, error) {
+	view, err := b.service.CancelEpisode(ctx, parent.ActorID, parent.SpaceID, parent.SessionID, episodeRunID)
+	if err != nil {
+		return run.View{}, err
+	}
+	if b.cancel != nil {
+		b.cancel(view.ID)
+	}
+	return view, nil
 }

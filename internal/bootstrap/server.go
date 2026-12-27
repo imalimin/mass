@@ -20,6 +20,7 @@ import (
 	"github.com/imalimin/mass/internal/app/evaluation"
 	"github.com/imalimin/mass/internal/app/identity"
 	"github.com/imalimin/mass/internal/diagnostic"
+	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/hosts/mass"
 	"github.com/imalimin/mass/internal/journal"
@@ -141,10 +142,14 @@ func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) e
 				}
 				return nil
 			},
-			Create:            runtimeOptions.Service.Create,
-			UploadAttachment:  runtimeOptions.Service.UploadAttachment,
-			Submit:            runtimeOptions.Service.Submit,
-			Run:               sessions.AcceptedRunStatus,
+			Create:           runtimeOptions.Service.Create,
+			UploadAttachment: runtimeOptions.Service.UploadAttachment,
+			Submit:           runtimeOptions.Service.Submit,
+			Run:              sessions.AcceptedRunStatus,
+			Episodes: func(ctx context.Context, actor, space, session string) ([]run.EpisodeView, error) {
+				return sessions.ListEpisodes(ctx, actor, space, session, 100)
+			},
+			EpisodesDelivered: sessions.EpisodesDelivered,
 			Diagnostics:       sessions.AcceptedRunDiagnostics,
 			StreamDiagnostics: sessions.StreamAcceptedRunRecords,
 		},

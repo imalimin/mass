@@ -156,8 +156,8 @@ func (m *scriptedModel) Stream(_ context.Context, _ harness.ModelRequest, onDelt
 
 func TestSpecsAndDescribeTools(t *testing.T) {
 	specs := mass.Specs()
-	if len(specs) != 11 {
-		t.Fatalf("expected 11 active platform tools, got %d", len(specs))
+	if len(specs) != 12 {
+		t.Fatalf("expected 12 active platform tools, got %d", len(specs))
 	}
 	if _, err := mass.DescribeTools([]run.ToolSpec{{Name: "run_code", Version: "1"}}); err == nil {
 		t.Fatal("expected removed legacy tool run_code to be rejected")
@@ -167,12 +167,13 @@ func TestSpecsAndDescribeTools(t *testing.T) {
 		{Name: "ask_user", Version: "1"},
 		{Name: "update_plan", Version: "1"},
 		{Name: "web", Version: "1"},
+		{Name: run.BackgroundTaskTool, Version: "1"},
 	})
 	if err != nil {
 		t.Fatalf("DescribeTools failed: %v", err)
 	}
-	if len(resolved) != 4 {
-		t.Fatalf("expected 4 resolved tools, got %d", len(resolved))
+	if len(resolved) != 5 {
+		t.Fatalf("expected 5 resolved tools, got %d", len(resolved))
 	}
 }
 

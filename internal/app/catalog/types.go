@@ -126,14 +126,19 @@ func (c *ContextConfig) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+type CompanionConfig struct {
+	EpisodeModel string `json:"episode_model,omitempty"`
+}
+
 type Config struct {
-	SchemaVersion int           `json:"schema_version"`
-	Name          string        `json:"name"`
-	Model         string        `json:"model"`
-	Skills        []SkillRef    `json:"skills"`
-	Subagents     []SubagentRef `json:"subagents,omitempty"`
-	Tools         []string      `json:"tools"`
-	Context       ContextConfig `json:"context"`
+	SchemaVersion int              `json:"schema_version"`
+	Name          string           `json:"name"`
+	Model         string           `json:"model"`
+	Companion     *CompanionConfig `json:"companion,omitempty"`
+	Skills        []SkillRef       `json:"skills"`
+	Subagents     []SubagentRef    `json:"subagents,omitempty"`
+	Tools         []string         `json:"tools"`
+	Context       ContextConfig    `json:"context"`
 	Limits        struct {
 		MaxSteps       int `json:"max_steps"`
 		TimeoutSeconds int `json:"timeout_seconds"`
@@ -170,6 +175,7 @@ type Bundle struct {
 	Document         Document          `json:"document"`
 	Config           *Config           `json:"config"`
 	Model            *identity.Model   `json:"model"`
+	EpisodeModel     *identity.Model   `json:"episode_model,omitempty"`
 	Bindings         []Binding         `json:"bindings"`
 	SubagentBindings []SubagentBinding `json:"subagent_bindings,omitempty"`
 	PackageObjectID  string            `json:"-"`

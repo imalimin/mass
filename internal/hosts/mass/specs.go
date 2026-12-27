@@ -13,8 +13,8 @@ import (
 	"github.com/imalimin/mass/pkg/harness/subagent"
 )
 
-// Specs returns the canonical list of 11 platform ToolSpecs exposed by MASS
-// (6 stdtools + compact_context + run_subagent + 3 MASS host tools: ask_user, update_plan, web).
+// Specs returns the canonical list of platform ToolSpecs exposed by MASS
+// (6 stdtools + compact_context + run_subagent + 4 MASS host tools: ask_user, update_plan, web, background_task).
 func Specs() []run.ToolSpec {
 	var harnessSpecs []harness.ToolSpec
 	for _, h := range stdtools.All(nil, nil, stdtools.Options{}) {
@@ -26,6 +26,7 @@ func Specs() []run.ToolSpec {
 		(&askUserTool{}).Spec(),
 		(&updatePlanTool{}).Spec(),
 		(&webTool{}).Spec(),
+		(&backgroundTaskTool{}).Spec(),
 	)
 	out := make([]run.ToolSpec, 0, len(harnessSpecs))
 	for _, s := range harnessSpecs {

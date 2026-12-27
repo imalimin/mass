@@ -68,7 +68,7 @@ func (s *listSessionsStubDB) QueryContext(_ context.Context, query string, args 
 		s.lastQuery = query
 		s.lastArgs = append([]driver.NamedValue(nil), args...)
 		return &stubRows{
-			cols: []string{"id", "space_id", "agent_id", "actor_id", "created_at", "updated_at", "hide", "title"},
+			cols: []string{"id", "space_id", "agent_id", "actor_id", "created_at", "updated_at", "hide", "title", "kind", "parent_session_id"},
 			rows: s.rows,
 		}, nil
 	}
@@ -103,8 +103,8 @@ func TestRuntimeSessionsListsFromDBWithoutDownloadingTOS(t *testing.T) {
 
 	stubDB := &listSessionsStubDB{
 		rows: [][]driver.Value{
-			{"aa22222222222222", spaceID, agentID, actorID, t1, t1Updated, false, "Cold Session Title"},
-			{"bb33333333333333", spaceID, agentID, actorID, t2, t2Updated, false, "Updated Hot Title"},
+			{"aa22222222222222", spaceID, agentID, actorID, t1, t1Updated, false, "Cold Session Title", run.SessionKindCompanionPrimary, ""},
+			{"bb33333333333333", spaceID, agentID, actorID, t2, t2Updated, false, "Updated Hot Title", run.SessionKindStandard, ""},
 		},
 	}
 	db := sql.OpenDB(stubDB)
@@ -148,7 +148,7 @@ func TestRuntimeSessionsListsFromDBWithoutDownloadingTOS(t *testing.T) {
 	if !strings.Contains(stubDB.lastQuery, "ORDER BY updated_at DESC, id DESC LIMIT ?") {
 		t.Fatalf("expected ORDER BY updated_at DESC, id DESC, got query: %s", stubDB.lastQuery)
 	}
-	if items[0].ID != "aa22222222222222" || items[0].Title != "Cold Session Title" || !items[0].CreatedAt.Equal(t1) || !items[0].UpdatedAt.Equal(t1Updated) {
+	if items[0].ID != "aa22222222222222" || items[0].Title != "Cold Session Title" || items[0].Kind != run.SessionKindCompanionPrimary || !items[0].CreatedAt.Equal(t1) || !items[0].UpdatedAt.Equal(t1Updated) {
 		t.Fatalf("unexpected cold session item: %+v", items[0])
 	}
 	if items[1].ID != "bb33333333333333" || items[1].Title != "Updated Hot Title" || items[1].DraftRevision != 7 || !items[1].UpdatedAt.Equal(t2Updated) {

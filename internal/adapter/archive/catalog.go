@@ -284,6 +284,16 @@ func (c *Catalog) prepare(ctx context.Context, actor, space string, d *definitio
 	}
 	b := catalog.Bundle{FormatVersion: 1, Kind: d.Kind, DefinitionID: d.ID, Name: d.Name, Revision: d.Revision, Document: draft.Document,
 		Config: cfg, Model: &model, Bindings: []catalog.Binding{}}
+	if cfg.Companion != nil && cfg.Companion.EpisodeModel != "" {
+		epModel, err := c.Model(ctx, actor, space, cfg.Companion.EpisodeModel)
+		if err != nil {
+			return catalog.Bundle{}, err
+		}
+		if !cfg.SupportsModel(epModel) {
+			return catalog.Bundle{}, identity.ErrCapability
+		}
+		b.EpisodeModel = &epModel
+	}
 	for _, ref := range cfg.Skills {
 		skill, err := findDefinition(index, "skill", ref.ID)
 		if err != nil {

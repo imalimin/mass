@@ -52,7 +52,7 @@ func (r *Runtime) RuntimeSessions(ctx context.Context, actor, space, agent strin
 	if err != nil {
 		return nil, err
 	}
-	query := "SELECT id,space_id,agent_id,actor_id,created_at,updated_at,hide,title FROM sessions WHERE space_id=? AND hide=FALSE"
+	query := "SELECT id,space_id,agent_id,actor_id,created_at,updated_at,hide,title,kind,COALESCE(parent_session_id,'') FROM sessions WHERE space_id=? AND hide=FALSE"
 	args := []any{space}
 	if agent != "" {
 		query += " AND agent_id=?"
@@ -67,19 +67,21 @@ func (r *Runtime) RuntimeSessions(ctx context.Context, actor, space, agent strin
 		return nil, err
 	}
 	type sessionRow struct {
-		id        string
-		spaceID   string
-		agentID   string
-		actorID   string
-		createdAt time.Time
-		updatedAt time.Time
-		hide      bool
-		title     sql.NullString
+		id              string
+		spaceID         string
+		agentID         string
+		actorID         string
+		createdAt       time.Time
+		updatedAt       time.Time
+		hide            bool
+		title           sql.NullString
+		kind            string
+		parentSessionID string
 	}
 	listed := []sessionRow{}
 	for rows.Next() {
 		var row sessionRow
-		if err = rows.Scan(&row.id, &row.spaceID, &row.agentID, &row.actorID, &row.createdAt, &row.updatedAt, &row.hide, &row.title); err != nil {
+		if err = rows.Scan(&row.id, &row.spaceID, &row.agentID, &row.actorID, &row.createdAt, &row.updatedAt, &row.hide, &row.title, &row.kind, &row.parentSessionID); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -114,13 +116,15 @@ func (r *Runtime) RuntimeSessions(ctx context.Context, actor, space, agent strin
 			s.Unlock()
 		}
 		sess := run.Session{
-			ID:           row.id,
-			SpaceID:      row.spaceID,
-			ActorID:      row.actorID,
-			DefinitionID: row.agentID,
-			Hide:         row.hide,
-			CreatedAt:    row.createdAt.UTC(),
-			UpdatedAt:    updatedAt,
+			ID:              row.id,
+			SpaceID:         row.spaceID,
+			ActorID:         row.actorID,
+			DefinitionID:    row.agentID,
+			Hide:            row.hide,
+			Kind:            run.NormalizeSessionKind(row.kind),
+			ParentSessionID: row.parentSessionID,
+			CreatedAt:       row.createdAt.UTC(),
+			UpdatedAt:       updatedAt,
 		}
 		if row.title.Valid {
 			sess.Title = row.title.String
@@ -549,13 +553,13 @@ func (r *Runtime) LoadedSessionCreativity(space, id string) (*run.Creativity, st
 	return s.session.Creativity, s.session.LatestSnapshotID, true
 }
 
-func (r *Runtime) RunBaseSnapshot(ctx context.Context, run run.Snapshot) (storage.Snapshot, error) {
-	if value, ok := r.sessions.Load(run.SpaceID + "/" + run.SessionID); ok {
+func (r *Runtime) RunBaseSnapshot(ctx context.Context, snap run.Snapshot) (storage.Snapshot, error) {
+	if value, ok := r.sessions.Load(snap.SpaceID + "/" + snap.SessionID); ok {
 		s := value.(*conversation)
 		s.Lock()
 		if s.loaded {
-			baseID := run.BaseSnapshotID
-			if state := s.runs[run.ID]; state != nil && state.view.WorkspaceSnapshotID != "" {
+			baseID := snap.BaseSnapshotID
+			if state := s.runs[snap.ID]; state != nil && state.view.WorkspaceSnapshotID != "" {
 				baseID = state.view.WorkspaceSnapshotID
 			}
 			if baseID == "" {
@@ -567,16 +571,19 @@ func (r *Runtime) RunBaseSnapshot(ctx context.Context, run run.Snapshot) (storag
 			if found {
 				return snapshot, nil
 			}
+			if snap.SessionKind == run.SessionKindBackgroundEpisode && snap.ParentSessionID != "" {
+				return r.SessionSnapshot(ctx, snap.ActorID, snap.SpaceID, snap.ParentSessionID, baseID)
+			}
 			return storage.Snapshot{}, identity.ErrNotFound
 		}
 		s.Unlock()
 	}
-	session, err := r.memberSession(ctx, run.ActorID, run.SpaceID, run.SessionID)
+	session, err := r.memberSession(ctx, snap.ActorID, snap.SpaceID, snap.SessionID)
 	if err != nil {
 		return storage.Snapshot{}, err
 	}
-	baseID := run.BaseSnapshotID
-	if state := session.runs[run.ID]; state != nil && state.view.WorkspaceSnapshotID != "" {
+	baseID := snap.BaseSnapshotID
+	if state := session.runs[snap.ID]; state != nil && state.view.WorkspaceSnapshotID != "" {
 		baseID = state.view.WorkspaceSnapshotID
 	}
 	if baseID == "" {
@@ -587,6 +594,9 @@ func (r *Runtime) RunBaseSnapshot(ctx context.Context, run run.Snapshot) (storag
 	session.Unlock()
 	if found {
 		return snapshot, nil
+	}
+	if snap.SessionKind == run.SessionKindBackgroundEpisode && snap.ParentSessionID != "" {
+		return r.SessionSnapshot(ctx, snap.ActorID, snap.SpaceID, snap.ParentSessionID, baseID)
 	}
 	return storage.Snapshot{}, identity.ErrNotFound
 }

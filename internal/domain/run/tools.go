@@ -59,6 +59,32 @@ const AskUserTool = "ask_user"
 const SubagentTool = "run_subagent"
 const CompactContextTool = "compact_context"
 const WebTool = "web"
+const BackgroundTaskTool = "background_task"
+
+const (
+	SessionKindStandard          = "standard"
+	SessionKindCompanionPrimary  = "companion_primary"
+	SessionKindBackgroundEpisode = "background_episode"
+
+	RunLaneInteractive = "interactive"
+	RunLaneAmbient     = "ambient"
+)
+
+func NormalizeSessionKind(kind string) string {
+	switch kind {
+	case SessionKindCompanionPrimary, SessionKindBackgroundEpisode:
+		return kind
+	default:
+		return SessionKindStandard
+	}
+}
+
+func NormalizeRunLane(lane string) string {
+	if lane == RunLaneAmbient {
+		return RunLaneAmbient
+	}
+	return RunLaneInteractive
+}
 
 // ContextTools aligns the compact_context built-in tool with the compression policy.
 func ContextTools(tools []ToolSpec, compression string) []ToolSpec {

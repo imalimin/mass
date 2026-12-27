@@ -48,6 +48,16 @@ func (c *Catalog) CatalogDraftAgent(ctx context.Context, actor, space, id string
 	}
 	bundle := catalog.Bundle{FormatVersion: 1, Kind: "agent", DefinitionID: id, Name: draft.Name, Revision: draft.Revision, Document: draft.Document,
 		Config: config, Model: &model, Bindings: []catalog.Binding{}}
+	if config.Companion != nil && config.Companion.EpisodeModel != "" {
+		epModel, err := c.Model(ctx, actor, space, config.Companion.EpisodeModel)
+		if err != nil {
+			return result, err
+		}
+		if !config.SupportsModel(epModel) {
+			return result, identity.ErrCapability
+		}
+		bundle.EpisodeModel = &epModel
+	}
 	for _, ref := range config.Skills {
 		skill, err := findDefinition(index, "skill", ref.ID)
 		if err != nil {

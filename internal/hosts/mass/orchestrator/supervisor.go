@@ -51,6 +51,11 @@ type Finisher interface {
 	Finish(context.Context, run.Snapshot, run.CleanupPlan) error
 }
 
+type activeEntry struct {
+	cancel context.CancelCauseFunc
+	lane   string
+}
+
 type Supervisor struct {
 	DiagnosticLog  *diagnostic.Store
 	Guard          Guard
@@ -62,7 +67,7 @@ type Supervisor struct {
 	MaxConcurrent  int
 	OnDone         func()
 	mu             sync.Mutex
-	active         map[string]context.CancelCauseFunc
+	active         map[string]activeEntry
 	wg             sync.WaitGroup
 	Fault          func(error)
 }
@@ -70,7 +75,7 @@ type Supervisor struct {
 func (s *Supervisor) Start(parent context.Context, v run.View) bool {
 	s.mu.Lock()
 	if s.active == nil {
-		s.active = map[string]context.CancelCauseFunc{}
+		s.active = map[string]activeEntry{}
 	}
 	if _, exists := s.active[v.ID]; exists {
 		s.mu.Unlock()
@@ -81,7 +86,7 @@ func (s *Supervisor) Start(parent context.Context, v run.View) bool {
 		return false
 	}
 	ctx, cancel := context.WithCancelCause(parent)
-	s.active[v.ID] = cancel
+	s.active[v.ID] = activeEntry{cancel: cancel, lane: run.NormalizeRunLane(v.Lane)}
 	s.wg.Add(1)
 	s.mu.Unlock()
 	go func() {
@@ -107,12 +112,25 @@ func (s *Supervisor) ActiveCount() int {
 	return len(s.active)
 }
 
+func (s *Supervisor) ActiveLaneCount(lane string) int {
+	lane = run.NormalizeRunLane(lane)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, entry := range s.active {
+		if entry.lane == lane {
+			n++
+		}
+	}
+	return n
+}
+
 func (s *Supervisor) Cancel(id string) {
 	s.mu.Lock()
-	cancel := s.active[id]
+	entry, ok := s.active[id]
 	s.mu.Unlock()
-	if cancel != nil {
-		cancel(run.ErrCancelled)
+	if ok && entry.cancel != nil {
+		entry.cancel(run.ErrCancelled)
 	}
 }
 
@@ -131,8 +149,10 @@ func (s *Supervisor) ActiveIDs() []string {
 
 func (s *Supervisor) Stop() {
 	s.mu.Lock()
-	for _, cancel := range s.active {
-		cancel(nil)
+	for _, entry := range s.active {
+		if entry.cancel != nil {
+			entry.cancel(nil)
+		}
 	}
 	s.mu.Unlock()
 }

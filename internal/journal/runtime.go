@@ -19,6 +19,14 @@ type SystemReminderData struct {
 	Content string                    `json:"content"`
 	Skills  []run.BuiltinSkillUpgrade `json:"skills,omitempty"`
 }
+type ProactiveDeliveryData struct {
+	MessageID       string             `json:"message_id"`
+	ContentID       string             `json:"content_id"`
+	SourceSessionID string             `json:"source_session_id"`
+	SourceRunID     string             `json:"source_run_id"`
+	Priority        string             `json:"priority"`
+	Capsule         run.HandoffCapsule `json:"capsule"`
+}
 type RunData struct {
 	Snapshot *run.Snapshot `json:"snapshot,omitempty"`
 }
@@ -145,6 +153,13 @@ func validateRuntime(e Proposed) (bool, error) {
 	case "system.reminder.recorded":
 		var d SystemReminderData
 		if Decode(e.Data, &d) != nil || d.Kind == "" || len(d.Kind) > 64 || d.Content == "" || len(d.Content) > 65536 {
+			return bad()
+		}
+		requiredRun = false
+	case "proactive.delivery.recorded":
+		var d ProactiveDeliveryData
+		if Decode(e.Data, &d) != nil || !storage.ValidID(d.MessageID) || !storage.ValidID(d.ContentID) ||
+			!storage.ValidShortID(d.SourceSessionID) || !storage.ValidShortID(d.SourceRunID) || e.RunID != "" {
 			return bad()
 		}
 		requiredRun = false

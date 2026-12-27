@@ -160,3 +160,33 @@ func (w *RunWorkspaces) RestoreIdle(ctx context.Context, actor, space, session s
 	w.Mark(space, session)
 	return nil
 }
+
+// CloneLive copies the current live local workspace of srcSession into
+// dstSession without waiting for srcSession's in-flight run to commit a
+// snapshot. It returns (true, nil) when at least one archivable entry was
+// cloned and dstSession was marked ready; otherwise (false, nil).
+func (w *RunWorkspaces) CloneLive(ctx context.Context, space, srcSession, dstSession string) (bool, error) {
+	if w == nil || w.Workspaces == nil || !w.LocalExists(space, srcSession) {
+		return false, nil
+	}
+	var archive io.ReadCloser
+	var manifest storage.Manifest
+	if err := w.Workspaces.With(ctx, space, srcSession, func(src WorkspaceDir) error {
+		var packErr error
+		archive, manifest, packErr = src.Pack(ctx, nil)
+		return packErr
+	}); err != nil {
+		return false, err
+	}
+	defer archive.Close()
+	if len(manifest.Entries) == 0 {
+		return false, nil
+	}
+	if err := w.Workspaces.With(ctx, space, dstSession, func(dst WorkspaceDir) error {
+		return dst.Restore(ctx, archive, manifest)
+	}); err != nil {
+		return false, err
+	}
+	w.Mark(space, dstSession)
+	return true, nil
+}

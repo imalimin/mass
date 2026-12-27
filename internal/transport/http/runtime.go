@@ -262,6 +262,40 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 	}
 	registerBearer("GET "+base+"/sessions", listSessions)
 	registerBearer("GET "+base+"/agents/{agent_id}/sessions", listSessions)
+	registerBearer("POST "+base+"/agents/{agent_id}/companion/session", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		var b sessionapp.CompanionSessionInput
+		if r.Body != nil && r.ContentLength != 0 {
+			if err := decodeBody(w, r, &b); err != nil {
+				return err
+			}
+		}
+		b.AgentID = r.PathValue("agent_id")
+		v, err := svc.GetOrCreateCompanionSession(r.Context(), u.ID, r.PathValue("space_id"), b)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, runtime.sessionResponse(v))
+		return nil
+	})
+	registerBearerWithTimeout("GET "+base+"/sessions/{session_id}/episodes", sessionReadTimeout, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		limit := 20
+		if value := r.URL.Query().Get("limit"); value != "" {
+			n, err := strconv.Atoi(value)
+			if err != nil {
+				return identity.ErrInvalid
+			}
+			limit = n
+		}
+		if limit < 1 || limit > 100 {
+			return identity.ErrInvalid
+		}
+		items, err := svc.ListEpisodes(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("session_id"), limit)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, map[string]any{"items": items})
+		return nil
+	})
 	registerBearerWithTimeout("GET "+base+"/sessions/{session_id}", sessionReadTimeout, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		v, err := svc.Repo.RuntimeSession(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("session_id"))
 		if err != nil {

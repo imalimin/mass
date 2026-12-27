@@ -10,17 +10,23 @@ import (
 
 func number(n int64) *int64 { return &n }
 
+type recordKey struct {
+	runID string
+	seq   int64
+}
+
 type metricsAccumulator struct {
-	ids       []string
-	selected  map[string]bool
-	input     int64
-	cached    int64
-	output    int64
-	reasoning int64
-	steps     map[string]map[int]bool
-	seen      map[int64]bool
-	accepted  map[string]time.Time
-	finished  map[string]time.Time
+	ids        []string
+	episodeIDs []string
+	selected   map[string]bool
+	input      int64
+	cached     int64
+	output     int64
+	reasoning  int64
+	steps      map[string]map[int]bool
+	seen       map[recordKey]bool
+	accepted   map[string]time.Time
+	finished   map[string]time.Time
 }
 
 func newMetricsAccumulator(ids []string) *metricsAccumulator {
@@ -32,10 +38,18 @@ func newMetricsAccumulator(ids []string) *metricsAccumulator {
 		ids:      ids,
 		selected: selected,
 		steps:    map[string]map[int]bool{},
-		seen:     map[int64]bool{},
+		seen:     map[recordKey]bool{},
 		accepted: map[string]time.Time{},
 		finished: map[string]time.Time{},
 	}
+}
+
+func (a *metricsAccumulator) AllowEpisode(runID string) {
+	if runID == "" || a.selected[runID] {
+		return
+	}
+	a.selected[runID] = true
+	a.episodeIDs = append(a.episodeIDs, runID)
 }
 
 func (a *metricsAccumulator) Add(raw json.RawMessage) error {
@@ -57,10 +71,11 @@ func (a *metricsAccumulator) Add(raw json.RawMessage) error {
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return err
 	}
-	if !a.selected[r.RunID] || a.seen[r.Seq] {
+	key := recordKey{runID: r.RunID, seq: r.Seq}
+	if !a.selected[r.RunID] || a.seen[key] {
 		return nil
 	}
-	a.seen[r.Seq] = true
+	a.seen[key] = true
 	switch r.Type {
 	case sessionlog.RunAccepted:
 		a.accepted[r.RunID] = r.AcceptedAt
@@ -95,6 +110,11 @@ func (a *metricsAccumulator) Result() Metrics {
 	}
 	if len(a.ids) > 0 {
 		first, last := a.accepted[a.ids[0]], a.finished[a.ids[len(a.ids)-1]]
+		for _, epID := range a.episodeIDs {
+			if epFin := a.finished[epID]; !epFin.IsZero() && (last.IsZero() || epFin.After(last)) {
+				last = epFin
+			}
+		}
 		if !first.IsZero() && !last.IsZero() && !last.Before(first) {
 			m.DurationMS = number(last.Sub(first).Milliseconds())
 		}
@@ -112,29 +132,57 @@ func Aggregate(records []json.RawMessage, ids []string) (Metrics, error) {
 	return acc.Result(), nil
 }
 
+func (s *Service) collectSessionMetrics(ctx context.Context, space, session string, ids []string, acc *metricsAccumulator) error {
+	if s.Calls.StreamDiagnostics != nil {
+		return s.Calls.StreamDiagnostics(ctx, space, session, ids, acc.Add)
+	}
+	if s.Calls.Diagnostics != nil {
+		records, err := s.Calls.Diagnostics(ctx, space, session, ids)
+		if err != nil {
+			return err
+		}
+		for _, raw := range records {
+			if err := acc.Add(raw); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
 func (s *Service) metrics(t *task, ids []string, session string) Metrics {
 	ctx, stop := context.WithTimeout(t.ctx, s.callTimeout)
 	defer stop()
-	var err error
-	if s.Calls.StreamDiagnostics != nil {
-		acc := newMetricsAccumulator(ids)
-		err = s.Calls.StreamDiagnostics(ctx, t.experiment.SpaceID, session, ids, acc.Add)
-		if err == nil {
-			return acc.Result()
+	if s.Calls.StreamDiagnostics == nil && s.Calls.Diagnostics == nil {
+		return Metrics{}
+	}
+	acc := newMetricsAccumulator(ids)
+	if err := s.collectSessionMetrics(ctx, t.experiment.SpaceID, session, ids, acc); err != nil {
+		if s.Logger != nil && t.ctx.Err() == nil {
+			s.Logger.Warn("evaluation metrics unavailable", "experiment_id", t.experiment.ID, "session_id", session, "error", err)
 		}
-	} else if s.Calls.Diagnostics != nil {
-		var records []json.RawMessage
-		records, err = s.Calls.Diagnostics(ctx, t.experiment.SpaceID, session, ids)
-		if err == nil {
-			var m Metrics
-			m, err = Aggregate(records, ids)
-			if err == nil {
-				return m
+		return Metrics{}
+	}
+	if s.Calls.Episodes != nil {
+		episodes, err := s.Calls.Episodes(ctx, t.experiment.ActorID, t.experiment.SpaceID, session)
+		if err != nil {
+			if s.Logger != nil && t.ctx.Err() == nil {
+				s.Logger.Warn("evaluation episode list unavailable for metrics", "experiment_id", t.experiment.ID, "session_id", session, "error", err)
+			}
+		} else {
+			for _, ep := range episodes {
+				if ep.SessionID == "" || ep.RunID == "" {
+					continue
+				}
+				acc.AllowEpisode(ep.RunID)
+				if err := s.collectSessionMetrics(ctx, t.experiment.SpaceID, ep.SessionID, []string{ep.RunID}, acc); err != nil {
+					if s.Logger != nil && t.ctx.Err() == nil {
+						s.Logger.Warn("evaluation episode metrics unavailable", "experiment_id", t.experiment.ID, "episode_session_id", ep.SessionID, "episode_run_id", ep.RunID, "error", err)
+					}
+				}
 			}
 		}
 	}
-	if err != nil && s.Logger != nil && t.ctx.Err() == nil {
-		s.Logger.Warn("evaluation metrics unavailable", "experiment_id", t.experiment.ID, "session_id", session, "error", err)
-	}
-	return Metrics{}
+	return acc.Result()
 }

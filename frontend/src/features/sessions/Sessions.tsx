@@ -55,6 +55,8 @@ function AgentConversations({ space, agentID, sessionID }: { space: string; agen
   const recent = [...(sessions.data ?? [])].sort((a, b) =>
     compareTimestampDesc(a.updated_at || a.created_at, b.updated_at || b.created_at) || b.id.localeCompare(a.id),
   )
+  const existingCompanion = recent.find(s => s.kind === 'companion_primary')
+  const allowCompanion = !creativitySessionID && !sharedAgent && !!agent.data && !agent.data.archived
   if (sessionID && !creativitySessionID && current.data?.creativity) {
     return <Navigate replace to={creativitySessionPath(space, sessionID)} />
   }
@@ -70,17 +72,18 @@ function AgentConversations({ space, agentID, sessionID }: { space: string; agen
         <h2>历史会话</h2>
         {recent.map(s => <NavLink key={s.id} to={s.creativity ? creativitySessionPath(space, s.id) : agentSessionsPath(space, agentID, s.id)} end
           onClick={() => { if (s.id !== sessionID) setStartedSession('') }} title={s.title ? `${s.title} (${s.id})` : s.id}>
-          <Icon name="chat" size={16} />
-          <span>{s.title || s.id}{s.draft_revision && <small>草稿调试</small>}{s.workspace_error && <small>文件待恢复</small>}</span>
+          <Icon name={s.kind === 'companion_primary' ? 'sparkle' : 'chat'} size={16} />
+          <span>{s.title || s.id}{s.kind === 'companion_primary' && <small className="companion-tag">伴随</small>}{s.draft_revision && <small>草稿调试</small>}{s.workspace_error && <small>文件待恢复</small>}</span>
         </NavLink>)}
         {sessions.isPending && <p role="status">正在读取会话…</p>}
         {sessions.data?.length === 0 && <p>还没有会话</p>}
         {sessions.error && <p role="alert">{sessions.error.message}</p>}
       </div>
     </nav>}
-    <WorkspaceFiles space={space} sessionID={sessionID}>
+    <WorkspaceFiles space={space} sessionID={sessionID} isCompanion={current.data?.kind === 'companion_primary'}>
       {workspaceToggle => conversationAgent ? <Conversation key={!sessionID || sessionID === startedSession ? `draft-${draftNumber}` : sessionID} space={space}
         agent={conversationAgent} sessionID={sessionID} onCreated={setStartedSession} workspaceToggle={workspaceToggle}
+        allowCompanion={allowCompanion} existingCompanion={existingCompanion}
         back={creativitySessionID && <Link className="text-link icon-link" to={creativitySessionPath(space, creativitySessionID)}
           aria-label="← 返回创意会话"><Icon name="arrowLeft" />返回创意会话</Link>} />
         : <p className="session-loading" role={current.error || agent.error ? 'alert' : 'status'}>{(current.error || agent.error)?.message ?? '正在读取会话…'}</p>}

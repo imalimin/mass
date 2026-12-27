@@ -22,7 +22,7 @@ const Latest = "latest"
 
 const maxSkillEntries = 100
 
-var Tools = []string{run.CommandTool, "read_file", "write_file", "edit_file", "glob", "grep", "update_plan", run.AskUserTool, run.SubagentTool, run.CompactContextTool, run.WebTool}
+var Tools = []string{run.CommandTool, "read_file", "write_file", "edit_file", "glob", "grep", "update_plan", run.AskUserTool, run.SubagentTool, run.CompactContextTool, run.WebTool, run.BackgroundTaskTool}
 
 func ValidName(s string) bool { return namePattern.MatchString(s) }
 func ValidLabel(s string) bool {
@@ -139,6 +139,9 @@ func uniqueJSONKeys(dec *json.Decoder, open json.Delim, depth int) bool {
 }
 
 func validateConfig(c Config, allowLatest bool) (*Config, error) {
+	if c.Companion != nil && c.Companion.EpisodeModel != "" && !storage.ValidID(c.Companion.EpisodeModel) {
+		return nil, ErrConfig
+	}
 	ids := map[string]bool{}
 	for _, r := range c.Skills {
 		if !storage.ValidID(r.ID) || (!ValidLabel(r.Version) && (!allowLatest || r.Version != Latest)) || ids[r.ID] {

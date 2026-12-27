@@ -28,20 +28,45 @@ type activeCounter interface {
 	ActiveCount() int
 }
 
+type laneActiveCounter interface {
+	ActiveLaneCount(lane string) int
+}
+
+type laneSchedulerRepository interface {
+	CandidatesByLane(ctx context.Context, lane string, limit int) ([]run.Snapshot, error)
+}
+
 const DefaultMaxConcurrentRuns = 16
 
 type Scheduler struct {
-	Repo           SchedulerRepository
-	Launcher       Launcher
-	Logger         *slog.Logger
-	MaxConcurrent  int
-	PollInterval   time.Duration
-	InitialBackoff time.Duration
-	MaxBackoff     time.Duration
-	mu             sync.Mutex
-	wake           chan struct{}
-	stopped        bool
-	fault          error
+	Repo                 SchedulerRepository
+	Launcher             Launcher
+	Logger               *slog.Logger
+	MaxConcurrent        int
+	MaxAmbientConcurrent int
+	PollInterval         time.Duration
+	InitialBackoff       time.Duration
+	MaxBackoff           time.Duration
+	mu                   sync.Mutex
+	wake                 chan struct{}
+	stopped              bool
+	fault                error
+}
+
+func (s *Scheduler) maxAmbientConcurrent() int {
+	if s.MaxAmbientConcurrent > 0 {
+		if s.MaxConcurrent > 0 && s.MaxAmbientConcurrent > s.MaxConcurrent {
+			return s.MaxConcurrent
+		}
+		return s.MaxAmbientConcurrent
+	}
+	if s.MaxConcurrent <= 0 {
+		return 0
+	}
+	if s.MaxConcurrent == 1 {
+		return 1
+	}
+	return max(1, s.MaxConcurrent*3/8)
 }
 
 func (s *Scheduler) Notify() {
@@ -157,7 +182,41 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				}
 			}
 		}
-		candidates, err := s.Repo.Candidates(ctx, batchLimit)
+		var candidates []run.Snapshot
+		var err error
+		if laneRepo, ok := s.Repo.(laneSchedulerRepository); ok {
+			interactive, iErr := laneRepo.CandidatesByLane(ctx, run.RunLaneInteractive, batchLimit)
+			if iErr != nil {
+				err = iErr
+			} else {
+				candidates = append(candidates, interactive...)
+				rem := batchLimit - len(interactive)
+				if rem > 0 {
+					ambientCap := s.maxAmbientConcurrent()
+					ambientLimit := rem
+					if ambientCap > 0 {
+						if lc, ok := s.Launcher.(laneActiveCounter); ok {
+							ambientAvail := ambientCap - lc.ActiveLaneCount(run.RunLaneAmbient)
+							if ambientAvail < ambientLimit {
+								ambientLimit = ambientAvail
+							}
+						} else if ambientCap < ambientLimit {
+							ambientLimit = ambientCap
+						}
+					}
+					if ambientLimit > 0 {
+						ambient, aErr := laneRepo.CandidatesByLane(ctx, run.RunLaneAmbient, ambientLimit)
+						if aErr != nil {
+							err = aErr
+						} else {
+							candidates = append(candidates, ambient...)
+						}
+					}
+				}
+			}
+		} else {
+			candidates, err = s.Repo.Candidates(ctx, batchLimit)
+		}
 		if err != nil {
 			if fatal, retry := handleErr("candidates", run.Snapshot{}, err); retry {
 				continue
@@ -175,6 +234,13 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			if s.MaxConcurrent > 0 {
 				if counter, ok := s.Launcher.(activeCounter); ok && counter.ActiveCount() >= s.MaxConcurrent {
 					break
+				}
+			}
+			if run.NormalizeRunLane(candidate.Lane) == run.RunLaneAmbient {
+				if ambientCap := s.maxAmbientConcurrent(); ambientCap > 0 {
+					if lc, ok := s.Launcher.(laneActiveCounter); ok && lc.ActiveLaneCount(run.RunLaneAmbient) >= ambientCap {
+						continue
+					}
 				}
 			}
 			view, err := s.Repo.Claim(ctx, candidate)

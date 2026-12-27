@@ -104,6 +104,8 @@ type SessionData struct {
 	AgentSourceSpaceID        string                  `json:"agent_source_space_id,omitempty"`
 	AgentName                 string                  `json:"agent_name,omitempty"`
 	Hide                      bool                    `json:"hide,omitempty"`
+	Kind                      string                  `json:"kind,omitempty"`
+	ParentSessionID           string                  `json:"parent_session_id,omitempty"`
 	Interactive               bool                    `json:"interactive,omitempty"`
 	InteractionTimeoutSeconds int                     `json:"interaction_timeout_seconds,omitempty"`
 	Creativity                *run.Creativity         `json:"creativity,omitempty"`

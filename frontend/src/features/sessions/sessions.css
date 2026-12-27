@@ -744,6 +744,60 @@ button.icon-button.user-message-copy.is-copied {
   text-align: center;
   pointer-events: none;
 }
+.chat-composer button.composer-companion-button {
+  flex: none;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color .15s ease, color .15s ease;
+}
+.chat-composer button.composer-companion-button .icon {
+  opacity: 0.72;
+  transition: opacity .15s ease;
+}
+.chat-composer button.composer-companion-button:enabled:hover {
+  filter: none;
+  background: var(--hover);
+  color: var(--text);
+}
+.chat-composer button.composer-companion-button:enabled:hover .icon {
+  opacity: 1;
+}
+.chat-composer button.composer-companion-button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.chat-composer button.composer-companion-button[aria-pressed="true"] .icon {
+  opacity: 1;
+}
+.chat-composer button.composer-companion-button[aria-pressed="true"]:enabled:hover {
+  filter: brightness(1.08);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.chat-composer button.composer-companion-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.composer-companion-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 6px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 12px;
+  line-height: 1.4;
+}
 .chat-composer button.composer-action-button {
   flex: none;
   width: 38px;
@@ -1492,4 +1546,146 @@ select.composer-version:disabled { color: var(--subtle); background-color: trans
   background: color-mix(in srgb, var(--danger) 10%, transparent);
   color: var(--danger);
   font-size: 12.5px;
+}
+
+/* Stage 1: Companion session badge & background episodes drawer */
+.session-links small.companion-tag {
+  color: var(--accent-text);
+  margin-left: 6px;
+}
+.companion-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-raised);
+  color: var(--accent-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.workspace-tabs-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.workspace-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.workspace-tabs button[role="tab"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.workspace-tabs button[role="tab"]:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.workspace-tabs button[role="tab"].is-active {
+  background: var(--surface-raised);
+  color: var(--text);
+}
+.episode-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--hover);
+  color: var(--muted);
+  font-size: 11px;
+}
+.episode-badge.is-running {
+  background: var(--accent-text);
+  color: var(--bg);
+}
+.episode-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.episode-card {
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.episode-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.episode-card-head strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.episode-status {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.episode-status[data-status="running"],
+.episode-status[data-status="queued"] {
+  color: var(--accent-text);
+}
+.episode-status[data-status="failed"] {
+  color: var(--danger);
+}
+.episode-error {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--danger);
+  word-break: break-word;
+}
+.episode-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+.episode-cancel {
+  color: var(--danger);
+}
+.proactive-delivery-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+.proactive-delivery-bar > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent-text);
+  font-size: 12px;
 }

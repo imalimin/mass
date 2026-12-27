@@ -3613,6 +3613,52 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/v1/spaces/{space_id}/agents/{agent_id}/companion/session:
+    post:
+      operationId: openCompanionSession
+      security:
+        - SessionCookie: []
+        - BearerAuth: []
+      parameters:
+        - name: space_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+        - name: agent_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                agent_source_space_id:
+                  $ref: '#/components/schemas/ShortResourceID'
+                version_id:
+                  type: string
+                  format: uuid
+                title:
+                  type: string
+                  maxLength: 200
+      responses:
+        '200':
+          description: Existing or newly created companion primary session for this user and Agent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeSession'
+        default:
+          description: Request rejected or dependency unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/v1/spaces/{space_id}/sessions/{session_id}:
     get:
       operationId: getSession
@@ -3636,6 +3682,37 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RuntimeSession'
+        default:
+          description: Request rejected or dependency unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/spaces/{space_id}/sessions/{session_id}/episodes:
+    get:
+      operationId: listSessionEpisodes
+      security:
+        - SessionCookie: []
+        - BearerAuth: []
+      parameters:
+        - name: space_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Background episode runs spawned by this session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EpisodeList'
         default:
           description: Request rejected or dependency unavailable.
           content:
@@ -6540,6 +6617,14 @@ components:
         hide:
           type: boolean
           default: false
+        kind:
+          type: string
+          enum:
+            - standard
+            - companion_primary
+            - background_episode
+        parent_session_id:
+          $ref: '#/components/schemas/ShortResourceID'
         interactive:
           type: boolean
         interaction_timeout_seconds:
@@ -6638,6 +6723,10 @@ components:
         source_event_id:
           type: string
           format: uuid
+        source_run_id:
+          $ref: '#/components/schemas/ShortResourceID'
+        proactive:
+          type: boolean
         sequence:
           type: string
           pattern: ^(0|[1-9][0-9]{0,18})$
@@ -6672,6 +6761,59 @@ components:
           pattern: ^(0|[1-9][0-9]{0,18})$
         has_more:
           type: boolean
+    EpisodeView:
+      type: object
+      additionalProperties: false
+      required:
+        - session_id
+        - parent_session_id
+        - run_id
+        - title
+        - status
+        - created_at
+        - updated_at
+      properties:
+        session_id:
+          $ref: '#/components/schemas/ShortResourceID'
+        parent_session_id:
+          $ref: '#/components/schemas/ShortResourceID'
+        run_id:
+          $ref: '#/components/schemas/ShortResourceID'
+        title:
+          type: string
+        status:
+          type: string
+          enum:
+            - queued
+            - running
+            - waiting_input
+            - succeeded
+            - failed
+            - cancelled
+        error:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    EpisodeList:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EpisodeView'
     RuntimeArtifact:
       type: object
       additionalProperties: false

@@ -929,6 +929,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/spaces/{space_id}/agents/{agent_id}/companion/session": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["openCompanionSession"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/spaces/{space_id}/sessions/{session_id}": {
         parameters: {
             query?: never;
@@ -937,6 +953,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getSession"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/spaces/{space_id}/sessions/{session_id}/episodes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listSessionEpisodes"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2094,6 +2126,9 @@ export interface components {
         RuntimeSession: {
             /** @default false */
             hide: boolean;
+            /** @enum {string} */
+            kind?: "standard" | "companion_primary" | "background_episode";
+            parent_session_id?: components["schemas"]["ShortResourceID"];
             interactive?: boolean;
             interaction_timeout_seconds?: number;
             creativity?: {
@@ -2144,6 +2179,8 @@ export interface components {
             content_id: string;
             /** Format: uuid */
             source_event_id: string;
+            source_run_id?: components["schemas"]["ShortResourceID"];
+            proactive?: boolean;
             sequence: string;
             complete: boolean;
             content: string;
@@ -2155,6 +2192,26 @@ export interface components {
             items: components["schemas"]["RuntimeMessage"][];
             next_after: string;
             has_more: boolean;
+        };
+        EpisodeView: {
+            session_id: components["schemas"]["ShortResourceID"];
+            parent_session_id: components["schemas"]["ShortResourceID"];
+            run_id: components["schemas"]["ShortResourceID"];
+            title: string;
+            /** @enum {string} */
+            status: "queued" | "running" | "waiting_input" | "succeeded" | "failed" | "cancelled";
+            error?: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            started_at?: string;
+            /** Format: date-time */
+            finished_at?: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        EpisodeList: {
+            items: components["schemas"]["EpisodeView"][];
         };
         RuntimeArtifact: {
             /** Format: uuid */
@@ -6694,6 +6751,47 @@ export interface operations {
             };
         };
     };
+    openCompanionSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                space_id: components["schemas"]["ShortResourceID"];
+                agent_id: components["schemas"]["ShortResourceID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    agent_source_space_id?: components["schemas"]["ShortResourceID"];
+                    /** Format: uuid */
+                    version_id?: string;
+                    title?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Existing or newly created companion primary session for this user and Agent. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeSession"];
+                };
+            };
+            /** @description Request rejected or dependency unavailable. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     getSession: {
         parameters: {
             query?: never;
@@ -6713,6 +6811,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RuntimeSession"];
+                };
+            };
+            /** @description Request rejected or dependency unavailable. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    listSessionEpisodes: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: never;
+            path: {
+                space_id: components["schemas"]["ShortResourceID"];
+                session_id: components["schemas"]["ShortResourceID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Background episode runs spawned by this session. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EpisodeList"];
                 };
             };
             /** @description Request rejected or dependency unavailable. */

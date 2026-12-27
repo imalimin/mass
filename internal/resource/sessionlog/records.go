@@ -25,6 +25,7 @@ const (
 	SystemReminder            = "system_reminder"
 	PublishPlanned            = "creativity_publish_planned"
 	PublishCompleted          = "creativity_publish_completed"
+	ProactiveDelivery         = "proactive_delivery"
 )
 
 type Header struct {
@@ -47,6 +48,8 @@ type Created struct {
 	AgentID                   string                  `json:"agent_id"`
 	VersionID                 string                  `json:"version_id"`
 	VersionLabel              string                  `json:"version_label,omitempty"`
+	Kind                      string                  `json:"kind,omitempty"`
+	ParentSessionID           string                  `json:"parent_session_id,omitempty"`
 	ActorID                   string                  `json:"actor_id"`
 	Title                     string                  `json:"title"`
 	EventID                   string                  `json:"event_id"`
@@ -59,6 +62,7 @@ type Created struct {
 type Definition struct {
 	Instructions    string                   `json:"instructions"`
 	ModelConfigID   string                   `json:"model_config_id"`
+	EpisodeModel    *run.ModelConfig         `json:"episode_model,omitempty"`
 	Skills          []run.Skill              `json:"skills"`
 	Subagents       []run.SubagentDefinition `json:"subagents,omitempty"`
 	Tools           []string                 `json:"tools"`
@@ -81,7 +85,7 @@ func FixedDefinition(d run.Definition) Definition {
 	for _, t := range d.Tools {
 		tools = append(tools, t.Name)
 	}
-	return Definition{Instructions: d.Instructions, ModelConfigID: d.Model.ID, Skills: d.Skills, Subagents: d.Subagents,
+	return Definition{Instructions: d.Instructions, ModelConfigID: d.Model.ID, EpisodeModel: d.EpisodeModel, Skills: d.Skills, Subagents: d.Subagents,
 		Tools: tools, Limits: Limits{MaxSteps: d.MaxSteps, TimeoutSeconds: d.TimeoutSeconds},
 		Compression: d.Compression, MaxInputTokens: d.MaxInputTokens, OutputTokens: d.OutputTokens,
 		Debug: d.Debug, Platform: d.Platform, PlatformVersion: d.PlatformVersion}
@@ -92,7 +96,7 @@ func (d Definition) Runtime(agent, version string) run.Definition {
 	for _, name := range d.Tools {
 		tools = append(tools, run.ToolSpec{Name: name, Version: "1"})
 	}
-	return run.Definition{AgentID: agent, VersionID: version, Model: run.ModelConfig{ID: d.ModelConfigID},
+	return run.Definition{AgentID: agent, VersionID: version, Model: run.ModelConfig{ID: d.ModelConfigID}, EpisodeModel: d.EpisodeModel,
 		Instructions: d.Instructions, Skills: d.Skills, Subagents: d.Subagents, Tools: tools, MaxSteps: d.Limits.MaxSteps,
 		TimeoutSeconds: d.Limits.TimeoutSeconds, Compression: d.Compression, MaxInputTokens: d.MaxInputTokens,
 		OutputTokens: d.OutputTokens, Debug: d.Debug, Platform: d.Platform, PlatformVersion: d.PlatformVersion}
@@ -153,7 +157,8 @@ type Accepted struct {
 	Interactive               bool      `json:"interactive,omitempty"`
 	InteractionTimeoutSeconds int       `json:"interaction_timeout_seconds,omitempty"`
 
-	WorkspaceCleanup bool `json:"workspace_cleanup,omitempty"`
+	WorkspaceCleanup bool   `json:"workspace_cleanup,omitempty"`
+	Lane             string `json:"lane,omitempty"`
 }
 
 type Execution struct {
@@ -289,6 +294,20 @@ type SnapshotAttached struct {
 	WorkspaceSnapshot WorkspaceSnapshot `json:"workspace_snapshot"`
 }
 
+// Delivery appends a finalized background episode result to its parent
+// session log with an inline handoff capsule for seamless follow-up Q&A.
+type Delivery struct {
+	Header
+	EventID         string             `json:"event_id"`
+	MessageID       string             `json:"message_id"`
+	DeliveredAt     time.Time          `json:"delivered_at"`
+	SourceSessionID string             `json:"source_session_id"`
+	SourceRunID     string             `json:"source_run_id"`
+	Priority        string             `json:"priority"`
+	Text            string             `json:"text"`
+	Capsule         run.HandoffCapsule `json:"capsule"`
+}
+
 func (r Header) valid() bool {
 	if r.Type == InteractionAnswered {
 		return (r.Role == "user" || r.Role == "system") && storage.ValidShortID(r.RunID)
@@ -299,13 +318,13 @@ func (r Header) valid() bool {
 		role = "system"
 	case RunAccepted, SystemReminder:
 		role = "user"
-	case ModelStep, ContextSummary:
+	case ModelStep, ContextSummary, ProactiveDelivery:
 		role = "assistant"
 	default:
 		return false
 	}
 	switch r.Type {
-	case SessionCreated, AttachmentAdded, PublishPlanned, PublishCompleted:
+	case SessionCreated, AttachmentAdded, PublishPlanned, PublishCompleted, ProactiveDelivery:
 		return r.Role == role && r.RunID == ""
 	case WorkspaceRestored, SystemReminder:
 		return r.Role == role && (r.RunID == "" || storage.ValidShortID(r.RunID))

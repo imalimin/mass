@@ -41,6 +41,7 @@ const toolCatalog = [
   { id: 'ask_user', desc: '向用户提出 1–4 个结构化问题并等待回复' },
   { id: 'run_subagent', desc: '派发独立上下文的 Sub-Agent 执行子任务（支持只读并行与共享工作区协作）' },
   { id: 'compact_context', desc: '由摘要压缩策略自动启用，允许模型主动整理历史上下文' },
+  { id: 'background_task', desc: '派发、查询或取消异步后台子任务（在独立隐藏会话运行，不阻塞当前对话，完成后自动回传）', wide: true },
   { id: 'web', desc: '全网搜索与网页 Markdown 抓取（DeepSeek Search & Fetch，开启需指定 API Key）', wide: true },
   { id: 'run_command', desc: '在隔离沙箱中执行 Shell 命令与脚本', wide: true },
 ] as const
@@ -407,10 +408,12 @@ function AgentEditorStudio({
       version: sub.version.trim(),
       ...(sub.description?.trim() ? { description: sub.description.trim() } : {}),
     }))
+    const existingCompanion = (existing as { companion?: { episode_model?: string } } | undefined)?.companion
     return JSON.stringify({
       schema_version: 1,
       name: draft.name,
       model: state.model,
+      ...(existingCompanion?.episode_model ? { companion: existingCompanion } : {}),
       skills: Object.entries(state.skills)
         .filter(([, version]) => version)
         .map(([skillId, version]) => ({ id: skillId, version })),

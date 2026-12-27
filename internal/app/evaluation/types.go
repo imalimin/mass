@@ -111,6 +111,8 @@ type Calls struct {
 	UploadAttachment  func(ctx context.Context, actor, space, session, name, media string, source io.Reader) (run.Attachment, error)
 	Submit            func(ctx context.Context, actor, space, session string, in sessionapp.SubmitInput) (run.View, error)
 	Run               func(ctx context.Context, space, session, id string) (run.View, error)
+	Episodes          func(ctx context.Context, actor, space, session string) ([]run.EpisodeView, error)
+	EpisodesDelivered func(ctx context.Context, space, parentSession string, episodeRunIDs []string) (bool, error)
 	Diagnostics       func(ctx context.Context, space, session string, ids []string) ([]json.RawMessage, error)
 	StreamDiagnostics func(ctx context.Context, space, session string, ids []string, fn func(json.RawMessage) error) error
 }

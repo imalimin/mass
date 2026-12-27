@@ -53,6 +53,8 @@ type CreateInput struct {
 	AgentSourceSpaceID        string           `json:"agent_source_space_id,omitempty"`
 	Creativity                *run.Creativity  `json:"-"`
 	Hide                      bool             `json:"hide,omitempty"`
+	Kind                      string           `json:"-"`
+	ParentSessionID           string           `json:"-"`
 	Interactive               *bool            `json:"interactive,omitempty"`
 	InteractionTimeoutSeconds int              `json:"interaction_timeout_seconds,omitempty"`
 	Key                       string           `json:"idempotency_key"`
@@ -185,6 +187,10 @@ func (s *Service) resolveCreateDefinition(ctx context.Context, actor, space stri
 	c := b.Config
 	c.Context.Normalize()
 	d := run.Definition{VersionID: version.ID, AgentID: in.AgentID, Debug: version.Debug, PlatformVersion: run.PlatformVersion, Platform: run.FormatPlatformInstructions(s.ContextExcerptBytes), Instructions: b.Document.Markdown, Skills: []run.Skill{}, Model: Model(*b.Model), Tools: []run.ToolSpec{}, Compression: c.Context.Compression, MaxInputTokens: c.Context.MaxInputTokens, OutputTokens: c.Context.MaxTokens, MaxSteps: c.Limits.MaxSteps, TimeoutSeconds: c.Limits.TimeoutSeconds}
+	if b.EpisodeModel != nil {
+		epModel := Model(*b.EpisodeModel)
+		d.EpisodeModel = &epModel
+	}
 	var refs []storage.Ref
 	if !shared && draftRevision == 0 {
 		refs = append(refs, storage.Ref{Role: "agent_version", ObjectID: version.ContentID, SHA256: version.SHA256})
@@ -312,6 +318,9 @@ func (s *Service) resolveCreateDefinition(ctx context.Context, actor, space stri
 	}
 	if shared {
 		d.Model.Endpoint = ""
+		if d.EpisodeModel != nil {
+			d.EpisodeModel.Endpoint = ""
+		}
 	}
 	return resolvedCreate{
 		definition:    d,
@@ -501,7 +510,8 @@ func (s *Service) acceptSessionAndRun(ctx context.Context, actor, space string, 
 		timeoutSec = run.DefaultInteractionTimeoutSeconds
 	}
 	sessionEvent := journal.New(actor, "session.created", "", journal.SessionData{
-		Hide: in.Hide, Interactive: interactive, InteractionTimeoutSeconds: timeoutSec,
+		Hide: in.Hide, Kind: run.NormalizeSessionKind(in.Kind), ParentSessionID: in.ParentSessionID,
+		Interactive: interactive, InteractionTimeoutSeconds: timeoutSec,
 		Creativity: in.Creativity, SourceSnapshotID: in.SourceSnapshotID,
 		DefinitionRef: &defRef, DefinitionID: in.AgentID, VersionID: resolved.definition.VersionID,
 		VersionLabel: resolved.versionLabel, Title: in.Title,
@@ -527,8 +537,11 @@ func (s *Service) acceptSessionAndRun(ctx context.Context, actor, space string, 
 		BaseSnapshotID: in.SourceSnapshotID, Definition: runDef, Build: s.Build,
 		Profile: "mass-agui-v1", MapperVersion: 1, ParserVersion: 1,
 		Interactive: interactive, InteractionTimeoutSeconds: timeoutSec,
-		Hide:      in.Hide,
-		CreatedAt: time.Now().UTC().Truncate(time.Microsecond),
+		Hide:            in.Hide,
+		Lane:            run.RunLaneInteractive,
+		SessionKind:     run.NormalizeSessionKind(in.Kind),
+		ParentSessionID: in.ParentSessionID,
+		CreatedAt:       time.Now().UTC().Truncate(time.Microsecond),
 	}
 	runEvent := journal.New(actor, "run.created", runID, journal.RunData{Snapshot: &snapshot})
 	runEvent.CausationID = messageEvent.EventID
@@ -594,7 +607,7 @@ func (s *Service) acceptSession(ctx context.Context, actor, space string, in Cre
 	if timeoutSec == 0 {
 		timeoutSec = run.DefaultInteractionTimeoutSeconds
 	}
-	event := journal.New(actor, "session.created", "", journal.SessionData{Hide: in.Hide, Interactive: interactive, InteractionTimeoutSeconds: timeoutSec, Creativity: in.Creativity, SourceSnapshotID: in.SourceSnapshotID, DefinitionRef: &defRef, DefinitionID: in.AgentID, VersionID: d.VersionID, VersionLabel: versionLabel, Title: title, AgentSourceSpaceID: in.AgentSourceSpaceID, AgentName: agentName, DraftRevision: draftRevision, DraftSkillPackages: draftPackages}, refs...)
+	event := journal.New(actor, "session.created", "", journal.SessionData{Hide: in.Hide, Kind: run.NormalizeSessionKind(in.Kind), ParentSessionID: in.ParentSessionID, Interactive: interactive, InteractionTimeoutSeconds: timeoutSec, Creativity: in.Creativity, SourceSnapshotID: in.SourceSnapshotID, DefinitionRef: &defRef, DefinitionID: in.AgentID, VersionID: d.VersionID, VersionLabel: versionLabel, Title: title, AgentSourceSpaceID: in.AgentSourceSpaceID, AgentName: agentName, DraftRevision: draftRevision, DraftSkillPackages: draftPackages}, refs...)
 	batch, err := journal.Prepare(actor, journal.Request{SpaceID: space, SessionID: id, AppendKey: uuid.NewString(), Events: []journal.Proposed{event}})
 	if err != nil {
 		return "", err
@@ -829,6 +842,9 @@ func (s *Service) submitNewRun(ctx context.Context, actor string, session run.Se
 	snapshot := run.Snapshot{ID: id, SpaceID: space, SessionID: sessionID, ActorID: actor, DefinitionRef: session.DefinitionRef, UserEventID: message.EventID, BaseSnapshotID: session.LatestSnapshotID, Definition: definition, Build: s.Build, Profile: "mass-agui-v1", MapperVersion: 1, ParserVersion: 1, Interactive: interactive, InteractionTimeoutSeconds: timeoutSec, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
 	snapshot.AgentSourceSpaceID = session.AgentSourceSpaceID
 	snapshot.Hide = session.Hide
+	snapshot.Lane = run.RunLaneInteractive
+	snapshot.SessionKind = run.NormalizeSessionKind(session.Kind)
+	snapshot.ParentSessionID = session.ParentSessionID
 	snapshot.WorkspaceCleanup = workspaceCleanup
 	created := journal.New(actor, "run.created", id, journal.RunData{Snapshot: &snapshot})
 	created.CausationID = message.EventID

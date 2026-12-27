@@ -321,6 +321,169 @@ func (t *webTool) Execute(ctx context.Context, call harness.ToolCall, args map[s
 	return runToolResultToHarness(res), nil
 }
 
+// --- background_task (MASS host asynchronous background episode tool) ---
+
+type BackgroundSpawnRequest struct {
+	Title         string
+	Task          string
+	Subagent      string
+	CopyWorkspace bool
+}
+
+type BackgroundTaskService interface {
+	Spawn(ctx context.Context, parent run.Snapshot, req BackgroundSpawnRequest) (run.EpisodeView, error)
+	List(ctx context.Context, parent run.Snapshot, status string) ([]run.EpisodeView, error)
+	Cancel(ctx context.Context, parent run.Snapshot, episodeRunID string) (run.View, error)
+}
+
+type backgroundTaskTool struct {
+	service  BackgroundTaskService
+	snapshot run.Snapshot
+}
+
+func (t *backgroundTaskTool) Spec() harness.ToolSpec {
+	return harness.ToolSpec{
+		Name:        run.BackgroundTaskTool,
+		Version:     "1",
+		Description: "Spawn, list, or cancel asynchronous background tasks that run in isolated hidden sessions without blocking the current conversation. Use action='spawn' for long-running research, analysis, or multi-step jobs where you want to reply to the user immediately and have the final result delivered back to this conversation automatically upon completion. Use action='list' to check status of background tasks for this conversation, or action='cancel' to cancel an active background task.",
+		Schema: objSchema(map[string]any{
+			"action": map[string]any{
+				"type":        "string",
+				"enum":        []string{"spawn", "list", "cancel"},
+				"description": "Operation to perform: 'spawn' starts a new async background task, 'list' inspects background tasks for this session, 'cancel' stops a queued or running background task.",
+			},
+			"title": map[string]any{
+				"type":        "string",
+				"minLength":   1,
+				"maxLength":   120,
+				"description": "Required when action='spawn'. Short human-readable title shown in the background task list.",
+			},
+			"task": map[string]any{
+				"type":        "string",
+				"minLength":   1,
+				"maxLength":   32768,
+				"description": "Required when action='spawn'. Self-contained instructions, goals, constraints, and expected deliverable for the background task.",
+			},
+			"subagent": map[string]any{
+				"type":        "string",
+				"pattern":     "^[a-z][a-z0-9_-]{0,63}$",
+				"description": "Optional when action='spawn'. Alias of a pre-configured Sub-Agent from <available_subagents> to run the background task.",
+			},
+			"copy_workspace": map[string]any{
+				"type":        "boolean",
+				"description": "Optional when action='spawn' (default false). If true, initializes the isolated background workspace from this session's latest committed snapshot.",
+			},
+			"status": map[string]any{
+				"type":        "string",
+				"enum":        []string{"active", "recent"},
+				"description": "Optional when action='list' (default 'active'). 'active' returns queued/running tasks; 'recent' returns the latest 20 tasks in any state.",
+			},
+			"episode_run_id": map[string]any{
+				"type":        "string",
+				"pattern":     "^[a-z2-7]{16}$",
+				"description": "Required when action='cancel'. Run ID of the background task to cancel.",
+			},
+		}, "action"),
+		Capabilities: harness.ToolCapabilities{
+			ReadOnly:        false,
+			SubagentAllowed: false,
+		},
+	}
+}
+
+func (t *backgroundTaskTool) Execute(ctx context.Context, call harness.ToolCall, args map[string]any) (harness.ToolResult, error) {
+	if t.service == nil {
+		return harness.ToolResult{}, harness.ErrUnavailable
+	}
+	action := strings.TrimSpace(strField(args, "action"))
+	fail := func(code, msg string) harness.ToolResult {
+		raw, _ := json.Marshal(map[string]any{"error_detail": msg})
+		return harness.ToolResult{
+			CallID:     call.ID,
+			Status:     "failed",
+			Error:      code,
+			Data:       raw,
+			SideEffect: "none",
+			Complete:   true,
+		}
+	}
+	switch action {
+	case "spawn":
+		title := strings.TrimSpace(strField(args, "title"))
+		task := strings.TrimSpace(strField(args, "task"))
+		if title == "" || task == "" {
+			return fail("invalid_tool_input", "action='spawn' requires non-empty title and task."), nil
+		}
+		copyWS, _ := args["copy_workspace"].(bool)
+		ep, err := t.service.Spawn(ctx, t.snapshot, BackgroundSpawnRequest{
+			Title:         title,
+			Task:          task,
+			Subagent:      strings.TrimSpace(strField(args, "subagent")),
+			CopyWorkspace: copyWS,
+		})
+		if err != nil {
+			return fail(err.Error(), err.Error()), nil
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"status":             ep.Status,
+			"episode_session_id": ep.SessionID,
+			"episode_run_id":     ep.RunID,
+			"title":              ep.Title,
+			"message":            "Background task queued. Reply concisely to the user now; the result will be delivered automatically to this conversation when finished.",
+		})
+		return harness.ToolResult{
+			CallID:     call.ID,
+			Status:     "completed",
+			Data:       raw,
+			SideEffect: "none",
+			Complete:   true,
+		}, nil
+	case "list":
+		status := strings.TrimSpace(strField(args, "status"))
+		if status == "" {
+			status = "active"
+		}
+		items, err := t.service.List(ctx, t.snapshot, status)
+		if err != nil {
+			return fail(err.Error(), err.Error()), nil
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"status": status,
+			"items":  items,
+		})
+		return harness.ToolResult{
+			CallID:     call.ID,
+			Status:     "completed",
+			Data:       raw,
+			SideEffect: "none",
+			Complete:   true,
+		}, nil
+	case "cancel":
+		runID := strings.TrimSpace(strField(args, "episode_run_id"))
+		if runID == "" {
+			return fail("invalid_tool_input", "action='cancel' requires episode_run_id."), nil
+		}
+		view, err := t.service.Cancel(ctx, t.snapshot, runID)
+		if err != nil {
+			return fail(err.Error(), err.Error()), nil
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"episode_run_id":   view.ID,
+			"status":           view.Status,
+			"cancel_requested": view.CancelRequested,
+		})
+		return harness.ToolResult{
+			CallID:     call.ID,
+			Status:     "completed",
+			Data:       raw,
+			SideEffect: "none",
+			Complete:   true,
+		}, nil
+	default:
+		return fail("invalid_tool_input", fmt.Sprintf("unsupported background_task action %q", action)), nil
+	}
+}
+
 func mapDomainError(err error) error {
 	if err == nil {
 		return nil

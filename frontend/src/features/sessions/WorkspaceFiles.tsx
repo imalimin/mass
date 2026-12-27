@@ -1,11 +1,23 @@
 import { lazy, Suspense, useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Icon } from '../../components/Icon'
 import { APIError, request, type Schema } from '../../lib/api'
 
 type WorkspaceScope = { space: string; sessionID: string }
+type Episode = Schema['EpisodeView']
 
 const SafeMarkdown = lazy(() => import('../debug/SafeMarkdown'))
+const Trace = lazy(() => import('../debug/Trace'))
+
+const episodeStatusLabels: Record<string, string> = {
+  queued: '排队中',
+  running: '运行中',
+  waiting_input: '等待回复',
+  succeeded: '已完成',
+  failed: '失败',
+  cancelled: '已取消',
+}
+const isEpisodeActive = (status: string) => status === 'queued' || status === 'running' || status === 'waiting_input'
 
 const workspaceDownloadURL = ({ space, sessionID }: WorkspaceScope) =>
   `/api/v1/spaces/${encodeURIComponent(space)}/sessions/${encodeURIComponent(sessionID)}/workspace/download`
@@ -94,12 +106,12 @@ function WorkspacePreview({ scope, path, hidden, close }: { scope: WorkspaceScop
 
 const compactWorkspace = '(max-width: 760px)'
 
-export function WorkspaceFiles({ space, sessionID, children }: WorkspaceScope & { children: (workspaceToggle: ReactNode) => ReactNode }) {
+export function WorkspaceFiles({ space, sessionID, isCompanion = false, children }: WorkspaceScope & { isCompanion?: boolean; children: (workspaceToggle: ReactNode) => ReactNode }) {
   const treeID = useId()
   const [compact, setCompact] = useState(() => window.matchMedia(compactWorkspace).matches)
   const [visibility, setVisibility] = useState<boolean>()
   const open = visibility ?? !compact
-  const label = open ? '收起工作目录' : '展开工作目录'
+  const label = open ? '收起侧栏' : '展开侧栏'
   useEffect(() => {
     const media = window.matchMedia(compactWorkspace)
     const changed = (event: MediaQueryListEvent) => setCompact(event.matches)
@@ -109,35 +121,148 @@ export function WorkspaceFiles({ space, sessionID, children }: WorkspaceScope & 
   return <div className="session-file-layout">
     {children(<button type="button" className="icon-button workspace-toggle" aria-label={label} title={label}
       aria-controls={treeID} aria-expanded={open} onClick={() => setVisibility(!open)}><Icon name="panel" size={20} /></button>)}
-    <WorkspacePanes key={`${space}/${sessionID}`} scope={{ space, sessionID }} id={treeID} open={open} />
+    <WorkspacePanes key={`${space}/${sessionID}`} scope={{ space, sessionID }} isCompanion={isCompanion} id={treeID} open={open} />
   </div>
 }
 
-function WorkspacePanes({ scope, id, open }: { scope: WorkspaceScope; id: string; open: boolean }) {
+function EpisodeTraceModal({ space, episode, onClose }: { space: string; episode: Episode; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const epSession = useQuery({
+    queryKey: ['private', space, episode.session_id, 'session'],
+    queryFn: ({ signal }) => request<Schema['RuntimeSession']>(`/spaces/${space}/sessions/${episode.session_id}`, 'GET', undefined, signal),
+  })
+  const epRun = useQuery({
+    queryKey: ['private', space, episode.session_id, 'run', episode.run_id],
+    queryFn: ({ signal }) => request<Schema['RuntimeRun']>(`/spaces/${space}/runs/${episode.run_id}`, 'GET', undefined, signal),
+  })
+  useEffect(() => {
+    const node = dialog.current
+    node?.showModal()
+    return () => node?.close()
+  }, [])
+  return <dialog className="run-details-dialog run-details-drawer" ref={dialog} aria-label="后台任务执行详情"
+    onCancel={event => { event.preventDefault(); onClose() }}
+    onClick={event => {
+      if (event.target === event.currentTarget) {
+        const rect = event.currentTarget.getBoundingClientRect()
+        if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) {
+          onClose()
+        }
+      }
+    }}>
+    <div className="run-drawer-body">
+      {epRun.isPending ? <p className="session-loading" role="status">正在载入 Trace…</p>
+        : epRun.error ? <p className="session-loading" role="alert">{epRun.error.message}</p>
+        : <Suspense fallback={<p className="session-loading" role="status">正在载入 Trace…</p>}>
+          <Trace key={episode.run_id} space={space} sessionID={episode.session_id} session={epSession.data}
+            runs={epRun.data ? [epRun.data] : []} focusedRunID={episode.run_id} onClose={onClose} />
+        </Suspense>}
+    </div>
+  </dialog>
+}
+
+function EpisodesList({ scope, isCompanion }: { scope: WorkspaceScope; isCompanion: boolean }) {
+  const client = useQueryClient()
+  const [inspecting, setInspecting] = useState<Episode | null>(null)
+  const episodes = useQuery({
+    queryKey: ['private', scope.space, scope.sessionID, 'episodes'],
+    queryFn: ({ signal }) => request<Schema['EpisodeList']>(`/spaces/${scope.space}/sessions/${scope.sessionID}/episodes?limit=20`, 'GET', undefined, signal),
+    enabled: !!scope.sessionID,
+    refetchIntervalInBackground: false,
+    refetchInterval: q => {
+      if (q.state.error) return false
+      const list = q.state.data?.items ?? []
+      if (list.some(item => isEpisodeActive(item.status))) return 3000
+      return isCompanion ? 3000 : false
+    },
+  })
+  const cancelEpisode = useMutation({
+    mutationFn: (runID: string) => request(`/spaces/${scope.space}/runs/${runID}/cancel`, 'POST'),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ['private', scope.space, scope.sessionID, 'episodes'] })
+    },
+  })
+  if (!scope.sessionID) return <p className="muted">会话开始后可查看后台任务。</p>
+  if (episodes.isError) return <p role="alert">{episodes.error.message}</p>
+  if (episodes.isPending) return <p role="status">正在读取后台任务…</p>
+  const items = episodes.data?.items ?? []
+  if (items.length === 0) return <p className="muted">暂无后台任务</p>
+  return <>
+    <ul className="episode-list">
+      {items.map(item => <li key={item.run_id} className="episode-card" data-status={item.status}>
+        <div className="episode-card-head">
+          <strong title={item.title || item.run_id}>{item.title || item.run_id}</strong>
+          <span className="episode-status" data-status={item.status}>{episodeStatusLabels[item.status] ?? item.status}</span>
+        </div>
+        {item.error && <p className="episode-error">{item.error}</p>}
+        <div className="episode-actions">
+          <button type="button" className="text-link" onClick={() => setInspecting(item)}>
+            <Icon name="activity" size={14} />查看过程
+          </button>
+          {isEpisodeActive(item.status) && <button type="button" className="text-link episode-cancel"
+            disabled={cancelEpisode.isPending} onClick={() => cancelEpisode.mutate(item.run_id)}>
+            <Icon name="stop" size={13} />取消
+          </button>}
+        </div>
+      </li>)}
+    </ul>
+    {inspecting && <EpisodeTraceModal space={scope.space} episode={inspecting} onClose={() => setInspecting(null)} />}
+  </>
+}
+
+function WorkspacePanes({ scope, isCompanion, id, open }: { scope: WorkspaceScope; isCompanion: boolean; id: string; open: boolean }) {
+  const [tab, setTab] = useState<'files' | 'episodes'>('files')
   const [selected, select] = useState('')
   const [expanded, setExpanded] = useState(() => new Set<string>())
   const selectedTrigger = useRef<HTMLButtonElement>(null)
+  const episodesSummary = useQuery({
+    queryKey: ['private', scope.space, scope.sessionID, 'episodes'],
+    queryFn: ({ signal }) => request<Schema['EpisodeList']>(`/spaces/${scope.space}/sessions/${scope.sessionID}/episodes?limit=20`, 'GET', undefined, signal),
+    enabled: !!scope.sessionID,
+    refetchIntervalInBackground: false,
+    refetchInterval: q => {
+      if (q.state.error) return false
+      const list = q.state.data?.items ?? []
+      if (list.some(item => isEpisodeActive(item.status))) return 3000
+      return isCompanion ? 3000 : false
+    },
+  })
+  const activeCount = (episodesSummary.data?.items ?? []).filter(item => isEpisodeActive(item.status)).length
+  const totalEpisodes = episodesSummary.data?.items?.length ?? 0
   const toggle = (path: string) => setExpanded(previous => {
     const next = new Set(previous)
     if (!next.delete(path)) next.add(path)
     return next
   })
   return <>
-    {selected && <WorkspacePreview key={selected} scope={scope} path={selected} hidden={!open} close={() => {
+    {selected && tab === 'files' && <WorkspacePreview key={selected} scope={scope} path={selected} hidden={!open} close={() => {
       select('')
       requestAnimationFrame(() => selectedTrigger.current?.focus({ preventScroll: true }))
     }} />}
-    <aside className="workspace-tree" id={id} aria-label="工作目录" hidden={!open}>
-      <header>
-        <strong><Icon name="folder" size={20} />工作目录</strong>
-        {scope.sessionID && <a className="workspace-download-link" href={workspaceDownloadURL(scope)} download
+    <aside className="workspace-tree" id={id} aria-label="工作区与后台任务" hidden={!open}>
+      <header className="workspace-tabs-header">
+        <div className="workspace-tabs" role="tablist">
+          <button type="button" role="tab" aria-selected={tab === 'files'} className={tab === 'files' ? 'is-active' : ''}
+            onClick={() => setTab('files')}>
+            <Icon name="folder" size={16} />工作目录
+          </button>
+          <button type="button" role="tab" aria-selected={tab === 'episodes'} className={tab === 'episodes' ? 'is-active' : ''}
+            onClick={() => setTab('episodes')}>
+            <Icon name="activity" size={16} />后台任务
+            {activeCount > 0 ? <span className="episode-badge is-running">{activeCount}</span>
+              : totalEpisodes > 0 ? <span className="episode-badge">{totalEpisodes}</span> : null}
+          </button>
+        </div>
+        {tab === 'files' && scope.sessionID && <a className="workspace-download-link" href={workspaceDownloadURL(scope)} download
           aria-label="下载工作区" title="打包下载整个工作区 (.zip)">
           <Icon name="download" size={14} />下载
         </a>}
       </header>
       <div className="workspace-pane-body">
-        {scope.sessionID ? <WorkspaceDirectory scope={scope} path="." visible={open} expanded={expanded} toggle={toggle}
-          selected={selected} select={(path, trigger) => { selectedTrigger.current = trigger; select(path) }} /> : <p className="muted">会话开始后可查看文件。</p>}
+        {tab === 'files'
+          ? (scope.sessionID ? <WorkspaceDirectory scope={scope} path="." visible={open} expanded={expanded} toggle={toggle}
+            selected={selected} select={(path, trigger) => { selectedTrigger.current = trigger; select(path) }} /> : <p className="muted">会话开始后可查看文件。</p>)
+          : <EpisodesList scope={scope} isCompanion={isCompanion} />}
       </div>
     </aside>
   </>

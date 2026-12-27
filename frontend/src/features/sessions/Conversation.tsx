@@ -18,7 +18,7 @@ type Attachment = Schema['RuntimeAttachment']
 type Message = Schema['RuntimeMessage']
 type Tool = Schema['UITool']
 type Turn = { key: string; runID?: string; user?: Message; assistant: Message[] }
-type DraftMessage = { text: string; files: File[]; key: string; workspaceCleanup?: boolean }
+type DraftMessage = { text: string; files: File[]; key: string; workspaceCleanup?: boolean; companion?: boolean }
 type SubmittedMessage = { run: Run; text: string; attachments: Attachment[] }
 const cleanupText = '帮我清理当前工作区的非产物中间文件'
 const MAX_IMAGE_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -113,9 +113,11 @@ const findTurnElement = (body: HTMLElement, key: string): HTMLElement | null => 
 export type ConversationWorkspaceState = { sessionID: string; busy: boolean; committedSnapshotID: string }
 
 export function Conversation({ space, agent, sessionID, onCreated, initialPrompt, onInitialAccepted, submitBlocked, onWorkspaceStateChange,
-  back, context, toolbarActions, workspaceToggle }: {
+  allowCompanion, existingCompanion, back, context, toolbarActions, workspaceToggle }: {
   space: string; agent: Pick<Schema['DefinitionDraft'], 'id' | 'name' | 'archived'>; sessionID: string
   back?: ReactNode; context?: ReactNode; toolbarActions?: ReactNode; workspaceToggle: ReactNode
+  allowCompanion?: boolean
+  existingCompanion?: Schema['RuntimeSession']
   onCreated?: (sessionID: string) => void
   initialPrompt?: { text: string; key: string }
   onInitialAccepted?: () => void
@@ -127,8 +129,11 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
   const [accepted, setAccepted] = useState<SubmittedMessage>()
   const [selectedVersion, setSelectedVersion] = useState<string>()
   const [createdSession, setCreatedSession] = useState<Schema['RuntimeSession']>()
+  const [companionMode, setCompanionMode] = useState(false)
   const navigate = useNavigate()
   const [showDetails, setShowDetails] = useState(!!chosenRun)
+  const [inspectEpisode, setInspectEpisode] = useState<{ sessionID: string; runID: string } | null>(null)
+  const prevEpisodeSnapshot = useRef<string>('')
   const [generation, setGeneration] = useState(0)
   const client = useQueryClient(), base = `/spaces/${space}`, sessionURL = `${base}/sessions/${sessionID}`
   const sessionKey = ['private', space, sessionID], runsKey = [...sessionKey, 'runs'], messagesKey = [...sessionKey, 'messages']
@@ -142,7 +147,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
   const lastScrollTop = useRef(0)
   const prevRunState = useRef<{ id?: string; ended: boolean } | null>(null)
   const composer = useRef<HTMLTextAreaElement>(null), fileInput = useRef<HTMLInputElement>(null)
-  const requestKey = useRef<{ text: string; files: File[]; version?: string; key: string } | null>(null)
+  const requestKey = useRef<{ text: string; files: File[]; version?: string; companion?: boolean; key: string } | null>(null)
   const initialAttempted = useRef(false)
   const cleanupKey = useRef<string | null>(null)
   const createKey = useRef<{ version: string; key: string } | null>(null)
@@ -229,6 +234,38 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     getNextPageParam: page => page.has_more ? page.items[0]?.sequence : undefined,
     enabled: ownsSession,
   })
+  const isCompanionSession = (session.data ?? createdSession)?.kind === 'companion_primary'
+  const showCompanionToggle = !sessionID && !createdSession && !!allowCompanion && !waiting
+  const reusingCompanion = showCompanionToggle && companionMode && !!existingCompanion
+  const episodes = useQuery({
+    queryKey: [...sessionKey, 'episodes'],
+    queryFn: ({ signal }) => request<Schema['EpisodeList']>(`${sessionURL}/episodes?limit=20`, 'GET', undefined, signal),
+    enabled: ownsSession && !!sessionID,
+    refetchIntervalInBackground: false,
+    refetchInterval: q => {
+      if (q.state.error) return false
+      const list = q.state.data?.items ?? []
+      if (list.some(item => isNonTerminal(item.status))) return 3000
+      return isCompanionSession ? 3000 : false
+    },
+  })
+  useEffect(() => {
+    const items = episodes.data?.items
+    if (!items) return
+    const nextSignature = items.map(item => `${item.run_id}:${item.status}`).join('|')
+    const prev = prevEpisodeSnapshot.current
+    prevEpisodeSnapshot.current = nextSignature
+    if (!prev || prev === nextSignature) return
+    const prevMap = new Map(prev.split('|').filter(Boolean).map(entry => entry.split(':') as [string, string]))
+    const newlySettled = items.some(item => {
+      const oldStatus = prevMap.get(item.run_id)
+      return (item.status === 'succeeded' || item.status === 'failed') && oldStatus !== item.status
+    })
+    if (newlySettled) {
+      void client.invalidateQueries({ queryKey: messagesKey })
+      void client.invalidateQueries({ queryKey: [...sessionKey, 'session'] })
+    }
+  }, [episodes.data, client, messagesKey, sessionKey])
 
   // Persisted history catches up when a turn starts and when its stream closes.
   const runID = latest?.id
@@ -294,10 +331,18 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     mutationFn: async (draft: DraftMessage) => {
       if (draft.workspaceCleanup) {
         const run = await request<Run>(`${sessionURL}/workspace/cleanup`, 'POST', { idempotency_key: draft.key })
-        return { run, attachments: [] }
+        return { run, attachments: [], reusedExisting: false }
       }
       let target = session.data ?? createdSession
-      if (!target && draft.files.length === 0) {
+      let reusedExisting = false
+      if (!target && draft.companion) {
+        reusedExisting = !!existingCompanion
+        target = await request<Schema['RuntimeSession']>(`${base}/agents/${agent.id}/companion/session`, 'POST', {
+          ...(versionID ? { version_id: versionID } : {}),
+        })
+        setCreatedSession(target)
+        void client.invalidateQueries({ queryKey: ['private', space, 'sessions', agent.id] })
+      } else if (!target && draft.files.length === 0) {
         const started = await request<Schema['SessionStartResponse']>(`${base}/sessions/start`, 'POST', {
           agent_id: agent.id,
           ...(versionID ? { version_id: versionID } : {}),
@@ -306,9 +351,8 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
         })
         setCreatedSession(started.session)
         void client.invalidateQueries({ queryKey: ['private', space, 'sessions', agent.id] })
-        return { target: started.session, run: started.run, attachments: [] }
-      }
-      if (!target) {
+        return { target: started.session, run: started.run, attachments: [], reusedExisting: false }
+      } else if (!target) {
         if (createKey.current?.version !== versionID) createKey.current = { version: versionID, key: newRequestKey() }
         target = await request<Schema['RuntimeSession']>(`${base}/sessions`, 'POST', {
           agent_id: agent.id, version_id: versionID, idempotency_key: createKey.current.key,
@@ -329,7 +373,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
       const run = await request<Run>(`${url}/runs`, 'POST', {
         text: draft.text, attachment_ids: attachments.map(a => a.id), idempotency_key: draft.key,
       })
-      return { target, run, attachments }
+      return { target, run, attachments, reusedExisting }
     },
     onSuccess: ({ target, run, attachments }, draft) => {
       if (initialPrompt && !draft.workspaceCleanup) onInitialAccepted?.()
@@ -419,7 +463,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     onWorkspaceStateChange?.({ sessionID, busy: workspaceBusy, committedSnapshotID })
   }, [onWorkspaceStateChange, sessionID, workspaceBusy, committedSnapshotID])
 
-  const validVersion = !!createdSession || availableVersions.some(version => version.id === versionID)
+  const validVersion = !!createdSession || reusingCompanion || availableVersions.some(version => version.id === versionID)
   const canSend = waiting && !!latest
     ? !submitBlocked && !answer.isPending && !!text.trim()
     : (sessionID ? ownsSession && runs.isSuccess && !session.data?.workspace_error : !agent.archived && validVersion)
@@ -438,14 +482,15 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
       submitAnswer({ note: text.trim(), clearComposer: true })
       return
     }
-    if (requestKey.current?.text !== text || requestKey.current.files !== files || requestKey.current.version !== versionID) {
-      requestKey.current = { text, files, version: versionID, key: newRequestKey() }
+    const useCompanion = showCompanionToggle && companionMode
+    if (requestKey.current?.text !== text || requestKey.current.files !== files || requestKey.current.version !== versionID || !!requestKey.current.companion !== useCompanion) {
+      requestKey.current = { text, files, version: versionID, companion: useCompanion, key: newRequestKey() }
     }
     jumpToLatest()
     submit.mutate(requestKey.current, {
-      onSuccess: ({ target }) => {
+      onSuccess: ({ target, reusedExisting }) => {
         if (!sessionID && target) {
-          onCreated?.(target.id)
+          if (!reusedExisting) onCreated?.(target.id)
           navigate(agentSessionsPath(space, agent.id, target.id), { replace: true })
         }
       },
@@ -615,6 +660,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
       {back}
       <div className="conversation-title">
         <h1 title={sessionID ? (sessionTitle ? `${sessionTitle} (${sessionID})` : sessionID) : agent.name}>{displayTitle}</h1>
+        {(isCompanionSession || (showCompanionToggle && companionMode)) && <span className="companion-badge"><Icon name="sparkle" size={13} />伴随会话</span>}
         {sessionID && <CopyIDButton label="会话" value={sessionID} icon />}
       </div>
       {context}
@@ -687,6 +733,16 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
               contentID={user.truncated ? user.content_id : undefined} timestamp={run?.created_at} />}
             {draft && <ChatMessage role="user" text={draft.text} attachments={draft.attachments} space={space} sessionID={sessionID} timestamp={draft.run.created_at} />}
             <AssistantTurn space={space} sessionID={sessionID} messages={assistant} state={isLatest ? liveState : null} run={run} isLatest={isLatest} />
+            {assistant.some(m => m.proactive && m.source_run_id) && (() => {
+              const proactiveMsg = assistant.find(m => m.proactive && m.source_run_id)!
+              const ep = (episodes.data?.items ?? []).find(item => item.run_id === proactiveMsg.source_run_id)
+              return <div className="past-run proactive-delivery-bar">
+                <span><Icon name="sparkle" size={14} />后台任务自动回传</span>
+                {ep && <button type="button" className="text-link" onClick={() => setInspectEpisode({ sessionID: ep.session_id, runID: ep.run_id })}>
+                  <Icon name="activity" size={15} />查看执行过程
+                </button>}
+              </div>
+            })()}
             {previous && <PastRunPlan space={space} runID={previous.id} />}
             {previous && <div className="past-run">
               {previous.status !== 'succeeded' && <span>{statuses[previous.status]}{previous.error && ` · ${previous.error}`}</span>}
@@ -755,6 +811,9 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
         <button className="icon-button composer-image-remove" type="button" disabled={submit.isPending} aria-label={`移除图片 ${file.name}`} title={`移除图片 ${file.name}`}
           onClick={() => { setFileError(''); setFiles(items => items.filter(item => item !== file)) }}><Icon name="close" size={12} /></button>
       </li>)}</ul>}
+      {reusingCompanion && <p className="composer-companion-notice" role="status">
+        <Icon name="sparkle" size={13} />该 Agent 已有专属伴随会话，发送后将自动续接并保留既有版本。
+      </p>}
       <form className={`chat-composer${draggingImages ? ' is-dragging' : ''}`}
         onSubmit={event => { event.preventDefault(); send() }}
         onDragOver={event => {
@@ -787,7 +846,11 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
           {files.length > 0 && <span className="composer-attach-badge" aria-hidden="true">{files.length}</span>}
         </div>
         <textarea ref={composer} aria-label="输入任务" value={text} onChange={event => setText(event.target.value)} readOnly={submit.isPending || answer.isPending}
-          maxLength={262144} rows={1} placeholder={waiting ? '也可以直接在这里输入回复，继续当前任务…' : '输入任务，或粘贴/拖拽图片…'}
+          maxLength={262144} rows={1} placeholder={waiting
+            ? '也可以直接在这里输入回复，继续当前任务…'
+            : (showCompanionToggle && companionMode
+              ? (reusingCompanion ? '输入消息，发送后将续接已有伴随会话…' : '开启伴随模式，发送消息以创建伴随主会话…')
+              : '输入任务，或粘贴/拖拽图片…')}
           onPaste={event => {
             if (submit.isPending || waiting) return
             const pastedImages: File[] = []
@@ -808,6 +871,24 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
               if (!event.repeat) send()
             }
           }} />
+        {showCompanionToggle && (
+          <button
+            type="button"
+            className="composer-companion-button"
+            aria-label="伴随会话模式"
+            aria-pressed={companionMode}
+            disabled={submit.isPending}
+            title={companionMode
+              ? (existingCompanion ? '伴随会话模式（已开启，发送后将续接已有伴随会话）：点击切回普通会话' : '伴随会话模式（已开启）：点击切回普通会话')
+              : (existingCompanion ? '伴随会话模式（未开启）：点击开启，发送后自动续接已有伴随会话' : '伴随会话模式（未开启）：点击开启，发送后创建专属伴随会话')}
+            onClick={() => setCompanionMode(v => !v)}
+          >
+            <svg className="icon" width={18} height={18} viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true">
+              <path d="M11.5 2.5c.3 0 .6.2.7.5l1.8 5.2 5.2 1.8c.3.1.5.4.5.7s-.2.6-.5.7L14 13.2l-1.8 5.2c-.1.3-.4.5-.7.5s-.6-.2-.7-.5L9 13.2l-5.2-1.8c-.3-.1-.5-.4-.5-.7s.2-.6.5-.7L9 8.2l1.8-5.2c.1-.3.4-.5.7-.5z" />
+              <path d="M18.8 14.8c.2 0 .4.1.5.3l.7 2 2 .7c.2.1.3.3.3.5s-.1.4-.3.5l-2 .7-.7 2c-.1.2-.3.3-.5.3s-.4-.1-.5-.3l-.7-2-2-.7c-.2-.1-.3-.3-.3-.5s.1-.4.3-.5l2-.7.7-2c.1-.2.3-.3.5-.3z" />
+            </svg>
+          </button>
+        )}
         {(() => {
           const stopping = !!(busy && latest)
           const stopPending = cancel.isPending || stopRequested
@@ -837,7 +918,7 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
             : fixedVersion ? <select className="composer-version" aria-label="当前版本" disabled value={fixedVersion} title={fixedVersion}>
               <option value={fixedVersion}>{fixedVersionText}</option>
             </select>
-            : <select className="composer-version" aria-label="Agent 版本" disabled={submit.isPending || !availableVersions.length}
+            : <select className="composer-version" aria-label="Agent 版本" disabled={submit.isPending || reusingCompanion || !availableVersions.length}
               value={validVersion ? versionID : ''} onChange={event => setSelectedVersion(event.target.value)}>
               <option value="" disabled>选择 Agent 版本</option>
               {availableVersions.map(version => <option key={version.id} value={version.id}>
@@ -852,7 +933,45 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
     {readOnly && <p className="readonly-replay">测评会话 · 只读回放</p>}
     {showDetails && session.data && <RunDetails space={space} session={session.data} runs={sorted} current={currentRun}
       chosenRun={chosenRun} onClose={closeDetails} />}
+    {inspectEpisode && <EpisodeTraceDialog space={space} sessionID={inspectEpisode.sessionID} runID={inspectEpisode.runID}
+      onClose={() => setInspectEpisode(null)} />}
   </section>
+}
+
+function EpisodeTraceDialog({ space, sessionID, runID, onClose }: { space: string; sessionID: string; runID: string; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const epSession = useQuery({
+    queryKey: ['private', space, sessionID, 'session'],
+    queryFn: ({ signal }) => request<Schema['RuntimeSession']>(`/spaces/${space}/sessions/${sessionID}`, 'GET', undefined, signal),
+  })
+  const epRun = useQuery({
+    queryKey: ['private', space, sessionID, 'run', runID],
+    queryFn: ({ signal }) => request<Schema['RuntimeRun']>(`/spaces/${space}/runs/${runID}`, 'GET', undefined, signal),
+  })
+  useEffect(() => {
+    const node = dialog.current
+    node?.showModal()
+    return () => node?.close()
+  }, [])
+  return <dialog className="run-details-dialog run-details-drawer" ref={dialog} aria-label="后台任务执行详情"
+    onCancel={event => { event.preventDefault(); onClose() }}
+    onClick={event => {
+      if (event.target === event.currentTarget) {
+        const rect = event.currentTarget.getBoundingClientRect()
+        if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) {
+          onClose()
+        }
+      }
+    }}>
+    <div className="run-drawer-body">
+      {epRun.isPending ? <p className="session-loading" role="status">正在载入 Trace…</p>
+        : epRun.error ? <p className="session-loading" role="alert">{epRun.error.message}</p>
+        : <Suspense fallback={<p className="session-loading" role="status">正在载入 Trace…</p>}>
+          <Trace key={runID} space={space} sessionID={sessionID} session={epSession.data}
+            runs={epRun.data ? [epRun.data] : []} focusedRunID={runID} onClose={onClose} />
+        </Suspense>}
+    </div>
+  </dialog>
 }
 
 async function uploadAttachment(sessionURL: string, file: File) {
