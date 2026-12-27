@@ -1594,8 +1594,8 @@ select.composer-version:disabled { color: var(--subtle); background-color: trans
 }
 .workspace-tabs {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 3px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
   margin: 0;
   padding: 3px;
   border-radius: 10px;
@@ -1606,15 +1606,15 @@ select.composer-version:disabled { color: var(--subtle); background-color: trans
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
   height: 30px;
-  padding: 0 8px;
+  padding: 0 6px;
   border: 0;
   border-radius: 7px;
   background: transparent;
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1;
   cursor: pointer;
@@ -1814,4 +1814,12 @@ select.composer-version:disabled { color: var(--subtle); background-color: trans
   gap: 4px;
   color: var(--accent-text);
   font-size: 12px;
+}
+
+.knowledge-node-meta {
+  margin-inline-start: auto;
+  flex: none;
+  font-size: 11px;
+  color: var(--subtle);
+  font-variant-numeric: tabular-nums;
 }

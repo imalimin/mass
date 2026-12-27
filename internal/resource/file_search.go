@@ -287,6 +287,12 @@ func (f *FileService) Glob(ctx context.Context, s run.Snapshot, in GlobInput) (r
 	if displayPath == "" {
 		displayPath = "."
 	}
+	if kName, isDir, explicit, valid := ParseKnowledgePath(in.Path); explicit {
+		if !valid {
+			return run.ToolResult{}, invalidKnowledgePathError()
+		}
+		return f.globKnowledge(ctx, s, in, patternParts, kName, isDir, limit)
+	}
 
 	matches := []string{}
 	truncated := false
@@ -488,6 +494,12 @@ func (f *FileService) Grep(ctx context.Context, s run.Snapshot, in GrepInput) (r
 	re, err := regexp.Compile(expr)
 	if err != nil {
 		return run.ToolResult{}, storage.ErrInvalid
+	}
+	if kName, isDir, explicit, valid := ParseKnowledgePath(in.Path); explicit {
+		if !valid {
+			return run.ToolResult{}, invalidKnowledgePathError()
+		}
+		return f.grepKnowledge(ctx, s, in, re, includeParts, includeBasename, kName, isDir, limit)
 	}
 
 	displayPath := in.Path

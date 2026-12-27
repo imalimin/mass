@@ -78,11 +78,12 @@ func (r *Runtime) candidates(ctx context.Context, where string, limit int, where
 }
 func (r *Runtime) Candidates(ctx context.Context, limit int) ([]run.Snapshot, error) {
 	if r.Lease != nil && r.Lease.ID != "" {
+		livenessSec := max(15, int(r.Lease.LeaseDuration()/time.Second))
 		return r.candidates(
 			ctx,
-			"r.status='queued' AND (r.owner_node_id=? OR r.owner_node_id IS NULL OR r.lease_expires_at IS NULL OR r.lease_expires_at < UTC_TIMESTAMP(6))",
+			"r.status='queued' AND (r.owner_node_id=? OR r.owner_node_id IS NULL OR ((r.lease_expires_at IS NULL OR r.lease_expires_at < UTC_TIMESTAMP(6)) AND NOT EXISTS (SELECT 1 FROM runtime_nodes n WHERE n.node_id=r.owner_node_id AND n.heartbeat_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL ? SECOND))))",
 			limit,
-			r.Lease.ID,
+			r.Lease.ID, livenessSec,
 		)
 	}
 	return r.candidates(ctx, "r.status='queued'", limit)
@@ -90,15 +91,16 @@ func (r *Runtime) Candidates(ctx context.Context, limit int) ([]run.Snapshot, er
 
 // CandidatesByLane selects queued runs belonging to a specific scheduling lane
 // ('interactive' or 'ambient') so foreground interactive chat never queues
-// behind background ambient tasks.
+// behind background ambient tasks, while respecting live affinity owners.
 func (r *Runtime) CandidatesByLane(ctx context.Context, lane string, limit int) ([]run.Snapshot, error) {
 	lane = run.NormalizeRunLane(lane)
 	if r.Lease != nil && r.Lease.ID != "" {
+		livenessSec := max(15, int(r.Lease.LeaseDuration()/time.Second))
 		return r.candidates(
 			ctx,
-			"r.lane=? AND r.status='queued' AND (r.owner_node_id=? OR r.owner_node_id IS NULL OR r.lease_expires_at IS NULL OR r.lease_expires_at < UTC_TIMESTAMP(6))",
+			"r.lane=? AND r.status='queued' AND (r.owner_node_id=? OR r.owner_node_id IS NULL OR ((r.lease_expires_at IS NULL OR r.lease_expires_at < UTC_TIMESTAMP(6)) AND NOT EXISTS (SELECT 1 FROM runtime_nodes n WHERE n.node_id=r.owner_node_id AND n.heartbeat_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL ? SECOND))))",
 			limit,
-			lane, r.Lease.ID,
+			lane, r.Lease.ID, livenessSec,
 		)
 	}
 	return r.candidates(ctx, "r.lane=? AND r.status='queued'", limit, lane)
@@ -245,9 +247,10 @@ func (r *Runtime) Claim(ctx context.Context, snapshot run.Snapshot) (run.View, e
 		if snapshot.WorkspaceCleanup {
 			dirty = 1
 		}
+		livenessSec := max(15, leaseSec)
 		result, err := r.DB.DB.ExecContext(ctx,
-			"UPDATE runs SET status='running',started_at=COALESCE(started_at,?),workspace_dirty=CASE WHEN ?=1 THEN 1 ELSE workspace_dirty END,owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='queued' AND (owner_node_id=? OR owner_node_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at < UTC_TIMESTAMP(6))",
-			now, dirty, r.Lease.ID, leaseSec, snapshot.ID, r.Lease.ID,
+			"UPDATE runs SET status='running',started_at=COALESCE(started_at,?),workspace_dirty=CASE WHEN ?=1 THEN 1 ELSE workspace_dirty END,owner_node_id=?,lease_expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND) WHERE id=? AND status='queued' AND (owner_node_id=? OR owner_node_id IS NULL OR ((lease_expires_at IS NULL OR lease_expires_at < UTC_TIMESTAMP(6)) AND NOT EXISTS (SELECT 1 FROM runtime_nodes n WHERE n.node_id=owner_node_id AND n.heartbeat_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL ? SECOND))))",
+			now, dirty, r.Lease.ID, leaseSec, snapshot.ID, r.Lease.ID, livenessSec,
 		)
 		if err != nil {
 			return err

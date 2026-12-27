@@ -259,17 +259,27 @@ func (l *RuntimeLease) Close() error {
 // WithSessionLock serializes writes to a single Session across nodes via a
 // connection-scoped MySQL advisory lock.
 func (l *RuntimeLease) WithSessionLock(ctx context.Context, sessionID string, fn func(context.Context) error) error {
+	return l.WithNamedLock(ctx, "session", sessionID, sessionLockTimeoutSecs, fn)
+}
+
+// WithNamedLock acquires a connection-scoped MySQL advisory lock under an
+// isolated namespace (e.g. "session" or "knowledge") so orthogonal locks never
+// collide or deadlock on re-entry.
+func (l *RuntimeLease) WithNamedLock(ctx context.Context, scope, key string, timeoutSecs int, fn func(context.Context) error) error {
 	if l == nil || !l.multiNode || l.store == nil || l.store.DB == nil {
 		return fn(ctx)
+	}
+	if timeoutSecs <= 0 {
+		timeoutSecs = sessionLockTimeoutSecs
 	}
 	conn, err := l.store.DB.Conn(ctx)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	lockName := "mass:" + l.database + ":session:" + sessionID
+	lockName := "mass:" + l.database + ":" + scope + ":" + key
 	var acquired sql.NullInt64
-	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?,?)", lockName, sessionLockTimeoutSecs).Scan(&acquired); err != nil {
+	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?,?)", lockName, timeoutSecs).Scan(&acquired); err != nil {
 		return err
 	}
 	if !acquired.Valid || acquired.Int64 != 1 {

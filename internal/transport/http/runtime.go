@@ -309,6 +309,20 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		writeJSON(w, 200, map[string]any{"items": items})
 		return nil
 	})
+	registerBearerWithTimeout("GET "+base+"/sessions/{session_id}/knowledge/{name}", sessionReadTimeout, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		kr, ok := runtime.Repo.(interface {
+			ReadKnowledgeFile(ctx context.Context, actor, space, sessionID, name string) (run.KnowledgeFileView, error)
+		})
+		if !ok {
+			return run.ErrUnavailable
+		}
+		view, err := kr.ReadKnowledgeFile(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("session_id"), r.PathValue("name"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, view)
+		return nil
+	})
 	registerBearerWithTimeout("GET "+base+"/sessions/{session_id}", sessionReadTimeout, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		v, err := svc.Repo.RuntimeSession(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("session_id"))
 		if err != nil {

@@ -121,6 +121,7 @@ type Store struct {
 	Snapshot          run.Snapshot
 	Journal           *journal.Journal
 	Content           *resource.ContentStore
+	Knowledge         *resource.KnowledgeStore
 	Recorder          *trace.Recorder
 	SubagentHistory   SubagentHistoryLoader
 	ToolResultLookup  func(runID, callID string) json.RawMessage
@@ -278,7 +279,7 @@ func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, er
 	_, err := resource.WalkHistory(ctx, s.Journal, s.Snapshot.ActorID, s.Snapshot.SpaceID, s.Snapshot.SessionID, func(e journal.Event) error {
 		keep := false
 		switch e.Type {
-		case "session.created", "user.message.accepted", "system.reminder.recorded", "proactive.delivery.recorded", "context.projected", "context.summary.created",
+		case "session.created", "user.message.accepted", "system.reminder.recorded", "core.memory.sync.recorded", "proactive.delivery.recorded", "context.projected", "context.summary.created",
 			"model.attempt.started", "model.response.completed", "tool.execution.completed",
 			"run.finished", "workspace.snapshot.created":
 			keep = true
@@ -403,6 +404,27 @@ func (s *Store) LoadHistory(ctx context.Context, _ string) ([]harness.Record, er
 				SystemNotice: &harness.SystemNoticeRecord{
 					Kind: d.Kind,
 					Text: d.Content,
+				},
+			})
+
+		case "core.memory.sync.recorded":
+			var d journal.CoreMemorySyncData
+			if err := journal.Decode(e.Data, &d); err != nil {
+				return nil, harness.ErrIntegrity
+			}
+			if strings.TrimSpace(d.Content) == "" {
+				continue
+			}
+			records = append(records, harness.Record{
+				Sequence:   e.Sequence,
+				EventID:    e.EventID,
+				RunID:      e.RunID,
+				OccurredAt: e.OccurredAt,
+				Kind:       harness.RecordSystemNotice,
+				Transient:  false,
+				SystemNotice: &harness.SystemNoticeRecord{
+					Kind: "core_memory_sync",
+					Text: formatCoreMemorySyncForModel(d),
 				},
 			})
 
@@ -854,6 +876,20 @@ func (s *Store) appendContextSummary(ctx context.Context, rec harness.Record) er
 	if s.State != nil {
 		s.State.setSummaryRef(ref)
 	}
+	// Immediately re-anchor MEMORY.md right after context_summary so the next step
+	// inside this run (and cold replays) retains core memory with zero loss.
+	if s.Knowledge != nil {
+		rootID := resource.KnowledgeRootSessionID(s.Snapshot)
+		if view, kErr := s.Knowledge.Read(ctx, s.Snapshot.SpaceID, rootID, run.KnowledgeMemoryFile); kErr == nil && view.Exists && strings.TrimSpace(view.Content) != "" {
+			syncEv := journal.New(s.Snapshot.ActorID, "core.memory.sync.recorded", s.Snapshot.ID, journal.CoreMemorySyncData{
+				Mode:    "snapshot",
+				Path:    run.KnowledgeMemoryFile,
+				SHA256:  view.SHA256,
+				Content: view.Content,
+			})
+			_, _ = resource.AppendRun(ctx, s.Journal, s.Snapshot, syncEv)
+		}
+	}
 	return nil
 }
 
@@ -1028,6 +1064,18 @@ func formatProactiveDeliveryForModel(text string, d journal.ProactiveDeliveryDat
 	}
 	b.WriteString("</background_handoff>")
 	return b.String()
+}
+
+func formatCoreMemorySyncForModel(d journal.CoreMemorySyncData) string {
+	shortSHA := d.SHA256
+	if len(shortSHA) > 12 {
+		shortSHA = shortSHA[:12]
+	}
+	pathRef := "$" + run.KnowledgeDirEnv + "/" + run.KnowledgeMemoryFile
+	if d.Mode == "delta" {
+		return fmt.Sprintf("<core_memory_updated path=%q sha256=%q>\n%s\n</core_memory_updated>", pathRef, shortSHA, d.Content)
+	}
+	return fmt.Sprintf("<pinned_core_memory path=%q sha256=%q mode=\"snapshot\">\n%s\n</pinned_core_memory>", pathRef, shortSHA, d.Content)
 }
 
 var _ harness.RunStore = (*Store)(nil)

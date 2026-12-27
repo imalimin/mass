@@ -3719,6 +3719,45 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/v1/spaces/{space_id}/sessions/{session_id}/knowledge/{name}:
+    get:
+      summary: Read persistent session knowledge file (read-only)
+      description: Returns a read-only view of MEMORY.md or KNOWLEDGE.md owned by the session (or its parent session for background episodes). Knowledge files are maintained exclusively by the Agent.
+      security:
+        - sessionCookie: []
+        - openapiToken: []
+      parameters:
+        - name: space_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+            enum:
+              - MEMORY.md
+              - KNOWLEDGE.md
+      responses:
+        '200':
+          description: Read-only snapshot of the fixed knowledge file.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KnowledgeFileView'
+        default:
+          description: Request rejected or dependency unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/v1/spaces/{space_id}/sessions/{session_id}/runs:
     post:
       operationId: submitRun
@@ -6814,6 +6853,29 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/EpisodeView'
+    KnowledgeFileView:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - exists
+        - size
+        - content
+      properties:
+        name:
+          type: string
+          enum:
+            - MEMORY.md
+            - KNOWLEDGE.md
+        exists:
+          type: boolean
+        sha256:
+          type: string
+        size:
+          type: integer
+          format: int64
+        content:
+          type: string
     RuntimeArtifact:
       type: object
       additionalProperties: false

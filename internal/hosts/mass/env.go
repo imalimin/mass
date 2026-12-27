@@ -80,8 +80,10 @@ func (e *Env) WriteFile(ctx context.Context, req harness.WriteFileReq) (harness.
 	if e.Files == nil {
 		return harness.WriteFileResp{}, harness.ErrUnavailable
 	}
-	if err := e.markWorkspaceDirty(ctx); err != nil {
-		return harness.WriteFileResp{}, err
+	if !resource.IsKnowledgePath(req.Path) {
+		if err := e.markWorkspaceDirty(ctx); err != nil {
+			return harness.WriteFileResp{}, err
+		}
 	}
 	res, err := e.Files.Write(ctx, e.Snapshot, resource.WriteFileInput{
 		Path:      req.Path,
@@ -104,8 +106,10 @@ func (e *Env) EditFile(ctx context.Context, req harness.EditFileReq) (harness.Ed
 	if e.Files == nil {
 		return harness.EditFileResp{}, harness.ErrUnavailable
 	}
-	if err := e.markWorkspaceDirty(ctx); err != nil {
-		return harness.EditFileResp{}, err
+	if !resource.IsKnowledgePath(req.Path) {
+		if err := e.markWorkspaceDirty(ctx); err != nil {
+			return harness.EditFileResp{}, err
+		}
 	}
 	edits := make([]resource.Edit, len(req.Edits))
 	for i, ed := range req.Edits {
@@ -122,6 +126,9 @@ func (e *Env) EditFile(ctx context.Context, req harness.EditFileReq) (harness.Ed
 		Replacements int    `json:"replacements"`
 	}
 	_ = json.Unmarshal(res.Data, &d)
+	if d.Replacements == 0 && len(req.Edits) > 0 {
+		d.Replacements = len(req.Edits)
+	}
 	return harness.EditFileResp{Path: d.Path, SHA256: d.SHA256, Size: d.Size, Replacements: d.Replacements}, nil
 }
 

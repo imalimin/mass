@@ -19,6 +19,12 @@ type SystemReminderData struct {
 	Content string                    `json:"content"`
 	Skills  []run.BuiltinSkillUpgrade `json:"skills,omitempty"`
 }
+type CoreMemorySyncData struct {
+	Mode    string `json:"mode"`
+	Path    string `json:"path"`
+	SHA256  string `json:"sha256"`
+	Content string `json:"content"`
+}
 type ProactiveDeliveryData struct {
 	MessageID       string             `json:"message_id"`
 	ContentID       string             `json:"content_id"`
@@ -153,6 +159,14 @@ func validateRuntime(e Proposed) (bool, error) {
 	case "system.reminder.recorded":
 		var d SystemReminderData
 		if Decode(e.Data, &d) != nil || d.Kind == "" || len(d.Kind) > 64 || d.Content == "" || len(d.Content) > 65536 {
+			return bad()
+		}
+		requiredRun = false
+	case "core.memory.sync.recorded":
+		var d CoreMemorySyncData
+		if Decode(e.Data, &d) != nil || (d.Mode != "snapshot" && d.Mode != "delta") ||
+			d.Path != run.KnowledgeMemoryFile || len(d.Content) > 16384 ||
+			(d.SHA256 != "" && !hashPattern.MatchString(d.SHA256)) {
 			return bad()
 		}
 		requiredRun = false

@@ -16,6 +16,7 @@ import (
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/journal"
+	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
 )
 
@@ -23,7 +24,269 @@ const (
 	maxProactiveDeliveryTextBytes = 32 << 10
 	maxCapsuleTaskSummaryBytes    = 240
 	maxCapsuleFactBytes           = 480
+	coreMemoryReanchorTurns       = 20
+	coreMemoryReanchorBytes       = 128 << 10
+	knowledgeLockTimeoutSecs      = 5
 )
+
+// WithKnowledgeLock implements resource.KnowledgeLocker via an isolated MySQL
+// advisory lock namespace so knowledge writes never collide or deadlock with
+// session.jsonl locks.
+func (r *Runtime) WithKnowledgeLock(ctx context.Context, rootSessionID, name string, fn func(context.Context) error) error {
+	if r == nil || r.Lease == nil {
+		return fn(ctx)
+	}
+	return r.Lease.WithNamedLock(ctx, "knowledge", rootSessionID+":"+name, knowledgeLockTimeoutSecs, fn)
+}
+
+// ReadKnowledgeFile authorizes access to sessionID and returns a read-only
+// snapshot of MEMORY.md or KNOWLEDGE.md for its owning root session.
+func (r *Runtime) ReadKnowledgeFile(ctx context.Context, actor, space, sessionID, name string) (run.KnowledgeFileView, error) {
+	if err := r.access(ctx, actor, space); err != nil {
+		return run.KnowledgeFileView{}, err
+	}
+	if !storage.ValidShortID(sessionID) || !resource.ValidKnowledgeFileName(name) {
+		return run.KnowledgeFileView{}, identity.ErrInvalid
+	}
+	if r.Knowledge == nil {
+		return run.KnowledgeFileView{}, run.ErrUnavailable
+	}
+	var parentID sql.NullString
+	var kind string
+	err := r.DB.DB.QueryRowContext(ctx,
+		"SELECT COALESCE(kind,'standard'), parent_session_id FROM sessions WHERE space_id=? AND id=?",
+		space, sessionID,
+	).Scan(&kind, &parentID)
+	if err != nil {
+		return run.KnowledgeFileView{}, notFound(err)
+	}
+	rootID := sessionID
+	if kind == run.SessionKindBackgroundEpisode && parentID.Valid && parentID.String != "" {
+		rootID = parentID.String
+	}
+	return r.Knowledge.Read(ctx, space, rootID, name)
+}
+
+// NoteMemoryUpdated handles post-write MEMORY.md synchronization strictly
+// outside the knowledge lock to maintain acyclic lock ordering.
+func (r *Runtime) NoteMemoryUpdated(ctx context.Context, space, rootSessionID, sourceSessionID, sourceRunID, sha, content string) {
+	if r == nil || rootSessionID == "" {
+		return
+	}
+	r.memoryDirty.Store(rootSessionID, sha)
+	if sourceSessionID != "" && sourceSessionID != rootSessionID && content != "" {
+		syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		_, _ = r.DeliverCoreMemorySync(syncCtx, space, rootSessionID, sourceSessionID, sourceRunID, sha, content)
+	}
+}
+
+func (r *Runtime) restoreCoreMemorySync(s *conversation, d sessionlog.MemorySync) {
+	e := journal.New(s.session.ActorID, "core.memory.sync.recorded", d.RunID, journal.CoreMemorySyncData{
+		Mode:    d.Mode,
+		Path:    d.Path,
+		SHA256:  d.SHA256,
+		Content: d.Content,
+	})
+	e.EventID, e.OccurredAt = d.EventID, d.SyncedAt
+	s.append(e)
+}
+
+// DeliverCoreMemorySync pushes an updated MEMORY.md delta to parentSessionID:
+// when idle it appends directly to session.jsonl; when busy it buffers into
+// companion_pending_deliveries for strict post-run_finished flush.
+func (r *Runtime) DeliverCoreMemorySync(ctx context.Context, space, parentSessionID, sourceSessionID, sourceRunID, sha, content string) (bool, error) {
+	if !storage.ValidShortID(space) || !storage.ValidShortID(parentSessionID) || content == "" {
+		return false, nil
+	}
+	shortSHA := sha
+	if len(shortSHA) > 16 {
+		shortSHA = shortSHA[:16]
+	}
+	idemKey := ""
+	if sourceRunID != "" {
+		idemKey = "memsync:" + sourceRunID + ":" + shortSHA
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	ms := sessionlog.MemorySync{
+		Header:   sessionlog.Header{Type: sessionlog.CoreMemorySync, Role: "system"},
+		EventID:  uuid.NewString(),
+		SyncedAt: now,
+		Mode:     "delta",
+		Path:     run.KnowledgeMemoryFile,
+		SHA256:   sha,
+		Content:  content,
+	}
+	if sourceRunID != "" && shortSHA != "" {
+		ms.EventID = stable(sourceRunID+":"+shortSHA, "core_memory_sync.event")
+	}
+
+	var flushed bool
+	err := r.withSessionLock(ctx, parentSessionID, func(ctx context.Context) error {
+		busy, err := r.hasActiveRunInDB(ctx, parentSessionID)
+		if err != nil {
+			return err
+		}
+		if busy {
+			raw, err := json.Marshal(ms)
+			if err != nil {
+				return err
+			}
+			srcSess := sourceSessionID
+			if !storage.ValidShortID(srcSess) {
+				srcSess = parentSessionID
+			}
+			srcRun := sourceRunID
+			if !storage.ValidShortID(srcRun) {
+				srcRun = parentSessionID
+			}
+			_, err = r.DB.DB.ExecContext(ctx,
+				`INSERT INTO companion_pending_deliveries
+				 (id,parent_session_id,source_session_id,source_run_id,idempotency_key,payload_json,created_at)
+				 VALUES(?,?,?,?,?,?,?)`,
+				storage.NewShortID(), parentSessionID, srcSess, srcRun,
+				nullableIdemKey(idemKey), string(raw), now,
+			)
+			if err != nil {
+				var me *mysql.MySQLError
+				if errors.As(err, &me) && me.Number == 1062 && idemKey != "" {
+					return nil
+				}
+				return err
+			}
+			flushed = false
+			return nil
+		}
+
+		s, err := r.lock(ctx, space, parentSessionID)
+		if err != nil {
+			return err
+		}
+		defer s.Unlock()
+
+		if err := r.flushPendingDeliveriesLocked(ctx, s); err != nil {
+			return err
+		}
+		for i := len(s.events) - 1; i >= 0; i-- {
+			ev := s.events[i]
+			if ev.Type == "context.summary.created" {
+				break
+			}
+			if ev.Type == "core.memory.sync.recorded" {
+				existing := fromJSON[journal.CoreMemorySyncData](ev.Data)
+				if existing.SHA256 == sha || ev.EventID == ms.EventID {
+					flushed = true
+					return nil
+				}
+				break
+			}
+		}
+		ms.Header.Seq = int64(len(s.records)) + 1
+		if err := r.commit(ctx, s, "", ms); err != nil {
+			return err
+		}
+		r.restoreCoreMemorySync(s, ms)
+		r.memoryDirty.Delete(parentSessionID)
+		flushed = true
+		return nil
+	})
+	return flushed, err
+}
+
+func (r *Runtime) maybeCoreMemorySyncForNextTurn(ctx context.Context, s *conversation, now time.Time) *sessionlog.MemorySync {
+	if r == nil || r.Knowledge == nil || s == nil || s.session.Kind == run.SessionKindBackgroundEpisode {
+		return nil
+	}
+	var lastSyncSHA string
+	hasSyncInWindow := false
+	turnsSinceSync := 0
+	bytesSinceSync := 0
+	totalTurnsInWindow := 0
+	for i := len(s.events) - 1; i >= 0; i-- {
+		ev := s.events[i]
+		if ev.Type == "context.summary.created" {
+			break
+		}
+		if ev.Type == "core.memory.sync.recorded" && !hasSyncInWindow {
+			d := fromJSON[journal.CoreMemorySyncData](ev.Data)
+			lastSyncSHA = d.SHA256
+			hasSyncInWindow = true
+		}
+		if ev.Type == "user.message.accepted" {
+			totalTurnsInWindow++
+			if !hasSyncInWindow {
+				turnsSinceSync++
+			}
+		}
+		if !hasSyncInWindow {
+			bytesSinceSync += len(ev.Data)
+		}
+	}
+	// Avoid redundant TOS HEAD probes on ordinary sessions that never wrote MEMORY.md,
+	// while never permanently caching absence (probe on cold/early turn, dirty write,
+	// existing sync window, or periodic 20-turn self-heal boundary).
+	_, dirty := r.memoryDirty.Load(s.session.ID)
+	shouldProbe := hasSyncInWindow || dirty || totalTurnsInWindow <= 1 || (totalTurnsInWindow > 0 && totalTurnsInWindow%coreMemoryReanchorTurns == 0)
+	if !shouldProbe {
+		return nil
+	}
+	view, err := r.Knowledge.Read(ctx, s.session.SpaceID, s.session.ID, run.KnowledgeMemoryFile)
+	if err != nil || !view.Exists || strings.TrimSpace(view.Content) == "" {
+		if err == nil {
+			r.memoryDirty.Delete(s.session.ID)
+		}
+		return nil
+	}
+	r.memoryDirty.Delete(s.session.ID)
+	needSync := !hasSyncInWindow || view.SHA256 != lastSyncSHA || turnsSinceSync >= coreMemoryReanchorTurns || bytesSinceSync >= coreMemoryReanchorBytes
+	if !needSync {
+		return nil
+	}
+	return &sessionlog.MemorySync{
+		Header:   sessionlog.Header{Type: sessionlog.CoreMemorySync, Role: "system"},
+		EventID:  uuid.NewString(),
+		SyncedAt: now,
+		Mode:     "snapshot",
+		Path:     run.KnowledgeMemoryFile,
+		SHA256:   view.SHA256,
+		Content:  view.Content,
+	}
+}
+
+func (r *Runtime) resolveAffinityOwnerNode(ctx context.Context, sessionID, parentSessionID string) string {
+	if r == nil || r.Lease == nil || r.Lease.ID == "" {
+		return ""
+	}
+	if r.DB == nil || r.DB.DB == nil {
+		return r.Lease.ID
+	}
+	rootID := sessionID
+	if parentSessionID != "" {
+		rootID = parentSessionID
+	}
+	if !storage.ValidShortID(rootID) {
+		return r.Lease.ID
+	}
+	livenessSec := max(15, int(r.Lease.LeaseDuration()/time.Second))
+	var owner string
+	err := r.DB.DB.QueryRowContext(ctx,
+		`SELECT r.owner_node_id
+		 FROM runs r
+		 JOIN sessions s ON s.id = r.session_id
+		 JOIN runtime_nodes n ON n.node_id = r.owner_node_id
+		 WHERE (s.id = ? OR s.parent_session_id = ?)
+		   AND r.status IN ('queued','running')
+		   AND r.owner_node_id IS NOT NULL
+		   AND n.heartbeat_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL ? SECOND)
+		 ORDER BY (r.status = 'running') DESC, r.id DESC
+		 LIMIT 1`,
+		rootID, rootID, livenessSec,
+	).Scan(&owner)
+	if err == nil && owner != "" {
+		return owner
+	}
+	return r.Lease.ID
+}
 
 func nullableParentSession(id string) any {
 	if id == "" {
@@ -365,8 +628,10 @@ func (r *Runtime) flushPendingDeliveriesLocked(ctx context.Context, s *conversat
 		return err
 	}
 	type pendingRow struct {
-		id       string
-		delivery sessionlog.Delivery
+		id         string
+		kind       string
+		delivery   sessionlog.Delivery
+		memorySync sessionlog.MemorySync
 	}
 	var pending []pendingRow
 	for rows.Next() {
@@ -375,12 +640,26 @@ func (r *Runtime) flushPendingDeliveriesLocked(ctx context.Context, s *conversat
 			rows.Close()
 			return err
 		}
+		var hdr sessionlog.Header
+		if err := json.Unmarshal([]byte(raw), &hdr); err != nil {
+			rows.Close()
+			return err
+		}
+		if hdr.Type == sessionlog.CoreMemorySync {
+			var ms sessionlog.MemorySync
+			if err := json.Unmarshal([]byte(raw), &ms); err != nil {
+				rows.Close()
+				return err
+			}
+			pending = append(pending, pendingRow{id: id, kind: sessionlog.CoreMemorySync, memorySync: ms})
+			continue
+		}
 		var d sessionlog.Delivery
 		if err := json.Unmarshal([]byte(raw), &d); err != nil {
 			rows.Close()
 			return err
 		}
-		pending = append(pending, pendingRow{id: id, delivery: d})
+		pending = append(pending, pendingRow{id: id, kind: sessionlog.ProactiveDelivery, delivery: d})
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -393,15 +672,32 @@ func (r *Runtime) flushPendingDeliveriesLocked(ctx context.Context, s *conversat
 
 	existingEvents := make(map[string]bool)
 	for _, ev := range s.events {
-		if ev.Type == "proactive.delivery.recorded" {
+		if ev.Type == "proactive.delivery.recorded" || ev.Type == "core.memory.sync.recorded" {
 			existingEvents[ev.EventID] = true
 		}
 	}
 
 	var batch []any
-	var toRestore []sessionlog.Delivery
+	type restoreItem struct {
+		kind       string
+		delivery   sessionlog.Delivery
+		memorySync sessionlog.MemorySync
+	}
+	var toRestore []restoreItem
 	nextSeq := int64(len(s.records)) + 1
 	for _, item := range pending {
+		if item.kind == sessionlog.CoreMemorySync {
+			ms := item.memorySync
+			if existingEvents[ms.EventID] {
+				continue
+			}
+			ms.Header = sessionlog.Header{Seq: nextSeq, Type: sessionlog.CoreMemorySync, Role: "system"}
+			nextSeq++
+			batch = append(batch, ms)
+			toRestore = append(toRestore, restoreItem{kind: sessionlog.CoreMemorySync, memorySync: ms})
+			existingEvents[ms.EventID] = true
+			continue
+		}
 		d := item.delivery
 		if existingEvents[d.EventID] {
 			continue
@@ -409,15 +705,19 @@ func (r *Runtime) flushPendingDeliveriesLocked(ctx context.Context, s *conversat
 		d.Header = sessionlog.Header{Seq: nextSeq, Type: sessionlog.ProactiveDelivery, Role: "assistant"}
 		nextSeq++
 		batch = append(batch, d)
-		toRestore = append(toRestore, d)
+		toRestore = append(toRestore, restoreItem{kind: sessionlog.ProactiveDelivery, delivery: d})
 		existingEvents[d.EventID] = true
 	}
 	if len(batch) > 0 {
 		if err := r.commit(ctx, s, "", batch...); err != nil {
 			return err
 		}
-		for _, d := range toRestore {
-			r.restoreProactiveDelivery(s, d)
+		for _, item := range toRestore {
+			if item.kind == sessionlog.CoreMemorySync {
+				r.restoreCoreMemorySync(s, item.memorySync)
+			} else {
+				r.restoreProactiveDelivery(s, item.delivery)
+			}
 		}
 	}
 

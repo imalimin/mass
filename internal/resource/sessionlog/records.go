@@ -26,6 +26,7 @@ const (
 	PublishPlanned            = "creativity_publish_planned"
 	PublishCompleted          = "creativity_publish_completed"
 	ProactiveDelivery         = "proactive_delivery"
+	CoreMemorySync            = "core_memory_sync"
 )
 
 type Header struct {
@@ -308,13 +309,26 @@ type Delivery struct {
 	Capsule         run.HandoffCapsule `json:"capsule"`
 }
 
+// MemorySync appends a system-pushed snapshot or delta of MEMORY.md to
+// session.jsonl so long sessions retain core memory across compaction and
+// multi-node updates without mutating Blocks[0] (preserving Prefix Cache).
+type MemorySync struct {
+	Header
+	EventID  string    `json:"event_id"`
+	SyncedAt time.Time `json:"synced_at"`
+	Mode     string    `json:"mode"`
+	Path     string    `json:"path"`
+	SHA256   string    `json:"sha256"`
+	Content  string    `json:"content"`
+}
+
 func (r Header) valid() bool {
 	if r.Type == InteractionAnswered {
 		return (r.Role == "user" || r.Role == "system") && storage.ValidShortID(r.RunID)
 	}
 	var role string
 	switch r.Type {
-	case SessionCreated, SubagentRun, RunWaiting, RunFinished, WorkspaceSnapshotAttached, AttachmentAdded, WorkspaceRestored, PublishPlanned, PublishCompleted:
+	case SessionCreated, SubagentRun, RunWaiting, RunFinished, WorkspaceSnapshotAttached, AttachmentAdded, WorkspaceRestored, PublishPlanned, PublishCompleted, CoreMemorySync:
 		role = "system"
 	case RunAccepted, SystemReminder:
 		role = "user"
@@ -326,7 +340,7 @@ func (r Header) valid() bool {
 	switch r.Type {
 	case SessionCreated, AttachmentAdded, PublishPlanned, PublishCompleted, ProactiveDelivery:
 		return r.Role == role && r.RunID == ""
-	case WorkspaceRestored, SystemReminder:
+	case WorkspaceRestored, SystemReminder, CoreMemorySync:
 		return r.Role == role && (r.RunID == "" || storage.ValidShortID(r.RunID))
 	default:
 		return r.Role == role && storage.ValidShortID(r.RunID)

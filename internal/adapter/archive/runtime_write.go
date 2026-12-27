@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -168,8 +169,25 @@ func (r *Runtime) AcceptSessionRun(ctx context.Context, actor, space, key, diges
 		EventID:                   sessionEvent.EventID,
 		Definition:                sessionlog.FixedDefinition(fromJSON[run.Definition](defRaw)),
 	}
+	var epMemSync *sessionlog.MemorySync
+	nextSeq := int64(2)
+	if run.NormalizeSessionKind(sd.Kind) == run.SessionKindBackgroundEpisode && sd.ParentSessionID != "" && r.Knowledge != nil {
+		if view, kErr := r.Knowledge.Read(ctx, space, sd.ParentSessionID, run.KnowledgeMemoryFile); kErr == nil && view.Exists && strings.TrimSpace(view.Content) != "" {
+			ms := sessionlog.MemorySync{
+				Header:   sessionlog.Header{Seq: nextSeq, Type: sessionlog.CoreMemorySync, Role: "system"},
+				EventID:  uuid.NewString(),
+				SyncedAt: v.CreatedAt,
+				Mode:     "snapshot",
+				Path:     run.KnowledgeMemoryFile,
+				SHA256:   view.SHA256,
+				Content:  view.Content,
+			}
+			epMemSync = &ms
+			nextSeq++
+		}
+	}
 	accepted := sessionlog.Accepted{
-		Header:                    sessionlog.Header{Seq: 2, Type: sessionlog.RunAccepted, Role: "user", RunID: v.ID},
+		Header:                    sessionlog.Header{Seq: nextSeq, Type: sessionlog.RunAccepted, Role: "user", RunID: v.ID},
 		ActorID:                   actor,
 		EventID:                   runEvent.EventID,
 		MessageID:                 message.ID,
@@ -188,13 +206,22 @@ func (r *Runtime) AcceptSessionRun(ctx context.Context, actor, space, key, diges
 	s := newConversation()
 	s.loaded = true
 	r.restoreCreated(s, created)
+	if epMemSync != nil {
+		r.restoreCoreMemorySync(s, *epMemSync)
+	}
 	r.restoreAccepted(s, accepted)
 	s.session.Hide = sd.Hide
 	if v.CreatedAt.After(s.session.UpdatedAt) {
 		s.session.UpdatedAt = v.CreatedAt
 	}
-	if err := r.commit(ctx, s, v.ID, created, accepted); err != nil {
-		return run.Session{}, run.View{}, err
+	var commitErr error
+	if epMemSync != nil {
+		commitErr = r.commit(ctx, s, v.ID, created, *epMemSync, accepted)
+	} else {
+		commitErr = r.commit(ctx, s, v.ID, created, accepted)
+	}
+	if commitErr != nil {
+		return run.Session{}, run.View{}, commitErr
 	}
 	tx, err := r.DB.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -205,7 +232,11 @@ func (r *Runtime) AcceptSessionRun(ctx context.Context, actor, space, key, diges
 		batch.SessionID, space, sd.DefinitionID, actor, sessionEvent.OccurredAt, s.session.UpdatedAt, key, digest, sd.Hide, nullableTitle(s.session.Title), int64(len(s.records)), run.NormalizeSessionKind(sd.Kind), nullableParentSession(sd.ParentSessionID), nullablePrimaryActorSlot(run.NormalizeSessionKind(sd.Kind), actor),
 	)
 	if err == nil {
-		err = r.insertRunExec(ctx, tx, batch.SessionID, v.ID, v.Lane)
+		if sd.ParentSessionID != "" {
+			err = r.insertRunExecWithParent(ctx, tx, batch.SessionID, sd.ParentSessionID, v.ID, v.Lane)
+		} else {
+			err = r.insertRunExec(ctx, tx, batch.SessionID, v.ID, v.Lane)
+		}
 	}
 	if err == nil {
 		err = tx.Commit()
@@ -358,7 +389,13 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 		needTitle := len(s.runs) == 0 && s.session.Title == ""
 		upgrades := r.detectBuiltinSkillUpgrades(s)
 		var reminder *sessionlog.Reminder
+		var memSync *sessionlog.MemorySync
 		nextSeq := int64(len(s.records)) + 1
+		if ms := r.maybeCoreMemorySyncForNextTurn(ctx, s, v.CreatedAt); ms != nil {
+			ms.Header.Seq = nextSeq
+			memSync = ms
+			nextSeq++
+		}
 		if len(upgrades) > 0 {
 			rem := sessionlog.Reminder{
 				Header:     sessionlog.Header{Seq: nextSeq, Type: sessionlog.SystemReminder, Role: "user", RunID: v.ID},
@@ -378,12 +415,19 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 			Lane:      run.NormalizeRunLane(v.Lane),
 			Message:   sessionlog.Message{Text: string(body), Attachments: message.Attachments},
 			Execution: sessionlog.Execution{Build: v.Build, Model: v.Definition.Model, Tools: v.Definition.Tools, ToolPolicy: v.Definition.ToolPolicy, ModelAttempts: v.Definition.ModelAttempts}}
-		if reminder != nil {
-			err = r.commit(ctx, s, v.ID, *reminder, entry)
-		} else {
-			err = r.commit(ctx, s, v.ID, entry)
+		commitBatch := make([]any, 0, 3)
+		if memSync != nil {
+			commitBatch = append(commitBatch, *memSync)
 		}
+		if reminder != nil {
+			commitBatch = append(commitBatch, *reminder)
+		}
+		commitBatch = append(commitBatch, entry)
+		err = r.commit(ctx, s, v.ID, commitBatch...)
 		if int64(len(s.records)) == entry.Seq {
+			if memSync != nil {
+				r.restoreCoreMemorySync(s, *memSync)
+			}
 			if reminder != nil {
 				r.restoreSystemReminder(s, *reminder)
 			}
@@ -392,7 +436,7 @@ func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operat
 		if err != nil {
 			return err
 		}
-		if err := r.insertRun(ctx, s.session.ID, v.ID, v.Lane); err != nil {
+		if err := r.insertRunWithParent(ctx, s.session.ID, s.session.ParentSessionID, v.ID, v.Lane); err != nil {
 			return err
 		}
 		if needTitle && s.session.Title != "" {
@@ -457,13 +501,29 @@ func (r *Runtime) insertRun(ctx context.Context, session, id, lane string) error
 	return r.insertRunExec(ctx, r.DB.DB, session, id, lane)
 }
 
+func (r *Runtime) insertRunWithParent(ctx context.Context, session, parentSession, id, lane string) error {
+	return r.insertRunExecWithParent(ctx, r.DB.DB, session, parentSession, id, lane)
+}
+
 func (r *Runtime) insertRunExec(ctx context.Context, exec sqlExecer, session, id, lane string) error {
+	return r.insertRunExecWithOwner(ctx, exec, session, id, lane, "")
+}
+
+func (r *Runtime) insertRunExecWithParent(ctx context.Context, exec sqlExecer, session, parentSession, id, lane string) error {
+	owner := r.resolveAffinityOwnerNode(ctx, session, parentSession)
+	return r.insertRunExecWithOwner(ctx, exec, session, id, lane, owner)
+}
+
+func (r *Runtime) insertRunExecWithOwner(ctx context.Context, exec sqlExecer, session, id, lane, owner string) error {
 	lane = run.NormalizeRunLane(lane)
 	if r.Lease != nil && r.Lease.ID != "" {
+		if owner == "" {
+			owner = r.Lease.ID
+		}
 		leaseSec := max(1, int(r.Lease.LeaseDuration()/time.Second))
 		_, err := exec.ExecContext(ctx,
 			"INSERT INTO runs(id,session_id,status,error_code,lane,owner_node_id,lease_expires_at) VALUES(?,?,'queued','',?,?,DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND))",
-			id, session, lane, r.Lease.ID, leaseSec,
+			id, session, lane, owner, leaseSec,
 		)
 		return err
 	}
@@ -822,6 +882,7 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 	replies := map[string]journal.Event{}
 	artifacts := map[string]run.Artifact{}
 	var summaries []journal.Event
+	var memSyncs []journal.Event
 	contexts := map[string]journal.ProjectionData{}
 	for _, e := range s.events {
 		if e.RunID != id {
@@ -843,8 +904,11 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 		case "run.waiting":
 			// Earlier steps and summaries were flushed when this run paused.
 			summaries = nil
+			memSyncs = nil
 		case "context.summary.created":
 			summaries = append(summaries, e)
+		case "core.memory.sync.recorded":
+			memSyncs = append(memSyncs, e)
 		case "context.projected":
 			contexts[e.EventID] = fromJSON[journal.ProjectionData](e.Data)
 		}
@@ -853,17 +917,35 @@ func (r *Runtime) collectStepRecords(s *conversation, id, finalResponseEventID s
 	var finalSeq *int64
 	var batch []any
 	emitSummaries := func(before int64) error {
-		for len(summaries) > 0 && summaries[0].Sequence < before {
-			e := summaries[0]
-			summaries = summaries[1:]
-			d := fromJSON[journal.SummaryData](e.Data)
-			raw, err := r.inlineBytes(s.session.SpaceID, d.ContentID)
-			if err != nil {
-				return err
+		for (len(summaries) > 0 && summaries[0].Sequence < before) || (len(memSyncs) > 0 && memSyncs[0].Sequence < before) {
+			pickSummary := len(summaries) > 0 && summaries[0].Sequence < before &&
+				(len(memSyncs) == 0 || summaries[0].Sequence <= memSyncs[0].Sequence)
+			if pickSummary {
+				e := summaries[0]
+				summaries = summaries[1:]
+				d := fromJSON[journal.SummaryData](e.Data)
+				raw, err := r.inlineBytes(s.session.SpaceID, d.ContentID)
+				if err != nil {
+					return err
+				}
+				sm := trace.SubagentSummary{EventID: e.EventID, ContentID: d.ContentID, Summary: fromJSON[run.ContextSummary](raw)}
+				seq++
+				batch = append(batch, r.summaryRow(s, id, seq, "", "", sm))
+				continue
 			}
-			sm := trace.SubagentSummary{EventID: e.EventID, ContentID: d.ContentID, Summary: fromJSON[run.ContextSummary](raw)}
+			e := memSyncs[0]
+			memSyncs = memSyncs[1:]
+			d := fromJSON[journal.CoreMemorySyncData](e.Data)
 			seq++
-			batch = append(batch, r.summaryRow(s, id, seq, "", "", sm))
+			batch = append(batch, sessionlog.MemorySync{
+				Header:   sessionlog.Header{Seq: seq, Type: sessionlog.CoreMemorySync, Role: "system", RunID: id},
+				EventID:  e.EventID,
+				SyncedAt: e.OccurredAt,
+				Mode:     d.Mode,
+				Path:     d.Path,
+				SHA256:   d.SHA256,
+				Content:  d.Content,
+			})
 		}
 		return nil
 	}

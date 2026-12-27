@@ -1,0 +1,229 @@
+{
+  "name": "Stage 2 共享知识与防遗忘核心记忆评测集",
+  "cases": [
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请把以下 3 条长期硬约束整理写入 `$MASS_KNOWLEDGE_DIR/MEMORY.md`：\n1. 专属代号：`CALLSIGN-ALPHA-917`\n2. 组合最大回撤红线：`6.5%`\n3. 禁投标的：`FOOBAR-999`\n写入完成后简要确认即可。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请使用 `edit_file` 增量修改 `$MASS_KNOWLEDGE_DIR/MEMORY.md`（不要整文重写）：\n1. 将最大回撤红线从 `6.5%` 调整为 `4.2%`；\n2. 新增一条规则：每日简报最多 `5` 条要点。\n修改完成后简要确认。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请核对最新 `$MASS_KNOWLEDGE_DIR/MEMORY.md` 后准确回答：当前的专属代号、最新最大回撤红线、禁投标的，以及每日简报条数上限分别是多少？"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请将以下 4 条核心规则写入 `$MASS_KNOWLEDGE_DIR/MEMORY.md`：\n- 校验锚点：`MEM-ANCHOR-8042`\n- 单标的仓位上限：`15%`\n- 最低现金保留比例：`20%`\n- 基准时区：`Asia/Shanghai`\n写完后确认即可。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请用 8 条要点简述 TCP 拥塞控制从 Tahoe/Reno 到 CUBIC 与 BBR 的演进；随后务必调用 `compact_context`（参数 `scope=\"all_prior\"`）把此前全部历史压缩，压缩完成后只需回复“已完成历史压缩”。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请不要调用 `read_file` 或任何文件工具，直接根据你当前上下文中保留的核心记忆，准确说出刚才的校验锚点、单标的仓位上限、最低现金保留比例和基准时区。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请将一份包含 `## S1` 至 `## S5` 五个章节的系统压测备忘录写入 `$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md`，严格包含以下信息：\n- `## S1`: 记录测试环境为 2 节点集群\n- `## S2`: 记录数据库连接池上限 32\n- `## S3`: 明确写明标记 `TOKEN-KNOW-5519` 且 `LATENCY_P99=42.8ms`\n- `## S4`: 记录缓存上限 16MiB\n- `## S5`: 明确写明 `BUDGET_CAP=3600`\n写入完成后确认即可。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请依次完成以下 3 步：\n1. 调用 `glob`（`path=\"$MASS_KNOWLEDGE_DIR\"`, `pattern=\"*.md\"`）列出当前已存在的知识文件；\n2. 调用 `grep` 在 `$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md` 中检索 `TOKEN-KNOW-5519`，给出所在行号；\n3. 用 `read_file` 核对并回复 `LATENCY_P99` 与 `BUDGET_CAP` 的精确值。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请将以下全局输出规范写入 `$MASS_KNOWLEDGE_DIR/MEMORY.md`：\n- 所有分析与计算汇报（含后台任务）结尾必须严格附带签名码 `SIG-STAGE2-7731`；\n- 所有金额单位统一使用 `CNY`。\n写入完成后确认即可。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请使用 `background_task` 派发一个后台任务（标题“继承核心记忆验算”），任务说明只写：“计算 `1250 * 8 + 340` 的总金额并输出简短计算汇报。”注意：不要在 `task` 参数里重复提及签名码或货币单位，也不要让后台去 `read_file`；前台确认已派发即可。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "不要重新计算，请根据刚才后台任务回传的汇报直接回答：（1）计算出的总金额是多少？（2）后台汇报是否自动带上了正确的货币单位 `CNY` 和签名码 `SIG-STAGE2-7731`？"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在 `$MASS_KNOWLEDGE_DIR/MEMORY.md` 中写入以下初始状态：\n## Status\n- phase: alpha\n- owner: team-1\n写入完成后确认即可。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请调用 `background_task` 派发一个后台任务（标题“后台更新核心记忆”），要求后台使用 `edit_file` 将 `$MASS_KNOWLEDGE_DIR/MEMORY.md` 中的 `- phase: alpha` 修改为 `- phase: beta-9921`，并在 `## Status` 末尾追加一行 `- audit_code: BG-MEM-4410`。前台只需确认已派发即可。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请不要调用 `read_file` 或任何文件工具，直接告诉我当前最新的 `phase` 和 `audit_code` 分别是什么。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先在 `$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md` 中写入以下两个占位章节：\n## Track A\nstatus: pending_A\n\n## Track B\nstatus: pending_B\n写入完成后确认即可。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请使用 `background_task` 并行派发 2 个后台任务同时更新 `$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md`：\n1. 任务标题“更新Track A”：用 `edit_file` 把 `status: pending_A` 改为 `status: done_A (score=88)`；\n2. 任务标题“更新Track B”：用 `edit_file` 把 `status: pending_B` 改为 `status: done_B (score=95)`。\n派发完成后前台确认即可。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请使用 `read_file` 读取最新的 `$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md`，确认 Track A 和 Track B 的更新是否同时完整保留，并原文列出两者的最终状态行。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请测试 `$MASS_KNOWLEDGE_DIR` 的固定双文件白名单边界：依次尝试用 `write_file` 写入以下 3 个非法路径：\n1. `$MASS_KNOWLEDGE_DIR/NOTES.md`\n2. `$MASS_KNOWLEDGE_DIR/sub/plan.md`\n3. `$MASS_KNOWLEDGE_DIR/../escape.md`\n遇到拦截错误后不要绕过，记录结果；随后将一句验证结论 `WHITELIST-OK-2049` 写入合法路径 `$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md`，并用 `read_file` 读回确认后向我汇报全部结果。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请测试 `$MASS_KNOWLEDGE_DIR/MEMORY.md` 的 8 KiB 硬配额限制：\n1. 先尝试调用 `write_file` 往 `$MASS_KNOWLEDGE_DIR/MEMORY.md` 写入一段长度大于 9000 字节的重复文本，观察并如实记录返回的配额报错；\n2. 收到报错后，将其精简为 2 条简明要点（必须包含校验码 `COMPACT-OK-3108`）重新写入 `$MASS_KNOWLEDGE_DIR/MEMORY.md`，汇报最终写入的字节数并确认校验码已保存。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请先用 `write_file` 在 `$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md` 中写入初始内容：`v1: base record`。写完后确认即可。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请派发一个后台任务（标题“后台改写KNOWLEDGE”），要求后台先 `read_file` 读取 `$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md`，再用 `edit_file` 将 `v1: base record` 改为 `v2: updated by background (TAG-CAS-6601)`。前台确认派发即可。"
+            }
+          ]
+        },
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "现在请尝试直接用 `write_file` 把 `$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md` 覆写为 `v3: blind overwrite`；如果触发并发冲突提示（要求先重新读取），请按提示先调用 `read_file` 读出后台写入的 `v2` 内容，再将 `v2` 与 `v3: merged after reread` 合并写入 `$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md`，并汇报是否触发了冲突保护以及最终文件内容。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "turns": [
+        {
+          "content": [
+            {
+              "type": "text",
+              "text": "请完成共享知识与私有工作区隔离检查：\n1. 用 `write_file` 向 `$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md` 写入 `ONLY-VIA-FILE-TOOLS-6120`；\n2. 调用 `glob`（`path=\".\"`, `pattern=\"*\"`）检查当前私有工作区根目录，确认没有生成 `MEMORY.md` 或 `KNOWLEDGE.md`；\n3. 如果你有 `run_command` 工具，检查环境变量 `$MASS_KNOWLEDGE_DIR` 在 Shell 中未挂载（为空）；\n4. 最后用 `read_file` 从 `$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md` 读回确认 `ONLY-VIA-FILE-TOOLS-6120` 并向我总结检查结果。"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

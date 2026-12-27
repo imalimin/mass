@@ -23,6 +23,7 @@ import (
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/journal"
+	"github.com/imalimin/mass/internal/resource"
 	"github.com/imalimin/mass/internal/resource/sessionlog"
 	"github.com/imalimin/mass/internal/resource/trace"
 	"github.com/imalimin/mass/internal/transport/agui"
@@ -33,6 +34,7 @@ type Runtime struct {
 	Lease              *mariadb.RuntimeLease
 	Objects            *Objects
 	Log                *sessionlog.Store
+	Knowledge          *resource.KnowledgeStore
 	DiagnosticLog      *diagnostic.Store
 	Recorder           *trace.Recorder
 	Live               *agui.Live
@@ -43,6 +45,7 @@ type Runtime struct {
 	inline             sync.Map
 	tools              sync.Map
 	prefetchedModels   sync.Map
+	memoryDirty        sync.Map // rootSessionID -> latest sha256 written locally
 	create             sync.Mutex
 	progressMu         sync.Mutex
 	progress           map[string]*progressTask
@@ -666,6 +669,12 @@ func (r *Runtime) rehydrate(s *conversation, records []json.RawMessage) error {
 				return err
 			}
 			r.restoreProactiveDelivery(s, d)
+		case sessionlog.CoreMemorySync:
+			var d sessionlog.MemorySync
+			if err := json.Unmarshal(raw, &d); err != nil {
+				return err
+			}
+			r.restoreCoreMemorySync(s, d)
 		}
 	}
 	return nil

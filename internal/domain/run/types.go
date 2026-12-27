@@ -41,6 +41,11 @@ const (
 	ToolOutputDirName               = "tool-outputs"
 	SessionDirEnv                   = "MASS_SESSION_DIR"
 	SkillsDirEnv                    = "MASS_SKILLS_DIR"
+	KnowledgeDirEnv                 = "MASS_KNOWLEDGE_DIR"
+	KnowledgeMemoryFile             = "MEMORY.md"
+	KnowledgeNotesFile              = "KNOWLEDGE.md"
+	MaxCoreMemoryBytes              = 8 << 10
+	MaxKnowledgeFileBytes           = 1 << 20
 	DefaultSubagentMaxSummaryTokens = 4000
 	PlatformVersion                 = "mass-platform-v2"
 )
@@ -535,6 +540,16 @@ func CheckTransition(status string, cancelled bool, event, target string, hasSna
 		}
 	}
 	return nil
+}
+
+// KnowledgeFileView describes a read-only snapshot of a session's fixed
+// knowledge file (MEMORY.md or KNOWLEDGE.md) stored in TOS.
+type KnowledgeFileView struct {
+	Name    string `json:"name"`
+	Exists  bool   `json:"exists"`
+	SHA256  string `json:"sha256,omitempty"`
+	Size    int64  `json:"size"`
+	Content string `json:"content"`
 }
 
 type CleanupPlan struct {

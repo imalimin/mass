@@ -24,6 +24,7 @@ type RunnerConfig struct {
 	MissingLocalFiles      []string
 	Journal                *journal.Journal
 	Content                *resource.ContentStore
+	Knowledge              *resource.KnowledgeStore
 	Recorder               *trace.Recorder
 	Files                  *resource.FileService
 	Command                *resource.CommandService
@@ -89,6 +90,7 @@ func (r *runnerAdapter) Execute(ctx context.Context, s run.Snapshot) (run.Outcom
 		Snapshot:          s,
 		Journal:           cfg.Journal,
 		Content:           cfg.Content,
+		Knowledge:         cfg.Knowledge,
 		Recorder:          cfg.Recorder,
 		SubagentHistory:   cfg.SubagentHistory,
 		ToolResultLookup:  cfg.ToolResultLookup,
@@ -265,10 +267,15 @@ func buildRunRequest(s run.Snapshot, def run.Definition, cfg RunnerConfig) harne
 		timeout = 30 * time.Minute
 	}
 
+	platformPrompt := def.Platform
+	if cfg.Knowledge != nil && hasAnyFileTool(tools) {
+		platformPrompt += knowledgePlatformGuidance
+	}
+
 	return harness.RunRequest{
 		SessionID:      s.SessionID,
 		RunID:          s.ID,
-		PlatformPrompt: def.Platform,
+		PlatformPrompt: platformPrompt,
 		SystemPrompt:   def.Instructions,
 		Skills:         skills,
 		Subagents:      subagents,
@@ -292,4 +299,16 @@ func buildRunRequest(s run.Snapshot, def run.Definition, cfg RunnerConfig) harne
 		StepsCompleted: s.StepsCompleted,
 		StartedAt:      cfg.StartedAt,
 	}
+}
+
+const knowledgePlatformGuidance = "\n\nPersistent session knowledge: Two fixed Markdown files are shared between this conversation and any background tasks via file tools only (not accessible in run_command): \"$MASS_KNOWLEDGE_DIR/MEMORY.md\" (max 8 KiB, high-priority user preferences, hard constraints, and key index automatically kept synced across turns and context compaction) and \"$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md\" (max 1 MiB, longer research notes and reference material loaded on demand with read_file or grep). Update MEMORY.md concisely with edit_file when durable preferences, rules, or decisions emerge (always read_file before overwriting an existing file with write_file), and store longer notes in KNOWLEDGE.md. Only MEMORY.md and KNOWLEDGE.md exist under $MASS_KNOWLEDGE_DIR."
+
+func hasAnyFileTool(tools []string) bool {
+	for _, name := range tools {
+		switch name {
+		case "read_file", "write_file", "edit_file", "glob", "grep":
+			return true
+		}
+	}
+	return false
 }

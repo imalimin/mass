@@ -977,6 +977,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/spaces/{space_id}/sessions/{session_id}/knowledge/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read persistent session knowledge file (read-only)
+         * @description Returns a read-only view of MEMORY.md or KNOWLEDGE.md owned by the session (or its parent session for background episodes). Knowledge files are maintained exclusively by the Agent.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    space_id: components["schemas"]["ShortResourceID"];
+                    session_id: components["schemas"]["ShortResourceID"];
+                    name: "MEMORY.md" | "KNOWLEDGE.md";
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Read-only snapshot of the fixed knowledge file. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["KnowledgeFileView"];
+                    };
+                };
+                /** @description Request rejected or dependency unavailable. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/spaces/{space_id}/sessions/{session_id}/runs": {
         parameters: {
             query?: never;
@@ -2212,6 +2264,15 @@ export interface components {
         };
         EpisodeList: {
             items: components["schemas"]["EpisodeView"][];
+        };
+        KnowledgeFileView: {
+            /** @enum {string} */
+            name: "MEMORY.md" | "KNOWLEDGE.md";
+            exists: boolean;
+            sha256?: string;
+            /** Format: int64 */
+            size: number;
+            content: string;
         };
         RuntimeArtifact: {
             /** Format: uuid */

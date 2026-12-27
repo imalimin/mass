@@ -34,10 +34,23 @@ func Specs() []run.ToolSpec {
 		if ver == "" {
 			ver = "1"
 		}
+		desc := s.Description
+		switch s.Name {
+		case "read_file":
+			desc += " Also reads persistent session knowledge files ($MASS_KNOWLEDGE_DIR/MEMORY.md, $MASS_KNOWLEDGE_DIR/KNOWLEDGE.md)."
+		case "write_file":
+			desc += " Also creates or replaces persistent session knowledge files ($MASS_KNOWLEDGE_DIR/MEMORY.md max 8 KiB, $MASS_KNOWLEDGE_DIR/KNOWLEDGE.md max 1 MiB; call read_file first when overwriting an existing file)."
+		case "edit_file":
+			desc += " Also edits persistent session knowledge files ($MASS_KNOWLEDGE_DIR/MEMORY.md, $MASS_KNOWLEDGE_DIR/KNOWLEDGE.md) with concurrency-safe exact matching."
+		case "glob":
+			desc += " Also lists existing persistent session knowledge files under $MASS_KNOWLEDGE_DIR."
+		case "grep":
+			desc += " Also searches persistent session knowledge files ($MASS_KNOWLEDGE_DIR, $MASS_KNOWLEDGE_DIR/MEMORY.md, $MASS_KNOWLEDGE_DIR/KNOWLEDGE.md)."
+		}
 		out = append(out, run.ToolSpec{
 			Name:         s.Name,
 			Version:      ver,
-			Description:  s.Description,
+			Description:  desc,
 			Schema:       s.Schema,
 			ResultSchema: s.ResultSchema,
 		})

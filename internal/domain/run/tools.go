@@ -288,7 +288,11 @@ type NetworkFailure struct {
 type ToolError struct {
 	Code   string
 	Effect string
+	Detail string
 }
 
 func (e *ToolError) Error() string          { return e.Code }
 func ToolFailure(code, effect string) error { return &ToolError{Code: code, Effect: effect} }
+func ToolFailureDetail(code, effect, detail string) error {
+	return &ToolError{Code: code, Effect: effect, Detail: detail}
+}

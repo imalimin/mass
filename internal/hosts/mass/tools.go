@@ -490,6 +490,9 @@ func mapDomainError(err error) error {
 	}
 	var te *run.ToolError
 	if errors.As(err, &te) {
+		if te.Detail != "" {
+			return harness.ToolFailureDetail(te.Code, te.Effect, te.Detail)
+		}
 		return harness.ToolFailure(te.Code, te.Effect)
 	}
 	switch {

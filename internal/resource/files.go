@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -30,11 +31,14 @@ type FileService struct {
 	Content          *ContentStore
 	Skills           *SkillCache
 	ToolOutputs      *ToolOutputStore
+	Knowledge        *KnowledgeStore
 	ReadPreviewBytes int
 	InlineBytes      int
 	MaxBytes         int64
 	Limits           storage.Limits
 	Check            func(context.Context, run.Snapshot) error
+
+	knowledgeReadSHA sync.Map // "MEMORY.md" | "KNOWLEDGE.md" -> last read sha256 in this run
 }
 
 func (f *FileService) readPreviewLimit() int64 {
@@ -490,6 +494,12 @@ func (f *FileService) withRead(ctx context.Context, space, session string, fn fu
 }
 
 func (f *FileService) Read(ctx context.Context, s run.Snapshot, in ReadFileInput) (run.ToolResult, error) {
+	if kName, isDir, explicit, valid := ParseKnowledgePath(in.Path); explicit {
+		if !valid || isDir {
+			return run.ToolResult{}, invalidKnowledgePathError()
+		}
+		return f.readKnowledgeFile(ctx, s, in, kName)
+	}
 	if skillName, rel, ok := splitSkillPath(in.Path); ok {
 		return f.readSkillFile(ctx, s, in, skillName, rel)
 	}
@@ -524,6 +534,12 @@ func (f *FileService) Read(ctx context.Context, s run.Snapshot, in ReadFileInput
 	return result, err
 }
 func (f *FileService) Write(ctx context.Context, s run.Snapshot, in WriteFileInput) (result run.ToolResult, err error) {
+	if kName, isDir, explicit, valid := ParseKnowledgePath(in.Path); explicit {
+		if !valid || isDir {
+			return result, invalidKnowledgePathError()
+		}
+		return f.writeKnowledgeFile(ctx, s, in, kName)
+	}
 	if _, _, isSkill := splitSkillPath(in.Path); isSkill {
 		return result, run.ToolFailure("skill_read_only", "none")
 	}

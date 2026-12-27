@@ -312,6 +312,16 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		CacheTTL:      c.Tools.Output.CacheTTL,
 		Logger:        logger,
 	}
+	var knowledgeStore *resource.KnowledgeStore
+	if sessions != nil {
+		knowledgeStore = &resource.KnowledgeStore{
+			Prefix:          toolOutputPrefix,
+			Blobs:           toolOutputBlobs,
+			DistributedLock: sessions,
+			OnMemoryUpdated: sessions.NoteMemoryUpdated,
+		}
+		sessions.Knowledge = knowledgeStore
+	}
 	commandRunner := command.NewRunner(command.Config{
 		WorkspaceRoot:       traceRoot,
 		LinuxSandbox:        c.Tools.Command.LinuxSandbox,
@@ -361,6 +371,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			Content:          runContent,
 			Skills:           skillCache,
 			ToolOutputs:      toolOutputs,
+			Knowledge:        knowledgeStore,
 			ReadPreviewBytes: c.Tools.Output.ContextExcerptBytes,
 			InlineBytes:      c.Tools.Output.InlineBytes,
 			MaxBytes:         1 << 20,
@@ -437,6 +448,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			MissingLocalFiles: missingLocalFiles,
 			Journal:           runJournal,
 			Content:           runContent,
+			Knowledge:         knowledgeStore,
 			Recorder:          recorder,
 			Files:             fileService,
 			Command:           commands,

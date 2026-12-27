@@ -60,4 +60,32 @@ func TestProactiveDeliveryRecordRoundTrip(t *testing.T) {
 	if len(records) != 2 {
 		t.Fatalf("expected 2 records, got %d", len(records))
 	}
+
+	// Verify CoreMemorySync round-trips both without RunID (idle/boundary push)
+	// and with a valid RunID (mid-run post-summary re-anchor).
+	syncIdle := MemorySync{
+		Header:   Header{Seq: 3, Type: CoreMemorySync, Role: "system"},
+		EventID:  uuid.NewString(),
+		SyncedAt: now.Add(2 * time.Second),
+		Mode:     "delta",
+		Path:     run.KnowledgeMemoryFile,
+		SHA256:   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Content:  "## Prefs\n- concise",
+	}
+	syncMidRun := MemorySync{
+		Header:   Header{Seq: 4, Type: CoreMemorySync, Role: "system", RunID: "rn22222222222222"},
+		EventID:  uuid.NewString(),
+		SyncedAt: now.Add(3 * time.Second),
+		Mode:     "snapshot",
+		Path:     run.KnowledgeMemoryFile,
+		SHA256:   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Content:  "## Prefs\n- concise",
+	}
+	if err := store.Save(context.Background(), spaceID, sessID, records, syncIdle, syncMidRun); err != nil {
+		t.Fatalf("save core_memory_sync: %v", err)
+	}
+	all, err := store.Read(context.Background(), spaceID, sessID)
+	if err != nil || len(all) != 4 {
+		t.Fatalf("expected 4 records after core_memory_sync, got len=%d err=%v", len(all), err)
+	}
 }

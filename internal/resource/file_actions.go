@@ -20,6 +20,12 @@ type EditInput struct {
 }
 
 func (f *FileService) Edit(ctx context.Context, s run.Snapshot, in EditInput) (result run.ToolResult, err error) {
+	if kName, isDir, explicit, valid := ParseKnowledgePath(in.Path); explicit {
+		if !valid || isDir {
+			return result, invalidKnowledgePathError()
+		}
+		return f.editKnowledgeFile(ctx, s, in, kName)
+	}
 	if _, _, isSkill := splitSkillPath(in.Path); isSkill {
 		return result, run.ToolFailure("skill_read_only", "none")
 	}

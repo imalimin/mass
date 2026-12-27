@@ -95,7 +95,7 @@ func newCoordinationTestRuntime(t *testing.T, nodeID string, stub *coordStubDB) 
 		if strings.Contains(query, "SELECT DATABASE()") {
 			return &coordRows{cols: []string{"db"}, data: [][]driver.Value{{"mass_test"}}}, nil
 		}
-		if strings.Contains(query, "SELECT 1 FROM runtime_nodes") {
+		if strings.HasPrefix(strings.TrimSpace(query), "SELECT 1 FROM runtime_nodes") {
 			return &coordRows{cols: []string{"one"}, data: [][]driver.Value{{int64(1)}}}, nil
 		}
 		if strings.Contains(query, "GET_LOCK") || strings.Contains(query, "RELEASE_LOCK") {
@@ -194,6 +194,9 @@ func TestCandidatesAllowsExpiredQueuedTakeover(t *testing.T) {
 			}
 			if !strings.Contains(q.query, "r.owner_node_id=? OR r.owner_node_id IS NULL") {
 				t.Fatalf("Candidates query missing owner/null predicate: %s", q.query)
+			}
+			if !strings.Contains(q.query, "NOT EXISTS (SELECT 1 FROM runtime_nodes") {
+				t.Fatalf("Candidates query missing live affinity owner protection: %s", q.query)
 			}
 		}
 	}
