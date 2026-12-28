@@ -210,6 +210,11 @@ func (r *Runtime) AcceptSessionRun(ctx context.Context, actor, space, key, diges
 		r.restoreCoreMemorySync(s, *epMemSync)
 	}
 	r.restoreAccepted(s, accepted)
+	if st := s.runs[v.ID]; st != nil {
+		st.view.Snapshot.ParentSessionKind = v.ParentSessionKind
+		st.view.Snapshot.ScheduleID = v.ScheduleID
+		st.view.Snapshot.ConsumeDigest = v.ConsumeDigest
+	}
 	s.session.Hide = sd.Hide
 	if v.CreatedAt.After(s.session.UpdatedAt) {
 		s.session.UpdatedAt = v.CreatedAt
@@ -233,7 +238,7 @@ func (r *Runtime) AcceptSessionRun(ctx context.Context, actor, space, key, diges
 	)
 	if err == nil {
 		if sd.ParentSessionID != "" {
-			err = r.insertRunExecWithParent(ctx, tx, batch.SessionID, sd.ParentSessionID, v.ID, v.Lane)
+			err = r.insertRunExecWithParentAndSchedule(ctx, tx, batch.SessionID, sd.ParentSessionID, v.ID, v.Lane, v.ScheduleID)
 		} else {
 			err = r.insertRunExec(ctx, tx, batch.SessionID, v.ID, v.Lane)
 		}
@@ -510,21 +515,40 @@ func (r *Runtime) insertRunExec(ctx context.Context, exec sqlExecer, session, id
 }
 
 func (r *Runtime) insertRunExecWithParent(ctx context.Context, exec sqlExecer, session, parentSession, id, lane string) error {
+	return r.insertRunExecWithParentAndSchedule(ctx, exec, session, parentSession, id, lane, "")
+}
+
+func (r *Runtime) insertRunExecWithParentAndSchedule(ctx context.Context, exec sqlExecer, session, parentSession, id, lane, scheduleID string) error {
 	owner := r.resolveAffinityOwnerNode(ctx, session, parentSession)
-	return r.insertRunExecWithOwner(ctx, exec, session, id, lane, owner)
+	return r.insertRunExecWithOwnerAndSchedule(ctx, exec, session, id, lane, owner, scheduleID)
 }
 
 func (r *Runtime) insertRunExecWithOwner(ctx context.Context, exec sqlExecer, session, id, lane, owner string) error {
+	return r.insertRunExecWithOwnerAndSchedule(ctx, exec, session, id, lane, owner, "")
+}
+
+func (r *Runtime) insertRunExecWithOwnerAndSchedule(ctx context.Context, exec sqlExecer, session, id, lane, owner, scheduleID string) error {
 	lane = run.NormalizeRunLane(lane)
 	if r.Lease != nil && r.Lease.ID != "" {
 		if owner == "" {
 			owner = r.Lease.ID
 		}
 		leaseSec := max(1, int(r.Lease.LeaseDuration()/time.Second))
+		if scheduleID != "" {
+			_, err := exec.ExecContext(ctx,
+				"INSERT INTO runs(id,session_id,status,error_code,lane,schedule_id,owner_node_id,lease_expires_at) VALUES(?,?,'queued','',?,?,?,DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND))",
+				id, session, lane, scheduleID, owner, leaseSec,
+			)
+			return err
+		}
 		_, err := exec.ExecContext(ctx,
 			"INSERT INTO runs(id,session_id,status,error_code,lane,owner_node_id,lease_expires_at) VALUES(?,?,'queued','',?,?,DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND))",
 			id, session, lane, owner, leaseSec,
 		)
+		return err
+	}
+	if scheduleID != "" {
+		_, err := exec.ExecContext(ctx, "INSERT INTO runs(id,session_id,status,error_code,lane,schedule_id) VALUES(?,?,'queued','',?,?)", id, session, lane, scheduleID)
 		return err
 	}
 	_, err := exec.ExecContext(ctx, "INSERT INTO runs(id,session_id,status,error_code,lane) VALUES(?,?,'queued','',?)", id, session, lane)
@@ -1153,8 +1177,9 @@ func (r *Runtime) updateSummary(ctx context.Context, s *conversation, state *run
 	if end.Error != nil {
 		code = *end.Error
 	}
-	_, err := r.DB.DB.ExecContext(ctx, "UPDATE runs SET status=?,error_code=?,started_at=?,finished_at=?,owner_node_id=NULL,lease_expires_at=NULL,wait_expires_at=NULL WHERE id=? AND session_id=?",
-		end.Status, code, end.StartedAt, end.FinishedAt, end.RunID, s.session.ID)
+	totalTokens := sumRunTotalTokens(s, state, end.RunID)
+	_, err := r.DB.DB.ExecContext(ctx, "UPDATE runs SET status=?,error_code=?,started_at=?,finished_at=?,total_tokens=?,owner_node_id=NULL,lease_expires_at=NULL,wait_expires_at=NULL WHERE id=? AND session_id=?",
+		end.Status, code, end.StartedAt, end.FinishedAt, totalTokens, end.RunID, s.session.ID)
 	if err != nil {
 		if !state.summaryFailure {
 			r.persistFailed(s, end.RunID, "terminal_index", end.Seq, err)

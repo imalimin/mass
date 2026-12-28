@@ -24,6 +24,7 @@ import (
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/hosts/mass"
+	"github.com/imalimin/mass/internal/hosts/mass/attention"
 	"github.com/imalimin/mass/internal/hosts/mass/orchestrator"
 	"github.com/imalimin/mass/internal/journal"
 	"github.com/imalimin/mass/internal/resource"
@@ -439,22 +440,28 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			}
 		}
 		var bgTasks mass.BackgroundTaskService
+		var compSchedules mass.CompanionScheduleService
+		var compDeliveries mass.CompanionDeliveryService
 		if service != nil && sessions != nil {
 			bgTasks = backgroundTaskBridge{service: service, cancel: supervisorService.Cancel}
+			compSchedules = companionScheduleBridge{service: service}
+			compDeliveries = companionDeliveryBridge{service: service}
 		}
 		return mass.NewRunner(mass.RunnerConfig{
-			Snapshot:          s,
-			StartedAt:         started,
-			MissingLocalFiles: missingLocalFiles,
-			Journal:           runJournal,
-			Content:           runContent,
-			Knowledge:         knowledgeStore,
-			Recorder:          recorder,
-			Files:             fileService,
-			Command:           commands,
-			ToolOutputs:       toolOutputs,
-			Web:               webService,
-			BackgroundTasks:   bgTasks,
+			Snapshot:            s,
+			StartedAt:           started,
+			MissingLocalFiles:   missingLocalFiles,
+			Journal:             runJournal,
+			Content:             runContent,
+			Knowledge:           knowledgeStore,
+			Recorder:            recorder,
+			Files:               fileService,
+			Command:             commands,
+			ToolOutputs:         toolOutputs,
+			Web:                 webService,
+			BackgroundTasks:     bgTasks,
+			CompanionSchedules:  compSchedules,
+			CompanionDeliveries: compDeliveries,
 			SubagentHistory:   historyLoader,
 			ToolResultLookup:  toolResult,
 			Credentials:       credentials,
@@ -616,6 +623,19 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			diagnosticLog.Run(ctx, lease.Check)
 		}()
 	}
+	if sessions != nil {
+		dispatcher := &attention.ScheduleDispatcher{
+			Store:   sessions,
+			Access:  auth,
+			Spawner: service,
+			Logger:  logger,
+		}
+		lifecycle.wg.Add(1)
+		go func() {
+			defer lifecycle.wg.Done()
+			dispatcher.Run(ctx)
+		}()
+	}
 	lifecycle.wg.Add(2)
 	go func() {
 		defer lifecycle.wg.Done()
@@ -764,4 +784,32 @@ func (b backgroundTaskBridge) Cancel(ctx context.Context, parent run.Snapshot, e
 		b.cancel(view.ID)
 	}
 	return view, nil
+}
+
+type companionScheduleBridge struct {
+	service *sessionapp.Service
+}
+
+func (b companionScheduleBridge) List(ctx context.Context, snap run.Snapshot) ([]run.CompanionSchedule, error) {
+	return b.service.ListCompanionSchedules(ctx, snap.ActorID, snap.SpaceID, snap.SessionID)
+}
+
+func (b companionScheduleBridge) Create(ctx context.Context, snap run.Snapshot, in run.CompanionScheduleCreateInput) (run.CompanionSchedule, error) {
+	return b.service.CreateCompanionSchedule(ctx, snap.ActorID, snap.SpaceID, snap.SessionID, in)
+}
+
+func (b companionScheduleBridge) Update(ctx context.Context, snap run.Snapshot, scheduleID string, patch run.CompanionSchedulePatch) (run.CompanionSchedule, error) {
+	return b.service.UpdateCompanionSchedule(ctx, snap.ActorID, snap.SpaceID, snap.SessionID, scheduleID, patch)
+}
+
+func (b companionScheduleBridge) Delete(ctx context.Context, snap run.Snapshot, scheduleID string) error {
+	return b.service.DeleteCompanionSchedule(ctx, snap.ActorID, snap.SpaceID, snap.SessionID, scheduleID)
+}
+
+type companionDeliveryBridge struct {
+	service *sessionapp.Service
+}
+
+func (b companionDeliveryBridge) Deliver(ctx context.Context, snap run.Snapshot, in run.DeliverUpdateInput) (run.DeliverUpdateResult, error) {
+	return b.service.DeliverUpdate(ctx, snap, in)
 }

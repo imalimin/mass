@@ -188,6 +188,9 @@ func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) e
 			Timeout:  notify.DefaultTimeout,
 		})
 	}
+	if runtimeOptions != nil && runtimeOptions.Service != nil {
+		runtimeOptions.Service.EmailSender = emailSender
+	}
 	fnRegistry.Register("notify.email", httptransport.NewEmailNotifyHandler(httptransport.EmailNotifyConfig{
 		Enabled: c.Notifications.Email.Enable,
 		Users:   service,

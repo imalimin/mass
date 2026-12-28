@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -416,7 +415,7 @@ func (k *KnowledgeStore) Edit(ctx context.Context, space, rootSessionID, sourceS
 			return err
 		}
 		if !cur.Exists {
-			return os.ErrNotExist
+			return knowledgeFileNotFoundError(name)
 		}
 		updated, err := applyEdits(cur.Content, edits, limit, name)
 		if err != nil {
@@ -499,6 +498,14 @@ func invalidKnowledgePathError() error {
 	)
 }
 
+func knowledgeFileNotFoundError(name string) error {
+	return run.ToolFailureDetail(
+		"file_not_found",
+		"none",
+		fmt.Sprintf("$%s/%s has not been created yet (empty); create it with write_file when needed.", run.KnowledgeDirEnv, name),
+	)
+}
+
 func (f *FileService) readKnowledgeFile(ctx context.Context, s run.Snapshot, in ReadFileInput, name string) (run.ToolResult, error) {
 	if err := f.Check(ctx, s); err != nil {
 		return run.ToolResult{}, err
@@ -513,7 +520,7 @@ func (f *FileService) readKnowledgeFile(ctx context.Context, s run.Snapshot, in 
 	}
 	if !view.Exists {
 		f.knowledgeReadSHA.Store(name, "")
-		return run.ToolResult{}, os.ErrNotExist
+		return run.ToolResult{}, knowledgeFileNotFoundError(name)
 	}
 	f.knowledgeReadSHA.Store(name, view.SHA256)
 	data, err := rangeDataFromReader(ctx, bytes.NewReader([]byte(view.Content)), view.Size, in.Range, f.readPreviewLimit())
@@ -629,7 +636,7 @@ func (f *FileService) grepKnowledge(ctx context.Context, s run.Snapshot, in Grep
 		}
 		if !view.Exists {
 			if !isDir {
-				return run.ToolResult{}, os.ErrNotExist
+				return run.ToolResult{}, knowledgeFileNotFoundError(candidate)
 			}
 			continue
 		}

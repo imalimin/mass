@@ -55,8 +55,10 @@ func (r *Runtime) candidates(ctx context.Context, where string, limit int, where
 			s.Lock()
 			if s.loaded {
 				if state := s.runs[v.id]; state != nil && state.view.Status == "queued" {
-					items = append(items, state.view.Snapshot)
+					snap := state.view.Snapshot
 					s.Unlock()
+					r.hydrateCompanionRunMeta(ctx, &snap)
+					items = append(items, snap)
 					continue
 				}
 			}
@@ -71,8 +73,10 @@ func (r *Runtime) candidates(ctx context.Context, where string, limit int, where
 			s.Unlock()
 			return nil, storage.ErrIntegrity
 		}
-		items = append(items, state.view.Snapshot)
+		snap := state.view.Snapshot
 		s.Unlock()
+		r.hydrateCompanionRunMeta(ctx, &snap)
+		items = append(items, snap)
 	}
 	return items, nil
 }
@@ -276,6 +280,7 @@ func (r *Runtime) Claim(ctx context.Context, snapshot run.Snapshot) (run.View, e
 	if err != nil {
 		return run.View{}, err
 	}
+	r.hydrateCompanionRunMeta(ctx, &out.Snapshot)
 	r.ScheduleStepProgress(snapshot.ActorID, snapshot.SpaceID, snapshot.SessionID, snapshot.ID)
 	return out, nil
 }

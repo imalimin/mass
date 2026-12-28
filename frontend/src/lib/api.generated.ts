@@ -1029,6 +1029,147 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/spaces/{space_id}/sessions/{session_id}/companion/policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read companion governance policy and daily ambient budget
+         * @description Returns pause state, timezone, quiet hours, and daily ambient run/token usage for a companion_primary session.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    space_id: components["schemas"]["ShortResourceID"];
+                    session_id: components["schemas"]["ShortResourceID"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Current companion governance policy and daily budget counters. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CompanionPolicy"];
+                    };
+                };
+                /** @description Request rejected or dependency unavailable. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update companion governance policy
+         * @description Toggles proactive background attention pause state or updates timezone, quiet hours, and daily ambient budget limits.
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    space_id: components["schemas"]["ShortResourceID"];
+                    session_id: components["schemas"]["ShortResourceID"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["CompanionPolicyPatch"];
+                };
+            };
+            responses: {
+                /** @description Updated companion governance policy. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CompanionPolicy"];
+                    };
+                };
+                /** @description Request rejected or dependency unavailable. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        trace?: never;
+    };
+    "/api/v1/spaces/{space_id}/sessions/{session_id}/companion/schedules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List companion schedules (read-only)
+         * @description Returns proactive schedules attached to a companion_primary session. Schedules are modified through conversation using the schedule host tool.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    space_id: components["schemas"]["ShortResourceID"];
+                    session_id: components["schemas"]["ShortResourceID"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description List of schedules for the companion_primary session. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CompanionScheduleList"];
+                    };
+                };
+                /** @description Request rejected or dependency unavailable. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/spaces/{space_id}/sessions/{session_id}/runs": {
         parameters: {
             query?: never;
@@ -2253,6 +2394,10 @@ export interface components {
             /** @enum {string} */
             status: "queued" | "running" | "waiting_input" | "succeeded" | "failed" | "cancelled";
             error?: string;
+            /** @enum {string} */
+            delivery_disposition?: "delivered" | "digest" | "silent";
+            schedule_id?: components["schemas"]["ShortResourceID"];
+            schedule_name?: string;
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
@@ -2273,6 +2418,61 @@ export interface components {
             /** Format: int64 */
             size: number;
             content: string;
+        };
+        CompanionPolicy: {
+            space_id: components["schemas"]["ShortResourceID"];
+            actor_id: string;
+            agent_id: components["schemas"]["ShortResourceID"];
+            paused: boolean;
+            timezone: string;
+            quiet_hours_start?: string;
+            quiet_hours_end?: string;
+            max_daily_ambient_runs: number;
+            /** Format: int64 */
+            max_daily_ambient_tokens: number;
+            budget_day: string;
+            used_daily_runs: number;
+            /** Format: int64 */
+            used_daily_tokens: number;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        CompanionPolicyPatch: {
+            paused?: boolean;
+            timezone?: string;
+            quiet_hours_start?: string;
+            quiet_hours_end?: string;
+            max_daily_ambient_runs?: number;
+            /** Format: int64 */
+            max_daily_ambient_tokens?: number;
+        };
+        CompanionSchedule: {
+            id: components["schemas"]["ShortResourceID"];
+            space_id: components["schemas"]["ShortResourceID"];
+            actor_id: string;
+            agent_id: components["schemas"]["ShortResourceID"];
+            primary_session_id: components["schemas"]["ShortResourceID"];
+            name: string;
+            /** @enum {string} */
+            kind: "once" | "cron" | "consolidation";
+            spec: string;
+            task_prompt: string;
+            consume_digest: boolean;
+            enabled: boolean;
+            /** Format: date-time */
+            next_fire_at?: string;
+            active_run_id?: components["schemas"]["ShortResourceID"];
+            consecutive_failures: number;
+            /** Format: date-time */
+            last_fired_at?: string;
+            last_status?: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        CompanionScheduleList: {
+            items: components["schemas"]["CompanionSchedule"][];
         };
         RuntimeArtifact: {
             /** Format: uuid */

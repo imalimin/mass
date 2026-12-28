@@ -7,7 +7,6 @@ import (
 	"errors"
 	"hash/crc64"
 	"io"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -261,8 +260,10 @@ func TestKnowledgeStoreConcurrentImplicitCASGlobAndGrep(t *testing.T) {
 		t.Fatalf("unexpected grep output: %s", grepRes.Data)
 	}
 
-	// Reading missing MEMORY.md returns os.ErrNotExist.
-	if _, err := parentFS.Read(ctx, parentSnap, ReadFileInput{Path: "$MASS_KNOWLEDGE_DIR/MEMORY.md"}); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected os.ErrNotExist for missing MEMORY.md, got %v", err)
+	// Reading missing MEMORY.md returns file_not_found with a helpful creation hint.
+	_, err = parentFS.Read(ctx, parentSnap, ReadFileInput{Path: "$MASS_KNOWLEDGE_DIR/MEMORY.md"})
+	var te *run.ToolError
+	if !errors.As(err, &te) || te.Code != "file_not_found" || !strings.Contains(te.Detail, "has not been created yet (empty); create it with write_file when needed.") {
+		t.Fatalf("expected file_not_found ToolError with detail for missing MEMORY.md, got %v", err)
 	}
 }

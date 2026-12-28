@@ -31,6 +31,8 @@ type RunnerConfig struct {
 	ToolOutputs            *resource.ToolOutputStore
 	Web                    *resource.WebService
 	BackgroundTasks        BackgroundTaskService
+	CompanionSchedules     CompanionScheduleService
+	CompanionDeliveries    CompanionDeliveryService
 	SubagentHistory        SubagentHistoryLoader
 	ToolResultLookup       func(runID, callID string) json.RawMessage
 	Credentials            Credentials
@@ -127,6 +129,12 @@ func (r *runnerAdapter) Execute(ctx context.Context, s run.Snapshot) (run.Outcom
 	if cfg.BackgroundTasks != nil && s.SessionKind != run.SessionKindBackgroundEpisode {
 		hostTools = append(hostTools, &backgroundTaskTool{service: cfg.BackgroundTasks, snapshot: s})
 	}
+	if cfg.CompanionSchedules != nil && s.SessionKind == run.SessionKindCompanionPrimary && !s.Hide {
+		hostTools = append(hostTools, &scheduleTool{service: cfg.CompanionSchedules, snapshot: s})
+	}
+	if cfg.CompanionDeliveries != nil && s.SessionKind == run.SessionKindBackgroundEpisode {
+		hostTools = append(hostTools, &deliverUpdateTool{service: cfg.CompanionDeliveries, snapshot: s})
+	}
 
 	gateCfg := gates.DefaultConfig()
 	if cfg.GatesEnabled != nil {
@@ -195,7 +203,8 @@ func loadDefinition(ctx context.Context, content *resource.ContentStore, s run.S
 }
 
 func buildRunRequest(s run.Snapshot, def run.Definition, cfg RunnerConfig) harness.RunRequest {
-	tools := make([]string, 0, len(s.Definition.Tools))
+	tools := make([]string, 0, len(s.Definition.Tools)+2)
+	hasTool := make(map[string]bool, len(s.Definition.Tools)+2)
 	for _, t := range s.Definition.Tools {
 		if t.Name == run.BackgroundTaskTool && (cfg.BackgroundTasks == nil || s.SessionKind == run.SessionKindBackgroundEpisode) {
 			continue
@@ -203,7 +212,22 @@ func buildRunRequest(s run.Snapshot, def run.Definition, cfg RunnerConfig) harne
 		if t.Name == run.AskUserTool && s.SessionKind == run.SessionKindBackgroundEpisode {
 			continue
 		}
+		if t.Name == run.ScheduleTool && (cfg.CompanionSchedules == nil || s.SessionKind != run.SessionKindCompanionPrimary || s.Hide) {
+			continue
+		}
+		if t.Name == run.DeliverUpdateTool && (cfg.CompanionDeliveries == nil || s.SessionKind != run.SessionKindBackgroundEpisode) {
+			continue
+		}
 		tools = append(tools, t.Name)
+		hasTool[t.Name] = true
+	}
+	if cfg.CompanionSchedules != nil && s.SessionKind == run.SessionKindCompanionPrimary && !s.Hide && !hasTool[run.ScheduleTool] {
+		tools = append(tools, run.ScheduleTool)
+		hasTool[run.ScheduleTool] = true
+	}
+	if cfg.CompanionDeliveries != nil && s.SessionKind == run.SessionKindBackgroundEpisode && !hasTool[run.DeliverUpdateTool] {
+		tools = append(tools, run.DeliverUpdateTool)
+		hasTool[run.DeliverUpdateTool] = true
 	}
 	skills := make([]harness.SkillMeta, 0, len(def.Skills))
 	for _, sk := range def.Skills {
@@ -271,12 +295,16 @@ func buildRunRequest(s run.Snapshot, def run.Definition, cfg RunnerConfig) harne
 	if cfg.Knowledge != nil && hasAnyFileTool(tools) {
 		platformPrompt += knowledgePlatformGuidance
 	}
+	systemPrompt := def.Instructions
+	if isCompanionFamily(s) {
+		systemPrompt += companionSystemPromptGuidance
+	}
 
 	return harness.RunRequest{
 		SessionID:      s.SessionID,
 		RunID:          s.ID,
 		PlatformPrompt: platformPrompt,
-		SystemPrompt:   def.Instructions,
+		SystemPrompt:   systemPrompt,
 		Skills:         skills,
 		Subagents:      subagents,
 		Tools:          tools,
@@ -302,6 +330,33 @@ func buildRunRequest(s run.Snapshot, def run.Definition, cfg RunnerConfig) harne
 }
 
 const knowledgePlatformGuidance = "\n\nPersistent session knowledge: Two fixed Markdown files are shared between this conversation and any background tasks via file tools only (not accessible in run_command): \"$MASS_KNOWLEDGE_DIR/MEMORY.md\" (max 8 KiB, high-priority user preferences, hard constraints, and key index automatically kept synced across turns and context compaction) and \"$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md\" (max 1 MiB, longer research notes and reference material loaded on demand with read_file or grep). Update MEMORY.md concisely with edit_file when durable preferences, rules, or decisions emerge (always read_file before overwriting an existing file with write_file), and store longer notes in KNOWLEDGE.md. Only MEMORY.md and KNOWLEDGE.md exist under $MASS_KNOWLEDGE_DIR."
+
+const companionSystemPromptGuidance = `
+
+---
+[Companion Mode Memory, Knowledge & Rhythm Guidelines]
+If the Agent instructions above already define domain-specific sections or maintenance rules for $MASS_KNOWLEDGE_DIR/MEMORY.md or $MASS_KNOWLEDGE_DIR/KNOWLEDGE.md, follow those instructions first; otherwise follow the default companion structure below:
+
+1. Core Memory ($MASS_KNOWLEDGE_DIR/MEMORY.md, <= 8 KiB, always kept synced):
+   - ## User Profile: user role, timezone/schedule, communication and briefing preferences.
+   - ## Focus Topics: 3-5 ongoing projects or topics being tracked.
+   - ## Active Reminders: concise upcoming deadlines and commitments (prune once completed).
+
+2. Shared Knowledge ($MASS_KNOWLEDGE_DIR/KNOWLEDGE.md, <= 1 MiB, loaded on demand):
+   - ## Agenda: prioritized queue of idle exploration or follow-up items.
+   - ## Research Notes: deeper topic research notes, references, and findings.
+   - ## Daily Log: concise log of recent background actions and verified outcomes.
+
+3. Proactive Rhythms & Attention Hygiene:
+   - In the companion primary conversation, use the schedule tool (list/create/update/delete) whenever the user asks to inspect, add, modify, pause, or remove any reminder, cron rhythm, or consolidation schedule.
+   - In autonomous scheduled background runs, respect the user's attention: exit quietly with deliver_update(level="silent") when nothing new warrants action; fold non-urgent findings into deliver_update(level="digest"); use level="normal" for briefings or notable updates, and reserve level="urgent" strictly for time-critical alerts.`
+
+func isCompanionFamily(s run.Snapshot) bool {
+	if s.SessionKind == run.SessionKindCompanionPrimary {
+		return true
+	}
+	return s.SessionKind == run.SessionKindBackgroundEpisode && s.ParentSessionKind == run.SessionKindCompanionPrimary
+}
 
 func hasAnyFileTool(tools []string) bool {
 	for _, name := range tools {

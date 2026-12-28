@@ -15,6 +15,7 @@ import (
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/journal"
+	"github.com/imalimin/mass/internal/notify"
 	"github.com/imalimin/mass/internal/resource"
 )
 
@@ -41,6 +42,8 @@ type SpawnEpisodeInput struct {
 	Task          string `json:"task"`
 	Subagent      string `json:"subagent,omitempty"`
 	CopyWorkspace bool   `json:"copy_workspace,omitempty"`
+	ScheduleID    string `json:"-"`
+	ConsumeDigest bool   `json:"-"`
 }
 
 type companionRepo interface {
@@ -48,6 +51,17 @@ type companionRepo interface {
 	ActiveEpisodeCount(ctx context.Context, space, parentSessionID string) (int, error)
 	ListEpisodes(ctx context.Context, actor, space, parentSessionID string, limit int) ([]run.EpisodeView, error)
 	EpisodeBelongsToParent(ctx context.Context, space, parentSessionID, episodeRunID string) (bool, error)
+}
+
+type companionGovernanceRepo interface {
+	EnsureCompanionInitialized(ctx context.Context, space, actor, agentID, primarySessionID string) (run.CompanionPolicy, error)
+	GetCompanionPolicy(ctx context.Context, actor, space, sessionID string) (run.CompanionPolicy, error)
+	PatchCompanionPolicy(ctx context.Context, actor, space, sessionID string, patch run.CompanionPolicyPatch) (run.CompanionPolicy, error)
+	ListCompanionSchedules(ctx context.Context, actor, space, primarySessionID string) ([]run.CompanionSchedule, error)
+	CreateCompanionSchedule(ctx context.Context, actor, space, primarySessionID string, in run.CompanionScheduleCreateInput) (run.CompanionSchedule, error)
+	UpdateCompanionSchedule(ctx context.Context, actor, space, primarySessionID, scheduleID string, patch run.CompanionSchedulePatch) (run.CompanionSchedule, error)
+	DeleteCompanionSchedule(ctx context.Context, actor, space, primarySessionID, scheduleID string) error
+	DeliverUpdate(ctx context.Context, snap run.Snapshot, in run.DeliverUpdateInput, emailSender notify.EmailSender, lookupEmail func(context.Context, string) (string, error)) (run.DeliverUpdateResult, error)
 }
 
 // GetOrCreateCompanionSession idempotently retrieves or creates the unique
@@ -72,7 +86,14 @@ func (s *Service) GetOrCreateCompanionSession(ctx context.Context, actor, space 
 	if existingID, found, err := crepo.FindCompanionPrimarySession(ctx, actor, space, in.AgentID); err != nil {
 		return run.Session{}, err
 	} else if found {
-		return s.Repo.RuntimeSession(ctx, actor, space, existingID)
+		sess, err := s.Repo.RuntimeSession(ctx, actor, space, existingID)
+		if err != nil {
+			return run.Session{}, err
+		}
+		if gov, ok := s.Repo.(companionGovernanceRepo); ok {
+			_, _ = gov.EnsureCompanionInitialized(ctx, space, actor, in.AgentID, sess.ID)
+		}
+		return sess, nil
 	}
 
 	createIn := CreateInput{
@@ -83,7 +104,89 @@ func (s *Service) GetOrCreateCompanionSession(ctx context.Context, actor, space 
 		Title:              in.Title,
 		Kind:               run.SessionKindCompanionPrimary,
 	}
-	return s.Create(ctx, actor, space, createIn)
+	sess, err := s.Create(ctx, actor, space, createIn)
+	if err != nil {
+		return run.Session{}, err
+	}
+	if gov, ok := s.Repo.(companionGovernanceRepo); ok {
+		_, _ = gov.EnsureCompanionInitialized(ctx, space, actor, in.AgentID, sess.ID)
+	}
+	return sess, nil
+}
+
+// GetCompanionPolicy returns the governance policy and daily ambient budget
+// for a companion_primary session.
+func (s *Service) GetCompanionPolicy(ctx context.Context, actor, space, sessionID string) (run.CompanionPolicy, error) {
+	gov, ok := s.Repo.(companionGovernanceRepo)
+	if !ok {
+		return run.CompanionPolicy{}, run.ErrUnavailable
+	}
+	return gov.GetCompanionPolicy(ctx, actor, space, sessionID)
+}
+
+// PatchCompanionPolicy updates mutable fields of a companion_primary session's policy.
+func (s *Service) PatchCompanionPolicy(ctx context.Context, actor, space, sessionID string, patch run.CompanionPolicyPatch) (run.CompanionPolicy, error) {
+	gov, ok := s.Repo.(companionGovernanceRepo)
+	if !ok {
+		return run.CompanionPolicy{}, run.ErrUnavailable
+	}
+	return gov.PatchCompanionPolicy(ctx, actor, space, sessionID, patch)
+}
+
+// ListCompanionSchedules lists schedules owned by a companion_primary session.
+func (s *Service) ListCompanionSchedules(ctx context.Context, actor, space, primarySessionID string) ([]run.CompanionSchedule, error) {
+	gov, ok := s.Repo.(companionGovernanceRepo)
+	if !ok {
+		return []run.CompanionSchedule{}, nil
+	}
+	return gov.ListCompanionSchedules(ctx, actor, space, primarySessionID)
+}
+
+// CreateCompanionSchedule creates a schedule on a companion_primary session.
+func (s *Service) CreateCompanionSchedule(ctx context.Context, actor, space, primarySessionID string, in run.CompanionScheduleCreateInput) (run.CompanionSchedule, error) {
+	gov, ok := s.Repo.(companionGovernanceRepo)
+	if !ok {
+		return run.CompanionSchedule{}, run.ErrUnavailable
+	}
+	return gov.CreateCompanionSchedule(ctx, actor, space, primarySessionID, in)
+}
+
+// UpdateCompanionSchedule updates an existing schedule on a companion_primary session.
+func (s *Service) UpdateCompanionSchedule(ctx context.Context, actor, space, primarySessionID, scheduleID string, patch run.CompanionSchedulePatch) (run.CompanionSchedule, error) {
+	gov, ok := s.Repo.(companionGovernanceRepo)
+	if !ok {
+		return run.CompanionSchedule{}, run.ErrUnavailable
+	}
+	return gov.UpdateCompanionSchedule(ctx, actor, space, primarySessionID, scheduleID, patch)
+}
+
+// DeleteCompanionSchedule deletes a schedule on a companion_primary session.
+func (s *Service) DeleteCompanionSchedule(ctx context.Context, actor, space, primarySessionID, scheduleID string) error {
+	gov, ok := s.Repo.(companionGovernanceRepo)
+	if !ok {
+		return run.ErrUnavailable
+	}
+	return gov.DeleteCompanionSchedule(ctx, actor, space, primarySessionID, scheduleID)
+}
+
+// DeliverUpdate routes a background_episode delivery through the 4-level
+// anti-noise gate (urgent/normal/digest/silent) and topic cooldown table.
+func (s *Service) DeliverUpdate(ctx context.Context, snap run.Snapshot, in run.DeliverUpdateInput) (run.DeliverUpdateResult, error) {
+	gov, ok := s.Repo.(companionGovernanceRepo)
+	if !ok {
+		return run.DeliverUpdateResult{}, run.ErrUnavailable
+	}
+	var lookupEmail func(context.Context, string) (string, error)
+	if s.Identity != nil {
+		lookupEmail = func(ctx context.Context, actorID string) (string, error) {
+			u, err := s.Identity.UserByID(ctx, actorID)
+			if err != nil {
+				return "", err
+			}
+			return u.Email, nil
+		}
+	}
+	return gov.DeliverUpdate(ctx, snap, in, s.EmailSender, lookupEmail)
 }
 
 // ListEpisodes returns background episodes spawned by parentSessionID.
@@ -111,7 +214,9 @@ func (s *Service) CancelEpisode(ctx context.Context, actor, space, parentSession
 	return s.Repo.CancelRuntimeRun(ctx, actor, space, episodeRunID)
 }
 
-const backgroundEpisodePlatformSuffix = "\n\n[Background Task Execution Mode] You are executing an asynchronous background task in an isolated session on behalf of the parent conversation. You cannot ask the user interactive questions. Complete the task thoroughly and return a clear, concise final Markdown report containing your verified findings, exact numbers, and any artifact paths. Your final response will be delivered automatically back to the parent conversation."
+const backgroundEpisodePlatformSuffix = "\n\n[Background Task Execution Mode] You are executing an asynchronous background task in an isolated session on behalf of the parent conversation. You cannot ask the user interactive questions. Complete the task thoroughly and return a clear, concise final Markdown report containing your verified findings, exact numbers, and any artifact paths. Your final response will be delivered automatically back to the parent conversation (or you may call deliver_update explicitly to control urgency/cooldown)."
+
+const scheduledEpisodePlatformSuffix = "\n\n[Scheduled Background Mode] You were woken autonomously by a companion schedule on behalf of the companion primary conversation. You cannot ask the user interactive questions. Be respectful of the user's attention: use deliver_update to choose the right channel — call deliver_update(level=\"silent\") if there is nothing actionable, deliver_update(level=\"digest\") for non-urgent findings to fold into the next briefing, deliver_update(level=\"normal\") for important updates/briefings, or deliver_update(level=\"urgent\") only for truly time-critical alerts. If you finish without calling deliver_update, this scheduled run stays silent by default."
 
 // SpawnBackgroundEpisode creates an isolated hidden background_episode session
 // and enqueues its ambient-lane Run on behalf of parentSessionID.
@@ -203,13 +308,17 @@ func (s *Service) SpawnBackgroundEpisode(ctx context.Context, actor, space, pare
 	// Prune foreground-only / recursive tools from background_episode.
 	pruned := make([]run.ToolSpec, 0, len(epDef.Tools))
 	for _, t := range epDef.Tools {
-		if t.Name == run.BackgroundTaskTool || t.Name == run.AskUserTool {
+		if t.Name == run.BackgroundTaskTool || t.Name == run.AskUserTool || t.Name == run.ScheduleTool {
 			continue
 		}
 		pruned = append(pruned, t)
 	}
 	epDef.Tools = pruned
-	epDef.Platform = epDef.Platform + backgroundEpisodePlatformSuffix
+	if in.ScheduleID != "" {
+		epDef.Platform = epDef.Platform + scheduledEpisodePlatformSuffix
+	} else {
+		epDef.Platform = epDef.Platform + backgroundEpisodePlatformSuffix
+	}
 
 	runDef := cloneRunDefinition(epDef)
 	if err := s.validateRunModelAndTools(ctx, actor, space, epSourceSpace, &runDef); err != nil {
@@ -306,6 +415,9 @@ func (s *Service) SpawnBackgroundEpisode(ctx context.Context, actor, space, pare
 		Lane:                      run.RunLaneAmbient,
 		SessionKind:               run.SessionKindBackgroundEpisode,
 		ParentSessionID:           parentSessionID,
+		ParentSessionKind:         run.NormalizeSessionKind(parent.Kind),
+		ScheduleID:                in.ScheduleID,
+		ConsumeDigest:             in.ConsumeDigest,
 		CreatedAt:                 now,
 	}
 	runEvent := journal.New(actor, "run.created", runID, journal.RunData{Snapshot: &snapshot})

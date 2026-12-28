@@ -366,9 +366,11 @@ func (r *Runtime) ListEpisodes(ctx context.Context, actor, space, parentSessionI
 	}
 	rows, err := r.DB.DB.QueryContext(ctx,
 		`SELECT s.id, COALESCE(s.parent_session_id,''), r.id, COALESCE(s.title,''),
-		        r.status, r.error_code, s.created_at, r.started_at, r.finished_at, s.updated_at
+		        r.status, r.error_code, COALESCE(r.delivery_disposition,''), COALESCE(r.schedule_id,''), COALESCE(cs.name,''),
+		        s.created_at, r.started_at, r.finished_at, s.updated_at
 		 FROM sessions s
 		 JOIN runs r ON r.session_id = s.id
+		 LEFT JOIN companion_schedules cs ON cs.id = r.schedule_id
 		 WHERE s.space_id=? AND s.parent_session_id=? AND s.kind=?
 		 ORDER BY s.updated_at DESC, s.id DESC
 		 LIMIT ?`,
@@ -384,7 +386,8 @@ func (r *Runtime) ListEpisodes(ctx context.Context, actor, space, parentSessionI
 		var started, finished sql.NullTime
 		if err := rows.Scan(
 			&item.SessionID, &item.ParentSessionID, &item.RunID, &item.Title,
-			&item.Status, &item.Error, &item.CreatedAt, &started, &finished, &item.UpdatedAt,
+			&item.Status, &item.Error, &item.DeliveryDisposition, &item.ScheduleID, &item.ScheduleName,
+			&item.CreatedAt, &started, &finished, &item.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -734,12 +737,28 @@ func (r *Runtime) flushPendingDeliveriesLocked(ctx context.Context, s *conversat
 }
 
 // AutoDeliverEpisode runs deterministic Stage 1 completion delivery for a
-// background_episode run. Manual cancellation is intentionally silent.
+// background_episode run. Explicit deliver_update calls take precedence;
+// scheduled episodes (schedule_id != "") default to silent when deliver_update
+// was not invoked; manual cancellation is always silent.
 func (r *Runtime) AutoDeliverEpisode(ctx context.Context, snap run.Snapshot, status, errCode string) error {
 	if snap.SessionKind != run.SessionKindBackgroundEpisode || snap.ParentSessionID == "" {
 		return nil
 	}
 	if status == "cancelled" {
+		return nil
+	}
+	disp, schedID, metaErr := r.runCompanionMeta(ctx, snap.ID)
+	if metaErr == nil {
+		if disp != "" {
+			// Episode already explicitly decided its delivery via deliver_update.
+			return nil
+		}
+		if schedID != "" || snap.ScheduleID != "" {
+			// Scheduled episodes stay silent by default if they never called deliver_update.
+			_ = r.setRunDeliveryDisposition(ctx, snap.ID, run.DeliveryDispositionSilent, false)
+			return nil
+		}
+	} else if snap.ScheduleID != "" {
 		return nil
 	}
 
@@ -836,6 +855,9 @@ func (r *Runtime) AutoDeliverEpisode(ctx context.Context, snap run.Snapshot, sta
 	deliverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	_, err = r.DeliverToParent(deliverCtx, snap.SpaceID, snap.ParentSessionID, delivery, "episode:"+snap.ID)
+	if err == nil {
+		_ = r.setRunDeliveryDisposition(deliverCtx, snap.ID, run.DeliveryDispositionDelivered, false)
+	}
 	return err
 }
 

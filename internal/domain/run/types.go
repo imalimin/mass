@@ -307,12 +307,15 @@ type Snapshot struct {
 	InteractionTimeoutSeconds int         `json:"interaction_timeout_seconds,omitempty"`
 	CreatedAt                 time.Time   `json:"created_at"`
 
-	WorkspaceCleanup bool   `json:"workspace_cleanup,omitempty"`
-	Lane             string `json:"lane,omitempty"`
-	SessionKind      string `json:"session_kind,omitempty"`
-	ParentSessionID  string `json:"parent_session_id,omitempty"`
-	Hide             bool   `json:"-"`
-	StepsCompleted   int    `json:"-"`
+	WorkspaceCleanup  bool   `json:"workspace_cleanup,omitempty"`
+	Lane              string `json:"lane,omitempty"`
+	SessionKind       string `json:"session_kind,omitempty"`
+	ParentSessionID   string `json:"parent_session_id,omitempty"`
+	ParentSessionKind string `json:"parent_session_kind,omitempty"`
+	ScheduleID        string `json:"schedule_id,omitempty"`
+	ConsumeDigest     bool   `json:"consume_digest,omitempty"`
+	Hide              bool   `json:"-"`
+	StepsCompleted    int    `json:"-"`
 }
 
 func CheckWorkspaceSubmission(workspaceError string, cleanup bool) error {
@@ -460,16 +463,19 @@ type HandoffCapsule struct {
 }
 
 type EpisodeView struct {
-	SessionID       string     `json:"session_id"`
-	ParentSessionID string     `json:"parent_session_id"`
-	RunID           string     `json:"run_id"`
-	Title           string     `json:"title"`
-	Status          string     `json:"status"`
-	Error           string     `json:"error,omitempty"`
-	CreatedAt       time.Time  `json:"created_at"`
-	StartedAt       *time.Time `json:"started_at,omitempty"`
-	FinishedAt      *time.Time `json:"finished_at,omitempty"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	SessionID           string     `json:"session_id"`
+	ParentSessionID     string     `json:"parent_session_id"`
+	RunID               string     `json:"run_id"`
+	Title               string     `json:"title"`
+	Status              string     `json:"status"`
+	Error               string     `json:"error,omitempty"`
+	DeliveryDisposition string     `json:"delivery_disposition,omitempty"`
+	ScheduleID          string     `json:"schedule_id,omitempty"`
+	ScheduleName        string     `json:"schedule_name,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+	StartedAt           *time.Time `json:"started_at,omitempty"`
+	FinishedAt          *time.Time `json:"finished_at,omitempty"`
+	UpdatedAt           time.Time  `json:"updated_at"`
 }
 type SpilledOutput struct {
 	Field            string `json:"field"`

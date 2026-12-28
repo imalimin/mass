@@ -5,6 +5,8 @@ import { APIError, request, type Schema } from '../../lib/api'
 
 type WorkspaceScope = { space: string; sessionID: string }
 type Episode = Schema['EpisodeView']
+type CompanionPolicy = Schema['CompanionPolicy']
+type CompanionSchedule = Schema['CompanionSchedule']
 
 const SafeMarkdown = lazy(() => import('../debug/SafeMarkdown'))
 const Trace = lazy(() => import('../debug/Trace'))
@@ -17,7 +19,42 @@ const episodeStatusLabels: Record<string, string> = {
   failed: '失败',
   cancelled: '已取消',
 }
+const dispositionLabels: Record<string, string> = {
+  delivered: '已推送主会话',
+  digest: '已攒入简报',
+  silent: '静默巡检',
+}
+const scheduleKindLabels: Record<string, string> = {
+  once: '一次性',
+  cron: '定时',
+  consolidation: '夜间整固',
+}
+const scheduleLastStatusLabels: Record<string, string> = {
+  succeeded: '成功',
+  failed: '失败',
+  running: '执行中',
+  circuit_tripped: '已熔断',
+  skipped_overlap: '上次未结束跳过',
+  skipped_paused: '暂停跳过',
+  skipped_budget_runs: '次数预算达上限',
+  skipped_budget_tokens: 'Token预算达上限',
+  skipped_idle: '无新对话跳过',
+  permission_revoked: '权限已撤销',
+}
 const isEpisodeActive = (status: string) => status === 'queued' || status === 'running' || status === 'waiting_input'
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`
+  return String(n)
+}
+
+function formatScheduleTime(iso?: string): string {
+  if (!iso) return '—'
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  return date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+}
 
 const workspaceDownloadURL = ({ space, sessionID }: WorkspaceScope) =>
   `/api/v1/spaces/${encodeURIComponent(space)}/sessions/${encodeURIComponent(sessionID)}/workspace/download`
@@ -199,6 +236,14 @@ function EpisodesList({ scope, isCompanion }: { scope: WorkspaceScope; isCompani
             {episodeStatusLabels[item.status] ?? item.status}
           </span>
         </div>
+        {(item.delivery_disposition || item.schedule_name) && <div className="episode-meta-tags">
+          {item.delivery_disposition && <span className="episode-tag" data-disposition={item.delivery_disposition}>
+            {dispositionLabels[item.delivery_disposition] ?? item.delivery_disposition}
+          </span>}
+          {item.schedule_name && <span className="episode-tag is-schedule" title={`定时计划：${item.schedule_name}`}>
+            <Icon name="clock" size={11} />{item.schedule_name}
+          </span>}
+        </div>}
         {item.error && <p className="episode-error">{item.error}</p>}
         <div className="episode-actions">
           <button type="button" className="text-link episode-action-btn" onClick={() => setInspecting(item)}>
@@ -307,9 +352,99 @@ function KnowledgePreview({ scope, file, hidden, close }: { scope: WorkspaceScop
   </section>
 }
 
+function CompanionStatusBar({ scope }: { scope: WorkspaceScope }) {
+  const client = useQueryClient()
+  const policyQuery = useQuery({
+    queryKey: ['private', scope.space, scope.sessionID, 'companion-policy'],
+    queryFn: ({ signal }) => request<CompanionPolicy>(
+      `/spaces/${scope.space}/sessions/${scope.sessionID}/companion/policy`, 'GET', undefined, signal),
+    enabled: !!scope.sessionID,
+    refetchOnWindowFocus: false,
+    refetchIntervalInBackground: false,
+    refetchInterval: 15000,
+    retry: false,
+  })
+  const togglePause = useMutation({
+    mutationFn: (paused: boolean) => request<CompanionPolicy>(
+      `/spaces/${scope.space}/sessions/${scope.sessionID}/companion/policy`, 'PATCH', { paused }),
+    onSuccess: updated => {
+      client.setQueryData(['private', scope.space, scope.sessionID, 'companion-policy'], updated)
+    },
+  })
+  if (policyQuery.isError || !policyQuery.data) return null
+  const p = policyQuery.data
+  const runRatio = p.max_daily_ambient_runs > 0 ? Math.min(100, Math.round((p.used_daily_runs / p.max_daily_ambient_runs) * 100)) : 0
+  const tokenRatio = p.max_daily_ambient_tokens > 0 ? Math.min(100, Math.round((p.used_daily_tokens / p.max_daily_ambient_tokens) * 100)) : 0
+  const barRatio = Math.max(runRatio, tokenRatio)
+  return <div className="companion-status-bar" data-paused={p.paused ? 'true' : 'false'}>
+    <div className="companion-status-row">
+      <span className="companion-status-label">
+        <span className="companion-status-dot" aria-hidden="true" />
+        <span>主动注意力</span>
+        <span className="companion-status-text">{p.paused ? '已暂停' : '运行中'}</span>
+      </span>
+      <button type="button" role="switch" className="companion-switch"
+        aria-checked={!p.paused}
+        aria-label={p.paused ? '开启主动注意力' : '暂停主动注意力'}
+        title={p.paused ? '点击开启后台主动注意力' : '点击暂停后台主动注意力'}
+        disabled={togglePause.isPending}
+        onClick={() => togglePause.mutate(!p.paused)}>
+        <span className="companion-switch-thumb" aria-hidden="true" />
+      </button>
+    </div>
+    <div className="companion-budget-row" title={`统计自然日 ${p.budget_day} (${p.timezone})`}>
+      <span>次数 {p.used_daily_runs}/{p.max_daily_ambient_runs}</span>
+      <span>Token {formatCompactTokens(p.used_daily_tokens)}/{formatCompactTokens(p.max_daily_ambient_tokens)}</span>
+    </div>
+    <div className="companion-budget-track" aria-hidden="true">
+      <span className="companion-budget-fill" style={{ width: `${barRatio}%` }} />
+    </div>
+  </div>
+}
+
+function SchedulesList({ scope, visible }: { scope: WorkspaceScope; visible: boolean }) {
+  const query = useQuery({
+    queryKey: ['private', scope.space, scope.sessionID, 'companion-schedules'],
+    queryFn: ({ signal }) => request<Schema['CompanionScheduleList']>(
+      `/spaces/${scope.space}/sessions/${scope.sessionID}/companion/schedules`, 'GET', undefined, signal),
+    enabled: visible && !!scope.sessionID,
+    refetchOnWindowFocus: false,
+    refetchIntervalInBackground: false,
+    refetchInterval: 15000,
+    retry: false,
+  })
+  if (!scope.sessionID) return <p className="muted">会话开始后可查看计划。</p>
+  if (query.isError) return <p role="alert">{query.error.message}</p>
+  if (query.isPending) return <p role="status">正在读取计划…</p>
+  const items: CompanionSchedule[] = query.data?.items ?? []
+  if (items.length === 0) return <p className="muted">暂无定时计划。可直接在对话中让 Agent 创建提醒或周期任务。</p>
+  return <ul className="schedule-list">
+    {items.map(item => {
+      const tripped = item.last_status === 'circuit_tripped' || item.consecutive_failures >= 3
+      const stateKey = tripped ? 'tripped' : item.enabled ? 'enabled' : 'disabled'
+      const stateLabel = tripped ? '已熔断' : item.enabled ? '启用中' : '已暂停'
+      return <li key={item.id} className="schedule-card" data-state={stateKey}>
+        <div className="schedule-card-head">
+          <strong title={item.name}>{item.name}</strong>
+          <span className="schedule-state" data-state={stateKey}>{stateLabel}</span>
+        </div>
+        <div className="schedule-card-meta">
+          <span className="schedule-chip">{scheduleKindLabels[item.kind] ?? item.kind}</span>
+          <code className="schedule-spec" title={item.spec}>{item.spec}</code>
+          {item.consume_digest && <span className="schedule-chip is-digest">汇总简报</span>}
+        </div>
+        <div className="schedule-card-foot">
+          <span>下次：{item.enabled ? formatScheduleTime(item.next_fire_at) : '—'}</span>
+          {item.last_status && <span>最近：{scheduleLastStatusLabels[item.last_status] ?? item.last_status}</span>}
+        </div>
+      </li>
+    })}
+  </ul>
+}
+
 function WorkspacePanes({ scope, isCompanion, id, open }: { scope: WorkspaceScope; isCompanion: boolean; id: string; open: boolean }) {
   const client = useQueryClient()
-  const [tab, setTab] = useState<'files' | 'episodes' | 'knowledge'>('files')
+  const [tab, setTab] = useState<'files' | 'episodes' | 'knowledge' | 'schedules'>('files')
   const [selected, select] = useState('')
   const [selectedKnowledge, selectKnowledge] = useState<KnowledgeFileName | ''>('')
   const [expanded, setExpanded] = useState(() => new Set<string>())
@@ -331,43 +466,51 @@ function WorkspacePanes({ scope, isCompanion, id, open }: { scope: WorkspaceScop
   const activeCount = (episodesSummary.data?.items ?? []).filter(item => isEpisodeActive(item.status)).length
   const totalEpisodes = episodesSummary.data?.items?.length ?? 0
   const rootItemCount = rootEntry.isSuccess && rootEntry.data.directory ? rootEntry.data.entries.length : null
-  const subbarMeta = tab === 'files'
+  const activeTab = !isCompanion && tab === 'schedules' ? 'files' : tab
+  const subbarMeta = activeTab === 'files'
     ? (!scope.sessionID ? '工作区'
       : rootItemCount === null ? '工作区根目录'
       : rootItemCount === 0 ? '根目录 · 空'
       : `根目录 · ${rootItemCount} 项`)
-    : tab === 'episodes'
+    : activeTab === 'episodes'
       ? (!scope.sessionID ? '后台任务'
         : activeCount > 0 ? `${activeCount} 运行中 · 共 ${totalEpisodes} 项`
         : totalEpisodes > 0 ? `共 ${totalEpisodes} 项记录`
         : '暂无记录')
-      : 'Agent 维护 · 只读'
+      : activeTab === 'schedules'
+        ? '对话中调整 · 只读'
+        : 'Agent 维护 · 只读'
   const toggle = (path: string) => setExpanded(previous => {
     const next = new Set(previous)
     if (!next.delete(path)) next.add(path)
     return next
   })
   return <>
-    {selected && tab === 'files' && <WorkspacePreview key={selected} scope={scope} path={selected} hidden={!open} close={() => {
+    {selected && activeTab === 'files' && <WorkspacePreview key={selected} scope={scope} path={selected} hidden={!open} close={() => {
       select('')
       requestAnimationFrame(() => selectedTrigger.current?.focus({ preventScroll: true }))
     }} />}
-    {selectedKnowledge && tab === 'knowledge' && <KnowledgePreview key={selectedKnowledge} scope={scope} file={selectedKnowledge} hidden={!open} close={() => {
+    {selectedKnowledge && activeTab === 'knowledge' && <KnowledgePreview key={selectedKnowledge} scope={scope} file={selectedKnowledge} hidden={!open} close={() => {
       selectKnowledge('')
       requestAnimationFrame(() => knowledgeTrigger.current?.focus({ preventScroll: true }))
     }} />}
-    <aside className="workspace-tree" id={id} aria-label="工作区、记忆与后台任务" hidden={!open}>
+    <aside className="workspace-tree" id={id} aria-label={isCompanion ? '伴随控制台' : '工作区、记忆与后台任务'} hidden={!open}>
+      {isCompanion && scope.sessionID && <CompanionStatusBar scope={scope} />}
       <header className="workspace-tabs-header">
-        <div className="workspace-tabs" role="tablist" aria-label="工作区视图">
-          <button type="button" role="tab" aria-selected={tab === 'files'} className={tab === 'files' ? 'is-active' : ''}
+        <div className={isCompanion ? 'workspace-tabs has-four' : 'workspace-tabs'} role="tablist" aria-label="工作区视图">
+          <button type="button" role="tab" aria-selected={activeTab === 'files'} className={activeTab === 'files' ? 'is-active' : ''}
             onClick={() => setTab('files')}>
             <Icon name="folder" size={14} /><span>文件</span>
           </button>
-          <button type="button" role="tab" aria-selected={tab === 'knowledge'} className={tab === 'knowledge' ? 'is-active' : ''}
+          <button type="button" role="tab" aria-selected={activeTab === 'knowledge'} className={activeTab === 'knowledge' ? 'is-active' : ''}
             onClick={() => setTab('knowledge')}>
             <Icon name="database" size={14} /><span>记忆</span>
           </button>
-          <button type="button" role="tab" aria-selected={tab === 'episodes'} className={tab === 'episodes' ? 'is-active' : ''}
+          {isCompanion && <button type="button" role="tab" aria-selected={activeTab === 'schedules'} className={activeTab === 'schedules' ? 'is-active' : ''}
+            onClick={() => setTab('schedules')}>
+            <Icon name="clock" size={14} /><span>计划</span>
+          </button>}
+          <button type="button" role="tab" aria-selected={activeTab === 'episodes'} className={activeTab === 'episodes' ? 'is-active' : ''}
             onClick={() => setTab('episodes')}>
             <Icon name="layers" size={14} /><span>后台</span>
             {activeCount > 0 && <span className="workspace-tab-dot" aria-label={`${activeCount} 个运行中`} />}
@@ -376,24 +519,31 @@ function WorkspacePanes({ scope, isCompanion, id, open }: { scope: WorkspaceScop
       </header>
       <div className="workspace-subbar">
         <span className="workspace-subbar-meta">{subbarMeta}</span>
-        {tab === 'files' && scope.sessionID && <a className="workspace-download-link" href={workspaceDownloadURL(scope)} download
+        {activeTab === 'files' && scope.sessionID && <a className="workspace-download-link" href={workspaceDownloadURL(scope)} download
           aria-label="下载工作区" title="打包下载整个工作区 (.zip)">
           <Icon name="download" size={13} />下载 ZIP
         </a>}
-        {tab === 'knowledge' && scope.sessionID && <button type="button" className="workspace-download-link"
+        {activeTab === 'knowledge' && scope.sessionID && <button type="button" className="workspace-download-link"
           aria-label="刷新记忆文件" title="刷新记忆与共享知识"
           onClick={() => void client.invalidateQueries({ queryKey: ['private', scope.space, scope.sessionID, 'knowledge'] })}>
           <Icon name="refresh" size={13} />刷新
         </button>}
+        {activeTab === 'schedules' && scope.sessionID && <button type="button" className="workspace-download-link"
+          aria-label="刷新计划列表" title="刷新定时计划"
+          onClick={() => void client.invalidateQueries({ queryKey: ['private', scope.space, scope.sessionID, 'companion-schedules'] })}>
+          <Icon name="refresh" size={13} />刷新
+        </button>}
       </div>
       <div className="workspace-pane-body">
-        {tab === 'files'
+        {activeTab === 'files'
           ? (scope.sessionID ? <WorkspaceDirectory scope={scope} path="." visible={open} expanded={expanded} toggle={toggle}
             selected={selected} select={(path, trigger) => { selectedTrigger.current = trigger; select(path) }} /> : <p className="muted">会话开始后可查看文件。</p>)
-          : tab === 'knowledge'
-            ? (scope.sessionID ? <KnowledgeDirectory scope={scope} visible={open && tab === 'knowledge'} selected={selectedKnowledge}
+          : activeTab === 'knowledge'
+            ? (scope.sessionID ? <KnowledgeDirectory scope={scope} visible={open && activeTab === 'knowledge'} selected={selectedKnowledge}
               select={(name, trigger) => { knowledgeTrigger.current = trigger; selectKnowledge(name) }} /> : <p className="muted">会话开始后可查看记忆文件。</p>)
-            : <EpisodesList scope={scope} isCompanion={isCompanion} />}
+            : activeTab === 'schedules'
+              ? <SchedulesList scope={scope} visible={open && activeTab === 'schedules'} />
+              : <EpisodesList scope={scope} isCompanion={isCompanion} />}
       </div>
     </aside>
   </>

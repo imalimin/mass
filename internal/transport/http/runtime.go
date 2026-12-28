@@ -323,6 +323,34 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		writeJSON(w, 200, view)
 		return nil
 	})
+	registerBearerWithTimeout("GET "+base+"/sessions/{session_id}/companion/policy", sessionReadTimeout, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		policy, err := svc.GetCompanionPolicy(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("session_id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, policy)
+		return nil
+	})
+	registerBearer("PATCH "+base+"/sessions/{session_id}/companion/policy", func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		var patch run.CompanionPolicyPatch
+		if err := decodeBody(w, r, &patch); err != nil {
+			return err
+		}
+		policy, err := svc.PatchCompanionPolicy(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("session_id"), patch)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, policy)
+		return nil
+	})
+	registerBearerWithTimeout("GET "+base+"/sessions/{session_id}/companion/schedules", sessionReadTimeout, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		items, err := svc.ListCompanionSchedules(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("session_id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, map[string]any{"items": items})
+		return nil
+	})
 	registerBearerWithTimeout("GET "+base+"/sessions/{session_id}", sessionReadTimeout, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		v, err := svc.Repo.RuntimeSession(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("session_id"))
 		if err != nil {

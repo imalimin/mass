@@ -18,6 +18,7 @@ import (
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
 	"github.com/imalimin/mass/internal/journal"
+	"github.com/imalimin/mass/internal/notify"
 	"github.com/imalimin/mass/internal/resource"
 )
 
@@ -45,6 +46,7 @@ type Service struct {
 	Identity            *identity.Service
 	Content             *resource.ContentStore
 	Workspaces          *resource.RunWorkspaces
+	EmailSender         notify.EmailSender
 	Build               string
 	Ready               func(context.Context) error
 	Notify              func()

@@ -191,9 +191,9 @@ button.send-button:disabled { background: var(--hover); }
 .builtin-skill-slug { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.5px; font-weight: 400; color: var(--muted); text-decoration: none; }
 .builtin-skill-desc { color: var(--muted); font-size: 13.5px; line-height: 1.5; }
 .builtin-skill-toggle-cell { display: inline-flex; align-items: center; gap: 8px; }
-.builtin-skill-switch { position: relative; display: inline-flex; align-items: center; width: 38px; height: 22px; padding: 2px; border-radius: 999px; background: var(--surface-raised); border: 1px solid var(--border); transition: background 0.16s ease, border-color 0.16s ease; }
+.builtin-skill-switch { position: relative; display: inline-flex; align-items: center; justify-content: flex-start; gap: 0; flex: none; width: 38px; height: 22px; padding: 2px; border-radius: 999px; background: var(--surface-raised); border: 1px solid var(--border); transition: background 0.16s ease, border-color 0.16s ease; }
 .builtin-skill-switch.is-checked { background: var(--accent); border-color: var(--accent); }
-.builtin-skill-switch-thumb { width: 16px; height: 16px; border-radius: 50%; background: #fff; transform: translateX(0); transition: transform 0.16s ease; }
+.builtin-skill-switch-thumb { flex: none; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px #00000040; transform: translateX(0); transition: transform 0.16s ease; }
 .builtin-skill-switch.is-checked .builtin-skill-switch-thumb { transform: translateX(16px); }
 .builtin-skill-status { font-size: 12.5px; color: var(--muted); white-space: nowrap; }
 .builtin-skill-status.is-enabled { color: var(--text); }
