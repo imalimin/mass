@@ -240,7 +240,7 @@ func (s *Service) UpsertCompanionWatcher(ctx context.Context, actor, space, sess
 	}
 	enabled := in.Enabled == nil || *in.Enabled
 	if enabled && s.WatcherPreflight != nil {
-		cursor, err := s.WatcherPreflight(ctx, in.Config)
+		cursor, err := s.WatcherPreflight(ctx, actor, space, sessionID, in.Config)
 		if err != nil {
 			return run.CompanionWatcher{}, err
 		}

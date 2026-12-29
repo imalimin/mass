@@ -25,6 +25,7 @@ class Command(NamedTuple):
 
 
 GATEWAY_URL = "https://fosun.afinn.cn"
+CREDENTIALS_SUBDIR = Path(".config") / "afinn-fosun"
 KLINE = "start_time end_time time num suspension"
 REF = "client_id product_type"
 TERMS = (REF + " price trig_price tail_type tail_amount tail_pct spread"
@@ -84,8 +85,17 @@ class Parser(argparse.ArgumentParser):
         fail("ARGUMENT", message)
 
 
+def absolute_directory(value):
+    path = Path(value)
+    if not path.is_absolute():
+        raise argparse.ArgumentTypeError("请提供凭证目录的绝对路径")
+    return path
+
+
 def parse(argv):
     root = Parser(description=__doc__)
+    root.add_argument("--credentials-dir", type=absolute_directory, metavar="ABS_DIR",
+                      help="凭证目录的绝对路径，置于子命令之前")
     commands = root.add_subparsers(required=True)
     auth = commands.add_parser("auth", help="登录、状态与注销")
     actions = auth.add_subparsers(dest="action", required=True)
@@ -131,10 +141,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def local_file(base, scope, pending=False):
+def local_file(base, scope, *, credentials_dir=None):
+    if credentials_dir is None:
+        try:
+            parent = Path.home()
+        except RuntimeError:
+            parent = Path.cwd()
+        credentials_dir = parent / CREDENTIALS_SUBDIR
     key = hashlib.sha256(base.encode()).hexdigest()
-    directory = Path.home() / ".config" / "afinn-fosun" / key
-    return directory / (scope + (".pending" if pending else ".json"))
+    return credentials_dir / key / f"{scope}.json"
 
 
 def save(path, value):
@@ -156,12 +171,12 @@ def load(path):
         return None
 
 
-def token_for(base, scope):
+def token_for(base, scope, credentials_dir=None):
     name = "AFINN_FOSUN_TRADE_TOKEN" if scope == "trade" else "AFINN_FOSUN_TOKEN"
     token = os.getenv(name, "").strip()
     if token:
         return token
-    saved = load(local_file(base, scope))
+    saved = load(local_file(base, scope, credentials_dir=credentials_dir))
     if not saved:
         fail("LOGIN_REQUIRED", f"请先执行 auth login --scope {scope}")
     return saved["token"]
@@ -206,18 +221,18 @@ def call(base, method, path, params, token=None, write=False):
         fail("TRANSPORT", "无法取得有效响应，请检查网关地址和连接")
 
 
-def auth_command(base, action, scope):
-    saved = local_file(base, scope)
-    pending = local_file(base, scope, pending=True)
+def auth_command(base, action, scope, credentials_dir=None):
     if action == "status":
-        return call(base, "GET", "/auth/status", {}, token_for(base, scope))
+        return call(base, "GET", "/auth/status", {}, token_for(base, scope, credentials_dir))
+    saved = local_file(base, scope, credentials_dir=credentials_dir)
     if action == "logout":
-        token = token_for(base, scope)
+        token = token_for(base, scope, credentials_dir)
         result = call(base, "POST", "/auth/logout", {}, token)
         if (load(saved) or {}).get("token") == token:
             saved.unlink()
         return result
 
+    pending = saved.with_suffix(".pending")
     if action in ("login", "send-code"):
         sent = call(base, "POST", "/auth/send-code", {"scope": scope})
         attempt = {"challenge_id": sent["data"]["challenge_id"], "method": sent["data"]["method"]}
@@ -256,7 +271,8 @@ def main(argv):
         if cmd is None:
             result = auth_command(GATEWAY_URL, **params)
         else:
-            token = token_for(GATEWAY_URL, "trade" if cmd.write else "read")
+            credentials_dir = params.pop("credentials_dir")
+            token = token_for(GATEWAY_URL, "trade" if cmd.write else "read", credentials_dir)
             result = call(GATEWAY_URL, cmd.method, cmd.path, params, token, cmd.write)
     except (OSError, ValueError, KeyError, TypeError):
         fail("CONFIG", "请检查网关配置、本地凭证文件和目录权限")

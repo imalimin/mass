@@ -157,6 +157,64 @@ func (w *RunWorkspaces) Browse(ctx context.Context, actor string, session run.Se
 	return view, nil
 }
 
+// ReadFileBytes safely reads a regular file from a session's workspace
+// (restoring from latest snapshot if absent on this node), rejecting symlinks,
+// path traversal, and files larger than maxBytes.
+func (w *RunWorkspaces) ReadFileBytes(ctx context.Context, actor string, session run.Session, relPath string, snapshots *SnapshotStore, maxBytes int64) ([]byte, error) {
+	if !filePath(relPath) {
+		return nil, storage.ErrInvalid
+	}
+	if maxBytes <= 0 {
+		maxBytes = 64 << 10
+	}
+	if session.LatestSnapshotID != "" && snapshots != nil {
+		if err := w.restoreMissing(ctx, actor, session, snapshots); err != nil {
+			if errors.Is(err, storage.ErrBlobNotFound) {
+				return nil, storage.ErrIntegrity
+			}
+			return nil, err
+		}
+	}
+	reader, ok := w.Workspaces.(existingWorkspaces)
+	if !ok {
+		return nil, storage.ErrWorkspace
+	}
+	var out []byte
+	err := reader.WithExisting(ctx, session.SpaceID, session.ID, func(dir WorkspaceDir) error {
+		if err := checkParents(dir.Root(), relPath); err != nil {
+			return err
+		}
+		info, err := dir.Root().Lstat(relPath)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || hasMultipleLinks(info) {
+			return storage.ErrInvalid
+		}
+		if info.Size() > maxBytes {
+			return storage.ErrInvalid
+		}
+		f, err := dir.Root().Open(relPath)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if err != nil {
+			return err
+		}
+		if int64(len(data)) > maxBytes {
+			return storage.ErrInvalid
+		}
+		out = data
+		return nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, storage.ErrBlobNotFound
+	}
+	return out, err
+}
+
 // WorkspaceArchive holds a temporary ZIP snapshot of a session workspace and
 // removes the temporary file when closed.
 type WorkspaceArchive struct {

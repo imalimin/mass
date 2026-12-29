@@ -109,3 +109,50 @@ func TestMatchWebhookFilter(t *testing.T) {
 		t.Fatal("expected mismatched filter to return false")
 	}
 }
+
+func TestValidateHTTPJSONWatcherConfigMethodBodyAndHeaderRefs(t *testing.T) {
+	// Valid POST with JSON body and workspace header_refs
+	valid := HTTPJSONWatcherConfig{
+		Method: "POST",
+		URL:    "https://fosun.afinn.cn/api/v1/market/quote",
+		Body:   []byte(`{"symbols":["00700.HK"]}`),
+		HeaderRefs: map[string]WatcherHeaderRef{
+			"Authorization": {
+				Prefix:            "Bearer ",
+				WorkspaceJSONFile: ".config/afinn-fosun/read.json",
+				JSONPath:          "token",
+			},
+		},
+		ExtractPath: "data.quotes[0].lastPrice",
+		Operator:    WatcherOpLT,
+		Threshold:   fptr(390),
+	}
+	if err := ValidateHTTPJSONWatcherConfig(valid); err != nil {
+		t.Fatalf("expected valid POST+header_refs config, got %v", err)
+	}
+
+	// Unsupported HTTP method rejected
+	badMethod := valid
+	badMethod.Method = "DELETE"
+	if err := ValidateHTTPJSONWatcherConfig(badMethod); err == nil {
+		t.Fatal("expected DELETE method to be rejected")
+	}
+
+	// GET with body rejected
+	getWithBody := valid
+	getWithBody.Method = "GET"
+	if err := ValidateHTTPJSONWatcherConfig(getWithBody); err == nil {
+		t.Fatal("expected GET with body to be rejected")
+	}
+
+	// Path traversal in header_refs rejected
+	for _, badPath := range []string{"../secret.json", "/etc/passwd", `a\b.json`, ""} {
+		badRef := valid
+		badRef.HeaderRefs = map[string]WatcherHeaderRef{
+			"Authorization": {WorkspaceJSONFile: badPath, JSONPath: "token"},
+		}
+		if err := ValidateHTTPJSONWatcherConfig(badRef); err == nil {
+			t.Fatalf("expected workspace_json_file %q to be rejected", badPath)
+		}
+	}
+}

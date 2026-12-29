@@ -1,6 +1,7 @@
 package attention
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -28,12 +30,17 @@ const (
 	watcherHTTPTimeout         = 5 * time.Second
 )
 
+// WorkspaceFileReader reads a relative file inside the companion primary
+// session's workspace (used to resolve header_refs without exposing secrets).
+type WorkspaceFileReader func(ctx context.Context, actor, space, primarySessionID, relPath string) ([]byte, error)
+
 // WatcherStore captures persistence operations required by WatcherEngine.
 type WatcherStore interface {
 	DueCompanionWatchers(ctx context.Context, now time.Time, limit int) ([]run.CompanionWatcher, error)
 	ClaimCompanionWatcher(ctx context.Context, w run.CompanionWatcher, nextCheck, now time.Time) (bool, error)
 	RecordWatcherSuccess(ctx context.Context, watcherID string, cursor run.WatcherCursorState, triggered bool, activeRunID string, now time.Time) error
-	RecordWatcherError(ctx context.Context, watcherID string, now time.Time) (tripped bool, consecutive uint16, err error)
+	RecordWatcherError(ctx context.Context, watcherID string, maxErrors uint16, now time.Time) (tripped bool, consecutive uint16, err error)
+	ReserveWatcherAlertCooldown(ctx context.Context, space, actor, agentID, topicKey string, cooldownSec int, now time.Time) (bool, error)
 	IsTopicInCooldown(ctx context.Context, space, actor, agentID, topicKey string, now time.Time) (bool, error)
 	DueCompanionWebhooks(ctx context.Context, now time.Time, limit int) ([]run.CompanionWebhook, error)
 	ClaimCompanionWebhookFlush(ctx context.Context, webhookID string, expectedFlush time.Time, now time.Time) ([]run.WebhookPendingEvent, bool, error)
@@ -67,11 +74,10 @@ func DefaultSafeWatcherHTTPClient() *http.Client {
 	})
 }
 
-// ExecuteHTTPJSONProbe performs an SSRF-validated HTTP GET against cfg.URL,
-// enforces the 512 KiB response limit, and evaluates the deterministic rule.
-// If skipURLValidation is false (production default), cfg.URL is validated with
-// netutil.ValidatePublicHTTPURL before issuing any request.
-func ExecuteHTTPJSONProbe(ctx context.Context, client *http.Client, cfg run.HTTPJSONWatcherConfig, prev run.WatcherCursorState, isBaseline bool, skipURLValidation bool) (ProbeResult, error) {
+// ExecuteHTTPJSONProbe performs an SSRF-validated HTTP GET/POST against cfg.URL,
+// optionally resolving header_refs from the companion primary workspace, enforces
+// the 512 KiB response limit, and evaluates the deterministic rule.
+func ExecuteHTTPJSONProbe(ctx context.Context, client *http.Client, cfg run.HTTPJSONWatcherConfig, prev run.WatcherCursorState, isBaseline bool, skipURLValidation bool, resolveFile func(ctx context.Context, relPath string) ([]byte, error)) (ProbeResult, error) {
 	if err := run.ValidateHTTPJSONWatcherConfig(cfg); err != nil {
 		return ProbeResult{}, err
 	}
@@ -83,14 +89,26 @@ func ExecuteHTTPJSONProbe(ctx context.Context, client *http.Client, cfg run.HTTP
 	if client == nil {
 		client = DefaultSafeWatcherHTTPClient()
 	}
+	method := strings.ToUpper(strings.TrimSpace(cfg.Method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	var bodyReader io.Reader
+	if method == http.MethodPost && len(cfg.Body) > 0 {
+		bodyReader = bytes.NewReader(cfg.Body)
+	}
+
 	reqCtx, cancel := context.WithTimeout(ctx, watcherHTTPTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, cfg.URL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, method, cfg.URL, bodyReader)
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("%w: %v", run.ErrInvalidWatcherConfig, err)
 	}
 	req.Header.Set("Accept", "application/json, text/plain;q=0.5")
 	req.Header.Set("User-Agent", "MASS-Companion-Watcher/1.0")
+	if method == http.MethodPost && len(cfg.Body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	for k, v := range cfg.Headers {
 		lk := strings.ToLower(strings.TrimSpace(k))
 		if lk == "" || lk == "host" || lk == "content-length" || lk == "transfer-encoding" {
@@ -98,7 +116,33 @@ func ExecuteHTTPJSONProbe(ctx context.Context, client *http.Client, cfg run.HTTP
 		}
 		req.Header.Set(k, v)
 	}
-	if !isBaseline {
+	for k, ref := range cfg.HeaderRefs {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "" || lk == "host" || lk == "content-length" || lk == "transfer-encoding" {
+			continue
+		}
+		if resolveFile == nil {
+			return ProbeResult{}, fmt.Errorf("%w: workspace file reader unavailable for header_ref %q", run.ErrWatcherAuthFailed, k)
+		}
+		raw, err := resolveFile(reqCtx, ref.WorkspaceJSONFile)
+		if err != nil {
+			return ProbeResult{}, fmt.Errorf("%w: failed reading workspace credential file %q: %v", run.ErrWatcherAuthFailed, ref.WorkspaceJSONFile, err)
+		}
+		var doc any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return ProbeResult{}, fmt.Errorf("%w: workspace credential file %q is not valid JSON", run.ErrWatcherAuthFailed, ref.WorkspaceJSONFile)
+		}
+		val, ok := run.ExtractJSONPath(doc, ref.JSONPath)
+		if !ok {
+			return ProbeResult{}, fmt.Errorf("%w: json_path %q not found in %q", run.ErrWatcherAuthFailed, ref.JSONPath, ref.WorkspaceJSONFile)
+		}
+		strVal, ok := val.(string)
+		if !ok || strings.TrimSpace(strVal) == "" || strings.ContainsAny(strVal, "\r\n\x00") {
+			return ProbeResult{}, fmt.Errorf("%w: credential value at %q in %q is empty or invalid", run.ErrWatcherAuthFailed, ref.JSONPath, ref.WorkspaceJSONFile)
+		}
+		req.Header.Set(k, ref.Prefix+strings.TrimSpace(strVal))
+	}
+	if !isBaseline && method == http.MethodGet {
 		if prev.ETag != "" {
 			req.Header.Set("If-None-Match", prev.ETag)
 		}
@@ -116,12 +160,15 @@ func ExecuteHTTPJSONProbe(ctx context.Context, client *http.Client, cfg run.HTTP
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotModified && !isBaseline {
+	if resp.StatusCode == http.StatusNotModified && !isBaseline && method == http.MethodGet {
 		return ProbeResult{
 			NotModified: true,
 			Triggered:   false,
 			NextCursor:  prev,
 		}, nil
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return ProbeResult{}, fmt.Errorf("%w: watcher http status %d", run.ErrWatcherAuthFailed, resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return ProbeResult{}, fmt.Errorf("watcher http status %d", resp.StatusCode)
@@ -138,11 +185,13 @@ func ExecuteHTTPJSONProbe(ctx context.Context, client *http.Client, cfg run.HTTP
 	if err != nil {
 		return ProbeResult{}, err
 	}
-	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
-		nextCursor.ETag = etag
-	}
-	if lm := strings.TrimSpace(resp.Header.Get("Last-Modified")); lm != "" {
-		nextCursor.LastModified = lm
+	if method == http.MethodGet {
+		if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+			nextCursor.ETag = etag
+		}
+		if lm := strings.TrimSpace(resp.Header.Get("Last-Modified")); lm != "" {
+			nextCursor.LastModified = lm
+		}
 	}
 	return ProbeResult{
 		Triggered:  triggered,
@@ -153,8 +202,8 @@ func ExecuteHTTPJSONProbe(ctx context.Context, client *http.Client, cfg run.HTTP
 
 // PreflightHTTPJSONWatcher validates SSRF, connectivity, JSON parsing, and
 // extract_path before persisting a watcher, returning the initial cursor state.
-func PreflightHTTPJSONWatcher(ctx context.Context, client *http.Client, cfg run.HTTPJSONWatcherConfig) (run.WatcherCursorState, error) {
-	res, err := ExecuteHTTPJSONProbe(ctx, client, cfg, run.WatcherCursorState{}, true, false)
+func PreflightHTTPJSONWatcher(ctx context.Context, client *http.Client, cfg run.HTTPJSONWatcherConfig, resolveFile func(ctx context.Context, relPath string) ([]byte, error)) (run.WatcherCursorState, error) {
+	res, err := ExecuteHTTPJSONProbe(ctx, client, cfg, run.WatcherCursorState{}, true, false, resolveFile)
 	if err != nil {
 		return run.WatcherCursorState{}, err
 	}
@@ -168,6 +217,7 @@ type WatcherEngine struct {
 	Store               WatcherStore
 	Access              AccessChecker
 	Spawner             EpisodeSpawner
+	ReadWorkspaceFile   WorkspaceFileReader
 	HTTPClient          *http.Client
 	SkipURLValidation   bool // Test-only override for httptest loopback servers.
 	MaxConcurrentProbes int
@@ -323,11 +373,22 @@ func (e *WatcherEngine) processWatcher(ctx context.Context, w run.CompanionWatch
 	}
 
 	// 4. Execute 0-token http_json probe.
-	probeRes, err := ExecuteHTTPJSONProbe(ctx, e.httpClient(), w.Config, w.CursorState, false, e.SkipURLValidation)
+	var resolveFile func(ctx context.Context, relPath string) ([]byte, error)
+	if e.ReadWorkspaceFile != nil {
+		resolveFile = func(rctx context.Context, relPath string) ([]byte, error) {
+			return e.ReadWorkspaceFile(rctx, w.ActorID, w.SpaceID, w.PrimarySessionID, relPath)
+		}
+	}
+	probeRes, err := ExecuteHTTPJSONProbe(ctx, e.httpClient(), w.Config, w.CursorState, false, e.SkipURLValidation, resolveFile)
 	if err != nil {
-		tripped, errs, recErr := e.Store.RecordWatcherError(ctx, w.ID, now)
+		isAuthErr := errors.Is(err, run.ErrWatcherAuthFailed)
+		maxErrors := run.MaxWatcherConsecutiveErrors
+		if isAuthErr {
+			maxErrors = run.MaxWatcherAuthErrors
+		}
+		tripped, errs, recErr := e.Store.RecordWatcherError(ctx, w.ID, maxErrors, now)
 		if recErr == nil && tripped {
-			e.deliverWatcherCircuitTripped(ctx, w, errs, err, now)
+			e.deliverWatcherCircuitTripped(ctx, w, errs, err, isAuthErr, now)
 		}
 		return
 	}
@@ -430,7 +491,7 @@ func (e *WatcherEngine) processWebhookFlush(ctx context.Context, wh run.Companio
 	_ = e.Store.MarkWebhookActiveRun(ctx, wh.ID, ep.RunID, now)
 }
 
-func (e *WatcherEngine) deliverWatcherCircuitTripped(ctx context.Context, w run.CompanionWatcher, consecutive uint16, lastErr error, now time.Time) {
+func (e *WatcherEngine) deliverWatcherCircuitTripped(ctx context.Context, w run.CompanionWatcher, consecutive uint16, lastErr error, isAuthErr bool, now time.Time) {
 	reason := "upstream_error"
 	if lastErr != nil {
 		reason = lastErr.Error()
@@ -438,8 +499,22 @@ func (e *WatcherEngine) deliverWatcherCircuitTripped(ctx context.Context, w run.
 			reason = reason[:240]
 		}
 	}
-	text := fmt.Sprintf("主动探针「%s」（ID: `%s`）已连续探测失败 %d 次（最近错误：`%s`），为避免无效重试已自动停用。如需恢复，请告诉我修正接口地址或条件后重新启用。",
-		w.Name, w.ID, consecutive, reason)
+	host := watcherURLHost(w.Config.URL)
+	if isAuthErr && host != "" {
+		// Deduplicate auth-expiry notifications across all watchers targeting the same host (1h cooldown).
+		allowed, err := e.Store.ReserveWatcherAlertCooldown(ctx, w.SpaceID, w.ActorID, w.AgentID, "watcher_auth:"+host, run.WatcherAuthAlertCooldownSec, now)
+		if err != nil || !allowed {
+			return
+		}
+	}
+	var text string
+	if isAuthErr {
+		text = fmt.Sprintf("目标域名 `%s` 的主动探针鉴权已失效（如「%s」连续 %d 次返回 `%s`），已自动暂停相关探针。请重新完成只读凭据授权/续签后告诉我恢复监控。",
+			host, w.Name, consecutive, reason)
+	} else {
+		text = fmt.Sprintf("主动探针「%s」（ID: `%s`）已连续探测失败 %d 次（最近错误：`%s`），为避免无效重试已自动停用。如需恢复，请告诉我修正接口地址或条件后重新启用。",
+			w.Name, w.ID, consecutive, reason)
+	}
 	delivery := sessionlog.Delivery{
 		Header:          sessionlog.Header{Type: sessionlog.ProactiveDelivery, Role: "assistant"},
 		EventID:         uuid.NewString(),
@@ -451,12 +526,20 @@ func (e *WatcherEngine) deliverWatcherCircuitTripped(ctx context.Context, w run.
 		Text:            text,
 		Capsule: run.HandoffCapsule{
 			TriggerKind: "watcher",
-			TaskSummary: fmt.Sprintf("Watcher %q auto-disabled after %d consecutive probe errors", w.Name, consecutive),
-			KeyFacts:    []string{fmt.Sprintf("watcher_id=%s", w.ID), "error=" + reason},
+			TaskSummary: fmt.Sprintf("Watcher %q auto-disabled after %d consecutive errors (auth=%v)", w.Name, consecutive, isAuthErr),
+			KeyFacts:    []string{fmt.Sprintf("watcher_id=%s", w.ID), "host=" + host, "error=" + reason},
 		},
 	}
 	idem := fmt.Sprintf("watcher_circuit:%s:%d", w.ID, now.Unix())
 	_, _ = e.Store.DeliverToParent(ctx, w.SpaceID, w.PrimarySessionID, delivery, idem)
+}
+
+func watcherURLHost(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(u.Hostname()))
 }
 
 func buildWatcherWakePrompt(w run.CompanionWatcher, signal map[string]any, now time.Time) string {

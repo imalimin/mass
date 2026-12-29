@@ -54,7 +54,7 @@ func TestUpsertCompanionWatcherRestoresRedactedHeadersAndSkipsPreflightWhenDisab
 	var preflightAuth string
 	svc := &Service{
 		Repo: repo,
-		WatcherPreflight: func(_ context.Context, cfg run.HTTPJSONWatcherConfig) (run.WatcherCursorState, error) {
+		WatcherPreflight: func(_ context.Context, _, _, _ string, cfg run.HTTPJSONWatcherConfig) (run.WatcherCursorState, error) {
 			preflightCalls++
 			preflightAuth = cfg.Headers["Authorization"]
 			return run.WatcherCursorState{LastHash: "ok"}, nil
@@ -91,7 +91,7 @@ func TestUpsertCompanionWatcherRestoresRedactedHeadersAndSkipsPreflightWhenDisab
 	}
 
 	// 2. Disabling a broken watcher (enabled=false) skips preflight even when upstream fails!
-	svc.WatcherPreflight = func(_ context.Context, _ run.HTTPJSONWatcherConfig) (run.WatcherCursorState, error) {
+	svc.WatcherPreflight = func(_ context.Context, _, _, _ string, _ run.HTTPJSONWatcherConfig) (run.WatcherCursorState, error) {
 		return run.WatcherCursorState{}, errors.New("upstream 502")
 	}
 	disabled := false

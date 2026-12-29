@@ -581,6 +581,22 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			return nil, nil, err
 		}
 	}
+	readCompanionWorkspaceFile := func(rctx context.Context, actor, space, sessionID, relPath string) ([]byte, error) {
+		if workspaceService == nil || repo == nil {
+			return nil, run.ErrUnavailable
+		}
+		sess, err := repo.RuntimeSession(rctx, actor, space, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		if sess.Kind == run.SessionKindBackgroundEpisode && sess.ParentSessionID != "" {
+			sess, err = repo.RuntimeSession(rctx, actor, space, sess.ParentSessionID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return workspaceService.ReadFileBytes(rctx, actor, sess, relPath, snapshots, 64<<10)
+	}
 	service = &sessionapp.Service{
 		ModelAttempts:       max(1, c.LLM.MaxAttempts),
 		ContextExcerptBytes: c.Tools.Output.ContextExcerptBytes,
@@ -595,8 +611,10 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		Notify:              schedulerService.Notify,
 		ResolveTools:        mass.DescribeTools,
 		PublicURL:           strings.TrimSuffix(c.HTTP.PublicURL, "/"),
-		WatcherPreflight: func(pctx context.Context, cfg run.HTTPJSONWatcherConfig) (run.WatcherCursorState, error) {
-			return attention.PreflightHTTPJSONWatcher(pctx, nil, cfg)
+		WatcherPreflight: func(pctx context.Context, actor, space, sessionID string, cfg run.HTTPJSONWatcherConfig) (run.WatcherCursorState, error) {
+			return attention.PreflightHTTPJSONWatcher(pctx, nil, cfg, func(fctx context.Context, relPath string) ([]byte, error) {
+				return readCompanionWorkspaceFile(fctx, actor, space, sessionID, relPath)
+			})
 		},
 	}
 	options = &httptransport.RuntimeOptions{Service: service, Repo: repo, UI: &agui.Projector{Repo: repo, Live: live, ResponseText: responseText, ToolState: toolState}, Trace: archive, Workspaces: workspaceService, Snapshots: snapshots, Finisher: finisher, Cancel: supervisorService.Cancel, DiagnosticLog: diagnosticLog}
@@ -651,10 +669,11 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			Logger:  logger,
 		}
 		watcherEngine := &attention.WatcherEngine{
-			Store:   sessions,
-			Access:  auth,
-			Spawner: service,
-			Logger:  logger,
+			Store:             sessions,
+			Access:            auth,
+			Spawner:           service,
+			ReadWorkspaceFile: readCompanionWorkspaceFile,
+			Logger:            logger,
 		}
 		lifecycle.wg.Add(2)
 		go func() {

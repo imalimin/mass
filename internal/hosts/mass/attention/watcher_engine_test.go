@@ -20,20 +20,21 @@ import (
 )
 
 type fakeWatcherStore struct {
-	mu             sync.Mutex
-	watchers       []run.CompanionWatcher
-	webhooks       []run.CompanionWebhook
-	policy         run.CompanionPolicy
-	topicCooldown  time.Time
-	budgetAllowed  bool
-	activeRun      bool
-	errorsCount    map[string]uint16
-	settledCalled  int
-	disabledUsers  int
-	deliveries     []sessionlog.Delivery
-	activeBound    map[string]string
-	lastCursor     map[string]run.WatcherCursorState
-	flushedPending map[string][]run.WebhookPendingEvent
+	mu               sync.Mutex
+	watchers         []run.CompanionWatcher
+	webhooks         []run.CompanionWebhook
+	policy           run.CompanionPolicy
+	topicCooldown    time.Time
+	alertCooldowns   map[string]time.Time
+	budgetAllowed    bool
+	activeRun        bool
+	errorsCount      map[string]uint16
+	settledCalled    int
+	disabledUsers    int
+	deliveries       []sessionlog.Delivery
+	activeBound      map[string]string
+	lastCursor       map[string]run.WatcherCursorState
+	flushedPending   map[string][]run.WebhookPendingEvent
 }
 
 func (f *fakeWatcherStore) DueCompanionWatchers(_ context.Context, now time.Time, _ int) ([]run.CompanionWatcher, error) {
@@ -84,9 +85,12 @@ func (f *fakeWatcherStore) RecordWatcherSuccess(_ context.Context, watcherID str
 	return nil
 }
 
-func (f *fakeWatcherStore) RecordWatcherError(_ context.Context, watcherID string, _ time.Time) (bool, uint16, error) {
+func (f *fakeWatcherStore) RecordWatcherError(_ context.Context, watcherID string, maxErrors uint16, _ time.Time) (bool, uint16, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if maxErrors == 0 {
+		maxErrors = run.MaxWatcherConsecutiveErrors
+	}
 	if f.errorsCount == nil {
 		f.errorsCount = map[string]uint16{}
 	}
@@ -96,13 +100,26 @@ func (f *fakeWatcherStore) RecordWatcherError(_ context.Context, watcherID strin
 	for i := range f.watchers {
 		if f.watchers[i].ID == watcherID {
 			f.watchers[i].ConsecutiveErrors = n
-			if n >= run.MaxWatcherConsecutiveErrors && f.watchers[i].Enabled {
+			if n >= maxErrors && f.watchers[i].Enabled {
 				f.watchers[i].Enabled = false
 				tripped = true
 			}
 		}
 	}
 	return tripped, n, nil
+}
+
+func (f *fakeWatcherStore) ReserveWatcherAlertCooldown(_ context.Context, _, _, _, topicKey string, cooldownSec int, now time.Time) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.alertCooldowns == nil {
+		f.alertCooldowns = map[string]time.Time{}
+	}
+	if until, ok := f.alertCooldowns[topicKey]; ok && until.After(now) {
+		return false, nil
+	}
+	f.alertCooldowns[topicKey] = now.Add(time.Duration(cooldownSec) * time.Second)
+	return true, nil
 }
 
 func (f *fakeWatcherStore) IsTopicInCooldown(_ context.Context, _, _, _, _ string, now time.Time) (bool, error) {
@@ -388,8 +405,155 @@ func TestExecuteHTTPJSONProbeBlocksSSRF(t *testing.T) {
 		ExtractPath: "price",
 		Operator:    run.WatcherOpLT,
 		Threshold:   &th,
-	})
+	}, nil)
 	if !errors.Is(err, run.ErrForbiddenTargetHost) {
 		t.Fatalf("expected ErrForbiddenTargetHost for loopback URL, got %v", err)
+	}
+}
+
+func TestWatcherEnginePostHeaderRefsAuthFastStopAndHostDedup(t *testing.T) {
+	var authExpired atomic.Bool
+	var lastMethod string
+	var lastAuth string
+	var lastBody string
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			lastMethod = r.Method
+			lastAuth = r.Header.Get("Authorization")
+			if r.Body != nil {
+				b, _ := io.ReadAll(r.Body)
+				lastBody = string(b)
+			}
+			if authExpired.Load() {
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader(`{"code":401,"msg":"token expired"}`)),
+					Request:    r,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":{"quotes":[{"lastPrice":380.5}]}}`)),
+				Request:    r,
+			}, nil
+		}),
+	}
+
+	th := 390.0
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	headerRefs := map[string]run.WatcherHeaderRef{
+		"Authorization": {
+			Prefix:            "Bearer ",
+			WorkspaceJSONFile: ".config/afinn-fosun/read.json",
+			JSONPath:          "token",
+		},
+	}
+	store := &fakeWatcherStore{
+		budgetAllowed: true,
+		policy:        run.CompanionPolicy{Timezone: "UTC"},
+		watchers: []run.CompanionWatcher{
+			{
+				ID:               "w000000000000011",
+				SpaceID:          "sp00000000000001",
+				ActorID:          "actor-1",
+				AgentID:          "ag00000000000001",
+				PrimarySessionID: "ps00000000000001",
+				Name:             "00700 Quote",
+				Driver:           run.WatcherDriverHTTPJSON,
+				IntervalSeconds:  10,
+				Config: run.HTTPJSONWatcherConfig{
+					Method:      "POST",
+					URL:         "https://fosun.afinn.cn/api/v1/market/quote",
+					HeaderRefs:  headerRefs,
+					Body:        json.RawMessage(`{"symbols":["00700.HK"]}`),
+					ExtractPath: "data.quotes[0].lastPrice",
+					Operator:    run.WatcherOpLT,
+					Threshold:   &th,
+				},
+				TopicKey:           "hk-00700",
+				CooldownSeconds:    600,
+				WakePromptTemplate: "Check 00700 drop",
+				Enabled:            true,
+				NextCheckAt:        now,
+			},
+			{
+				ID:               "w000000000000012",
+				SpaceID:          "sp00000000000001",
+				ActorID:          "actor-1",
+				AgentID:          "ag00000000000001",
+				PrimarySessionID: "ps00000000000001",
+				Name:             "09988 Quote",
+				Driver:           run.WatcherDriverHTTPJSON,
+				IntervalSeconds:  10,
+				Config: run.HTTPJSONWatcherConfig{
+					Method:      "POST",
+					URL:         "https://fosun.afinn.cn/api/v1/market/quote",
+					HeaderRefs:  headerRefs,
+					Body:        json.RawMessage(`{"symbols":["09988.HK"]}`),
+					ExtractPath: "data.quotes[0].lastPrice",
+					Operator:    run.WatcherOpLT,
+					Threshold:   &th,
+				},
+				TopicKey:           "hk-09988",
+				CooldownSeconds:    600,
+				WakePromptTemplate: "Check 09988 drop",
+				Enabled:            true,
+				NextCheckAt:        now.Add(100 * time.Second), // Starts polling later after auth expires
+			},
+		},
+	}
+	spawner := &fakeWatcherSpawner{}
+	eng := &WatcherEngine{
+		Store:      store,
+		Spawner:    spawner,
+		HTTPClient: client,
+		Now:        func() time.Time { return now },
+		ReadWorkspaceFile: func(_ context.Context, _, _, primarySessionID, relPath string) ([]byte, error) {
+			if primarySessionID != "ps00000000000001" || relPath != ".config/afinn-fosun/read.json" {
+				return nil, errors.New("unexpected workspace read")
+			}
+			return []byte(`{"token":"fresh-read-token-123"}`), nil
+		},
+	}
+
+	// 1. POST + JSON body + header_refs dynamically resolves token from workspace and triggers.
+	eng.Tick(context.Background())
+	if lastMethod != http.MethodPost || lastAuth != "Bearer fresh-read-token-123" || !strings.Contains(lastBody, "00700.HK") {
+		t.Fatalf("unexpected POST probe request: method=%q auth=%q body=%q", lastMethod, lastAuth, lastBody)
+	}
+	if len(spawner.spawned) != 1 {
+		t.Fatalf("expected 1 spawn on POST quote drop, got %d", len(spawner.spawned))
+	}
+
+	// 2. Token expires (401) -> watcher 1 auto-disables after ONLY 3 consecutive auth errors (not 10).
+	authExpired.Store(true)
+	for i := 0; i < int(run.MaxWatcherAuthErrors); i++ {
+		now = now.Add(10 * time.Second)
+		eng.Tick(context.Background())
+	}
+	if store.watchers[0].Enabled {
+		t.Fatalf("expected watcher 1 to fast-trip after %d auth errors", run.MaxWatcherAuthErrors)
+	}
+	if store.watchers[0].ConsecutiveErrors != run.MaxWatcherAuthErrors {
+		t.Fatalf("expected consecutive_errors=%d, got %d", run.MaxWatcherAuthErrors, store.watchers[0].ConsecutiveErrors)
+	}
+	if len(store.deliveries) != 1 || !strings.Contains(store.deliveries[0].Text, "鉴权已失效") || !strings.Contains(store.deliveries[0].Text, "fosun.afinn.cn") {
+		t.Fatalf("expected 1 auth-expired alert mentioning host, got %+v", store.deliveries)
+	}
+
+	// 3. Watcher 2 on the SAME host (fosun.afinn.cn) also trips with 401 within 1h ->
+	// auto-disabled cleanly, but alert is deduplicated via watcher_auth:fosun.afinn.cn!
+	now = time.Date(2026, 12, 29, 10, 1, 40, 0, time.UTC)
+	for i := 0; i < int(run.MaxWatcherAuthErrors); i++ {
+		eng.Tick(context.Background())
+		now = now.Add(10 * time.Second)
+	}
+	if store.watchers[1].Enabled {
+		t.Fatal("expected watcher 2 to also fast-trip after 3 auth errors")
+	}
+	if len(store.deliveries) != 1 {
+		t.Fatalf("expected per-host 1h cooldown to deduplicate 2nd auth alert, got %d deliveries", len(store.deliveries))
 	}
 }

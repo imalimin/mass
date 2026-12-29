@@ -61,16 +61,37 @@ func (t *watcherTool) Spec() harness.ToolSpec {
 				"maximum":     86400,
 				"description": "Required for watcher 'upsert': polling interval in seconds (>= 10).",
 			},
+			"method": map[string]any{
+				"type":        "string",
+				"enum":        []string{"GET", "POST"},
+				"description": "Optional HTTP method for watcher 'upsert' (default 'GET'; use 'POST' with 'body' for JSON POST APIs).",
+			},
 			"url": map[string]any{
 				"type":        "string",
 				"minLength":   1,
 				"maxLength":   4096,
 				"description": "Required for watcher 'upsert': public HTTP/HTTPS JSON endpoint URL (private/loopback/metadata hosts are blocked).",
 			},
+			"body": map[string]any{
+				"description": "Optional JSON request body (object/array/value, <= 16 KiB) when method='POST'.",
+			},
 			"headers": map[string]any{
 				"type":                 "object",
 				"additionalProperties": map[string]any{"type": "string"},
-				"description":          "Optional HTTP request headers for watcher 'upsert'.",
+				"description":          "Optional static HTTP request headers for watcher 'upsert'.",
+			},
+			"header_refs": map[string]any{
+				"type": "object",
+				"additionalProperties": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"prefix":              map[string]any{"type": "string", "description": "Optional prefix such as 'Bearer '."},
+						"workspace_json_file": map[string]any{"type": "string", "description": "Relative JSON file path inside the companion primary workspace."},
+						"json_path":           map[string]any{"type": "string", "description": "JSON path inside the file (e.g. 'token')."},
+					},
+					"required": []string{"workspace_json_file", "json_path"},
+				},
+				"description": "Optional dynamic header references resolved by the host at probe time from JSON files in the companion primary workspace (keeps secret tokens out of LLM context and auto-tracks token renewals).",
 			},
 			"extract_path": map[string]any{
 				"type":        "string",
@@ -204,11 +225,19 @@ func (t *watcherTool) Execute(ctx context.Context, call harness.ToolCall, args m
 			TopicKey:           strings.TrimSpace(strField(args, "topic_key")),
 			WakePromptTemplate: prompt,
 			Config: run.HTTPJSONWatcherConfig{
+				Method:      strings.ToUpper(strings.TrimSpace(strField(args, "method"))),
 				URL:         urlStr,
 				ExtractPath: strings.TrimSpace(strField(args, "extract_path")),
 				Operator:    operator,
 				TargetValue: strField(args, "target_value"),
 			},
+		}
+		if rawBody, exists := args["body"]; exists && rawBody != nil {
+			b, err := json.Marshal(rawBody)
+			if err != nil {
+				return fail("invalid_tool_input", "body must be valid JSON"), nil
+			}
+			in.Config.Body = b
 		}
 		if rawHeaders, ok := args["headers"].(map[string]any); ok && len(rawHeaders) > 0 {
 			headers := make(map[string]string, len(rawHeaders))
@@ -218,6 +247,18 @@ func (t *watcherTool) Execute(ctx context.Context, call harness.ToolCall, args m
 				}
 			}
 			in.Config.Headers = headers
+		}
+		if rawRefs, ok := args["header_refs"].(map[string]any); ok && len(rawRefs) > 0 {
+			refs := make(map[string]run.WatcherHeaderRef, len(rawRefs))
+			for k, v := range rawRefs {
+				rawBytes, _ := json.Marshal(v)
+				var ref run.WatcherHeaderRef
+				if err := json.Unmarshal(rawBytes, &ref); err != nil {
+					return fail("invalid_tool_input", "invalid header_refs entry for "+k), nil
+				}
+				refs[k] = ref
+			}
+			in.Config.HeaderRefs = refs
 		}
 		if th, ok := floatField(args, "threshold"); ok {
 			in.Config.Threshold = &th

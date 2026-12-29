@@ -9,6 +9,10 @@ description: 通过复星财富网关查询复星证券账户、资产、持仓�
 
 网页登录始终使用管理邮箱验证码。首次登录后，在账户首页（`/`）绑定 Microsoft Authenticator。CLI 使用 Authenticator 动态码签发凭证，并自动复用本地凭证。用户在终端运行 `python3 scripts/fosun.py auth login` 签发只读凭证，用 `auth login --scope trade` 单独签发交易凭证。用 `auth status --scope read` 或 `auth status --scope trade` 检查。请勿要求用户在对话中粘贴验证码或 Token。
 
+业务接口通过 HTTP 请求头 `Authorization: Bearer <token>` 鉴权。查询接口使用 `read` Token，下单、改单、撤单及模拟账户写操作使用 `trade` Token。CLI 会按命令自动选择对应凭证，直接调用 HTTP 接口时需带上对应的 Token。
+
+Agent 优先使用其可持久化且允许存放私有凭证的工作目录。使用工作目录下的 `.config/afinn-fosun` 子目录，并在子命令前传入 `--credentials-dir` 和该子目录的绝对路径。登录、`send-code`、`verify`、状态检查、业务请求和注销都传同一路径。工作目录需能跨调用保留，凭证目录应排除在 Git 和普通工作区快照之外。无法使用该工作目录时，省略此参数，CLI 会以当前用户主目录为基准保存。主目录无法解析时，CLI 使用当前目录。
+
 - 证券、期权行情见 [行情说明](references/market.md)。批量报价用 `quote --codes hk00700,usAAPL`。
 - 账户、持仓、利息和流水见 [账户说明](references/portfolio.md)。找不到指定账户时先用 `accounts` 核实，多账户时不要擅自选择交易账户。
 - 买卖信息、订单查询和写操作见 [交易说明](references/trade.md)，参数和响应字段可查阅 [本地交易 OpenAPI 规格](references/trade.openapi.yaml)。查询、分析、制定计划均不构成交易授权。

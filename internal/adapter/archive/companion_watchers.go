@@ -764,8 +764,12 @@ func (r *Runtime) RecordWatcherSuccess(ctx context.Context, watcherID string, cu
 }
 
 // RecordWatcherError increments consecutive_errors and auto-disables the
-// watcher once it reaches MaxWatcherConsecutiveErrors (10).
-func (r *Runtime) RecordWatcherError(ctx context.Context, watcherID string, now time.Time) (tripped bool, consecutive uint16, err error) {
+// watcher once it reaches maxErrors (defaults to MaxWatcherConsecutiveErrors=10,
+// or MaxWatcherAuthErrors=3 for 401/403/missing credential failures).
+func (r *Runtime) RecordWatcherError(ctx context.Context, watcherID string, maxErrors uint16, now time.Time) (tripped bool, consecutive uint16, err error) {
+	if maxErrors == 0 {
+		maxErrors = run.MaxWatcherConsecutiveErrors
+	}
 	tx, err := r.DB.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return false, 0, err
@@ -785,7 +789,7 @@ func (r *Runtime) RecordWatcherError(ctx context.Context, watcherID string, now 
 	}
 	nextErrors := curErrors + 1
 	nextEnabled := enabled
-	if nextErrors >= run.MaxWatcherConsecutiveErrors && enabled {
+	if nextErrors >= maxErrors && enabled {
 		nextEnabled = false
 		tripped = true
 	}
@@ -800,6 +804,18 @@ func (r *Runtime) RecordWatcherError(ctx context.Context, watcherID string, now 
 	}
 	tx = nil
 	return tripped, nextErrors, nil
+}
+
+// ReserveWatcherAlertCooldown deduplicates repeated watcher system alerts
+// (such as multiple watchers sharing an expired credential on the same host)
+// via companion_topic_cooldowns.
+func (r *Runtime) ReserveWatcherAlertCooldown(ctx context.Context, space, actor, agentID, topicKey string, cooldownSec int, now time.Time) (bool, error) {
+	norm, err := normalizeTopicKey(topicKey)
+	if err != nil || norm == "" || cooldownSec <= 0 {
+		return true, nil
+	}
+	allowed, _, _, err := r.checkAndUpdateTopicCooldown(ctx, space, actor, agentID, norm, run.DeliveryLevelNormal, "", cooldownSec, now.UTC().Truncate(time.Microsecond))
+	return allowed, err
 }
 
 // IsTopicInCooldown performs a read-only check on companion_topic_cooldowns

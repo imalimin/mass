@@ -2590,9 +2590,19 @@ export interface components {
             ranges?: string[];
         };
         CompanionWatcherHTTPJSONConfig: {
+            /** @enum {string} */
+            method?: "GET" | "POST";
             url: string;
+            body?: unknown;
             headers?: {
                 [key: string]: string;
+            };
+            header_refs?: {
+                [key: string]: {
+                    prefix?: string;
+                    workspace_json_file: string;
+                    json_path: string;
+                };
             };
             extract_path?: string;
             operator: string;
