@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "name": "quant-advisor",
+  "model": "<REPLACE_WITH_MAIN_MODEL_UUID>",
+  "companion": {
+    "episode_model": "<OPTIONAL_EPISODE_MODEL_UUID>"
+  },
+  "skills": [
+    {
+      "id": "<REPLACE_WITH_AFINN_FOSUN_SKILL_ID>",
+      "version": "latest"
+    },
+    {
+      "id": "<REPLACE_WITH_QUANT_RESEARCH_LAB_SKILL_ID>",
+      "version": "latest"
+    },
+    {
+      "id": "<REPLACE_WITH_QUANT_MANDATE_GUARD_SKILL_ID>",
+      "version": "latest"
+    },
+    {
+      "id": "<OPTIONAL_MASS_NOTIFY_SKILL_ID>",
+      "version": "latest"
+    }
+  ],
+  "tools": [
+    "run_command",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "glob",
+    "grep",
+    "update_plan",
+    "ask_user",
+    "subagent",
+    "compact_context",
+    "web",
+    "background_task"
+  ],
+  "context": {
+    "max_input_tokens": 128000,
+    "max_tokens": 8192,
+    "compression": "summary"
+  },
+  "limits": {
+    "max_steps": 48,
+    "timeout_seconds": 600
+  }
+}

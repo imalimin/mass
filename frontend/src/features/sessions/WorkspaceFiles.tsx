@@ -2,13 +2,19 @@ import { lazy, Suspense, useEffect, useId, useRef, useState, type ReactNode } fr
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Icon } from '../../components/Icon'
 import { APIError, request, type Schema } from '../../lib/api'
+import {
+  getScheduleState,
+  getWatcherState,
+  getWebhookState,
+  partitionCompanionPlans,
+  type CompanionSchedule,
+  type CompanionWatcher,
+  type CompanionWebhook,
+} from './companionPlan'
 
 type WorkspaceScope = { space: string; sessionID: string }
 type Episode = Schema['EpisodeView']
 type CompanionPolicy = Schema['CompanionPolicy']
-type CompanionSchedule = Schema['CompanionSchedule']
-type CompanionWatcher = Schema['CompanionWatcher']
-type CompanionWebhook = Schema['CompanionWebhook']
 type CompanionWatchersSnapshot = Schema['CompanionWatchersSnapshot']
 
 const SafeMarkdown = lazy(() => import('../debug/SafeMarkdown'))
@@ -417,8 +423,267 @@ function formatWatcherCondition(w: CompanionWatcher): string {
   return `${path}${op}`
 }
 
+function PlanScheduleRow({
+  item,
+  expanded,
+  onToggle,
+  expired = false,
+}: {
+  item: CompanionSchedule
+  expanded: boolean
+  onToggle: () => void
+  expired?: boolean
+}) {
+  const st = getScheduleState(item)
+  const rightMeta = expired
+    ? st.label
+    : st.key === 'enabled'
+      ? formatScheduleTime(item.next_fire_at)
+      : st.label
+  const lastStatusText = item.last_status ? (scheduleLastStatusLabels[item.last_status] ?? item.last_status) : ''
+  const tooltip = `${item.name} · ${scheduleKindLabels[item.kind] ?? item.kind} (${item.spec})`
+  return <li className="plan-item">
+    <button
+      type="button"
+      className={`plan-row${expanded ? ' is-expanded' : ''}${st.key === 'disabled' ? ' is-dim' : ''}`}
+      aria-expanded={expanded}
+      title={tooltip}
+      onClick={onToggle}
+    >
+      <span className="plan-dot" data-state={st.key} aria-hidden="true" />
+      <span className="plan-row-name">{item.name}</span>
+      <span className="plan-row-meta" data-state={expired || st.key === 'tripped' ? st.key : undefined}>{rightMeta}</span>
+    </button>
+    {expanded && (
+      <div className="plan-detail">
+        <div className="plan-detail-line">
+          <span>{scheduleKindLabels[item.kind] ?? item.kind}</span>
+          <span>·</span>
+          <code className="plan-detail-code">{item.spec}</code>
+          {item.consume_digest && <span className="plan-detail-accent">· 汇总简报</span>}
+        </div>
+        {(lastStatusText || item.last_fired_at || expired) && (
+          <div className="plan-detail-line">
+            {lastStatusText && <span className={st.key === 'tripped' ? 'plan-detail-err' : undefined}>最近：{lastStatusText}</span>}
+            {item.last_fired_at && <span>{lastStatusText ? '· ' : ''}上次：{formatScheduleTime(item.last_fired_at)}</span>}
+            {!lastStatusText && !item.last_fired_at && <span>状态：{st.label}</span>}
+          </div>
+        )}
+      </div>
+    )}
+  </li>
+}
+
+function PlanWatcherRow({
+  item,
+  expanded,
+  onToggle,
+  expired = false,
+}: {
+  item: CompanionWatcher
+  expanded: boolean
+  onToggle: () => void
+  expired?: boolean
+}) {
+  const st = getWatcherState(item)
+  const condition = formatWatcherCondition(item)
+  const rightMeta = expired ? st.label : `每 ${item.interval_seconds}s`
+  return <li className="plan-item">
+    <button
+      type="button"
+      className={`plan-row${expanded ? ' is-expanded' : ''}${st.key === 'disabled' ? ' is-dim' : ''}`}
+      aria-expanded={expanded}
+      title={`${item.name} · HTTP 探针 (${condition})`}
+      onClick={onToggle}
+    >
+      <span className="plan-dot" data-state={st.key} aria-hidden="true" />
+      <span className="plan-row-name">{item.name}</span>
+      <span className="plan-row-meta" data-state={expired || st.key === 'tripped' ? st.key : undefined}>{rightMeta}</span>
+    </button>
+    {expanded && (
+      <div className="plan-detail">
+        <div className="plan-detail-line">
+          <span>HTTP 探针</span>
+          <span>·</span>
+          <code className="plan-detail-code">每 {item.interval_seconds}s</code>
+          <span>·</span>
+          <code className="plan-detail-code" title={condition}>{condition}</code>
+        </div>
+        <div className="plan-detail-line">
+          <span>检查：{formatScheduleTime(item.last_checked_at)}</span>
+          <span>·</span>
+          <span>触发：{formatScheduleTime(item.last_triggered_at)}</span>
+        </div>
+      </div>
+    )}
+  </li>
+}
+
+function PlanWebhookRow({
+  item,
+  expanded,
+  onToggle,
+  copied,
+  onCopy,
+  expired = false,
+}: {
+  item: CompanionWebhook
+  expanded: boolean
+  onToggle: () => void
+  copied: boolean
+  onCopy: () => void
+  expired?: boolean
+}) {
+  const st = getWebhookState(item)
+  const rightMeta = expired
+    ? st.label
+    : item.pending_count > 0
+      ? `待合批 ${item.pending_count}`
+      : 'Webhook'
+  return <li className="plan-item">
+    <button
+      type="button"
+      className={`plan-row${expanded ? ' is-expanded' : ''}${st.key === 'disabled' ? ' is-dim' : ''}`}
+      aria-expanded={expanded}
+      title={`${item.name} · Webhook (防抖 ${item.debounce_seconds}s)`}
+      onClick={onToggle}
+    >
+      <span className="plan-dot" data-state={st.key} aria-hidden="true" />
+      <span className="plan-row-name">{item.name}</span>
+      <span className="plan-row-meta" data-state={expired ? st.key : undefined}>{rightMeta}</span>
+    </button>
+    {expanded && (
+      <div className="plan-detail">
+        <div className="plan-detail-line">
+          <span className="plan-detail-accent">Webhook</span>
+          <span>·</span>
+          <code className="plan-detail-code">防抖 {item.debounce_seconds}s</code>
+          {item.pending_count > 0 && <span>· 待合批 {item.pending_count}</span>}
+        </div>
+        {item.endpoint_template && (
+          <div className="webhook-endpoint-row">
+            <code className="webhook-endpoint-url" title={item.endpoint_template}>{item.endpoint_template}</code>
+            <button
+              type="button"
+              className="icon-button webhook-copy-btn"
+              aria-label={`复制 ${item.name} 地址模板`}
+              title={copied ? '已复制模板' : '复制地址模板'}
+              onClick={onCopy}
+            >
+              <Icon name={copied ? 'check' : 'copy'} size={12} />
+            </button>
+          </div>
+        )}
+      </div>
+    )}
+  </li>
+}
+
+function ExpiredPlansDialog({
+  schedules,
+  watchers,
+  webhooks,
+  copiedWebhookID,
+  onCopyWebhook,
+  onClose,
+}: {
+  schedules: CompanionSchedule[]
+  watchers: CompanionWatcher[]
+  webhooks: CompanionWebhook[]
+  copiedWebhookID: string
+  onCopyWebhook: (wh: CompanionWebhook) => void
+  onClose: () => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [expandedID, setExpandedID] = useState('')
+  useEffect(() => {
+    const node = dialog.current
+    node?.showModal()
+    return () => node?.close()
+  }, [])
+  const toggle = (key: string) => setExpandedID(cur => (cur === key ? '' : key))
+  const total = schedules.length + watchers.length + webhooks.length
+  return <dialog
+    className="workspace-form-dialog plan-expired-dialog"
+    ref={dialog}
+    aria-label="已过期的计划与探针"
+    onCancel={event => { event.preventDefault(); onClose() }}
+    onClick={event => {
+      if (event.target === event.currentTarget) {
+        const rect = event.currentTarget.getBoundingClientRect()
+        if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) {
+          onClose()
+        }
+      }
+    }}
+  >
+    <header className="plan-expired-dialog-head">
+      <div className="plan-expired-dialog-title">
+        <h2>已过期</h2>
+        <span className="plan-expired-dialog-sub">共 {total} 项 · 点击条目查看详情</span>
+      </div>
+      <button type="button" className="icon-button" aria-label="关闭" title="关闭" onClick={onClose}>
+        <Icon name="close" size={16} />
+      </button>
+    </header>
+    <div className="plan-expired-dialog-body">
+      {schedules.length > 0 && (
+        <section className="companion-plan-section" aria-label="已完成或失效的计划">
+          <div className="companion-plan-section-head">
+            <span>已完成 / 失效计划</span>
+            <span className="companion-plan-section-count">{schedules.length}</span>
+          </div>
+          <ul className="plan-list">
+            {schedules.map(item => (
+              <PlanScheduleRow
+                key={item.id}
+                item={item}
+                expired
+                expanded={expandedID === `s:${item.id}`}
+                onToggle={() => toggle(`s:${item.id}`)}
+              />
+            ))}
+          </ul>
+        </section>
+      )}
+      {(watchers.length > 0 || webhooks.length > 0) && (
+        <section className="companion-plan-section" aria-label="失效探针与 Webhook">
+          <div className="companion-plan-section-head">
+            <span>失效探针与 Webhook</span>
+            <span className="companion-plan-section-count">{watchers.length + webhooks.length}</span>
+          </div>
+          <ul className="plan-list">
+            {watchers.map(w => (
+              <PlanWatcherRow
+                key={`w-${w.id}`}
+                item={w}
+                expired
+                expanded={expandedID === `w:${w.id}`}
+                onToggle={() => toggle(`w:${w.id}`)}
+              />
+            ))}
+            {webhooks.map(wh => (
+              <PlanWebhookRow
+                key={`wh-${wh.id}`}
+                item={wh}
+                expired
+                expanded={expandedID === `wh:${wh.id}`}
+                onToggle={() => toggle(`wh:${wh.id}`)}
+                copied={copiedWebhookID === wh.id}
+                onCopy={() => onCopyWebhook(wh)}
+              />
+            ))}
+          </ul>
+        </section>
+      )}
+    </div>
+  </dialog>
+}
+
 function SchedulesList({ scope, visible }: { scope: WorkspaceScope; visible: boolean }) {
   const [copiedWebhookID, setCopiedWebhookID] = useState('')
+  const [expandedID, setExpandedID] = useState('')
+  const [expiredOpen, setExpiredOpen] = useState(false)
   const query = useQuery({
     queryKey: ['private', scope.space, scope.sessionID, 'companion-schedules'],
     queryFn: ({ signal }) => request<Schema['CompanionScheduleList']>(
@@ -446,6 +711,18 @@ function SchedulesList({ scope, visible }: { scope: WorkspaceScope; visible: boo
   const watchers: CompanionWatcher[] = watchersQuery.data?.watchers ?? []
   const webhooks: CompanionWebhook[] = watchersQuery.data?.webhooks ?? []
 
+  const {
+    activeSchedules,
+    expiredSchedules,
+    activeWatchers,
+    expiredWatchers,
+    activeWebhooks,
+    expiredWebhooks,
+    expiredCount,
+  } = partitionCompanionPlans(items, watchers, webhooks)
+
+  const toggle = (key: string) => setExpandedID(cur => (cur === key ? '' : key))
+
   const copyWebhookEndpoint = (wh: CompanionWebhook) => {
     if (!wh.endpoint_template || !navigator.clipboard?.writeText) return
     void navigator.clipboard.writeText(wh.endpoint_template).then(() => {
@@ -454,103 +731,87 @@ function SchedulesList({ scope, visible }: { scope: WorkspaceScope; visible: boo
     }).catch(() => undefined)
   }
 
-  return <div className="companion-plan-sections">
-    <section className="companion-plan-section" aria-label="定时计划">
-      <div className="companion-plan-section-head">
-        <span>定时计划</span>
-        <span className="companion-plan-section-count">{items.length}</span>
-      </div>
-      {items.length === 0
-        ? <p className="muted">暂无定时计划。可直接在对话中让 Agent 创建提醒或周期任务。</p>
-        : <ul className="schedule-list">
-          {items.map(item => {
-            const tripped = item.last_status === 'circuit_tripped' || item.consecutive_failures >= 3
-            const stateKey = tripped ? 'tripped' : item.enabled ? 'enabled' : 'disabled'
-            const stateLabel = tripped ? '已熔断' : item.enabled ? '启用中' : '已暂停'
-            return <li key={item.id} className="schedule-card" data-state={stateKey}>
-              <div className="schedule-card-head">
-                <strong title={item.name}>{item.name}</strong>
-                <span className="schedule-state" data-state={stateKey}>{stateLabel}</span>
-              </div>
-              <div className="schedule-card-meta">
-                <span className="schedule-chip">{scheduleKindLabels[item.kind] ?? item.kind}</span>
-                <code className="schedule-spec" title={item.spec}>{item.spec}</code>
-                {item.consume_digest && <span className="schedule-chip is-digest">汇总简报</span>}
-              </div>
-              <div className="schedule-card-foot">
-                <span>下次：{item.enabled ? formatScheduleTime(item.next_fire_at) : '—'}</span>
-                {item.last_status && <span>最近：{scheduleLastStatusLabels[item.last_status] ?? item.last_status}</span>}
-              </div>
-            </li>
-          })}
-        </ul>}
-    </section>
+  return <>
+    <div className="companion-plan-sections">
+      <section className="companion-plan-section" aria-label="定时计划">
+        <div className="companion-plan-section-head">
+          <span>定时计划</span>
+          <span className="companion-plan-section-count">{activeSchedules.length}</span>
+        </div>
+        {activeSchedules.length === 0
+          ? <p className="muted plan-empty-hint">{expiredSchedules.length > 0
+            ? '暂无进行中的定时计划。'
+            : '暂无定时计划。可直接在对话中让 Agent 创建提醒或周期任务。'}</p>
+          : <ul className="plan-list">
+            {activeSchedules.map(item => (
+              <PlanScheduleRow
+                key={item.id}
+                item={item}
+                expanded={expandedID === `s:${item.id}`}
+                onToggle={() => toggle(`s:${item.id}`)}
+              />
+            ))}
+          </ul>}
+      </section>
 
-    <section className="companion-plan-section" aria-label="主动探针与 Webhook">
-      <div className="companion-plan-section-head">
-        <span>主动探针与 Webhook</span>
-        <span className="companion-plan-section-count">{watchers.length + webhooks.length}</span>
-      </div>
-      {watchersQuery.isError && <p role="alert">{watchersQuery.error.message}</p>}
-      {!watchersQuery.isError && watchers.length === 0 && webhooks.length === 0 && (
-        <p className="muted">暂无探针或 Webhook。可在对话中让 Agent 监控外部接口或生成 Webhook 接收地址。</p>
+      <section className="companion-plan-section" aria-label="主动探针与 Webhook">
+        <div className="companion-plan-section-head">
+          <span>主动探针与 Webhook</span>
+          <span className="companion-plan-section-count">{activeWatchers.length + activeWebhooks.length}</span>
+        </div>
+        {watchersQuery.isError && <p role="alert">{watchersQuery.error.message}</p>}
+        {!watchersQuery.isError && activeWatchers.length === 0 && activeWebhooks.length === 0 && (
+          <p className="muted plan-empty-hint">{expiredWatchers.length + expiredWebhooks.length > 0
+            ? '暂无生效中的探针或 Webhook。'
+            : '暂无探针或 Webhook。可在对话中让 Agent 监控外部接口或生成 Webhook 接收地址。'}</p>
+        )}
+        {(activeWatchers.length > 0 || activeWebhooks.length > 0) && (
+          <ul className="plan-list">
+            {activeWatchers.map(w => (
+              <PlanWatcherRow
+                key={`w-${w.id}`}
+                item={w}
+                expanded={expandedID === `w:${w.id}`}
+                onToggle={() => toggle(`w:${w.id}`)}
+              />
+            ))}
+            {activeWebhooks.map(wh => (
+              <PlanWebhookRow
+                key={`wh-${wh.id}`}
+                item={wh}
+                expanded={expandedID === `wh:${wh.id}`}
+                onToggle={() => toggle(`wh:${wh.id}`)}
+                copied={copiedWebhookID === wh.id}
+                onCopy={() => copyWebhookEndpoint(wh)}
+              />
+            ))}
+          </ul>
+        )}
+      </section>
+
+      {expiredCount > 0 && (
+        <div className="plan-expired-footer">
+          <button type="button" className="plan-expired-trigger" onClick={() => setExpiredOpen(true)}>
+            <Icon name="clock" size={13} />
+            <span>已过期</span>
+            <span className="plan-expired-count">{expiredCount}</span>
+            <Icon name="chevron" size={12} className="plan-expired-chevron" />
+          </button>
+        </div>
       )}
-      {(watchers.length > 0 || webhooks.length > 0) && (
-        <ul className="schedule-list">
-          {watchers.map(w => {
-            const tripped = !w.enabled && w.consecutive_errors >= 10
-            const stateKey = tripped ? 'tripped' : w.enabled ? 'enabled' : 'disabled'
-            const stateLabel = tripped ? '已熔断' : w.enabled ? '监控中' : '已暂停'
-            return <li key={`w-${w.id}`} className="schedule-card" data-state={stateKey}>
-              <div className="schedule-card-head">
-                <strong title={w.name}>{w.name}</strong>
-                <span className="schedule-state" data-state={stateKey}>{stateLabel}</span>
-              </div>
-              <div className="schedule-card-meta">
-                <span className="schedule-chip">HTTP 探针</span>
-                <code className="schedule-spec">每 {w.interval_seconds}s</code>
-                <code className="schedule-spec" title={formatWatcherCondition(w)}>{formatWatcherCondition(w)}</code>
-              </div>
-              <div className="schedule-card-foot">
-                <span>检查：{formatScheduleTime(w.last_checked_at)}</span>
-                <span>触发：{formatScheduleTime(w.last_triggered_at)}</span>
-              </div>
-            </li>
-          })}
-          {webhooks.map(wh => {
-            const stateKey = wh.enabled ? 'enabled' : 'disabled'
-            const stateLabel = wh.enabled ? '启用中' : '已暂停'
-            const copied = copiedWebhookID === wh.id
-            return <li key={`wh-${wh.id}`} className="schedule-card" data-state={stateKey}>
-              <div className="schedule-card-head">
-                <strong title={wh.name}>{wh.name}</strong>
-                <span className="schedule-state" data-state={stateKey}>{stateLabel}</span>
-              </div>
-              <div className="schedule-card-meta">
-                <span className="schedule-chip is-digest">Webhook</span>
-                <code className="schedule-spec">防抖 {wh.debounce_seconds}s</code>
-                {wh.pending_count > 0 && <span className="schedule-chip">待合批 {wh.pending_count}</span>}
-              </div>
-              {wh.endpoint_template && (
-                <div className="webhook-endpoint-row">
-                  <code className="webhook-endpoint-url" title={wh.endpoint_template}>{wh.endpoint_template}</code>
-                  <button
-                    type="button"
-                    className="icon-button webhook-copy-btn"
-                    aria-label={`复制 ${wh.name} 地址模板`}
-                    title={copied ? '已复制模板' : '复制地址模板'}
-                    onClick={() => copyWebhookEndpoint(wh)}
-                  >
-                    <Icon name={copied ? 'check' : 'copy'} size={12} />
-                  </button>
-                </div>
-              )}
-            </li>
-          })}
-        </ul>
-      )}
-    </section>
-  </div>
+    </div>
+
+    {expiredOpen && expiredCount > 0 && (
+      <ExpiredPlansDialog
+        schedules={expiredSchedules}
+        watchers={expiredWatchers}
+        webhooks={expiredWebhooks}
+        copiedWebhookID={copiedWebhookID}
+        onCopyWebhook={copyWebhookEndpoint}
+        onClose={() => setExpiredOpen(false)}
+      />
+    )}
+  </>
 }
 
 function WorkspacePanes({ scope, isCompanion, id, open }: { scope: WorkspaceScope; isCompanion: boolean; id: string; open: boolean }) {
