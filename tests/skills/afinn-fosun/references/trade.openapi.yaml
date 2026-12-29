@@ -1,0 +1,3340 @@
+openapi: "3.0.3"
+info:
+  title: OpenAPI Trade
+  version: "1.0.0"
+  description: |
+    包含账户、资产组合、股票下单撤单与资金流水，以及理财产品协议确认、指令创建、申购、赎回、撤单、订单详情与订单查询。
+    请求头需携带 X-api-key、X-session；X-request-id 必填，用于请求追踪。
+
+    **股票交易**: 支持实盘和模拟盘，交易模拟盘时请传模拟盘证券账户（账户/SimAccountCreate 返回的 subAccountId）作为入参subAccountId；模拟盘目前仅支持港股/美股；模拟盘购买力按币种隔离（HKD/USD 不互通）；模拟盘暂不支持期权（productType=15）。
+
+    **理财交易**：当前仅提供 **RWA 票据（productType=17）**，不支持模拟盘账户，仅支持实盘证券账户；路径为 **PascalCase**（如 `/api/v1/wealth/Subscribe`）。
+    建议调用顺序：`ProductAgreement`（签发 `ticket`，绑定 `productType` / `productSymbol` / `subAccountId`，默认 TTL 为 **1h**）→ `InstructionCreate` → `Subscribe` / `Redeem`（根层 **`agreementTicket`** 与 `ProductAgreement` 返回的 `data.ticket` 同源；服务端**读取绑定信息并校验**）→ `OrderList` → `OrderDetail`（可选）→ `OrderCancel`（可选）。
+
+tags:
+  - name: 账户
+    description: 账户列表、模拟盘创建与重置
+  - name: 资产
+    description: 资金汇总与持仓查询
+  - name: 股票交易
+    description: 股票/期权下单、改单、撤单、订单查询、资金流水及订单推送订阅
+  - name: 理财交易
+    description: |
+      **当前仅 RWA 票据（productType=17）**：协议确认、指令创建、申购、赎回、撤单、订单详情与订单查询。
+      其它理财产品类别暂未在本接口文档提供。
+
+paths:
+
+  # ═══════════════════════════════════════════════════════════════
+  # 账户
+  # ═══════════════════════════════════════════════════════════════
+
+  /api/v1/account/Accounts:
+    post:
+      tags: [账户]
+      summary: 查询账户列表
+      description: 查询主账户与子账户列表
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.AccountsRequest'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.AccountsResponse'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/account/SimAccountCreate:
+    post:
+      tags: [账户]
+      summary: 创建模拟盘证券账户
+      description: 创建模拟证券子账户；请求体传 `{}`；响应 `data.subAccountId` 用于模拟盘交易与资产接口。当前模拟资金仅支持 HKD、USD 两个币种。
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.SimAccountCreateRequest'
+            example: {}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.SimAccountCreateResponse'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/account/SimAccountReset:
+    post:
+      tags: [账户]
+      summary: 重置模拟盘证券账户
+      description: 传入旧模拟户 `subAccountId`，禁用旧户并新建；新 `subAccountId` 在响应 `data` 中。两次重置最小间隔为 7 天。
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.SimAccountResetRequest'
+            example:
+              subAccountId: SIM_SUB_ACCT_ID_PLACEHOLDER
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.SimAccountResetResponse'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  # ═══════════════════════════════════════════════════════════════
+  # 资产
+  # ═══════════════════════════════════════════════════════════════
+
+  /api/v1/portfolio/CashSummary:
+    post:
+      tags: [资产]
+      summary: 查询账户资金金额
+      description: 查询指定账户的资金汇总与分币种明细
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.CashSummaryRequest'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.CashSummaryResponse'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/portfolio/Holdings:
+    post:
+      tags: [资产]
+      summary: 当前持仓
+      description: 查询指定账户的持仓列表
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.HoldingsRequest'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.HoldingsResponse'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/portfolio/InterestDaily:
+    post:
+      tags: [资产]
+      summary: 每日利息查询
+      description: 查询指定账户的每日利息记录。fromDate/toDate 缺省为最近 30 天，跨度上限 90 天；暂不支持模拟盘账户
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.InterestDailyRequest'
+            example:
+              subAccountId: "386243266"
+              clientId: 59359
+              fromDate: "2026-11-01"
+              toDate: "2026-11-10"
+              currency: "HKD"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.InterestDailyResponse'
+              example:
+                code: 0
+                message: "success"
+                requestId: "8f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f"
+                data:
+                  list:
+                    - date: "2026-11-01"
+                      currency: "HKD"
+                      interestAmount: 19311268.02
+                      interest: 2645.38
+                    - date: "2026-11-02"
+                      currency: "USD"
+                      interestAmount: 2531861.39
+                      interest: 351.65
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  # ═══════════════════════════════════════════════════════════════
+  # 股票交易
+  # ═══════════════════════════════════════════════════════════════
+
+  /api/v1/trade/BidAskInfo:
+    post:
+      tags: [股票交易]
+      summary: 查询买卖信息
+      description: 根据账户与标的查询最大可买、可卖数量及购买力等, 暂不支持模拟盘账户
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.BidAskInfoRequest'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.BidAskInfoResponse'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/trade/OrderCreate:
+    post:
+      tags: [股票交易]
+      summary: 下单
+      description: 提交委托订单。支持正股、期权（productType=15）；期权需传 expiry、strike、right
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.OrderCreateRequest'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.OrderCreateResponse'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/trade/OrderCancel:
+    post:
+      tags: [股票交易]
+      summary: 撤单
+      description: 撤销未成交或部分成交的订单
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.CancelOrderRequest'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.OrderCancelResponse'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/trade/OrderModify:
+    post:
+      tags: [股票交易]
+      summary: 改单
+      description: 修改未成交或部分成交的订单，支持修改价格、数量、触发价等字段。支持正股、期权的改单操作
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.OrderModifyRequest'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.OrderModifyResponse'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/trade/OrderList:
+    post:
+      tags: [股票交易]
+      summary: 查询订单列表
+      description: 分页查询指定账户的订单列表
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.ListOrdersRequest'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.OrderListResponse'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  # ───────────────────────────────────────────────────────────────
+  # 查询订单详情
+  # ───────────────────────────────────────────────────────────────
+
+  /api/v1/trade/OrderDetail:
+    post:
+      tags: [股票交易]
+      summary: 查询订单详情
+      description: |
+        按订单ID查询单笔股票订单详情，返回订单基础信息、费用明细与成交明细。
+
+        `orderId` 与 `subAccountId` 必填；查询期权订单时传 `productType=15`，并可在 `applyAccountId` 传入期权子账户ID。
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.OrderDetailRequest'
+            example:
+              clientId: 12345678
+              subAccountId: "S00001"
+              orderId: "ORD20260616001234"
+              productType: 0
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code_Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.OrderDetailResponse'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/trade/CashFlows:
+    post:
+      tags: [股票交易]
+      summary: 资金流水
+      description: 查询指定账户的资金流水记录
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.CashFlowsRequest'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.CashFlowsResponse'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/trade/SubscriptionCreate:
+    post:
+      tags: [股票交易]
+      summary: 创建订阅
+      description: |
+        创建交易订阅，注册回调地址以接收订单、持仓、资金等事件推送。
+
+        事件发生时，服务端向 `endpoint` POST 推送；推送外层结构见 [mapping.EventPushBody](#/schemas/mapping.EventPushBody)
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.SubscriptionCreateRequest'
+      callbacks:
+        eventPush:
+          '{$request.body#/endpoint}':
+            post:
+              summary: 事件推送回调（服务端调用订阅方地址）
+              description: |
+                订阅创建成功后，当事件发生时，服务端向 `endpoint` 发起本回调。
+                推送外层：[mapping.EventPushBody](#/schemas/mapping.EventPushBody)；
+                `data` 字段结构与 eventType 对应，见各 Event schema。
+              parameters:
+                - name: X-Event-Type
+                  in: header
+                  required: true
+                  schema:
+                    $ref: '#/components/schemas/EventType'
+                  description: 事件类型，与 body.eventType 一致
+                - name: X-Request-Id
+                  in: header
+                  required: true
+                  schema:
+                    type: string
+                  description: 本次推送请求 ID，便于排查
+              requestBody:
+                required: true
+                content:
+                  application/json:
+                    schema:
+                      $ref: '#/components/schemas/mapping.EventPushBody'
+              responses:
+                "2XX":
+                  description: 订阅方返回任意 2xx 表示接收成功；非 2xx 或超时将触发重试
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.SubscriptionCreateResponse'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/trade/SubscriptionUpdate:
+    post:
+      tags: [股票交易]
+      summary: 更新订阅
+      description: 更新订阅回调地址
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.SubscriptionUpdateRequest'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.SubscriptionDetailResponse'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/trade/SubscriptionDelete:
+    post:
+      tags: [股票交易]
+      summary: 删除订阅
+      description: 删除订阅
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.SubscriptionDeleteRequest'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data: {}
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/trade/SubscriptionList:
+    post:
+      tags: [股票交易]
+      summary: 查询订阅列表
+      description: 分页查询当前用户的订阅列表
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/mapping.SubscriptionListRequest'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/mapping.SubscriptionListResponse'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  # ═══════════════════════════════════════════════════════════════
+  # 理财交易
+  # ═══════════════════════════════════════════════════════════════
+
+  /api/v1/wealth/ProductAgreement:
+    post:
+      tags: [理财交易]
+      summary: 产品协议
+      description: |
+        按产品下发协议文件清单，并颁发协议 `ticket`（与 `productSymbol`, `productType`, `clientId`, `subAccountId` 等绑定并持久化），作为「用户已阅读并确认协议」的凭证。
+
+        **`ticket` 使用**：用户在 **Subscribe / Redeem** 请求体根层携带 **`agreementTicket`**（与 `data.ticket` 同值），过期时间1h；TTL 内同`ticket` 可多次用于Subscribe/Redeem **同一产品**。当前仅支持 **RWA 票据（productType=17）**。
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProductAgreementRequest'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ProductAgreementResult'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/wealth/InstructionCreate:
+    post:
+      tags: [理财交易]
+      summary: 创建下单指令
+      description: |
+        创建下单指令，返回 `instructionId`，用于后续 `Subscribe` / `Redeem`。
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstructionCreateRequest'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/InstructionCreateResult'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/wealth/Subscribe:
+    post:
+      tags: [理财交易]
+      summary: 申购下单
+      description: |
+        **当前仅支持 RWA 票据**：请求中 `productType` 固定为 `17`，业务参数见 `RWANoteSubscribeParams`。
+
+        须先完成 `ProductAgreement`（取得 `data.ticket`）、`InstructionCreate`（取得 `instructionId`）。请求体根层 **`agreementTicket` 必填**（与 `data.ticket` 同源）；认购净额填写 `applyAmount`，最多保留 **2** 位小数。
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubscribeRequest'
+            examples:
+              RWA票据申购:
+                summary: "productType=17 · RWA 票据示例"
+                value:
+                  productType: 17
+                  confirmedAgreement: true
+                  agreementTicket: "550e8400-e29b-41d4-a716-446655440000"
+                  clientId: 12345678
+                  subAccountId: "S00001"
+                  params:
+                    symbol: "RWA001"
+                    applyAmount: "50000.00"
+                    walletAddress: "0xAbCd1234..."
+                    instructionId: 10086
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WealthSubscribeResult'
+              example:
+                code: 0
+                message: success
+                data:
+                  orderId: 12345
+                  orderNumber: "WO20240115123456"
+                  orderNumbers: ["WO20240115123456"]
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/wealth/Redeem:
+    post:
+      tags: [理财交易]
+      summary: 赎回下单
+      description: |
+        **当前仅支持 RWA 票据**：请求中 `productType` 固定为 `17`，业务参数见 `RWANoteRedeemParams`（按份额赎回，需提供钱包地址等）。
+
+        须先完成 `ProductAgreement`、`InstructionCreate`。请求体根层 **`agreementTicket` 必填**（与 `ProductAgreement` 返回的 `data.ticket` 同源）。
+
+        RWA 票据赎回不支持虚拟资产（VA）收款方式。
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RedeemRequest'
+            examples:
+              RWA票据赎回:
+                summary: "productType=17 · RWA 票据示例"
+                value:
+                  productType: 17
+                  confirmedAgreement: true
+                  agreementTicket: "550e8400-e29b-41d4-a716-446655440000"
+                  clientId: 12345678
+                  subAccountId: "S00001"
+                  params:
+                    symbol: "RWA001"
+                    applyQuantity: "100.00"
+                    walletAddress: "0xAbCd1234..."
+                    instructionId: 10086
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WealthRedeemResult'
+              example:
+                code: 0
+                message: success
+                data:
+                  orderId: 12345
+                  orderNumber: "WO20240115654321"
+                  orderNumbers: ["WO20240115654321"]
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/wealth/OrderCancel:
+    post:
+      tags: [理财交易]
+      summary: 撤单
+      description: |
+        撤销尚未成交的理财订单。并非所有产品类型和状态都支持撤单，
+        建议结合订单状态（`orderStatus=1` 待受理）判断后再发起撤单。
+        当前 `productType` 固定为 `17`。
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WealthOrderCancelRequest'
+            example:
+              productType: 17
+              clientId: 12345678
+              subAccountId: "S00001"
+              orderNumber: "WO20240115123456"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WealthOrderCancelResult'
+              example:
+                code: 0
+                message: success
+                data:
+                  success: true
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/wealth/OrderDetail:
+    post:
+      tags: [理财交易]
+      summary: 订单详情
+      description: |
+        按订单号查询单笔理财订单详情（含订单进度时间线等）。当前仅支持 RWA 票据（`productType=17`）。
+        成功响应 `data` 为订单详情对象，字段见下方响应 schema。
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WealthOrderDetailRequest'
+            example:
+              productType: 17
+              clientId: 12345678
+              subAccountId: "S00001"
+              orderNumber: "WO20240115123456"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WealthOrderDetailData'
+              example:
+                code: 0
+                message: success
+                data:
+                  orderId: 12345
+                  orderNumber: WO20240115123456
+                  productType: 17
+                  productSymbol: RWA001
+                  productCode: RWA001HK
+                  productName: 示例RWA票据产品
+                  isin: XS1234567890
+                  currency: USD
+                  orderDirection: 1
+                  orderStatus: 3
+                  applyAmount: "50000.00"
+                  applyQuantity: "0"
+                  applyPrice: "0"
+                  applyNetAmount: "50000.00"
+                  applyFeeAmount: "125.00000000"
+                  applyGrossAmount: "50125.00000000"
+                  feeRate: "0.25"
+                  filledAmount: "0"
+                  filledQuantity: "0"
+                  filledPrice: "0"
+                  filledFeeAmount: "0"
+                  grossAmount: "0"
+                  expectSettleDate: "2024-01-20"
+                  confirmDate: ""
+                  settleDate: ""
+                  submittedTime: "2024-01-15 10:30:00"
+                  acceptedTime: "2024-01-15 10:31:00"
+                  confirmedTime: ""
+                  settledTime: ""
+                  completeTime: ""
+                  cancelledTime: ""
+                  rejectedTime: ""
+                  rejectReason: ""
+                  failReason: ""
+                  timeLines:
+                    - node: 1
+                      exceptTime: "2024-01-15 10:35:00"
+                      actualTime: "2024-01-15 10:31:00"
+                    - node: 2
+                      exceptTime: "2024-01-18 00:00:00"
+                      actualTime: ""
+                    - node: 3
+                      exceptTime: "2024-01-20 00:00:00"
+                      actualTime: ""
+                  cancelBeforeTime: "2024-01-15 15:00:00"
+                  walletAddress: "0xAbCd1234567890eF1234567890eF1234567890ab"
+                  payType: 1
+                  outOrderNumber: ""
+                  productIssueMode: 0
+                  pricingMethod: 0
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+  /api/v1/wealth/OrderList:
+    post:
+      tags: [理财交易]
+      summary: 订单列表
+      description: |
+        分页查询理财订单列表，可按时间范围、订单状态等条件筛选；默认按提交时间倒序返回。
+
+        请求须包含 `clientId` 与 `subAccountId`。当前仅支持 **RWA 票据** 订单查询；`productTypes` 建议填写 `[17]`。
+      parameters:
+        - $ref: '#/components/parameters/XApiKey'
+        - $ref: '#/components/parameters/XSession'
+        - $ref: '#/components/parameters/XLang'
+        - $ref: '#/components/parameters/XRequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WealthOrderListRequest'
+            examples:
+              查询近24小时订单:
+                value:
+                  clientId: 12345678
+                  subAccountId: "S00001"
+                  within24Hours: true
+                  start: 0
+                  count: 20
+                  productTypes: [17]
+              按时间范围查询RWA订单:
+                value:
+                  clientId: 12345678
+                  subAccountId: "S00001"
+                  start: 0
+                  count: 20
+                  productTypes: [17]
+                  fromDate: "2024-01-01"
+                  toDate: "2024-01-31"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/code.Response'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/WealthOrderListResult'
+        "400":
+          $ref: '#/components/responses/ErrorResponse'
+
+# ═══════════════════════════════════════════════════════════════════════
+# Components
+# ═══════════════════════════════════════════════════════════════════════
+components:
+
+  parameters:
+    XApiKey:
+      name: X-api-key
+      in: header
+      required: true
+      description: API Key
+      schema:
+        type: string
+    XSession:
+      name: X-session
+      in: header
+      required: true
+      description: 会话 ID
+      schema:
+        type: string
+    XLang:
+      name: X-lang
+      in: header
+      required: false
+      description: "语言，如 zh-CN、en"
+      schema:
+        type: string
+        default: zh-CN
+    XRequestId:
+      name: X-request-id
+      in: header
+      required: true
+      description: 请求追踪 ID，建议每次请求生成唯一值（UUID）
+      schema:
+        type: string
+
+  responses:
+    ErrorResponse:
+      description: 请求错误
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/code.ErrorResponse'
+          example:
+            code: 40011
+            message: Invalid parameters
+            requestId: req-123456
+
+  schemas:
+
+    # ───────────────────────────────────────────────────────────────
+    # 公共响应结构
+    # ───────────────────────────────────────────────────────────────
+    code.Response:
+      type: object
+      properties:
+        code:
+          type: integer
+          description: 业务状态码，0 表示成功
+          example: 0
+        message:
+          type: string
+          example: success
+        data: {}
+
+    code.ErrorResponse:
+      type: object
+      properties:
+        code:
+          type: integer
+          example: 40011
+        data: {}
+        message:
+          type: string
+          example: Invalid parameters
+        requestId:
+          type: string
+          example: req-123456
+
+    # ───────────────────────────────────────────────────────────────
+    # 股票交易 — 账户
+    # ───────────────────────────────────────────────────────────────
+    mapping.AccountInfo:
+      type: object
+      properties:
+        chineseName:
+          description: 中文名
+          type: string
+        englishName:
+          description: 英文名
+          type: string
+        openDate:
+          description: 开户时间
+          type: string
+        status:
+          description: 状态
+          type: integer
+        subAccountId:
+          description: 证券账号
+          type: string
+        subAccountType:
+          description: 0 实盘证券 1 实盘期权 2 模拟盘
+          type: integer
+          enum: [0, 1, 2]
+
+    mapping.SimAccountCashBalanceItem:
+      type: object
+      properties:
+        currency:
+          description: 币种
+          type: string
+        cashBalance:
+          description: 现金余额
+          type: string
+
+    mapping.SimAccountCreateRequest:
+      type: object
+
+    mapping.SimAccountCreateResponse:
+      type: object
+      properties:
+        initBalance:
+          description: 本次初始化金额
+          type: string
+        cashBalances:
+          description: 本次初始化的各币种现金余额
+          type: array
+          items:
+            $ref: '#/components/schemas/mapping.SimAccountCashBalanceItem'
+        lastResetTime:
+          description: 最近一次重置时间（YYYY-MM-DD HH:mm:ss.SSS）
+          type: string
+        subAccountId:
+          description: 模拟证券账户ID
+          type: string
+        subAccountName:
+          description: 模拟证券账户名称
+          type: string
+        subAccountStatus:
+          description: 模拟证券账户状态（1=启用 2=禁用）
+          type: integer
+
+    mapping.SimAccountResetRequest:
+      type: object
+      required:
+        - subAccountId
+      properties:
+        subAccountId:
+          description: 旧模拟证券账户 ID（必填）
+          type: string
+
+    mapping.SimAccountResetResponse:
+      type: object
+      required:
+        - resetCount
+        - subAccountName
+        - subAccountStatus
+      properties:
+        resetCount:
+          description: 更新后的重置次数
+          type: integer
+        cashBalances:
+          description: 本次初始化的各币种现金余额（默认100w）
+          type: array
+          items:
+            $ref: '#/components/schemas/mapping.SimAccountCashBalanceItem'
+        lastResetTime:
+          description: 最近一次重置时间（YYYY-MM-DD HH:mm:ss.SSS）
+          type: string
+        subAccountId:
+          description: 新模拟证券账户 ID
+          type: string
+        subAccountName:
+          description: 新模拟证券账户名称
+          type: string
+        subAccountStatus:
+          description: 模拟证券账户状态（1=启用 2=禁用）
+          type: integer
+
+    mapping.AccountsRequest:
+      type: object
+
+    mapping.AccountsResponse:
+      type: object
+      properties:
+        clientId:
+          description: 客户号
+          type: integer
+        clientStatus:
+          description: 客户状态
+          type: integer
+        clientType:
+          description: 客户类型
+          type: integer
+        subAccounts:
+          description: 账户列表
+          type: array
+          items:
+            $ref: '#/components/schemas/mapping.AccountInfo'
+
+    mapping.OpsAccountsRequest:
+      type: object
+      description: Ops 查询账户列表请求（空对象 `{}`）
+
+    mapping.OpsAccountsItem:
+      type: object
+      description: 单个 uin 的账户信息（最多主证券 + 期权两个子账户）
+      properties:
+        uin:
+          description: 用户 uin
+          type: integer
+        subAccounts:
+          description: 子账户列表
+          type: array
+          items:
+            $ref: '#/components/schemas/mapping.AccountInfo'
+        clientId:
+          description: 客户号
+          type: integer
+          format: int64
+        clientType:
+          description: 客户类型
+          type: integer
+        clientStatus:
+          description: 客户状态
+          type: integer
+
+    mapping.OpsAccountsResponse:
+      type: object
+      description: Ops 查询账户列表响应
+      properties:
+        list:
+          description: 按 uin 分组的账户列表
+          type: array
+          items:
+            $ref: '#/components/schemas/mapping.OpsAccountsItem'
+      example:
+        list:
+          - uin: 10001
+            clientId: 1234567890
+            clientType: 1
+            clientStatus: 1
+            subAccounts:
+              - status: 1
+                chineseName: 张三
+                englishName: Zhang San
+                subAccountId: SUB001
+                openDate: "2024-01-01"
+                subAccountType: 0
+              - status: 1
+                chineseName: 张三
+                englishName: Zhang San
+                subAccountId: OPT001
+                openDate: "2024-06-01"
+                subAccountType: 1
+
+    # ───────────────────────────────────────────────────────────────
+    # 股票交易 — 资产
+    # ───────────────────────────────────────────────────────────────
+    internal_api_mapping.CashSummary:
+      type: object
+      properties:
+        cashPurchasingPower:
+          description: 现金购买力
+          type: string
+        currency:
+          description: "币种，枚举值: HKD=港币, USD=美元, CNH=人民币"
+          type: string
+        excessLiquidity:
+          description: 超额流动性(剩余流动性)
+          type: string
+        frozenBalance:
+          description: 冻结金额，包含买入未成交冻结金额
+          type: string
+        initialMargin:
+          description: 初始保证金要求
+          type: string
+        ledgerBalance:
+          description: 账面余额，用于计算用资产的资金
+          type: string
+        maintenanceMargin:
+          description: 维持保证金要求
+          type: string
+        marginPurchasingPower:
+          description: 融资购买力
+          type: string
+        maxPurchasingPower:
+          description: 最大购买力
+          type: string
+        realBuyBalance:
+          description: 买入成交金额
+          type: string
+        realSellBalance:
+          description: 卖出成交金额
+          type: string
+        settdayBalance:
+          description: T日交收余额
+          type: string
+        t1dayBalance:
+          description: T1日交收余额
+          type: string
+        tradedayBalance:
+          description: 交易日金额
+          type: string
+        unComeBuyBalance:
+          description: 未回买入金额
+          type: string
+        unComeSellBalance:
+          description: 未回卖出金额
+          type: string
+
+    mapping.CashSummaryBreakdownItem:
+      type: object
+      properties:
+        cashPurchasingPower:
+          description: 总币种现金购买力，换算成对应币种
+          type: string
+        currency:
+          description: "币种，枚举值: HKD=港币, USD=美元, CNH=人民币"
+          type: string
+        excessLiquidity:
+          description: 超额流动性(剩余流动性)
+          type: string
+        exchangeBalance:
+          description: 可兑金额，已减去星财宝买入未扣款
+          type: string
+        frozenBalance:
+          description: 冻结金额，包含买入未成交冻结金额
+          type: string
+        fxRateToHKD:
+          description: 兑换HKD汇率
+          type: string
+        ledgerBalance:
+          description: 账面余额
+          type: string
+        marginPurchasingPower:
+          description: 总币种融资购买力
+          type: string
+        maxPurchasingPower:
+          description: 总币种最大购买力
+          type: string
+        realBuyBalance:
+          description: 买入成交金额
+          type: string
+        realSellBalance:
+          description: 卖出成交金额
+          type: string
+        settdayBalance:
+          description: T日交收余额
+          type: string
+        t1dayBalance:
+          description: T1日交收余额
+          type: string
+        tradedayBalance:
+          description: 交易日金额
+          type: string
+        unComeBuyBalance:
+          description: 未回买入金额
+          type: string
+        unComeSellBalance:
+          description: 未回卖出金额
+          type: string
+
+    mapping.CashSummaryRequest:
+      type: object
+      required: [subAccountId]
+      properties:
+        applyAccountId:
+          description: 指定查询子账户ID，不传则用 subAccountId；查期权时传期权子账户 id, 或者其他子账户id
+          type: string
+        clientId:
+          description: 客户号
+          type: integer
+        currency:
+          description: "币种，枚举值: HKD=港币, USD=美元, CNH=人民币"
+          type: string
+        subAccountId:
+          description: 证券账号
+          type: string
+
+    mapping.CashSummaryResponse:
+      type: object
+      properties:
+        breakdown:
+          type: array
+          items:
+            $ref: '#/components/schemas/mapping.CashSummaryBreakdownItem'
+        summary:
+          $ref: '#/components/schemas/internal_api_mapping.CashSummary'
+
+    mapping.InterestDailyRequest:
+      type: object
+      required: [subAccountId]
+      properties:
+        applyAccountId:
+          description: 指定查询账户，不传则用 subAccountId；查期权利息时传期权子账户 id
+          type: string
+        clientId:
+          description: 客户号
+          type: integer
+        currency:
+          description: "币种，大小写不敏感，CNH/CNY 等价；缺省=全部币种。查期权子账户（applyAccountId 传期权户）时仅支持 USD"
+          type: string
+        fromDate:
+          description: 开始日期 yyyy-MM-dd（北京时间），缺省=今天-30天；与 toDate 跨度不超过 90 天
+          type: string
+        subAccountId:
+          description: 证券账号（主账户）
+          type: string
+        toDate:
+          description: 结束日期 yyyy-MM-dd（北京时间），缺省=今天
+          type: string
+
+    mapping.InterestDailyItem:
+      type: object
+      properties:
+        currency:
+          description: 币种
+          type: string
+        date:
+          description: 记账日期 yyyy-MM-dd
+          type: string
+        interest:
+          description: 利息额
+          type: number
+        interestAmount:
+          description: 计息金额（本金）
+          type: number
+
+    mapping.InterestDailyResponse:
+      type: object
+      properties:
+        list:
+          type: array
+          description: 每日利息记录，按 date 升序；无记录时为 []
+          items:
+            $ref: '#/components/schemas/mapping.InterestDailyItem'
+
+    internal_api_mapping.Holding:
+      type: object
+      properties:
+        avgCost:
+          description: 平均成本
+          type: string
+        buyable:
+          description: 是否可买
+          type: boolean
+        closePrice:
+          description: 昨日收盘价
+          type: string
+        currency:
+          description: 币种，HKD 港币 USD 美元 CNH 人民币
+          type: string
+        dilutedCost:
+          description: 摊薄成本（没数据时为 null）
+          type: string
+        dtdcQty:
+          description: 柜台：dtdc 转换数量
+          type: string
+        marketCode:
+          description: 市场代码
+          type: string
+        stockCode:
+          description: 股票代码
+          type: string
+        symbol:
+          description: 产品信息
+          type: string
+        name:
+          description: 名称
+          type: string
+        price:
+          description: 当前现价
+          type: string
+        qtyOnHold:
+          description: 柜台：冻结数量
+          type: string
+        quantity:
+          description: 持仓数量
+          type: string
+        quantityAvail:
+          description: 可用数量
+          type: string
+        sellable:
+          description: 是否可卖
+          type: boolean
+        t1Qty:
+          description: 柜台：t1 数量
+          type: string
+        t2Qty:
+          description: 柜台：t2 数量
+          type: string
+        todayBuyAmount:
+          description: 今日买入金额(股票)
+          type: string
+        todayBuyCount:
+          description: 今日买入订单数量(股票)
+          type: integer
+        todaySellAmount:
+          description: 今日卖出金额(股票)
+          type: string
+        todaySellCount:
+          description: 今日卖出订单数量(股票)
+          type: integer
+        productType:
+          description: "产品类型，枚举值: 5=港股, 6=美股, 7=A股, 15=期权"
+          type: integer
+        mktStockCode:
+          description: 含市场前缀的代码，期权为完整合约代码
+          type: string
+        expiry:
+          description: 期权到期日
+          type: string
+        strike:
+          description: 期权执行价
+          type: string
+        right:
+          description: 期权方向 CALL/PUT
+          type: string
+        underlyingSymbol:
+          description: 期权标的 symbol
+          type: string
+
+    mapping.HoldingsRequest:
+      type: object
+      required: [subAccountId]
+      properties:
+        clientId:
+          description: 客户号
+          type: integer
+        count:
+          description: 返回数量
+          type: integer
+        currencies:
+          description: 币种信息
+          type: array
+          items:
+            type: string
+        productTypes:
+          description: "产品类型，枚举值: 5=港股, 6=美股, 7=A股, 15=期权"
+          type: array
+          items:
+            type: integer
+        start:
+          description: 偏移
+          type: integer
+        subAccountId:
+          description: 证券账户
+          type: string
+        symbols:
+          description: 产品信息数组，例如["hk00700"]
+          type: array
+          items:
+            type: string
+        useUsNight:
+          description: 是否使用美股夜盘价
+          type: boolean
+        useUsPost:
+          description: 是否使用美股盘后
+          type: boolean
+        useUsPre:
+          description: 是否使用美股盘前
+          type: boolean
+        applyAccountId:
+          description: 指定查询账户，不传则用 subAccountId；查期权时传期权子账户 id, 或其他子账户id
+          type: string
+        subAccountClass:
+          description: 账号类型，0=默认主账号，9=期权账户；查期权持仓时传 9
+          type: integer
+
+    mapping.HoldingsResponse:
+      type: object
+      properties:
+        count:
+          description: 返回数量，最大999
+          type: integer
+        list:
+          description: 持仓列表
+          type: array
+          items:
+            $ref: '#/components/schemas/internal_api_mapping.Holding'
+        start:
+          description: 偏移
+          type: integer
+        total:
+          description: 总数
+          type: integer
+
+    # ───────────────────────────────────────────────────────────────
+    # 股票交易 — 下单/撤单/改单
+    # ───────────────────────────────────────────────────────────────
+    mapping.BidAskInfoRequest:
+      type: object
+      required: [marketCode, stockCode, subAccountId]
+      properties:
+        clientId:
+          description: 客户id
+          type: integer
+        direction:
+          description: "订单方向，枚举值: 1=买(默认), 2=卖"
+          type: integer
+        marketCode:
+          description: "市场代码，枚举值: hk=港股, us=美股, sh=上交所, sz=深交所"
+          type: string
+        orderType:
+          description: "订单类型，枚举值: 1=竞价限价单, 2=竞价单, 3=限价单, 4=增强限价单, 5=特殊限价单, 6=暗盘订单, 9=市价单, 31=止损限价单, 32=止盈限价单, 33=跟踪止损单, 35=止盈止损单"
+          type: integer
+        quantity:
+          description: 委托订单数量
+          type: string
+        stockCode:
+          description: 股票代码
+          type: string
+        subAccountId:
+          description: 证券账号
+          type: string
+        price:
+          description: 委托订单价格
+          type: string
+        productType:
+          description: "产品类型，枚举值: 5=港股, 6=美股, 7=A股, 15=期权"
+          type: integer
+        expiry:
+          description: 期权到期日 YYYYMMDD，productType=15 时必填
+          type: string
+        strike:
+          description: 期权执行价，productType=15 时必填
+          type: string
+        right:
+          description: 期权方向 CALL/PUT，productType=15 时必填
+          type: string
+        timeInForce:
+          description: "盘前盘后/夜盘标记，枚举值: 0=普通, 2=允许美股盘前, 4=夜盘"
+          type: integer
+        applyAccountId:
+          description: applyAccountId 填上子账号信息, 比如期权传期权子账户id, 或者其他子账户id
+          type: string
+
+    mapping.BidAskInfoResponse:
+      type: object
+      properties:
+        availableWithdrawBalance:
+          description: 总账户可用现金
+          type: string
+        baseQuantitySell:
+          description: 本币种可卖数量
+          type: integer
+        cashPurchasePower:
+          description: 现金购买力
+          type: string
+        cashQuantityBuy:
+          description: 现金可买
+          type: integer
+        currency:
+          description: 币种，HKD港币 USD美元 CNH/CNY人民币
+          type: string
+        lotSize:
+          description: 每手股数
+          type: integer
+        maxPurchasePower:
+          description: 最大购买力
+          type: string
+        maxQuantityBuy:
+          description: 最大可买
+          type: integer
+        maxQuantitySell:
+          description: 持仓可卖，包含关联币种可卖持仓数量
+          type: integer
+        singleWithdrawBalance:
+          description: 当前股票币种对应的币种账户可用现金
+          type: string
+
+    mapping.OrderCreateRequest:
+      type: object
+      required: [currency, direction, marketCode, orderType, quantity, stockCode, subAccountId]
+      properties:
+        timeInForce:
+          description: "0 当日有效, 2: 允许美股盘前盘后, 4:允许夜盘"
+          type: integer
+        clientId:
+          description: 客户id
+          type: integer
+        currency:
+          description: "币种，枚举值: HKD=港币, USD=美元, CNH=人民币"
+          type: string
+        direction:
+          description: "买卖方向，枚举值: 1=买, 2=卖"
+          type: integer
+        expiry:
+          description: 期权到期日，格式 YYYYMMDD，期权单必填
+          type: string
+        expType:
+          description: "订单时效类型，枚举值: 1=当日有效"
+          type: integer
+        marketCode:
+          description: "市场代码，枚举值: hk=港股, us=美股, sh=上交所, sz=深交所"
+          type: string
+        orderType:
+          description: "订单类型，枚举值: 1=竞价限价单, 2=竞价单, 3=限价单, 4=增强限价单, 5=特殊限价单, 6=暗盘订单, 9=市价单, 31=止损限价单, 32=止盈限价单, 33=跟踪止损单, 35=止盈止损单"
+          type: integer
+        price:
+          description: 委托订单价格，港股保留 3 位小数，其他两位小数。非追踪单且非市价单时必填
+          type: string
+        productType:
+          description: "产品类型，枚举值: 5=港股, 6=美股, 7=A股, 15=期权"
+          type: integer
+        quantity:
+          description: 委托订单数量，正整数
+          type: string
+        right:
+          description: "期权方向，枚举值: CALL=看涨, PUT=看跌，期权单必传"
+          type: string
+        shortSellType:
+          description: "沽空类型，枚举值: A=指数套利, B=强制平仓, C=补仓, F=被迫抛售, M=做市商/证券专家, N=没有沽空, S=做市商/衍生品专家, Y=沽空"
+          type: string
+        spread:
+          description: 追踪止损单价差
+          type: string
+        profitPrice:
+          description: 止盈触发价格，止盈止损组合单
+          type: string
+        profitQuantity:
+          description: 止盈触发数量，止盈止损组合单
+          type: string
+        stopLossPrice:
+          description: 止损触发价格，止盈止损组合单
+          type: string
+        stopLossQuantity:
+          description: 止损触发数量，止盈止损组合单
+          type: string
+        stockCode:
+          description: 股票代码，如 00700
+          type: string
+        strike:
+          description: 行权价，期权单必传
+          type: string
+        subAccountId:
+          description: 证券账户ID
+          type: string
+        applyAccountId:
+          description: 下单申购的子账号ID，如期权或者其他子账户ID
+          type: string
+        tailAmount:
+          description: 追踪止损单-追踪金额，订单类型为33且 tailType=1 时必填
+          type: string
+        tailPct:
+          description: 追踪止损单-追踪比例，订单类型为33且 tailType=2 时必填，如 0.05 表示5%
+          type: string
+        tailType:
+          description: "追踪止损单-追踪类型，枚举值: 1=金额, 2=比例"
+          type: integer
+        trigPrice:
+          description: 条件单-触发价，订单类型为31、32时必填
+          type: string
+
+    mapping.OrderCreateResponse:
+      type: object
+      properties:
+        orderId:
+          description: 订单ID，系统生成的唯一订单标识
+          type: string
+        orderStatus:
+          description: "订单状态，枚举值: 10=未报, 20=待报, 22=待处理, 23=待复核, 40=已报, 50=全成, 60=部成, 70=已撤, 80=部撤, 90=废单, 92=复核未通过, 100=已失效"
+          type: integer
+
+    mapping.CancelOrderRequest:
+      type: object
+      required: [orderId, subAccountId]
+      properties:
+        clientId:
+          description: 客户id
+          type: integer
+        orderId:
+          description: 订单ID，待撤销的订单标识，必填
+          type: string
+        subAccountId:
+          description: 证券账户ID
+          type: string
+        applyAccountId:
+          description: 下单时的子账号ID，如期权账户ID或者其他子账户类型ID
+          type: string
+        productType:
+          description: 产品类型，15-期权，期权订单撤单必传
+          type: integer
+
+    mapping.OrderCancelResponse:
+      type: object
+      properties:
+        orderId:
+          description: 订单ID
+          type: string
+        orderStatus:
+          description: "订单状态，枚举值: 10=未报, 20=待报, 22=待处理, 23=待复核, 40=已报, 50=全成, 60=部成, 70=已撤, 80=部撤, 90=废单"
+          type: integer
+
+    mapping.OrderModifyRequest:
+      type: object
+      required: [modifyType, orderId, subAccountId, quantity]
+      properties:
+        clientId:
+          description: 客户id
+          type: integer
+        modifyType:
+          description: "改单类型，枚举值: 1=修改普通订单, 2=修改条件单"
+          type: integer
+        orderId:
+          description: 待修改的订单ID，必填
+          type: string
+        price:
+          description: 委托订单价格
+          type: string
+        productType:
+          description: "产品类型(A股不允许改单)，枚举值: 5=港股, 6=美股, 15=期权"
+          type: integer
+        profitPrice:
+          description: 止盈触发价格，止盈止损组合单
+          type: string
+        profitQuantity:
+          description: 止盈触发数量，止盈止损组合单
+          type: string
+        quantity:
+          description: 修改后的委托数量
+          type: string
+        spread:
+          description: 追踪止损单价差
+          type: string
+        stopLossPrice:
+          description: 止损触发价格，止盈止损组合单
+          type: string
+        stopLossQuantity:
+          description: 止损触发数量，止盈止损组合单
+          type: string
+        subAccountId:
+          description: 证券账户ID
+          type: string
+        applyAccountId:
+          description: 子账号下单，传参时需要在 applyAccountId 填上子账号信息,  如期权子账户ID或者其他子账户ID
+          type: string
+        tailAmount:
+          description: 追踪止损单追踪金额，tailType=1时填写
+          type: string
+        tailPct:
+          description: 追踪止损单追踪比例，tailType=2时填写，如 0.05 表示5%
+          type: string
+        tailType:
+          description: "追踪止损单追踪类型，枚举值: 1=金额, 2=比例"
+          type: integer
+        trigPrice:
+          description: 条件单触发价，修改条件单时必填
+          type: string
+
+    mapping.OrderModifyResponse:
+      type: object
+      properties:
+        orderId:
+          description: 订单ID（改单后仍为原单或柜台返回的ID）
+          type: string
+        orderStatus:
+          description: "订单状态"
+          type: integer
+
+    mapping.ListOrdersRequest:
+      type: object
+      required: [subAccountId]
+      properties:
+        clientId:
+          description: 客户id
+          type: integer
+        count:
+          description: 返回数量，分页大小，默认20
+          type: integer
+        direction:
+          description: "查询指定订单方向，枚举值: 1=买, 2=卖。不传则返回全部方向"
+          type: integer
+        fromDate:
+          description: 开始日期 yyyy-mm-dd，不传则默认查询最近7天
+          type: string
+        market:
+          description: "查询指定市场，枚举值: hk=港股, us=美股。不传则返回全部市场"
+          type: array
+          items:
+            type: string
+        sort:
+          description: "排序方式，枚举值: desc=逆序(默认), asc=顺序"
+          type: string
+        start:
+          description: 偏移量，分页起始位置，从0开始
+          type: integer
+        statusArr:
+          description: "查询指定状态订单，枚举值: 20=待报, 22=待处理, 40=已报, 50=全成, 60=部成, 70=已撤, 80=部撤, 90=废单"
+          type: array
+          items:
+            type: integer
+        stockCode:
+          description: 股票代码
+          type: string
+        subAccountId:
+          description: 证券账户
+          type: string
+        applyAccountId:
+          description: 下单申购的子账号ID, 如期权子账户ID或者其他子账户ID
+          type: string
+        showType:
+          description: 展示类型，0只有正股订单，1正股和期权订单，2只有期权订单
+          type: integer
+        toDate:
+          description: 结束日期 yyyy-mm-dd
+          type: string
+
+    mapping.OrderListItem:
+      type: object
+      properties:
+        canCancel:
+          description: "能否取消，枚举值: 0=否, 1=是"
+          type: integer
+        canModify:
+          description: "能否改单，枚举值: 0=否, 1=是"
+          type: integer
+        currency:
+          description: "币种，枚举值: HKD=港币, USD=美元, CNH=人民币"
+          type: string
+        direction:
+          description: "订单方向，枚举值: 1=买, 2=卖"
+          type: integer
+        embeddedBillStatus:
+          description: "预埋单状态，枚举值: 0=非预埋单, 1=待触发"
+          type: integer
+        expType:
+          description: "订单时效类型，枚举值: 1=当日有效"
+          type: integer
+        filledPrice:
+          description: 成交均价
+          type: string
+        filledQuantity:
+          description: 已成交数量
+          type: string
+        filledTime:
+          description: 完成订单日期时间 YYYY-MM-DD HH:MM:SS
+          type: string
+        marketCode:
+          description: "市场代码，枚举值: hk=港股, us=美股, sh=上交所, sz=深交所"
+          type: string
+        name:
+          description: 股票名称
+          type: string
+        orderId:
+          description: 订单ID
+          type: string
+        orderStatus:
+          description: "订单状态，枚举值: 10=未报, 20=待报, 40=已报, 50=全成, 60=部成, 70=已撤, 80=部撤, 90=废单"
+          type: integer
+        orderType:
+          description: "订单类型，枚举值: 1=竞价限价单, 2=竞价单, 3=限价单, 4=增强限价单, 9=市价单, 31=止损限价单, 32=止盈限价单, 33=跟踪止损单, 35=止盈止损单"
+          type: integer
+        power:
+          description: 价格小数位保留位数
+          type: integer
+        price:
+          description: 委托价格
+          type: string
+        quantity:
+          description: 委托订单数量
+          type: string
+        spread:
+          description: 追踪止损单-价差，仅追踪单返回
+          type: string
+        spreadCode:
+          description: 价差代码
+          type: integer
+        stockCode:
+          description: 股票代码
+          type: string
+        subAccountId:
+          description: 证券账户ID
+          type: string
+        submittedTime:
+          description: 提交订单日期时间 YYYY-MM-DD HH:MM:SS
+          type: string
+        submittedTimestamp:
+          description: 提交时间戳，精确到秒
+          type: integer
+        tailAmount:
+          description: 追踪止损单-追踪金额，仅追踪单返回
+          type: string
+        tailPct:
+          description: 追踪止损单-追踪比例，仅追踪单返回
+          type: string
+        tailType:
+          description: "追踪止损单-追踪类型，枚举值: 1=金额, 2=比例"
+          type: integer
+        timeInForce:
+          description: "盘前盘后订单标记，枚举值: 0=普通, 2=允许美股盘前, 4=夜盘"
+          type: integer
+        timeZone:
+          description: 时区缩写，CST 北京时间，EST美东时间
+          type: string
+        trigPrice:
+          description: 条件单-触发价（非条件单不返回）
+          type: string
+        trigTime:
+          description: 条件单-触发时间（非条件单不返回）
+          type: string
+        productType:
+          description: "产品类型，枚举值: 5=港股, 6=美股, 7=A股, 15=期权"
+          type: integer
+        expiry:
+          description: 期权到期日 YYYYMMDD
+          type: string
+        strike:
+          description: 期权行权价
+          type: string
+        right:
+          description: 期权方向 CALL/PUT
+          type: string
+        counterOrderId:
+          description: 柜台订单ID
+          type: string
+
+    mapping.OrderListResponse:
+      type: object
+      properties:
+        count:
+          type: integer
+        list:
+          type: array
+          items:
+            $ref: '#/components/schemas/mapping.OrderListItem'
+        start:
+          type: integer
+        total:
+          type: integer
+
+    mapping.OrderDetailRequest:
+      type: object
+      required: [subAccountId, orderId]
+      properties:
+        clientId:
+          description: 客户id
+          type: integer
+        subAccountId:
+          description: 证券账户ID
+          type: string
+        orderId:
+          description: 订单ID，必填
+          type: string
+        applyAccountId:
+          description: 下单申购的子账号ID，如期权子账户ID或者其他子账户ID
+          type: string
+        productType:
+          description: "产品类型，枚举值: 0=普通股票, 15=期权；期权订单建议传入"
+          type: integer
+
+    mapping.OrderDetailTransaction:
+      type: object
+      properties:
+        transactionId:
+          description: 成交编号
+          type: string
+        currency:
+          description: "币种，枚举值: HKD=港币, USD=美元, CNH=人民币"
+          type: string
+        outstandingQuantity:
+          description: 未成交数量
+          type: string
+        filledQuantity:
+          description: 成交数量
+          type: string
+        filledPrice:
+          description: 成交价格
+          type: string
+        filledTime:
+          description: 成交时间
+          type: string
+        direction:
+          description: "买卖方向，枚举值: 1=买, 2=卖"
+          type: integer
+        marketCode:
+          description: "市场代码，枚举值: hk=港股, us=美股, sh=上交所, sz=深交所"
+          type: string
+        stockCode:
+          description: 股票代码
+          type: string
+        expiry:
+          description: 期权到期日 YYYYMMDD
+          type: string
+        strike:
+          description: 期权行权价
+          type: string
+        right:
+          description: 期权方向 CALL/PUT
+          type: string
+        productType:
+          description: "产品类型，枚举值: 15=期权, 16=期权组合"
+          type: integer
+        multiplier:
+          description: 乘数
+          type: integer
+
+    mapping.OrderDetailFeeDetail:
+      type: object
+      properties:
+        total:
+          description: 总费用
+          type: string
+        commissionCharge:
+          description: 佣金
+          type: string
+        platformFee:
+          description: 平台费
+          type: string
+        tradeFee:
+          description: 交易费
+          type: string
+        clearingFee:
+          description: 交收费
+          type: string
+        stampFee:
+          description: 印花税
+          type: string
+        sfcLevy:
+          description: 证监会征费
+          type: string
+        frcLevy:
+          description: 财汇局征费
+          type: string
+        tradingTariff:
+          description: 交易系统使用费
+          type: string
+        bondInterest:
+          description: 债券累算利息
+          type: string
+        TAF:
+          description: 美股交易活动费
+          type: string
+        handingFee:
+          description: A股经手费
+          type: string
+        transferFee:
+          description: A股过户费
+          type: string
+        others:
+          description: 其它费用
+          type: string
+        exchangeFee:
+          description: 交易所费用
+          type: string
+        CATFee:
+          description: 综合审计追踪费
+          type: string
+        optionRegulatoryFee:
+          description: 期权监管费
+          type: string
+        optionCashSettlementFee:
+          description: 期权现金结算费用
+          type: string
+        optionExpiryFee:
+          description: 期权过期费用
+          type: string
+        optionExerciseFee:
+          description: 期权行权费用
+          type: string
+        optionSettlementFee:
+          description: 期权交收费
+          type: string
+
+    mapping.OrderDetailResponse:
+      type: object
+      properties:
+        orderId:
+          description: 订单ID
+          type: string
+        subAccountId:
+          description: 证券账户
+          type: string
+        name:
+          description: 股票名称
+          type: string
+        orderType:
+          description: "订单类型，枚举值: 1=竞价限价单, 2=竞价单, 3=限价单, 4=增强限价单, 5=特殊限价单, 6=暗盘订单, 9=市价单, 31=止损限价单, 32=止盈限价单, 33=跟踪止损单, 35=止盈止损单"
+          type: integer
+        direction:
+          description: "订单方向，枚举值: 1=买, 2=卖"
+          type: integer
+        marketCode:
+          description: "市场代码，枚举值: hk=港股, us=美股, sh=上交所, sz=深交所"
+          type: string
+        stockCode:
+          description: 股票代码
+          type: string
+        orderStatus:
+          description: "订单状态，枚举值: 10=未报, 20=待报, 22=待处理, 23=待复核, 40=已报, 50=全成, 60=部成, 70=已撤, 80=部撤, 90=废单, 92=复核未通过, 100=已失效"
+          type: integer
+        currency:
+          description: "币种，枚举值: HKD=港币, USD=美元, CNH=人民币"
+          type: string
+        price:
+          description: 委托价格，港股保留3位小数，其他两位小数
+          type: string
+        quantity:
+          description: 委托订单数量
+          type: string
+        filledQuantity:
+          description: 已成交数量
+          type: string
+        submittedTime:
+          description: 提交订单日期时间（已处理时区）YYYY-MM-DD HH:MM:SS
+          type: string
+        submittedTimestamp:
+          description: 提交时间戳，精确到秒
+          type: integer
+        timeZone:
+          description: 时区缩写，CST 北京时间，EST 美东时间
+          type: string
+        filledPrice:
+          description: 成交均价
+          type: string
+        filledTime:
+          description: 完成订单日期时间（已处理时区）YYYY-MM-DD HH:MM:SS
+          type: string
+        filledAmount:
+          description: 成交金额
+          type: string
+        canModify:
+          description: "能否改单，枚举值: 0=否, 1=是"
+          type: integer
+        canCancel:
+          description: "能否取消，枚举值: 0=否, 1=是"
+          type: integer
+        spreadCode:
+          description: 价差代码
+          type: integer
+        power:
+          description: 价格小数位保留位数
+          type: integer
+        timeInForce:
+          description: "盘前盘后订单标记，枚举值: 0=普通, 2=允许美股盘前, 4=夜盘"
+          type: integer
+        expType:
+          description: "订单时效类型，枚举值: 1=当日有效, 2=撤单前有效"
+          type: integer
+        embeddedBillStatus:
+          description: "预埋单状态，枚举值: 0=非预埋单, 1=待触发"
+          type: integer
+        trigPrice:
+          description: 条件单-触发价（非条件单不返回）
+          type: string
+        trigTime:
+          description: 条件单-触发时间（非条件单不返回）YYYY-MM-DD HH:MM:SS
+          type: string
+        tailType:
+          description: "追踪止损单-追踪类型，枚举值: 1=金额, 2=比例（非追踪单不返回）"
+          type: integer
+        tailAmount:
+          description: 追踪止损单-追踪金额（非追踪单不返回）
+          type: string
+        tailPct:
+          description: 追踪止损单-追踪比例（非追踪单不返回）
+          type: string
+        spread:
+          description: 追踪止损单-价差（非追踪单不返回）
+          type: string
+        productType:
+          description: "产品类型，枚举值: 15=期权, 16=期权组合"
+          type: integer
+        expiry:
+          description: 期权到期日 YYYYMMDD
+          type: string
+        strike:
+          description: 期权行权价
+          type: string
+        right:
+          description: 期权方向 CALL/PUT
+          type: string
+        feeDetail:
+          $ref: '#/components/schemas/mapping.OrderDetailFeeDetail'
+        transactionList:
+          description: 成交明细
+          type: array
+          items:
+            $ref: '#/components/schemas/mapping.OrderDetailTransaction'
+        counterOrderId:
+          description: 柜台订单ID
+          type: string
+
+    # ───────────────────────────────────────────────────────────────
+    # 股票交易 — 资金流水
+    # ───────────────────────────────────────────────────────────────
+    mapping.CashFlowInfo:
+      type: object
+      properties:
+        amount:
+          description: 金额
+          type: string
+        businessType:
+          description: 业务类型
+          type: integer
+        createdAt:
+          description: 创建时间
+          type: string
+        currency:
+          description: "币种，枚举值: HKD=港币, USD=美元, CNH=人民币"
+          type: string
+        direction:
+          description: "方向：1=资金流入, 2=资金流出"
+          type: integer
+        exchangeCode:
+          description: 交易所代码
+          type: string
+        flowId:
+          description: 流水id
+          type: integer
+        flowType:
+          description: 流水类型
+          type: integer
+        productCode:
+          description: 产品代码
+          type: string
+        remark:
+          description: 备注
+          type: string
+        tradeDate:
+          description: 交易日期
+          type: string
+
+    mapping.CashFlowsRequest:
+      type: object
+      required: [subAccountId]
+      properties:
+        subAccountId:
+          description: 证券账户
+          type: string
+        applyAccountId:
+          description: 子账户，查期权流水时传期权子账户 id或者其他子账户ID
+          type: string
+        subAccountClass:
+          description: 账号类型，默认 1 主账号，9 期权账户
+          type: integer
+        businessType:
+          description: 业务类型
+          type: array
+          items:
+            type: integer
+        date:
+          description: 日期（可选，格式：YYYY-MM-DD）
+          type: string
+        flowType:
+          description: 流水类型
+          type: integer
+        tradeDateFrom:
+          description: 交易开始日期
+          type: string
+        tradeDateTo:
+          description: 交易结束日期
+          type: string
+
+    mapping.CashFlowsResponse:
+      type: object
+      properties:
+        count:
+          type: integer
+        list:
+          type: array
+          items:
+            $ref: '#/components/schemas/mapping.CashFlowInfo'
+        start:
+          type: integer
+        total:
+          type: integer
+
+    # ───────────────────────────────────────────────────────────────
+    # 股票交易 — 订阅推送
+    # ───────────────────────────────────────────────────────────────
+    mapping.SubscriptionCreateRequest:
+      type: object
+      required: [eventType, endpoint]
+      properties:
+        eventType:
+          description: |
+            订阅事件类型。推送内容见 [mapping.EventPushBody](#/schemas/mapping.EventPushBody)；
+            `orderUpdate`
+          allOf:
+            - $ref: '#/components/schemas/EventType'
+        channelType:
+          description: "渠道类型，枚举值: 1=HTTP Webhook"
+          type: integer
+        endpoint:
+          description: |
+            回调地址，接收推送的 URL，必填。
+            事件发生时，服务端以 POST 向此 URL 发送 JSON，结构为 [mapping.EventPushBody](#/schemas/mapping.EventPushBody)。
+            请求头: `Content-Type: application/json`、`X-Event-Type`、`X-Request-Id`。
+            成功需返回任意 2xx；失败会自动重试。
+          type: string
+
+    mapping.SubscriptionCreateResponse:
+      type: object
+      properties:
+        subscriptionId:
+          description: 订阅 ID
+          type: integer
+          format: int64
+
+    mapping.SubscriptionUpdateRequest:
+      type: object
+      required: [subscriptionId, endpoint]
+      properties:
+        subscriptionId:
+          description: 订阅 ID，必填
+          type: integer
+          format: int64
+        endpoint:
+          description: 新的回调地址，必填
+          type: string
+
+    mapping.SubscriptionDetailResponse:
+      type: object
+      properties:
+        subscriptionId:
+          description: 订阅 ID
+          type: integer
+          format: int64
+        eventType:
+          description: "订阅事件类型，枚举值: orderUpdate=订单状态变更"
+          type: string
+        channelType:
+          description: "渠道类型，1=HTTP Webhook"
+          type: integer
+        endpoint:
+          description: 回调地址
+          type: string
+        createTime:
+          description: 创建时间
+          type: string
+        updateTime:
+          description: 更新时间
+          type: string
+
+    mapping.SubscriptionDeleteRequest:
+      type: object
+      required: [subscriptionId]
+      properties:
+        subscriptionId:
+          description: 订阅 ID，必填
+          type: integer
+          format: int64
+
+    mapping.SubscriptionListRequest:
+      type: object
+      properties:
+        eventType:
+          description: "订阅事件类型，可选筛选，枚举值: orderUpdate"
+          type: string
+        start:
+          description: 偏移量
+          type: integer
+        count:
+          description: 返回数量
+          type: integer
+
+    mapping.SubscriptionListItem:
+      type: object
+      properties:
+        subscriptionId:
+          description: 订阅 ID
+          type: integer
+          format: int64
+        eventType:
+          description: "订阅事件类型，枚举值: orderUpdate=订单状态变更"
+          type: string
+        channelType:
+          description: "渠道类型，1=HTTP Webhook"
+          type: integer
+        endpoint:
+          description: 回调地址
+          type: string
+        createTime:
+          description: 创建时间
+          type: string
+
+    mapping.SubscriptionListResponse:
+      type: object
+      properties:
+        start:
+          type: integer
+        count:
+          type: integer
+        total:
+          type: integer
+        list:
+          type: array
+          items:
+            $ref: '#/components/schemas/mapping.SubscriptionListItem'
+
+    # ───────────────────────────────────────────────────────────────
+    # 事件推送 — Webhook 回调数据结构
+    # 订阅创建成功后，当事件发生时，服务端将向 endpoint POST 以下结构的 JSON
+    # ───────────────────────────────────────────────────────────────
+
+    mapping.EventPushBody:
+      type: object
+      required: [eventType, eventId, timestamp, data]
+      description: |
+        事件推送的通用结构，所有事件类型共用。
+      properties:
+        eventType:
+          description: 事件类型，与订阅时 eventType 一致
+          allOf:
+            - $ref: '#/components/schemas/EventType'
+        eventId:
+          description: 事件唯一标识（事件表自增 id），用于去重；同一 eventId 可能因重试多次推送
+          type: integer
+          format: int64
+        timestamp:
+          description: 推送组装时间，Unix 毫秒时间戳
+          type: integer
+          format: int64
+        data:
+          description: |
+            事件数据，由 eventType 决定：
+            - `orderUpdate` → [OrderUpdateEvent](#/schemas/OrderUpdateEvent)
+          oneOf:
+            - $ref: '#/components/schemas/OrderUpdateEvent'
+      example:
+        eventId: 118
+        eventType: orderUpdate
+        timestamp: 1780294851808
+        data:
+          orderId: 3370473
+          uin: 1190346
+          clientId: 47429
+          subAccountId: "368230132"
+          subAccountClass: 1
+          accountFlag: 0
+          counterOrderId: "20260601-HK-14"
+          counterOrderStatus: "8"
+          code: "00700"
+          marketCode: hk
+          stockCode: hk00700
+          mktStockCode: ""
+          name: ""
+          currency: HKD
+          direction: 1
+          orderStatus: 50
+          oldOrderStatus: 40
+          orderType: 0
+          productType: 5
+          orderPrice: "0"
+          orderQuantity: "0"
+          totalFilledQty: "100"
+          oldTotalFilledQty: "0"
+          filledPrice: "379"
+          thisFilledQty: "100"
+          thisFilledPrice: "379"
+          dateTime: "2026-06-01T14:20:43+08:00"
+          sendTime: "2026-06-01T14:20:51+08:00"
+          fillTime: ""
+          filledTime: "2026-06-01 14:20:43"
+          msgTime: "0001-01-01T00:00:00Z"
+          msgOrderStatus: ""
+          createOrigin: 8
+          createChannel: 0
+          rejectType: 0
+          right: ""
+          strike: ""
+          expiry: ""
+          legs: ""
+          combosType: ""
+          combosNameZh: ""
+          combosNameTc: ""
+
+    EventType:
+      type: string
+      enum: [orderUpdate]
+      description: |
+        订阅推送事件类型枚举。
+        - `orderUpdate`：订单状态变更
+
+    OrderUpdateEvent:
+      type: object
+      description: |
+        订单状态变更事件（`eventType=orderUpdate` 时 [mapping.EventPushBody](#/schemas/mapping.EventPushBody) 的 `data` 字段）。
+      required: [orderId, subAccountId, uin, orderStatus, oldOrderStatus]
+      properties:
+        dateTime:
+          type: string
+          format: date-time
+          description: 事件时间（RFC3339）
+        orderId:
+          type: integer
+          format: int64
+          description: 订单 ID
+        uin:
+          type: integer
+          format: int64
+          description: 用户 UIN
+        clientId:
+          type: integer
+          format: int64
+          description: 客户 ID
+        subAccountId:
+          type: string
+          description: 子账户 ID
+        counterOrderId:
+          type: string
+          description: 柜台订单号
+        direction:
+          type: integer
+          description: "买卖方向: 1=买入, 2=卖出"
+        code:
+          type: string
+          description: 证券代码（不含市场前缀）
+        marketCode:
+          type: string
+          description: 市场代码，如 hk、us
+        stockCode:
+          type: string
+          description: 带市场前缀的证券代码，如 hk00700
+        mktStockCode:
+          type: string
+          description: 行情证券代码
+        name:
+          type: string
+          description: 证券名称
+        currency:
+          type: string
+          description: 币种，如 HKD、USD
+        orderStatus:
+          type: integer
+          description: "当前订单状态，枚举值: 10=未报, 20=待报, 22=待处理, 23=待复核, 40=已报, 50=全成, 60=部成, 70=已撤, 80=部撤, 90=废单, 92=复核未通过, 100=已失效"
+        counterOrderStatus:
+          type: string
+          description: 柜台订单状态
+        oldOrderStatus:
+          type: integer
+          description: 变更前订单状态
+        totalFilledQty:
+          type: string
+          description: 累计成交数量（decimal 字符串）
+        oldTotalFilledQty:
+          type: string
+          description: 变更前累计成交数量
+        filledPrice:
+          type: string
+          description: 成交均价
+        thisFilledQty:
+          type: string
+          description: 本次成交数量
+        thisFilledPrice:
+          type: string
+          description: 本次成交价格
+        orderPrice:
+          type: string
+          description: 委托价格
+        orderQuantity:
+          type: string
+          description: 委托数量
+        orderType:
+          type: integer
+          description: 订单类型
+        productType:
+          type: integer
+          description: "产品类型，枚举值: 5=港股, 6=美股, 15=期权"
+        createOrigin:
+          type: integer
+          description: 创建来源
+        createChannel:
+          type: integer
+          description: 创建渠道
+        sendTime:
+          type: string
+          format: date-time
+          description: 发送时间（RFC3339），可能为空字符串
+        fillTime:
+          type: string
+          description: |
+            成交时间（期权订单专用）。`productType=15`（期权）时为本次回报的成交时间，RFC3339 格式，
+            如 `2026-06-01T14:20:43+08:00`；股票/ETF 订单（`productType=5/6`）该字段恒为空字符串，
+            成交时间请改读 `filledTime`。
+        filledTime:
+          type: string
+          description: |
+            成交时间（股票/ETF 订单专用，订单级）。`productType=5/6` 时为订单最后成交时间，
+            格式 `YYYY-MM-DD HH:MM:SS`（不带时区后缀），如 `2026-06-01 14:20:43`；
+            期权订单（`productType=15`）该字段恒为空字符串，成交时间请改读 `fillTime`。
+            两个字段始终同时下发，按 `productType` 取对应字段即可。
+        msgTime:
+          type: string
+          format: date-time
+          description: 消息时间（RFC3339）；零值时为 `0001-01-01T00:00:00Z`
+        msgOrderStatus:
+          type: string
+          description: 订单状态文案
+        subAccountClass:
+          type: integer
+          description: 子账户类型
+        accountFlag:
+          type: integer
+          description: 账户标识
+        right:
+          type: string
+          description: 期权权利
+        strike:
+          type: string
+          description: 行权价
+        expiry:
+          type: string
+          description: 到期日
+        legs:
+          type: string
+          description: 腿信息
+        combosType:
+          type: string
+          description: 组合类型
+        combosNameZh:
+          type: string
+          description: 组合名称（简）
+        combosNameTc:
+          type: string
+          description: 组合名称（繁）
+        rejectType:
+          type: integer
+          description: 拒绝类型
+
+    # ───────────────────────────────────────────────────────────────
+    # 理财交易 — 协议确认 / 指令创建
+    # ───────────────────────────────────────────────────────────────
+    ProductAgreementRequest:
+      type: object
+      required: [productSymbol, productType, clientId, subAccountId]
+      properties:
+        productSymbol:
+          type: string
+          description: 产品代码
+        productType:
+          type: integer
+          enum: [17]
+          description: 首期仅 17（RWA 票据）
+        clientId:
+          type: integer
+          format: int64
+        subAccountId:
+          type: string
+
+    AgreementFileItem:
+      type: object
+      description: 协议文件条目
+      properties:
+        fileName:
+          type: string
+        fileType:
+          type: integer
+        fileUrl:
+          type: string
+        fileBase64:
+          type: string
+          description: 可选；文件的 Base64 编码（如有）
+
+    ProductAgreementResult:
+      type: object
+      properties:
+        files:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgreementFileItem'
+        ticket:
+          type: string
+          description: 协议 Ticket（UUID）；在 TTL 内用于 **Subscribe / Redeem** 根层 `agreementTicket`
+        expireTime:
+          type: integer
+          format: int64
+          description: Ticket 过期时间（Unix 秒）
+
+    InstructionCreateRequest:
+      type: object
+      required: [clientId, subAccountId, productType]
+      properties:
+        clientId:
+          type: integer
+          format: int64
+        subAccountId:
+          type: string
+        productType:
+          type: integer
+          enum: [17]
+
+    InstructionCreateResult:
+      type: object
+      properties:
+        instructionId:
+          type: integer
+        expireTime:
+          type: string
+          description: 指令过期时间（`2006-01-02 15:04:05`）
+
+    # ───────────────────────────────────────────────────────────────
+    # 理财交易 — 公共子结构
+    # ───────────────────────────────────────────────────────────────
+    WealthFileInfoItem:
+      type: object
+      description: 附件信息
+      properties:
+        fileId:
+          type: string
+          description: 文件 ID
+        fileName:
+          type: string
+          description: 文件名
+        fileUrl:
+          type: string
+          description: 文件访问 URL
+
+    # ───────────────────────────────────────────────────────────────
+    # 理财交易 — 申购
+    # ───────────────────────────────────────────────────────────────
+    SubscribeRequest:
+      type: object
+      required: [productType, confirmedAgreement, agreementTicket, clientId, subAccountId, params]
+      properties:
+        productType:
+          type: integer
+          enum: [17]
+          description: |
+            当前仅支持 **RWA 票据（区块链代币化票据）**，固定为 `17`。
+          example: 17
+        confirmedAgreement:
+          type: boolean
+          enum: [true]
+          description: 位于请求体根层，与 `productType` 同级；须为 `true`，表示已阅读并同意相关协议；缺省或非 `true` 时参数非法。
+          example: true
+        agreementTicket:
+          type: string
+          description: |
+            由 `ProductAgreement` 返回的 `data.ticket`。服务侧**读取**票据绑定信息并校验其与当前用户、`productType`、根级 `subAccountId`、`params.symbol` 一致；
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        clientId:
+          type: integer
+          format: int64
+          description: 客户号
+        subAccountId:
+          type: string
+          description: 证券子账户号
+        params:
+          $ref: '#/components/schemas/RWANoteSubscribeParams'
+
+    RWANoteSubscribeParams:
+      type: object
+      title: "RWA票据 (RWA_NOTE)"
+      description: RWA 票据申购请求参数。
+      required: [symbol, instructionId, applyAmount]
+      properties:
+        symbol:
+          type: string
+          description: RWA 票据产品代码
+        instructionId:
+          type: integer
+          description: 下单指令
+        applyAmount:
+          type: string
+          description: 认购净额；小数位不得超过 2 位
+        payType:
+          type: integer
+          description: "支付方式：0=法币（默认）"
+          enum: [0]
+          default: 0
+        walletAddress:
+          type: string
+          description: "链上收币钱包地址；虚拟资产支付时必填，最大 512 字符"
+          maxLength: 512
+
+    WealthSubscribeResult:
+      type: object
+      properties:
+        orderId:
+          type: integer
+          description: 订单 ID
+        orderNumber:
+          type: string
+          description: 订单号
+          example: WO20240115123456
+
+    # ───────────────────────────────────────────────────────────────
+    # 理财交易 — 赎回
+    # ───────────────────────────────────────────────────────────────
+    RedeemRequest:
+      type: object
+      required: [productType, confirmedAgreement, agreementTicket, clientId, subAccountId, params]
+      properties:
+        productType:
+          type: integer
+          enum: [17]
+          description: 当前仅支持 RWA 票据，固定为 `17`。
+          example: 17
+        confirmedAgreement:
+          type: boolean
+          enum: [true]
+          description: 位于请求体根层，与 `productType` 同级；须为 `true`，表示已阅读并同意相关协议；缺省或非 `true` 时参数非法。
+          example: true
+        agreementTicket:
+          type: string
+          description: |
+            由 `ProductAgreement` 返回的 `data.ticket`。服务侧**读取**票据绑定信息并校验其与当前用户、`productType`、根级 `subAccountId`、`params.symbol` 一致；
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        clientId:
+          type: integer
+          format: int64
+          description: 客户号
+        subAccountId:
+          type: string
+          description: 证券子账户号
+        params:
+          $ref: '#/components/schemas/RWANoteRedeemParams'
+
+    RWANoteRedeemParams:
+      type: object
+      title: "RWA票据 (RWA_NOTE)"
+      description: |
+        RWA 票据赎回请求参数：按份额赎回，需提供付币钱包地址。不支持虚拟资产（VA）赎回。
+      required: [symbol, applyQuantity, walletAddress, instructionId]
+      properties:
+        symbol:
+          type: string
+          description: RWA 票据产品代码
+        instructionId: 
+          type: integer
+          description: 下单指令
+        applyQuantity:
+          type: string
+          description: 赎回份额
+          example: "100.00"
+        walletAddress:
+          type: string
+          description: 链上付币钱包地址（必填）
+          maxLength: 512
+
+    WealthRedeemResult:
+      type: object
+      properties:
+        orderId:
+          type: integer
+          description: 订单 ID
+        orderNumber:
+          type: string
+          description: 订单号
+          example: WO20240115654321
+
+    # ───────────────────────────────────────────────────────────────
+    # 理财交易 — 撤单
+    # ───────────────────────────────────────────────────────────────
+    WealthOrderCancelRequest:
+      type: object
+      required: [productType, clientId, subAccountId, orderNumber]
+      description: |
+        撤单请求。当前仅 `productType=17`（RWA 票据）。
+      properties:
+        productType:
+          type: integer
+          enum: [17]
+          description: 当前仅支持 RWA 票据，固定为 `17`。
+          example: 17
+        clientId:
+          type: integer
+          format: int64
+          description: 客户号
+        subAccountId:
+          type: string
+          description: 证券子账户号
+        orderNumber:
+          type: string
+
+    WealthOrderCancelResult:
+      type: object
+      properties:
+        success:
+          type: boolean
+          description: 是否撤单成功
+          example: true
+
+    # ───────────────────────────────────────────────────────────────
+    # 理财交易 — 订单详情
+    # ───────────────────────────────────────────────────────────────
+    WealthOrderDetailRequest:
+      type: object
+      required: [productType, clientId, subAccountId, orderNumber]
+      description: 订单详情查询请求（RWA 票据）。
+      properties:
+        productType:
+          type: integer
+          enum: [17]
+          description: 产品类型，当前固定为 `17`（RWA 票据）
+          example: 17
+        clientId:
+          type: integer
+          format: int64
+          description: 客户号
+          example: 12345678
+        subAccountId:
+          type: string
+          description: 证券子账户号
+          example: "S00001"
+        orderNumber:
+          type: string
+          description: 订单号（下单返回或订单列表查询获得）
+          example: WO20240115123456
+
+    RWANoteOrderDetailTimeline:
+      type: object
+      description: 订单进度时间线节点
+      properties:
+        node:
+          type: integer
+          enum: [100, 200, 300, 400, 500, 600, 700]
+          description: |
+            时间线节点类型。**100** 待处理；**200** 已受理；**300** 已确认份额（申购：确认买入份额；赎回：确认卖出金额）；**400** 结算/确认入账金额；**500** 查看盈亏；**600** 资金到账；**700** 已完成。
+        exceptTime:
+          type: string
+          description: 预计时间
+        actualTime:
+          type: string
+          description: 实际时间
+
+    RWANoteOrderDetailResult:
+      type: object
+      description: RWA 票据单笔订单详情（`productType` 为 `17`）。
+      properties:
+        orderId:
+          type: integer
+          description: 订单 ID
+        orderNumber:
+          type: string
+          description: 订单号
+        productType:
+          type: integer
+          description: 产品类型，当前为 **17**（RWA 票据）
+          enum: [17]
+        productSymbol:
+          type: string
+          description: 产品代码
+        productCode:
+          type: string
+          description: 产品编码
+        productName:
+          type: string
+          description: 产品名称
+        isin:
+          type: string
+          description: ISIN
+        currency:
+          type: string
+          description: 币种
+        orderDirection:
+          type: integer
+          enum: [1, 2]
+          description: |
+            订单方向。**1** 申购；**2** 赎回。
+        orderStatus:
+          type: integer
+          enum: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+          description: |
+            订单状态（展示态）。**0** 处理中；**1** 待受理；**2** 已撤单；**3** 已受理；**4** 已受理（资金处理子阶段）；**5** 已确认份额；**6** 已终止；**7** 已完成；**8** 下单失败；**9** 渠道待入账；**10** 待稳定币兑换。
+        applyAmount:
+          type: string
+          description: 申请金额（字符串金额）
+        applyQuantity:
+          type: string
+          description: 申请份额（字符串）
+        applyPrice:
+          type: string
+          description: 申请价格/净值（字符串）
+        applyNetAmount:
+          type: string
+          description: 申请净额（字符串金额）
+        applyFeeAmount:
+          type: string
+          description: 申请手续费（字符串金额）
+        applyGrossAmount:
+          type: string
+          description: 申请总金额（字符串金额）
+        feeRate:
+          type: string
+          description: 费率（字符串）
+        filledAmount:
+          type: string
+          description: 成交金额（字符串金额）
+        filledQuantity:
+          type: string
+          description: 成交份额（字符串）
+        filledPrice:
+          type: string
+          description: 成交价格/净值（字符串）
+        filledFeeAmount:
+          type: string
+          description: 成交手续费（字符串金额）
+        grossAmount:
+          type: string
+          description: 总金额（字符串金额）
+        expectSettleDate:
+          type: string
+          description: 预计结算日
+        confirmDate:
+          type: string
+          description: 确认日
+        settleDate:
+          type: string
+          description: 结算日
+        submittedTime:
+          type: string
+          description: 提交时间
+        acceptedTime:
+          type: string
+          description: 受理时间
+        confirmedTime:
+          type: string
+          description: 确认时间
+        settledTime:
+          type: string
+          description: 结算时间
+        completeTime:
+          type: string
+          description: 完成时间
+        cancelledTime:
+          type: string
+          description: 撤单时间
+        rejectedTime:
+          type: string
+          description: 拒绝时间
+        rejectReason:
+          type: string
+          description: 拒绝原因
+        failReason:
+          type: string
+          description: 失败原因
+        timeLines:
+          type: array
+          description: 订单进度时间线
+          items:
+            $ref: '#/components/schemas/RWANoteOrderDetailTimeline'
+        cancelBeforeTime:
+          type: string
+          description: 撤单截止时间
+        walletAddress:
+          type: string
+          description: 钱包地址
+        payType:
+          type: integer
+          enum: [0, 1]
+          description: |
+            支付方式。**0** 默认（法币等常规支付）；**1** 虚拟资产（VA）。
+        outOrderNumber:
+          type: string
+          description: 外部订单号
+        productIssueMode:
+          type: integer
+          enum: [0, 1, 2]
+          description: |
+            产品发行模式。**0** 未知；**1** 链上原生；**2** 链上链下平行。
+        pricingMethod:
+          type: integer
+          enum: [0, 1, 2]
+          description: |
+            计价方式。**0** 未知；**1** 已知价；**2** 预约计价。
+
+    WealthOrderDetailData:
+      description: |
+        订单详情响应体。当前为 RWA 票据结构（`productType=17`）。
+      oneOf:
+        - $ref: '#/components/schemas/RWANoteOrderDetailResult'
+      discriminator:
+        propertyName: productType
+        mapping:
+          "17": '#/components/schemas/RWANoteOrderDetailResult'
+
+    # ───────────────────────────────────────────────────────────────
+    # 理财交易 — 订单查询
+    # ───────────────────────────────────────────────────────────────
+    WealthOrderListRequest:
+      type: object
+      required: [clientId, subAccountId]
+      properties:
+        clientId:
+          type: integer
+          format: int64
+          description: 客户号
+        subAccountId:
+          type: string
+          description: 证券子账户号
+        start:
+          type: integer
+          description: 分页起始偏移，默认 0
+          default: 0
+          minimum: 0
+          example: 0
+        count:
+          type: integer
+          description: 每页条数，默认 20，最大 999
+          default: 20
+          minimum: 1
+          maximum: 999
+          example: 20
+        within24Hours:
+          type: boolean
+          description: "为 true 时仅返回近 24 小时内的订单，忽略 fromDate/toDate"
+          default: false
+        fromDate:
+          type: string
+          description: "开始日期，格式 2006-01-02；within24Hours=true 时不生效"
+          example: "2024-01-01"
+        toDate:
+          type: string
+          description: "结束日期，格式 2006-01-02"
+          example: "2024-01-31"
+        productTypes:
+          type: array
+          description: |
+            产品类型过滤；当前请使用 `[17]`（RWA 票据），也可不传（以接口约定为准）。
+          items:
+            type: integer
+            enum: [17]
+          example: [17]
+        orderDirections:
+          type: array
+          description: "订单方向过滤，空表示全部：1=手动买入，2=手动卖出"
+          items:
+            type: integer
+        orderStatus:
+          type: array
+          description: "订单状态过滤，空表示全部：1=待受理，2=已撤单，3=已受理，5=已确认，6=已终止，7=已完成"
+          items:
+            type: integer
+        symbol:
+          type: string
+          description: 按产品 symbol 精确过滤，空表示全部
+        account:
+          type: string
+          description: "按货币过滤：ALL=全部（默认），HKD=港币，USD=美元"
+          enum: [ALL, HKD, USD]
+          default: ALL
+
+    WealthOrderListResult:
+      type: object
+      properties:
+        start:
+          type: integer
+          description: 当前分页偏移
+        count:
+          type: integer
+          description: 当前返回条数
+        total:
+          type: integer
+          description: 符合过滤条件的订单总数
+        list:
+          type: array
+          items:
+            $ref: '#/components/schemas/WealthOrderListItem'
+
+    WealthOrderListItem:
+      type: object
+      properties:
+        orderId:
+          type: string
+          description: 订单唯一标识
+        orderNumber:
+          type: string
+          description: 订单号（对外展示，可用于撤单）
+          example: WO20240115123456
+        productType:
+          type: integer
+          enum: [17]
+          description: "产品类型；当前为 RWA 票据：17"
+        productSymbol:
+          type: string
+          description: 产品 symbol
+        productName:
+          type: string
+          description: 产品名称
+        currency:
+          type: string
+          description: 订单货币
+          example: HKD
+        orderDirection:
+          type: integer
+          description: "订单方向：1=手动买入，2=手动卖出"
+        orderStatus:
+          type: integer
+          description: "订单状态：1=待受理，2=已撤单，3=已受理，5=已确认，6=已终止，7=已完成"
+        applyAmount:
+          type: string
+          description: 申请净金额
+        applyQuantity:
+          type: string
+          description: 申请份额
+        applyPrice:
+          type: string
+          description: 申请价格（债券类型有效）
+        applyGrossAmount:
+          type: string
+          description: 申请总金额（含费用）
+        applyFeeAmount:
+          type: string
+          description: 申请手续费
+        filledGrossAmount:
+          type: string
+          description: 成交总金额
+        filledQuantity:
+          type: string
+          description: 成交份额
+        feeRate:
+          type: string
+          description: 手续费率
+        submitTime:
+          type: string
+          description: "提交时间，格式 RFC3339"
+          example: "2024-01-15T10:30:00+08:00"
+        applyCurrency:
+          type: string
+          description: 申请货币（如返回）
+        preSettleCurrency:
+          type: string
+          description: 结算货币（如返回）
+        isCrypto:
+          type: integer
+          description: "是否虚拟资产交易：0=否，1=是"
+        vaCurrency:
+          type: string
+          description: 虚拟资产货币类型（isCrypto=1 时有效）
+        bondOrderInfo:
+          $ref: '#/components/schemas/WealthBondOrderInfo'
+
+    WealthBondOrderInfo:
+      type: object
+      description: 债券询价附加信息（仅债券类型订单返回）
+      properties:
+        isInquiry:
+          type: integer
+          description: "是否询价单：0=否，1=是"
+        inquiryExpireTime:
+          type: string
+          description: 询价到期时间（RFC3339）
