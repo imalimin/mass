@@ -23,21 +23,20 @@ func (t *compactTool) Spec() core.ToolSpec {
 		"additionalProperties": false,
 		"properties": map[string]any{
 			"scope": map[string]any{
-				"type":        "string",
-				"enum":        []string{core.CompactOlderTurns, core.CompactRecentSteps, core.CompactAllPrior},
-				"description": "Prefix of conversation history before this step to replace with the summary.",
+				"type": "string",
+				"enum": []string{core.CompactOlderTurns, core.CompactRecentSteps, core.CompactAllPrior},
 			},
 			"keep_recent_turns": map[string]any{
 				"type": "integer", "minimum": 1, "maximum": 50,
-				"description": "Used when scope='older_turns'. Number of most recent user turns to keep verbatim (default 1).",
+				"description": "For older_turns (default 1).",
 			},
 			"keep_recent_steps": map[string]any{
 				"type": "integer", "minimum": 0, "maximum": 100,
-				"description": "Used when scope='up_to_recent_steps'. Number of most recent completed steps to keep verbatim (default 2; 0 equals 'all_prior').",
+				"description": "For up_to_recent_steps (default 2; 0=all_prior).",
 			},
 			"summary": map[string]any{
 				"type": "string", "minLength": 1, "maxLength": 65536,
-				"description": "Concise Markdown summary covering ONLY the compacted range (preserve primary intent, files/code changes, errors/fixes, pending jobs, critical context, and visual context).",
+				"description": "Concise Markdown summary of ONLY the compacted range (intent, changes, errors, pending work).",
 			},
 		},
 		"required": []string{"scope", "summary"},
@@ -45,7 +44,7 @@ func (t *compactTool) Spec() core.ToolSpec {
 	return core.ToolSpec{
 		Name:         core.CompactContextTool,
 		Version:      "1",
-		Description:  "Replace a prefix of history before this step with your summary. Call compact_context alone in its own step (at most once per step, not batched with other tool calls). The summary takes effect on the next step.",
+		Description:  "Replace prior history prefix with a summary (call alone in its own step; takes effect next step).",
 		Schema:       schema,
 		Capabilities: core.ToolCapabilities{ReadOnly: true, SubagentAllowed: true},
 	}

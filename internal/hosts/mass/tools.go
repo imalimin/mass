@@ -345,43 +345,42 @@ func (t *backgroundTaskTool) Spec() harness.ToolSpec {
 	return harness.ToolSpec{
 		Name:        run.BackgroundTaskTool,
 		Version:     "1",
-		Description: "Spawn, list, or cancel asynchronous background tasks that run in isolated hidden sessions without blocking the current conversation. Use action='spawn' for long-running research, analysis, or multi-step jobs where you want to reply to the user immediately and have the final result delivered back to this conversation automatically upon completion. Use action='list' to check status of background tasks for this conversation, or action='cancel' to cancel an active background task.",
+		Description: "Spawn, list, or cancel async background tasks in isolated sessions (final result auto-delivered back).",
 		Schema: objSchema(map[string]any{
 			"action": map[string]any{
-				"type":        "string",
-				"enum":        []string{"spawn", "list", "cancel"},
-				"description": "Operation to perform: 'spawn' starts a new async background task, 'list' inspects background tasks for this session, 'cancel' stops a queued or running background task.",
+				"type": "string",
+				"enum": []string{"spawn", "list", "cancel"},
 			},
 			"title": map[string]any{
 				"type":        "string",
 				"minLength":   1,
 				"maxLength":   120,
-				"description": "Required when action='spawn'. Short human-readable title shown in the background task list.",
+				"description": "Required for spawn.",
 			},
 			"task": map[string]any{
 				"type":        "string",
 				"minLength":   1,
 				"maxLength":   32768,
-				"description": "Required when action='spawn'. Self-contained instructions, goals, constraints, and expected deliverable for the background task.",
+				"description": "Self-contained instructions (required for spawn).",
 			},
 			"subagent": map[string]any{
 				"type":        "string",
 				"pattern":     "^[a-z][a-z0-9_-]{0,63}$",
-				"description": "Optional when action='spawn'. Alias of a pre-configured Sub-Agent from <available_subagents> to run the background task.",
+				"description": "Alias from <available_subagents> (spawn).",
 			},
 			"copy_workspace": map[string]any{
 				"type":        "boolean",
-				"description": "Optional when action='spawn' (default false). If true, initializes the isolated background workspace from this session's latest committed snapshot.",
+				"description": "Copy latest workspace snapshot (spawn, default false).",
 			},
 			"status": map[string]any{
 				"type":        "string",
 				"enum":        []string{"active", "recent"},
-				"description": "Optional when action='list' (default 'active'). 'active' returns queued/running tasks; 'recent' returns the latest 20 tasks in any state.",
+				"description": "Filter for list (default active).",
 			},
 			"episode_run_id": map[string]any{
 				"type":        "string",
 				"pattern":     "^[a-z2-7]{16}$",
-				"description": "Required when action='cancel'. Run ID of the background task to cancel.",
+				"description": "Required for cancel.",
 			},
 		}, "action"),
 		Capabilities: harness.ToolCapabilities{

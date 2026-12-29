@@ -28,75 +28,71 @@ type watcherTool struct {
 
 func (t *watcherTool) Spec() harness.ToolSpec {
 	return harness.ToolSpec{
-		Name:    run.WatcherTool,
-		Version: "1",
-		Description: "Manage 0-token active HTTP JSON watchers (pull polling >= 10s, max 30 enabled) and passive Webhook endpoints (push with debounce) for this companion conversation. " +
-			"Actions: 'list', 'upsert', 'delete' for http_json watchers; 'webhook_list', 'webhook_create', 'webhook_delete' for passive webhooks. " +
-			"When upserting an http_json watcher, the host performs a live SSRF-checked connectivity and extract_path preflight before saving.",
+		Name:        run.WatcherTool,
+		Version:     "1",
+		Description: "Manage 0-token HTTP JSON poll watchers (list/upsert/delete; upsert runs live preflight) and passive webhooks (webhook_list/webhook_create/webhook_delete).",
 		Schema: objSchema(map[string]any{
 			"action": map[string]any{
-				"type":        "string",
-				"enum":        []string{"list", "upsert", "delete", "webhook_list", "webhook_create", "webhook_delete"},
-				"description": "Operation to perform.",
+				"type": "string",
+				"enum": []string{"list", "upsert", "delete", "webhook_list", "webhook_create", "webhook_delete"},
 			},
 			"watcher_id": map[string]any{
 				"type":        "string",
 				"pattern":     "^[a-z2-7]{16}$",
-				"description": "Optional for 'upsert' (updates existing watcher); required for 'delete'.",
+				"description": "Update target (upsert) or required for delete.",
 			},
 			"webhook_id": map[string]any{
 				"type":        "string",
 				"pattern":     "^[a-z2-7]{16}$",
-				"description": "Required for 'webhook_delete'.",
+				"description": "Required for webhook_delete.",
 			},
 			"name": map[string]any{
-				"type":        "string",
-				"minLength":   1,
-				"maxLength":   100,
-				"description": "Short human-readable name for the watcher or webhook.",
+				"type":      "string",
+				"minLength": 1,
+				"maxLength": 100,
 			},
 			"interval_seconds": map[string]any{
 				"type":        "integer",
 				"minimum":     10,
 				"maximum":     86400,
-				"description": "Required for watcher 'upsert': polling interval in seconds (>= 10).",
+				"description": "Poll interval (upsert).",
 			},
 			"method": map[string]any{
 				"type":        "string",
 				"enum":        []string{"GET", "POST"},
-				"description": "Optional HTTP method for watcher 'upsert' (default 'GET'; use 'POST' with 'body' for JSON POST APIs).",
+				"description": "Default GET.",
 			},
 			"url": map[string]any{
 				"type":        "string",
 				"minLength":   1,
 				"maxLength":   4096,
-				"description": "Required for watcher 'upsert': public HTTP/HTTPS JSON endpoint URL (private/loopback/metadata hosts are blocked).",
+				"description": "Public HTTP/HTTPS JSON URL (upsert; no private/loopback hosts).",
 			},
 			"body": map[string]any{
-				"description": "Optional JSON request body (object/array/value, <= 16 KiB) when method='POST'.",
+				"description": "JSON body for POST (<=16 KiB).",
 			},
 			"headers": map[string]any{
 				"type":                 "object",
 				"additionalProperties": map[string]any{"type": "string"},
-				"description":          "Optional static HTTP request headers for watcher 'upsert'.",
+				"description":          "Static HTTP headers.",
 			},
 			"header_refs": map[string]any{
 				"type": "object",
 				"additionalProperties": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"prefix":              map[string]any{"type": "string", "description": "Optional prefix such as 'Bearer '."},
-						"workspace_json_file": map[string]any{"type": "string", "description": "Relative JSON file path inside the companion primary workspace."},
-						"json_path":           map[string]any{"type": "string", "description": "JSON path inside the file (e.g. 'token')."},
+						"prefix":              map[string]any{"type": "string", "description": "e.g. 'Bearer '."},
+						"workspace_json_file": map[string]any{"type": "string", "description": "Primary workspace relative JSON path."},
+						"json_path":           map[string]any{"type": "string", "description": "e.g. 'token'."},
 					},
 					"required": []string{"workspace_json_file", "json_path"},
 				},
-				"description": "Optional dynamic header references resolved by the host at probe time from JSON files in the companion primary workspace (keeps secret tokens out of LLM context and auto-tracks token renewals).",
+				"description": "Host-resolved secret headers from primary workspace JSON files (avoids plaintext tokens).",
 			},
 			"extract_path": map[string]any{
 				"type":        "string",
 				"maxLength":   256,
-				"description": "Optional JSON dot/bracket path to extract (e.g. 'price', 'data.items[0].tag_name', 'status.indicator'). Empty extracts the whole JSON body.",
+				"description": "JSON path (e.g. 'data.items[0].price'); empty=whole body.",
 			},
 			"operator": map[string]any{
 				"type": "string",
@@ -105,15 +101,14 @@ func (t *watcherTool) Spec() harness.ToolSpec {
 					run.WatcherOpEQ, run.WatcherOpNEQ, run.WatcherOpChanged, run.WatcherOpContains,
 					run.WatcherOpPctChangeGTE, run.WatcherOpPctChangeLTE, run.WatcherOpAbsPctChangeGE,
 				},
-				"description": "Required for watcher 'upsert': deterministic comparison operator.",
 			},
 			"threshold": map[string]any{
 				"type":        "number",
-				"description": "Numeric threshold for gt/gte/lt/lte/pct_change_gte/pct_change_lte/abs_pct_change_gte (percentages are in % units, e.g. 5 for +5%, -5 for -5%).",
+				"description": "Numeric threshold (% units for pct ops, e.g. -3).",
 			},
 			"target_value": map[string]any{
 				"type":        "string",
-				"description": "Target string value for eq/neq/contains operators.",
+				"description": "String target for eq/neq/contains.",
 			},
 			"active_window": map[string]any{
 				"type": "object",
@@ -128,38 +123,38 @@ func (t *watcherTool) Spec() harness.ToolSpec {
 						"items": map[string]any{"type": "string"},
 					},
 				},
-				"description": "Optional active schedule window (e.g. {'days':[1,2,3,4,5],'ranges':['09:25-11:35','12:55-15:05']}); 0 requests outside window.",
+				"description": "Active window, e.g. {'days':[1..5],'ranges':['09:30-16:00']}.",
 			},
 			"topic_key": map[string]any{
 				"type":        "string",
 				"maxLength":   128,
-				"description": "Optional cooldown topic key to deduplicate alerts.",
+				"description": "Alert dedup key.",
 			},
 			"cooldown_seconds": map[string]any{
 				"type":        "integer",
 				"minimum":     0,
 				"maximum":     run.MaxCooldownSeconds,
-				"description": "Optional cooldown seconds after trigger (default 1800).",
+				"description": "Default 1800.",
 			},
 			"debounce_seconds": map[string]any{
 				"type":        "integer",
 				"minimum":     0,
 				"maximum":     run.MaxWebhookDebounceSeconds,
-				"description": "Optional for 'webhook_create': event batching debounce window in seconds (0..300, default 15).",
+				"description": "Webhook batch window (default 15).",
 			},
 			"filter_expr": map[string]any{
 				"type":        "object",
-				"description": "Optional for 'webhook_create': key/path equality predicates to filter incoming JSON payloads with 0 tokens.",
+				"description": "Webhook JSON key/path equality filter.",
 			},
 			"wake_prompt_template": map[string]any{
 				"type":        "string",
 				"minLength":   1,
 				"maxLength":   run.MaxWatcherPromptBytes,
-				"description": "Required for 'upsert' and 'webhook_create': instructions for the background run woken when triggered.",
+				"description": "Background wake instructions (upsert/webhook_create).",
 			},
 			"enabled": map[string]any{
 				"type":        "boolean",
-				"description": "Optional (default true).",
+				"description": "Default true.",
 			},
 		}, "action"),
 		Capabilities: harness.ToolCapabilities{

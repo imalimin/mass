@@ -35,52 +35,48 @@ type scheduleTool struct {
 
 func (t *scheduleTool) Spec() harness.ToolSpec {
 	return harness.ToolSpec{
-		Name:    run.ScheduleTool,
-		Version: "1",
-		Description: "Manage proactive schedules (one-shot reminders, recurring cron jobs, and nightly memory consolidation) for this companion conversation. " +
-			"Use action='list' to inspect existing schedules, 'create' to add one (cron minimum interval is 5 minutes, max 20 enabled), " +
-			"'update' to modify timing/prompt/enabled state, or 'delete' to remove a schedule permanently.",
+		Name:        run.ScheduleTool,
+		Version:     "1",
+		Description: "Manage companion schedules (once, cron >=5m, consolidation). Actions: list, create, update, delete.",
 		Schema: objSchema(map[string]any{
 			"action": map[string]any{
-				"type":        "string",
-				"enum":        []string{"list", "create", "update", "delete"},
-				"description": "Operation to perform on companion schedules.",
+				"type": "string",
+				"enum": []string{"list", "create", "update", "delete"},
 			},
 			"schedule_id": map[string]any{
 				"type":        "string",
 				"pattern":     "^[a-z2-7]{16}$",
-				"description": "Required when action='update' or action='delete'. Schedule ID returned by action='list'.",
+				"description": "Required for update/delete.",
 			},
 			"name": map[string]any{
 				"type":        "string",
 				"minLength":   1,
 				"maxLength":   100,
-				"description": "Short human-readable schedule name (required for 'create', optional for 'update').",
+				"description": "Required for create.",
 			},
 			"kind": map[string]any{
 				"type":        "string",
 				"enum":        []string{run.ScheduleKindOnce, run.ScheduleKindCron, run.ScheduleKindConsolidation},
-				"description": "Required for 'create': 'once' (RFC3339 timestamp), 'cron' (standard 5-field cron), or 'consolidation' (nightly memory consolidation cron).",
+				"description": "Required for create.",
 			},
 			"spec": map[string]any{
 				"type":        "string",
 				"minLength":   1,
 				"maxLength":   128,
-				"description": "Schedule timing specification: RFC3339 timestamp for kind='once', or 5-field cron expression (min hour dom mon dow, >= 5m interval) in user's configured timezone.",
+				"description": "RFC3339 (once) or 5-field cron >=5m in user timezone.",
 			},
 			"task_prompt": map[string]any{
 				"type":        "string",
 				"minLength":   1,
 				"maxLength":   16384,
-				"description": "Instructions executed by the autonomous background run when this schedule fires.",
+				"description": "Background run instructions (required for create).",
 			},
 			"consume_digest": map[string]any{
 				"type":        "boolean",
-				"description": "Optional (default false). If true, pending non-urgent digest findings are injected when this schedule wakes up (ideal for morning/evening briefings).",
+				"description": "Inject pending digest items (default false).",
 			},
 			"enabled": map[string]any{
-				"type":        "boolean",
-				"description": "Optional. Enable or pause the schedule.",
+				"type": "boolean",
 			},
 		}, "action"),
 		Capabilities: harness.ToolCapabilities{
@@ -194,47 +190,42 @@ type deliverUpdateTool struct {
 
 func (t *deliverUpdateTool) Spec() harness.ToolSpec {
 	return harness.ToolSpec{
-		Name:    run.DeliverUpdateTool,
-		Version: "1",
-		Description: "Deliver or suppress an update from this background task to the parent conversation using the 4-level anti-noise gate (max 2 calls per run): " +
-			"'urgent' pushes immediately to the parent chat and triggers external notification even during quiet hours; " +
-			"'normal' pushes to the parent chat (optional external notification outside quiet hours); " +
-			"'digest' buffers non-urgent findings into the next briefing without interrupting the chat; " +
-			"'silent' records completion/cooldown with zero user interruption.",
+		Name:        run.DeliverUpdateTool,
+		Version:     "1",
+		Description: "Route this background task's outcome to the parent chat (max 2 calls/run): urgent (chat+notify even in quiet hours), normal (chat), digest (buffer for briefing), silent (no interruption).",
 		Schema: objSchema(map[string]any{
 			"level": map[string]any{
-				"type":        "string",
-				"enum":        []string{run.DeliveryLevelUrgent, run.DeliveryLevelNormal, run.DeliveryLevelDigest, run.DeliveryLevelSilent},
-				"description": "Delivery urgency level.",
+				"type": "string",
+				"enum": []string{run.DeliveryLevelUrgent, run.DeliveryLevelNormal, run.DeliveryLevelDigest, run.DeliveryLevelSilent},
 			},
 			"text": map[string]any{
 				"type":        "string",
 				"maxLength":   32768,
-				"description": "Markdown message body (required for urgent/normal/digest).",
+				"description": "Markdown body (required unless silent).",
 			},
 			"topic_key": map[string]any{
 				"type":        "string",
 				"maxLength":   128,
-				"description": "Optional stable ASCII topic key for anti-spam cooldown deduplication.",
+				"description": "ASCII dedup/cooldown key.",
 			},
 			"cooldown_seconds": map[string]any{
 				"type":        "integer",
 				"minimum":     0,
 				"maximum":     run.MaxCooldownSeconds,
-				"description": "Optional per-topic cooldown window in seconds (default 3600 for normal/digest when topic_key is set).",
+				"description": "Per-topic cooldown (default 3600).",
 			},
 			"reference_uri": map[string]any{
 				"type":        "string",
 				"maxLength":   512,
-				"description": "Optional reference path or URI (e.g. $MASS_KNOWLEDGE_DIR/KNOWLEDGE.md).",
+				"description": "e.g. $MASS_KNOWLEDGE_DIR/KNOWLEDGE.md.",
 			},
 			"notify_email": map[string]any{
 				"type":        "boolean",
-				"description": "Optional. Whether to attempt email notification (defaults to true for urgent, false for normal).",
+				"description": "Default true for urgent, false for normal.",
 			},
 			"capsule": map[string]any{
 				"type":        "object",
-				"description": "Optional structured handoff summary kept visible to the parent conversation.",
+				"description": "Structured handoff summary.",
 				"properties": map[string]any{
 					"trigger_kind": map[string]any{"type": "string"},
 					"task_summary": map[string]any{"type": "string"},
