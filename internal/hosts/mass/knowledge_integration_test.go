@@ -99,6 +99,10 @@ func TestKnowledgeWritesSkipWorkspaceDirtyFlagAndGuideModel(t *testing.T) {
 		!strings.Contains(req.PlatformPrompt, "$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md") {
 		t.Fatalf("expected knowledge guidance in PlatformPrompt, got: %s", req.PlatformPrompt)
 	}
+	if !strings.Contains(req.PlatformPrompt, "Never record transient environment, tool, network") ||
+		!strings.Contains(req.PlatformPrompt, "re-test the actual tool instead of skipping based on past errors") {
+		t.Fatalf("expected memory hygiene and retry guidance in PlatformPrompt, got: %s", req.PlatformPrompt)
+	}
 
 	// Verify Layer 2 descriptions in Specs() mention $MASS_KNOWLEDGE_DIR.
 	for _, sp := range Specs() {
