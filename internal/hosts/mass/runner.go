@@ -33,6 +33,7 @@ type RunnerConfig struct {
 	BackgroundTasks        BackgroundTaskService
 	CompanionSchedules     CompanionScheduleService
 	CompanionDeliveries    CompanionDeliveryService
+	CompanionWatchers      CompanionWatcherService
 	SubagentHistory        SubagentHistoryLoader
 	ToolResultLookup       func(runID, callID string) json.RawMessage
 	Credentials            Credentials
@@ -132,6 +133,9 @@ func (r *runnerAdapter) Execute(ctx context.Context, s run.Snapshot) (run.Outcom
 	if cfg.CompanionSchedules != nil && s.SessionKind == run.SessionKindCompanionPrimary && !s.Hide {
 		hostTools = append(hostTools, &scheduleTool{service: cfg.CompanionSchedules, snapshot: s})
 	}
+	if cfg.CompanionWatchers != nil && canUseWatcherTool(s) {
+		hostTools = append(hostTools, &watcherTool{service: cfg.CompanionWatchers, snapshot: s})
+	}
 	if cfg.CompanionDeliveries != nil && s.SessionKind == run.SessionKindBackgroundEpisode {
 		hostTools = append(hostTools, &deliverUpdateTool{service: cfg.CompanionDeliveries, snapshot: s})
 	}
@@ -215,6 +219,9 @@ func buildRunRequest(s run.Snapshot, def run.Definition, cfg RunnerConfig) harne
 		if t.Name == run.ScheduleTool && (cfg.CompanionSchedules == nil || s.SessionKind != run.SessionKindCompanionPrimary || s.Hide) {
 			continue
 		}
+		if t.Name == run.WatcherTool && (cfg.CompanionWatchers == nil || !canUseWatcherTool(s)) {
+			continue
+		}
 		if t.Name == run.DeliverUpdateTool && (cfg.CompanionDeliveries == nil || s.SessionKind != run.SessionKindBackgroundEpisode) {
 			continue
 		}
@@ -224,6 +231,10 @@ func buildRunRequest(s run.Snapshot, def run.Definition, cfg RunnerConfig) harne
 	if cfg.CompanionSchedules != nil && s.SessionKind == run.SessionKindCompanionPrimary && !s.Hide && !hasTool[run.ScheduleTool] {
 		tools = append(tools, run.ScheduleTool)
 		hasTool[run.ScheduleTool] = true
+	}
+	if cfg.CompanionWatchers != nil && canUseWatcherTool(s) && !hasTool[run.WatcherTool] {
+		tools = append(tools, run.WatcherTool)
+		hasTool[run.WatcherTool] = true
 	}
 	if cfg.CompanionDeliveries != nil && s.SessionKind == run.SessionKindBackgroundEpisode && !hasTool[run.DeliverUpdateTool] {
 		tools = append(tools, run.DeliverUpdateTool)
@@ -347,9 +358,19 @@ If the Agent instructions above already define domain-specific sections or maint
    - ## Research Notes: deeper topic research notes, references, and findings.
    - ## Daily Log: concise log of recent background actions and verified outcomes.
 
-3. Proactive Rhythms & Attention Hygiene:
+3. Proactive Rhythms, Real-Time Watchers & Attention Hygiene:
    - In the companion primary conversation, use the schedule tool (list/create/update/delete) whenever the user asks to inspect, add, modify, pause, or remove any reminder, cron rhythm, or consolidation schedule.
-   - In autonomous scheduled background runs, respect the user's attention: exit quietly with deliver_update(level="silent") when nothing new warrants action; fold non-urgent findings into deliver_update(level="digest"); use level="normal" for briefings or notable updates, and reserve level="urgent" strictly for time-critical alerts.`
+   - Use the watcher tool (list/upsert/delete, webhook_list/webhook_create/webhook_delete) to monitor external HTTP JSON APIs at >= 10s intervals with 0 LLM tokens or to configure passive webhook endpoints; never launch background polling loops via run_command.
+   - In autonomous scheduled/watcher/webhook background runs, respect the user's attention: exit quietly with deliver_update(level="silent") when nothing new warrants action; fold non-urgent findings into deliver_update(level="digest"); use level="normal" for briefings or notable updates, and reserve level="urgent" strictly for time-critical alerts.`
+
+func canUseWatcherTool(s run.Snapshot) bool {
+	if s.SessionKind == run.SessionKindCompanionPrimary && !s.Hide {
+		return true
+	}
+	return s.SessionKind == run.SessionKindBackgroundEpisode &&
+		s.ParentSessionKind == run.SessionKindCompanionPrimary &&
+		s.ScheduleID != ""
+}
 
 func isCompanionFamily(s run.Snapshot) bool {
 	if s.SessionKind == run.SessionKindCompanionPrimary {

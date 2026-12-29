@@ -193,7 +193,7 @@ func (r *openapiTestRepo) AuthenticateBearerToken(ctx context.Context, hash []by
 			if tok.RevokedAt != nil || !tok.ExpiresAt.After(now) {
 				return identity.BearerPrincipal{}, identity.ErrUnauthenticated
 			}
-			return identity.BearerPrincipal{User: r.users[tok.IssuerID], SpaceID: tok.SpaceID, TokenID: tok.ID}, nil
+			return identity.BearerPrincipal{User: r.users[tok.IssuerID], SpaceID: tok.SpaceID, TokenID: tok.ID, Permissions: tok.Permissions}, nil
 		}
 	}
 	return identity.BearerPrincipal{}, identity.ErrUnauthenticated

@@ -7,6 +7,9 @@ type WorkspaceScope = { space: string; sessionID: string }
 type Episode = Schema['EpisodeView']
 type CompanionPolicy = Schema['CompanionPolicy']
 type CompanionSchedule = Schema['CompanionSchedule']
+type CompanionWatcher = Schema['CompanionWatcher']
+type CompanionWebhook = Schema['CompanionWebhook']
+type CompanionWatchersSnapshot = Schema['CompanionWatchersSnapshot']
 
 const SafeMarkdown = lazy(() => import('../debug/SafeMarkdown'))
 const Trace = lazy(() => import('../debug/Trace'))
@@ -402,7 +405,20 @@ function CompanionStatusBar({ scope }: { scope: WorkspaceScope }) {
   </div>
 }
 
+function formatWatcherCondition(w: CompanionWatcher): string {
+  const op = w.config.operator
+  const path = w.config.extract_path ? `${w.config.extract_path} ` : ''
+  if (w.config.threshold !== undefined && w.config.threshold !== null) {
+    return `${path}${op} ${w.config.threshold}`
+  }
+  if (w.config.target_value) {
+    return `${path}${op} ${w.config.target_value}`
+  }
+  return `${path}${op}`
+}
+
 function SchedulesList({ scope, visible }: { scope: WorkspaceScope; visible: boolean }) {
+  const [copiedWebhookID, setCopiedWebhookID] = useState('')
   const query = useQuery({
     queryKey: ['private', scope.space, scope.sessionID, 'companion-schedules'],
     queryFn: ({ signal }) => request<Schema['CompanionScheduleList']>(
@@ -413,33 +429,128 @@ function SchedulesList({ scope, visible }: { scope: WorkspaceScope; visible: boo
     refetchInterval: 15000,
     retry: false,
   })
-  if (!scope.sessionID) return <p className="muted">会话开始后可查看计划。</p>
+  const watchersQuery = useQuery({
+    queryKey: ['private', scope.space, scope.sessionID, 'companion-watchers'],
+    queryFn: ({ signal }) => request<CompanionWatchersSnapshot>(
+      `/spaces/${scope.space}/sessions/${scope.sessionID}/companion/watchers`, 'GET', undefined, signal),
+    enabled: visible && !!scope.sessionID,
+    refetchOnWindowFocus: false,
+    refetchIntervalInBackground: false,
+    refetchInterval: 15000,
+    retry: false,
+  })
+  if (!scope.sessionID) return <p className="muted">会话开始后可查看计划与探针。</p>
   if (query.isError) return <p role="alert">{query.error.message}</p>
-  if (query.isPending) return <p role="status">正在读取计划…</p>
+  if (query.isPending) return <p role="status">正在读取计划与探针…</p>
   const items: CompanionSchedule[] = query.data?.items ?? []
-  if (items.length === 0) return <p className="muted">暂无定时计划。可直接在对话中让 Agent 创建提醒或周期任务。</p>
-  return <ul className="schedule-list">
-    {items.map(item => {
-      const tripped = item.last_status === 'circuit_tripped' || item.consecutive_failures >= 3
-      const stateKey = tripped ? 'tripped' : item.enabled ? 'enabled' : 'disabled'
-      const stateLabel = tripped ? '已熔断' : item.enabled ? '启用中' : '已暂停'
-      return <li key={item.id} className="schedule-card" data-state={stateKey}>
-        <div className="schedule-card-head">
-          <strong title={item.name}>{item.name}</strong>
-          <span className="schedule-state" data-state={stateKey}>{stateLabel}</span>
-        </div>
-        <div className="schedule-card-meta">
-          <span className="schedule-chip">{scheduleKindLabels[item.kind] ?? item.kind}</span>
-          <code className="schedule-spec" title={item.spec}>{item.spec}</code>
-          {item.consume_digest && <span className="schedule-chip is-digest">汇总简报</span>}
-        </div>
-        <div className="schedule-card-foot">
-          <span>下次：{item.enabled ? formatScheduleTime(item.next_fire_at) : '—'}</span>
-          {item.last_status && <span>最近：{scheduleLastStatusLabels[item.last_status] ?? item.last_status}</span>}
-        </div>
-      </li>
-    })}
-  </ul>
+  const watchers: CompanionWatcher[] = watchersQuery.data?.watchers ?? []
+  const webhooks: CompanionWebhook[] = watchersQuery.data?.webhooks ?? []
+
+  const copyWebhookEndpoint = (wh: CompanionWebhook) => {
+    if (!wh.endpoint_template || !navigator.clipboard?.writeText) return
+    void navigator.clipboard.writeText(wh.endpoint_template).then(() => {
+      setCopiedWebhookID(wh.id)
+      window.setTimeout(() => setCopiedWebhookID(cur => (cur === wh.id ? '' : cur)), 2000)
+    }).catch(() => undefined)
+  }
+
+  return <div className="companion-plan-sections">
+    <section className="companion-plan-section" aria-label="定时计划">
+      <div className="companion-plan-section-head">
+        <span>定时计划</span>
+        <span className="companion-plan-section-count">{items.length}</span>
+      </div>
+      {items.length === 0
+        ? <p className="muted">暂无定时计划。可直接在对话中让 Agent 创建提醒或周期任务。</p>
+        : <ul className="schedule-list">
+          {items.map(item => {
+            const tripped = item.last_status === 'circuit_tripped' || item.consecutive_failures >= 3
+            const stateKey = tripped ? 'tripped' : item.enabled ? 'enabled' : 'disabled'
+            const stateLabel = tripped ? '已熔断' : item.enabled ? '启用中' : '已暂停'
+            return <li key={item.id} className="schedule-card" data-state={stateKey}>
+              <div className="schedule-card-head">
+                <strong title={item.name}>{item.name}</strong>
+                <span className="schedule-state" data-state={stateKey}>{stateLabel}</span>
+              </div>
+              <div className="schedule-card-meta">
+                <span className="schedule-chip">{scheduleKindLabels[item.kind] ?? item.kind}</span>
+                <code className="schedule-spec" title={item.spec}>{item.spec}</code>
+                {item.consume_digest && <span className="schedule-chip is-digest">汇总简报</span>}
+              </div>
+              <div className="schedule-card-foot">
+                <span>下次：{item.enabled ? formatScheduleTime(item.next_fire_at) : '—'}</span>
+                {item.last_status && <span>最近：{scheduleLastStatusLabels[item.last_status] ?? item.last_status}</span>}
+              </div>
+            </li>
+          })}
+        </ul>}
+    </section>
+
+    <section className="companion-plan-section" aria-label="主动探针与 Webhook">
+      <div className="companion-plan-section-head">
+        <span>主动探针与 Webhook</span>
+        <span className="companion-plan-section-count">{watchers.length + webhooks.length}</span>
+      </div>
+      {watchersQuery.isError && <p role="alert">{watchersQuery.error.message}</p>}
+      {!watchersQuery.isError && watchers.length === 0 && webhooks.length === 0 && (
+        <p className="muted">暂无探针或 Webhook。可在对话中让 Agent 监控外部接口或生成 Webhook 接收地址。</p>
+      )}
+      {(watchers.length > 0 || webhooks.length > 0) && (
+        <ul className="schedule-list">
+          {watchers.map(w => {
+            const tripped = !w.enabled && w.consecutive_errors >= 10
+            const stateKey = tripped ? 'tripped' : w.enabled ? 'enabled' : 'disabled'
+            const stateLabel = tripped ? '已熔断' : w.enabled ? '监控中' : '已暂停'
+            return <li key={`w-${w.id}`} className="schedule-card" data-state={stateKey}>
+              <div className="schedule-card-head">
+                <strong title={w.name}>{w.name}</strong>
+                <span className="schedule-state" data-state={stateKey}>{stateLabel}</span>
+              </div>
+              <div className="schedule-card-meta">
+                <span className="schedule-chip">HTTP 探针</span>
+                <code className="schedule-spec">每 {w.interval_seconds}s</code>
+                <code className="schedule-spec" title={formatWatcherCondition(w)}>{formatWatcherCondition(w)}</code>
+              </div>
+              <div className="schedule-card-foot">
+                <span>检查：{formatScheduleTime(w.last_checked_at)}</span>
+                <span>触发：{formatScheduleTime(w.last_triggered_at)}</span>
+              </div>
+            </li>
+          })}
+          {webhooks.map(wh => {
+            const stateKey = wh.enabled ? 'enabled' : 'disabled'
+            const stateLabel = wh.enabled ? '启用中' : '已暂停'
+            const copied = copiedWebhookID === wh.id
+            return <li key={`wh-${wh.id}`} className="schedule-card" data-state={stateKey}>
+              <div className="schedule-card-head">
+                <strong title={wh.name}>{wh.name}</strong>
+                <span className="schedule-state" data-state={stateKey}>{stateLabel}</span>
+              </div>
+              <div className="schedule-card-meta">
+                <span className="schedule-chip is-digest">Webhook</span>
+                <code className="schedule-spec">防抖 {wh.debounce_seconds}s</code>
+                {wh.pending_count > 0 && <span className="schedule-chip">待合批 {wh.pending_count}</span>}
+              </div>
+              {wh.endpoint_template && (
+                <div className="webhook-endpoint-row">
+                  <code className="webhook-endpoint-url" title={wh.endpoint_template}>{wh.endpoint_template}</code>
+                  <button
+                    type="button"
+                    className="icon-button webhook-copy-btn"
+                    aria-label={`复制 ${wh.name} 地址模板`}
+                    title={copied ? '已复制模板' : '复制地址模板'}
+                    onClick={() => copyWebhookEndpoint(wh)}
+                  >
+                    <Icon name={copied ? 'check' : 'copy'} size={12} />
+                  </button>
+                </div>
+              )}
+            </li>
+          })}
+        </ul>
+      )}
+    </section>
+  </div>
 }
 
 function WorkspacePanes({ scope, isCompanion, id, open }: { scope: WorkspaceScope; isCompanion: boolean; id: string; open: boolean }) {
@@ -529,8 +640,11 @@ function WorkspacePanes({ scope, isCompanion, id, open }: { scope: WorkspaceScop
           <Icon name="refresh" size={13} />刷新
         </button>}
         {activeTab === 'schedules' && scope.sessionID && <button type="button" className="workspace-download-link"
-          aria-label="刷新计划列表" title="刷新定时计划"
-          onClick={() => void client.invalidateQueries({ queryKey: ['private', scope.space, scope.sessionID, 'companion-schedules'] })}>
+          aria-label="刷新计划与探针" title="刷新定时计划、探针与 Webhook"
+          onClick={() => {
+            void client.invalidateQueries({ queryKey: ['private', scope.space, scope.sessionID, 'companion-schedules'] })
+            void client.invalidateQueries({ queryKey: ['private', scope.space, scope.sessionID, 'companion-watchers'] })
+          }}>
           <Icon name="refresh" size={13} />刷新
         </button>}
       </div>

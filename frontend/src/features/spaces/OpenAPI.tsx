@@ -11,10 +11,13 @@ import {
   defaultCreateExpiry,
   defaultRenewExpiry,
   formatLocalDateTime,
+  OPENAPI_PERMISSION_OPTIONS,
+  openAPIPermissionLabel,
   openAPITokenStatusLabel,
   parseDateTimeLocalToISO,
   sortOpenAPITokens,
   toDateTimeLocalValue,
+  type OpenAPIPermission,
   type OpenAPIToken,
 } from './openapiTokens'
 
@@ -180,6 +183,9 @@ function OwnerOpenAPI({ space }: { space: Space }) {
                   <div className="openapi-name-cell">
                     <span className="workspace-list-name">{token.name}</span>
                     <span className={`openapi-status openapi-status-${token.status}`}>{openAPITokenStatusLabel(token.status)}</span>
+                    {(token.permissions?.length ? token.permissions : ['*']).map(perm => (
+                      <span key={perm} className="openapi-perm-badge" title={perm}>{openAPIPermissionLabel(perm)}</span>
+                    ))}
                   </div>
                 </td>
                 <td>
@@ -296,6 +302,8 @@ function CreateTokenDialog({ base, onClose, onCreated }: {
 }) {
   const [name, setName] = useState('')
   const [expiresLocal, setExpiresLocal] = useState(() => toDateTimeLocalValue(defaultCreateExpiry()))
+  const [allPerms, setAllPerms] = useState(true)
+  const [selectedPerms, setSelectedPerms] = useState<Exclude<OpenAPIPermission, '*'>[]>(['companion_webhooks'])
   const [validationError, setValidationError] = useState('')
 
   const create = useMutation({
@@ -303,6 +311,10 @@ function CreateTokenDialog({ base, onClose, onCreated }: {
       request<Schema['OpenAPITokenCreated']>(base, 'POST', payload),
     onSuccess: onCreated,
   })
+
+  const togglePerm = (perm: Exclude<OpenAPIPermission, '*'>) => {
+    setSelectedPerms(prev => (prev.includes(perm) ? prev.filter(p => p !== perm) : [...prev, perm]))
+  }
 
   const submit = () => {
     const trimmed = name.trim()
@@ -315,8 +327,16 @@ function CreateTokenDialog({ base, onClose, onCreated }: {
       setValidationError('到期时间必须晚于当前时间。')
       return
     }
+    if (!allPerms && selectedPerms.length === 0) {
+      setValidationError('请至少选择一项功能权限。')
+      return
+    }
     setValidationError('')
-    create.mutate({ name: trimmed, expires_at: iso })
+    create.mutate({
+      name: trimmed,
+      expires_at: iso,
+      permissions: allPerms ? ['*'] : selectedPerms,
+    })
   }
 
   return (
@@ -330,10 +350,33 @@ function CreateTokenDialog({ base, onClose, onCreated }: {
               onChange={event => setName(event.target.value)}
               maxLength={100}
               required
-              placeholder="例如：客服系统集成"
+              placeholder="例如：客服系统集成 / TradingView Webhook"
               disabled={create.isPending}
             />
           </label>
+          <fieldset className="openapi-perm-fieldset">
+            <legend>功能权限</legend>
+            <label className="openapi-perm-option">
+              <input
+                type="checkbox"
+                checked={allPerms}
+                disabled={create.isPending}
+                onChange={event => setAllPerms(event.target.checked)}
+              />
+              <span><strong>全部权限（*）</strong><small className="muted">兼容所有 OpenAPI 与 Webhook 接口</small></span>
+            </label>
+            {!allPerms && OPENAPI_PERMISSION_OPTIONS.map(opt => (
+              <label key={opt.value} className="openapi-perm-option">
+                <input
+                  type="checkbox"
+                  checked={selectedPerms.includes(opt.value)}
+                  disabled={create.isPending}
+                  onChange={() => togglePerm(opt.value)}
+                />
+                <span><strong>{opt.label}</strong><small className="muted">{opt.hint}</small></span>
+              </label>
+            ))}
+          </fieldset>
           <label>
             到期时间（默认 180 天后）
             <input

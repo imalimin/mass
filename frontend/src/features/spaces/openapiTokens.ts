@@ -1,6 +1,19 @@
 import type { Schema } from '../../lib/api'
 
 export type OpenAPIToken = Schema['OpenAPIToken']
+export type OpenAPIPermission = NonNullable<Schema['OpenAPITokenCreateInput']['permissions']>[number]
+
+export const OPENAPI_PERMISSION_OPTIONS: { value: Exclude<OpenAPIPermission, '*'>; label: string; hint: string }[] = [
+  { value: 'catalog', label: '目录读取', hint: '查询空间 Agent、Skill、模型与工具目录' },
+  { value: 'sessions', label: '会话与运行', hint: '发起对话、读取消息流与伴随会话状态' },
+  { value: 'companion_webhooks', label: 'Webhook 推送', hint: '仅向伴随 Webhook URL 推送外部事件（最小权限）' },
+]
+
+export function openAPIPermissionLabel(perm: string): string {
+  if (perm === '*') return '全部权限'
+  const match = OPENAPI_PERMISSION_OPTIONS.find(opt => opt.value === perm)
+  return match ? match.label : perm
+}
 
 const DAY_MS = 24 * 60 * 60 * 1000
 export const OPENAPI_DEFAULT_TTL_DAYS = 180

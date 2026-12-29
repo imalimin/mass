@@ -44,6 +44,7 @@ type SpawnEpisodeInput struct {
 	CopyWorkspace bool   `json:"copy_workspace,omitempty"`
 	ScheduleID    string `json:"-"`
 	ConsumeDigest bool   `json:"-"`
+	Autonomous    bool   `json:"-"`
 }
 
 type companionRepo interface {
@@ -169,6 +170,130 @@ func (s *Service) DeleteCompanionSchedule(ctx context.Context, actor, space, pri
 	return gov.DeleteCompanionSchedule(ctx, actor, space, primarySessionID, scheduleID)
 }
 
+type companionWatcherRepo interface {
+	ListCompanionWatchersSnapshot(ctx context.Context, actor, space, sessionID, publicURL string) (run.CompanionWatchersSnapshot, error)
+	ListCompanionWatchers(ctx context.Context, actor, space, sessionID string) ([]run.CompanionWatcher, error)
+	GetCompanionWatcherRawTarget(ctx context.Context, actor, space, sessionID, watcherID string) (string, map[string]string, error)
+	UpsertCompanionWatcher(ctx context.Context, actor, space, sessionID string, in run.CompanionWatcherUpsertInput) (run.CompanionWatcher, error)
+	DeleteCompanionWatcher(ctx context.Context, actor, space, sessionID, watcherID string) error
+	ListCompanionWebhooks(ctx context.Context, actor, space, sessionID, publicURL string) ([]run.CompanionWebhook, error)
+	CreateCompanionWebhook(ctx context.Context, actor, space, sessionID, publicURL string, in run.CompanionWebhookCreateInput) (run.CompanionWebhook, error)
+	DeleteCompanionWebhook(ctx context.Context, actor, space, sessionID, webhookID string) error
+	EnqueueCompanionWebhookEvent(ctx context.Context, space, actor, webhookID string, rawPayload []byte, now time.Time) (bool, int, error)
+}
+
+// ListCompanionWatchersSnapshot returns the read-only watchers and webhooks
+// snapshot for a companion_primary session.
+func (s *Service) ListCompanionWatchersSnapshot(ctx context.Context, actor, space, primarySessionID string) (run.CompanionWatchersSnapshot, error) {
+	wr, ok := s.Repo.(companionWatcherRepo)
+	if !ok {
+		return run.CompanionWatchersSnapshot{Watchers: []run.CompanionWatcher{}, Webhooks: []run.CompanionWebhook{}}, nil
+	}
+	return wr.ListCompanionWatchersSnapshot(ctx, actor, space, primarySessionID, s.PublicURL)
+}
+
+// ListCompanionWatchers lists watchers for a companion session (or companion-spawned scheduled episode).
+func (s *Service) ListCompanionWatchers(ctx context.Context, actor, space, sessionID string) ([]run.CompanionWatcher, error) {
+	wr, ok := s.Repo.(companionWatcherRepo)
+	if !ok {
+		return []run.CompanionWatcher{}, nil
+	}
+	return wr.ListCompanionWatchers(ctx, actor, space, sessionID)
+}
+
+// UpsertCompanionWatcher restores any redacted ("***") or omitted headers when
+// updating an existing watcher, runs SSRF + connectivity preflight when enabled,
+// and persists the watcher.
+func (s *Service) UpsertCompanionWatcher(ctx context.Context, actor, space, sessionID string, in run.CompanionWatcherUpsertInput) (run.CompanionWatcher, error) {
+	wr, ok := s.Repo.(companionWatcherRepo)
+	if !ok {
+		return run.CompanionWatcher{}, run.ErrUnavailable
+	}
+	if id := strings.TrimSpace(in.WatcherID); id != "" {
+		existingURL, existingHeaders, err := wr.GetCompanionWatcherRawTarget(ctx, actor, space, sessionID, id)
+		if err != nil {
+			return run.CompanionWatcher{}, err
+		}
+		if len(existingHeaders) > 0 {
+			if in.Config.Headers == nil && strings.TrimSpace(in.Config.URL) == strings.TrimSpace(existingURL) {
+				in.Config.Headers = existingHeaders
+			} else if len(in.Config.Headers) > 0 {
+				merged := make(map[string]string, len(in.Config.Headers))
+				for k, v := range in.Config.Headers {
+					if v == "***" {
+						if orig, ok := existingHeaders[k]; ok {
+							merged[k] = orig
+							continue
+						}
+					}
+					merged[k] = v
+				}
+				in.Config.Headers = merged
+			}
+		}
+	}
+	if err := run.ValidateHTTPJSONWatcherConfig(in.Config); err != nil {
+		return run.CompanionWatcher{}, err
+	}
+	if err := run.ValidateActiveWindow(in.ActiveWindow); err != nil {
+		return run.CompanionWatcher{}, err
+	}
+	enabled := in.Enabled == nil || *in.Enabled
+	if enabled && s.WatcherPreflight != nil {
+		cursor, err := s.WatcherPreflight(ctx, in.Config)
+		if err != nil {
+			return run.CompanionWatcher{}, err
+		}
+		in.CursorState = &cursor
+	}
+	return wr.UpsertCompanionWatcher(ctx, actor, space, sessionID, in)
+}
+
+// DeleteCompanionWatcher removes a watcher.
+func (s *Service) DeleteCompanionWatcher(ctx context.Context, actor, space, sessionID, watcherID string) error {
+	wr, ok := s.Repo.(companionWatcherRepo)
+	if !ok {
+		return run.ErrUnavailable
+	}
+	return wr.DeleteCompanionWatcher(ctx, actor, space, sessionID, watcherID)
+}
+
+// ListCompanionWebhooks lists webhooks bound to the companion session.
+func (s *Service) ListCompanionWebhooks(ctx context.Context, actor, space, sessionID string) ([]run.CompanionWebhook, error) {
+	wr, ok := s.Repo.(companionWatcherRepo)
+	if !ok {
+		return []run.CompanionWebhook{}, nil
+	}
+	return wr.ListCompanionWebhooks(ctx, actor, space, sessionID, s.PublicURL)
+}
+
+// CreateCompanionWebhook creates a passive webhook bound to the companion session.
+func (s *Service) CreateCompanionWebhook(ctx context.Context, actor, space, sessionID string, in run.CompanionWebhookCreateInput) (run.CompanionWebhook, error) {
+	wr, ok := s.Repo.(companionWatcherRepo)
+	if !ok {
+		return run.CompanionWebhook{}, run.ErrUnavailable
+	}
+	return wr.CreateCompanionWebhook(ctx, actor, space, sessionID, s.PublicURL, in)
+}
+
+// DeleteCompanionWebhook deletes a webhook bound to the companion session.
+func (s *Service) DeleteCompanionWebhook(ctx context.Context, actor, space, sessionID, webhookID string) error {
+	wr, ok := s.Repo.(companionWatcherRepo)
+	if !ok {
+		return run.ErrUnavailable
+	}
+	return wr.DeleteCompanionWebhook(ctx, actor, space, sessionID, webhookID)
+}
+
+// EnqueueCompanionWebhookEvent validates and buffers a passive webhook POST payload.
+func (s *Service) EnqueueCompanionWebhookEvent(ctx context.Context, space, actor, webhookID string, rawPayload []byte) (bool, int, error) {
+	wr, ok := s.Repo.(companionWatcherRepo)
+	if !ok {
+		return false, 0, run.ErrUnavailable
+	}
+	return wr.EnqueueCompanionWebhookEvent(ctx, space, actor, webhookID, rawPayload, time.Now().UTC())
+}
+
 // DeliverUpdate routes a background_episode delivery through the 4-level
 // anti-noise gate (urgent/normal/digest/silent) and topic cooldown table.
 func (s *Service) DeliverUpdate(ctx context.Context, snap run.Snapshot, in run.DeliverUpdateInput) (run.DeliverUpdateResult, error) {
@@ -216,7 +341,7 @@ func (s *Service) CancelEpisode(ctx context.Context, actor, space, parentSession
 
 const backgroundEpisodePlatformSuffix = "\n\n[Background Task Execution Mode] You are executing an asynchronous background task in an isolated session on behalf of the parent conversation. You cannot ask the user interactive questions. Complete the task thoroughly and return a clear, concise final Markdown report containing your verified findings, exact numbers, and any artifact paths. Your final response will be delivered automatically back to the parent conversation (or you may call deliver_update explicitly to control urgency/cooldown)."
 
-const scheduledEpisodePlatformSuffix = "\n\n[Scheduled Background Mode] You were woken autonomously by a companion schedule on behalf of the companion primary conversation. You cannot ask the user interactive questions. Be respectful of the user's attention: use deliver_update to choose the right channel — call deliver_update(level=\"silent\") if there is nothing actionable, deliver_update(level=\"digest\") for non-urgent findings to fold into the next briefing, deliver_update(level=\"normal\") for important updates/briefings, or deliver_update(level=\"urgent\") only for truly time-critical alerts. If you finish without calling deliver_update, this scheduled run stays silent by default."
+const scheduledEpisodePlatformSuffix = "\n\n[Autonomous Background Mode] You were woken autonomously by a companion schedule, watcher, or webhook on behalf of the companion primary conversation. You cannot ask the user interactive questions. Be respectful of the user's attention: use deliver_update to choose the right channel — call deliver_update(level=\"silent\") if there is nothing actionable, deliver_update(level=\"digest\") for non-urgent findings to fold into the next briefing, deliver_update(level=\"normal\") for important updates/briefings, or deliver_update(level=\"urgent\") only for truly time-critical alerts. If you finish without calling deliver_update, this autonomous run stays silent by default."
 
 // SpawnBackgroundEpisode creates an isolated hidden background_episode session
 // and enqueues its ambient-lane Run on behalf of parentSessionID.
@@ -314,7 +439,7 @@ func (s *Service) SpawnBackgroundEpisode(ctx context.Context, actor, space, pare
 		pruned = append(pruned, t)
 	}
 	epDef.Tools = pruned
-	if in.ScheduleID != "" {
+	if in.ScheduleID != "" || in.Autonomous {
 		epDef.Platform = epDef.Platform + scheduledEpisodePlatformSuffix
 	} else {
 		epDef.Platform = epDef.Platform + backgroundEpisodePlatformSuffix
@@ -418,6 +543,7 @@ func (s *Service) SpawnBackgroundEpisode(ctx context.Context, actor, space, pare
 		ParentSessionKind:         run.NormalizeSessionKind(parent.Kind),
 		ScheduleID:                in.ScheduleID,
 		ConsumeDigest:             in.ConsumeDigest,
+		Autonomous:                in.Autonomous || in.ScheduleID != "",
 		CreatedAt:                 now,
 	}
 	runEvent := journal.New(actor, "run.created", runID, journal.RunData{Snapshot: &snapshot})

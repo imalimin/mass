@@ -16,17 +16,19 @@ func (s *Store) OpenAPITokens(ctx context.Context, actor, space string, q identi
 		if e := qr.QueryRowContext(ctx, "SELECT UTC_TIMESTAMP(6)").Scan(&dbNow); e != nil {
 			return e
 		}
-		rows, e := qr.QueryContext(ctx, "SELECT id,space_id,issuer_id,name,created_at,expires_at,revoked_at FROM space_openapi_tokens WHERE space_id=? AND id>? ORDER BY id LIMIT ?", space, q.After, q.Limit)
+		rows, e := qr.QueryContext(ctx, "SELECT id,space_id,issuer_id,name,permissions,created_at,expires_at,revoked_at FROM space_openapi_tokens WHERE space_id=? AND id>? ORDER BY id LIMIT ?", space, q.After, q.Limit)
 		if e != nil {
 			return e
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var v identity.OpenAPIToken
+			var permsRaw string
 			var revoked sql.NullTime
-			if e = rows.Scan(&v.ID, &v.SpaceID, &v.IssuerID, &v.Name, &v.CreatedAt, &v.ExpiresAt, &revoked); e != nil {
+			if e = rows.Scan(&v.ID, &v.SpaceID, &v.IssuerID, &v.Name, &permsRaw, &v.CreatedAt, &v.ExpiresAt, &revoked); e != nil {
 				return e
 			}
+			v.Permissions = identity.ParseOpenAPIPermissions(permsRaw)
 			if revoked.Valid {
 				t := revoked.Time.UTC()
 				v.RevokedAt = &t
@@ -44,8 +46,8 @@ func (s *Store) OpenAPITokens(ctx context.Context, actor, space string, q identi
 func (s *Store) CreateOpenAPIToken(ctx context.Context, actor, space string, tok identity.OpenAPIToken) error {
 	return s.scoped(ctx, actor, space, true, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx,
-			"INSERT INTO space_openapi_tokens(id,space_id,issuer_id,name,token_hash,key_id,ciphertext,created_at,expires_at,revoked_at) VALUES(?,?,?,?,?,?,?,?,?,NULL)",
-			tok.ID, space, tok.IssuerID, tok.Name, tok.TokenHash, tok.KeyID, tok.Ciphertext, tok.CreatedAt, tok.ExpiresAt,
+			"INSERT INTO space_openapi_tokens(id,space_id,issuer_id,name,permissions,token_hash,key_id,ciphertext,created_at,expires_at,revoked_at) VALUES(?,?,?,?,?,?,?,?,?,?,NULL)",
+			tok.ID, space, tok.IssuerID, tok.Name, identity.FormatOpenAPIPermissions(tok.Permissions), tok.TokenHash, tok.KeyID, tok.Ciphertext, tok.CreatedAt, tok.ExpiresAt,
 		); err != nil {
 			return err
 		}
@@ -82,12 +84,14 @@ func (s *Store) OpenAPITokenSecret(ctx context.Context, actor, space, id string)
 func (s *Store) RenewOpenAPIToken(ctx context.Context, actor, space, id string, expiresAt time.Time) (tok identity.OpenAPIToken, err error) {
 	err = s.scoped(ctx, actor, space, true, func(tx *sql.Tx) error {
 		var revoked sql.NullTime
+		var permsRaw string
 		if e := tx.QueryRowContext(ctx,
-			"SELECT id,space_id,issuer_id,name,created_at,expires_at,revoked_at FROM space_openapi_tokens WHERE space_id=? AND id=? FOR UPDATE",
+			"SELECT id,space_id,issuer_id,name,permissions,created_at,expires_at,revoked_at FROM space_openapi_tokens WHERE space_id=? AND id=? FOR UPDATE",
 			space, id,
-		).Scan(&tok.ID, &tok.SpaceID, &tok.IssuerID, &tok.Name, &tok.CreatedAt, &tok.ExpiresAt, &revoked); e != nil {
+		).Scan(&tok.ID, &tok.SpaceID, &tok.IssuerID, &tok.Name, &permsRaw, &tok.CreatedAt, &tok.ExpiresAt, &revoked); e != nil {
 			return e
 		}
+		tok.Permissions = identity.ParseOpenAPIPermissions(permsRaw)
 		if revoked.Valid {
 			return identity.ErrConflict
 		}
@@ -119,12 +123,17 @@ func (s *Store) RevokeOpenAPIToken(ctx context.Context, actor, space, id string,
 }
 
 func (s *Store) AuthenticateBearerToken(ctx context.Context, hash []byte) (p identity.BearerPrincipal, err error) {
+	var permsRaw string
 	err = s.DB.QueryRowContext(ctx,
-		"SELECT t.id,t.space_id,u.id,u.username FROM space_openapi_tokens t JOIN users u ON u.id=t.issuer_id WHERE t.token_hash=? AND t.revoked_at IS NULL AND t.expires_at>UTC_TIMESTAMP(6)",
+		"SELECT t.id,t.space_id,t.permissions,u.id,u.username FROM space_openapi_tokens t JOIN users u ON u.id=t.issuer_id WHERE t.token_hash=? AND t.revoked_at IS NULL AND t.expires_at>UTC_TIMESTAMP(6)",
 		hash,
-	).Scan(&p.TokenID, &p.SpaceID, &p.User.ID, &p.User.Username)
+	).Scan(&p.TokenID, &p.SpaceID, &permsRaw, &p.User.ID, &p.User.Username)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = identity.ErrUnauthenticated
+		return
+	}
+	if err == nil {
+		p.Permissions = identity.ParseOpenAPIPermissions(permsRaw)
 	}
 	return
 }

@@ -442,10 +442,12 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 		var bgTasks mass.BackgroundTaskService
 		var compSchedules mass.CompanionScheduleService
 		var compDeliveries mass.CompanionDeliveryService
+		var compWatchers mass.CompanionWatcherService
 		if service != nil && sessions != nil {
 			bgTasks = backgroundTaskBridge{service: service, cancel: supervisorService.Cancel}
 			compSchedules = companionScheduleBridge{service: service}
 			compDeliveries = companionDeliveryBridge{service: service}
+			compWatchers = companionWatcherBridge{service: service}
 		}
 		return mass.NewRunner(mass.RunnerConfig{
 			Snapshot:            s,
@@ -462,6 +464,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			BackgroundTasks:     bgTasks,
 			CompanionSchedules:  compSchedules,
 			CompanionDeliveries: compDeliveries,
+			CompanionWatchers:   compWatchers,
 			SubagentHistory:   historyLoader,
 			ToolResultLookup:  toolResult,
 			Credentials:       credentials,
@@ -578,7 +581,24 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			return nil, nil, err
 		}
 	}
-	service = &sessionapp.Service{ModelAttempts: max(1, c.LLM.MaxAttempts), ContextExcerptBytes: c.Tools.Output.ContextExcerptBytes, ToolPolicy: policy, Repo: repo, Catalog: catalogue, Identity: auth, Content: content, Workspaces: workspaceService, Build: build, Ready: schedulerService.Ready, Notify: schedulerService.Notify, ResolveTools: mass.DescribeTools}
+	service = &sessionapp.Service{
+		ModelAttempts:       max(1, c.LLM.MaxAttempts),
+		ContextExcerptBytes: c.Tools.Output.ContextExcerptBytes,
+		ToolPolicy:          policy,
+		Repo:                repo,
+		Catalog:             catalogue,
+		Identity:            auth,
+		Content:             content,
+		Workspaces:          workspaceService,
+		Build:               build,
+		Ready:               schedulerService.Ready,
+		Notify:              schedulerService.Notify,
+		ResolveTools:        mass.DescribeTools,
+		PublicURL:           strings.TrimSuffix(c.HTTP.PublicURL, "/"),
+		WatcherPreflight: func(pctx context.Context, cfg run.HTTPJSONWatcherConfig) (run.WatcherCursorState, error) {
+			return attention.PreflightHTTPJSONWatcher(pctx, nil, cfg)
+		},
+	}
 	options = &httptransport.RuntimeOptions{Service: service, Repo: repo, UI: &agui.Projector{Repo: repo, Live: live, ResponseText: responseText, ToolState: toolState}, Trace: archive, Workspaces: workspaceService, Snapshots: snapshots, Finisher: finisher, Cancel: supervisorService.Cancel, DiagnosticLog: diagnosticLog}
 	options.CreativityAgentID = c.Creativity.AgentID
 	options.CreativityAgentSpace = c.Creativity.AgentWorkspaceID
@@ -630,10 +650,20 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			Spawner: service,
 			Logger:  logger,
 		}
-		lifecycle.wg.Add(1)
+		watcherEngine := &attention.WatcherEngine{
+			Store:   sessions,
+			Access:  auth,
+			Spawner: service,
+			Logger:  logger,
+		}
+		lifecycle.wg.Add(2)
 		go func() {
 			defer lifecycle.wg.Done()
 			dispatcher.Run(ctx)
+		}()
+		go func() {
+			defer lifecycle.wg.Done()
+			watcherEngine.Run(ctx)
 		}()
 	}
 	lifecycle.wg.Add(2)
@@ -812,4 +842,32 @@ type companionDeliveryBridge struct {
 
 func (b companionDeliveryBridge) Deliver(ctx context.Context, snap run.Snapshot, in run.DeliverUpdateInput) (run.DeliverUpdateResult, error) {
 	return b.service.DeliverUpdate(ctx, snap, in)
+}
+
+type companionWatcherBridge struct {
+	service *sessionapp.Service
+}
+
+func (b companionWatcherBridge) ListWatchers(ctx context.Context, snap run.Snapshot) ([]run.CompanionWatcher, error) {
+	return b.service.ListCompanionWatchers(ctx, snap.ActorID, snap.SpaceID, snap.SessionID)
+}
+
+func (b companionWatcherBridge) UpsertWatcher(ctx context.Context, snap run.Snapshot, in run.CompanionWatcherUpsertInput) (run.CompanionWatcher, error) {
+	return b.service.UpsertCompanionWatcher(ctx, snap.ActorID, snap.SpaceID, snap.SessionID, in)
+}
+
+func (b companionWatcherBridge) DeleteWatcher(ctx context.Context, snap run.Snapshot, watcherID string) error {
+	return b.service.DeleteCompanionWatcher(ctx, snap.ActorID, snap.SpaceID, snap.SessionID, watcherID)
+}
+
+func (b companionWatcherBridge) ListWebhooks(ctx context.Context, snap run.Snapshot) ([]run.CompanionWebhook, error) {
+	return b.service.ListCompanionWebhooks(ctx, snap.ActorID, snap.SpaceID, snap.SessionID)
+}
+
+func (b companionWatcherBridge) CreateWebhook(ctx context.Context, snap run.Snapshot, in run.CompanionWebhookCreateInput) (run.CompanionWebhook, error) {
+	return b.service.CreateCompanionWebhook(ctx, snap.ActorID, snap.SpaceID, snap.SessionID, in)
+}
+
+func (b companionWatcherBridge) DeleteWebhook(ctx context.Context, snap run.Snapshot, webhookID string) error {
+	return b.service.DeleteCompanionWebhook(ctx, snap.ActorID, snap.SpaceID, snap.SessionID, webhookID)
 }

@@ -12,6 +12,7 @@ import {
 const token = (overrides: Partial<OpenAPIToken>): OpenAPIToken => ({
   id: '00000000-0000-0000-0000-000000000001',
   name: 'token',
+  permissions: ['*'],
   status: 'active',
   created_at: '2026-11-22T06:00:00Z',
   expires_at: '2027-05-21T06:00:00Z',

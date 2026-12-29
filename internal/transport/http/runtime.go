@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"mime"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -350,6 +352,71 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		}
 		writeJSON(w, 200, map[string]any{"items": items})
 		return nil
+	})
+	registerBearerWithTimeout("GET "+base+"/sessions/{session_id}/companion/watchers", sessionReadTimeout, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		snap, err := svc.ListCompanionWatchersSnapshot(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("session_id"))
+		if err != nil {
+			return err
+		}
+		writeJSON(w, 200, snap)
+		return nil
+	})
+	// Passive external webhook ingestion endpoint: pure URL with ?token=<openapi_token>
+	// (or Authorization: Bearer <openapi_token>), scoped strictly to the
+	// companion_webhooks OpenAPI permission and (space_id, actor_id) ownership.
+	mux.HandleFunc("POST /api/v1/webhooks/companion/{webhook_id}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		r = r.WithContext(ctx)
+		rawToken := ""
+		if bearer, hasAuth, authErr := parseBearerHeader(r); hasAuth {
+			if authErr != nil {
+				apiError(w, authErr, logger)
+				return
+			}
+			rawToken = bearer
+		} else {
+			rawToken = strings.TrimSpace(r.URL.Query().Get("token"))
+		}
+		if rawToken == "" {
+			apiError(w, identity.ErrUnauthenticated, logger)
+			return
+		}
+		principal, err := options.Service.AuthenticateOpenAPITokenWithPermission(ctx, rawToken, identity.OpenAPIPermissionCompanionWebhooks)
+		if err != nil {
+			apiError(w, err, logger)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, run.MaxWebhookPayloadBytes+1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Webhook payload exceeds 128 KiB limit")
+				return
+			}
+			apiError(w, identity.ErrInvalid, logger)
+			return
+		}
+		if len(body) == 0 || len(body) > run.MaxWebhookPayloadBytes {
+			if len(body) > run.MaxWebhookPayloadBytes {
+				writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Webhook payload exceeds 128 KiB limit")
+				return
+			}
+			apiError(w, identity.ErrInvalid, logger)
+			return
+		}
+		matched, pendingCount, err := svc.EnqueueCompanionWebhookEvent(ctx, principal.SpaceID, principal.User.ID, r.PathValue("webhook_id"), body)
+		if err != nil {
+			apiError(w, err, logger)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"accepted":      true,
+			"matched":       matched,
+			"pending_count": pendingCount,
+		})
 	})
 	registerBearerWithTimeout("GET "+base+"/sessions/{session_id}", sessionReadTimeout, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		v, err := svc.Repo.RuntimeSession(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("session_id"))
@@ -922,6 +989,10 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 			principal, err = options.Service.AuthenticateBearer(r.Context(), bearer, space, identity.BearerScopeOpenAPI)
 			if err != nil {
 				apiError(w, err, logger)
+				return
+			}
+			if !principal.HasPermission(identity.OpenAPIPermissionSessions) {
+				apiError(w, identity.ErrForbidden, logger)
 				return
 			}
 			user = principal.User

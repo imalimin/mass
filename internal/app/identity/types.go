@@ -64,17 +64,18 @@ type Model struct {
 	Revision        int64   `json:"revision"`
 }
 type OpenAPIToken struct {
-	ID         string     `json:"id"`
-	SpaceID    string     `json:"-"`
-	IssuerID   string     `json:"-"`
-	Name       string     `json:"name"`
-	Status     string     `json:"status"`
-	CreatedAt  time.Time  `json:"created_at"`
-	ExpiresAt  time.Time  `json:"expires_at"`
-	RevokedAt  *time.Time `json:"revoked_at"`
-	TokenHash  []byte     `json:"-"`
-	KeyID      string     `json:"-"`
-	Ciphertext []byte     `json:"-"`
+	ID          string     `json:"id"`
+	SpaceID     string     `json:"-"`
+	IssuerID    string     `json:"-"`
+	Name        string     `json:"name"`
+	Permissions []string   `json:"permissions"`
+	Status      string     `json:"status"`
+	CreatedAt   time.Time  `json:"created_at"`
+	ExpiresAt   time.Time  `json:"expires_at"`
+	RevokedAt   *time.Time `json:"revoked_at"`
+	TokenHash   []byte     `json:"-"`
+	KeyID       string     `json:"-"`
+	Ciphertext  []byte     `json:"-"`
 }
 type CreatedOpenAPIToken struct {
 	OpenAPIToken
@@ -88,16 +89,22 @@ type OpenAPITokenSecret struct {
 const (
 	BearerScopeOpenAPI = "openapi"
 	BearerScopeRunRead = "run_read"
+
+	OpenAPIPermissionAll               = "*"
+	OpenAPIPermissionCatalog           = "catalog"
+	OpenAPIPermissionSessions          = "sessions"
+	OpenAPIPermissionCompanionWebhooks = "companion_webhooks"
 )
 
 type BearerPrincipal struct {
-	User      User
-	SpaceID   string
-	RunID     string
-	SessionID string
-	Eval      bool
-	TokenID   string
-	Scope     string
+	User        User
+	SpaceID     string
+	RunID       string
+	SessionID   string
+	Eval        bool
+	TokenID     string
+	Scope       string
+	Permissions []string
 }
 type Page[T any] struct {
 	Items      []T     `json:"items"`

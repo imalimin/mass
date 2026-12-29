@@ -2047,3 +2047,58 @@ select.composer-version:disabled { color: var(--subtle); background-color: trans
 .episode-tag[data-disposition="silent"] {
   color: var(--subtle);
 }
+
+.companion-plan-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.companion-plan-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.companion-plan-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.companion-plan-section-count {
+  font-size: 10.5px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #ffffff0a;
+  color: var(--subtle);
+  font-variant-numeric: tabular-nums;
+}
+.webhook-endpoint-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
+}
+.webhook-endpoint-url {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--subtle);
+  font-family: var(--mono, ui-monospace, monospace);
+}
+button.icon-button.webhook-copy-btn {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 5px;
+  color: var(--muted);
+}

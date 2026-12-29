@@ -753,12 +753,12 @@ func (r *Runtime) AutoDeliverEpisode(ctx context.Context, snap run.Snapshot, sta
 			// Episode already explicitly decided its delivery via deliver_update.
 			return nil
 		}
-		if schedID != "" || snap.ScheduleID != "" {
-			// Scheduled episodes stay silent by default if they never called deliver_update.
+		if schedID != "" || snap.ScheduleID != "" || snap.Autonomous || r.isAutonomousWatcherOrWebhookRun(ctx, snap.ID) {
+			// Scheduled / watcher / webhook episodes stay silent by default if they never called deliver_update.
 			_ = r.setRunDeliveryDisposition(ctx, snap.ID, run.DeliveryDispositionSilent, false)
 			return nil
 		}
-	} else if snap.ScheduleID != "" {
+	} else if snap.ScheduleID != "" || snap.Autonomous || r.isAutonomousWatcherOrWebhookRun(ctx, snap.ID) {
 		return nil
 	}
 

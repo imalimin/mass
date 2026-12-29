@@ -1170,6 +1170,116 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/spaces/{space_id}/sessions/{session_id}/companion/watchers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List companion watchers and webhooks (read-only)
+         * @description Returns active http_json polling watchers (with custom header values redacted) and passive webhook endpoints attached to a companion_primary session.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    space_id: components["schemas"]["ShortResourceID"];
+                    session_id: components["schemas"]["ShortResourceID"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Watchers and webhooks attached to the companion_primary session. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CompanionWatchersSnapshot"];
+                    };
+                };
+                /** @description Request rejected or dependency unavailable. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/webhooks/companion/{webhook_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Push external event into a companion webhook
+         * @description Accepts a JSON event payload (<= 128 KiB) for the specified companion webhook. Authenticates using a Space OpenAPI Token with the companion_webhooks permission passed via ?token= query parameter or Authorization Bearer header.
+         */
+        post: {
+            parameters: {
+                query?: {
+                    /** @description Space OpenAPI Token carrying companion_webhooks (or '*') permission. */
+                    token?: string;
+                };
+                header?: never;
+                path: {
+                    webhook_id: components["schemas"]["ShortResourceID"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            responses: {
+                /** @description Webhook event accepted (filtered or queued for debounce flush). */
+                202: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CompanionWebhookAck"];
+                    };
+                };
+                /** @description Request rejected or dependency unavailable. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/spaces/{space_id}/sessions/{session_id}/runs": {
         parameters: {
             query?: never;
@@ -2474,6 +2584,87 @@ export interface components {
         CompanionScheduleList: {
             items: components["schemas"]["CompanionSchedule"][];
         };
+        CompanionWatcherActiveWindow: {
+            timezone?: string;
+            days?: number[];
+            ranges?: string[];
+        };
+        CompanionWatcherHTTPJSONConfig: {
+            url: string;
+            headers?: {
+                [key: string]: string;
+            };
+            extract_path?: string;
+            operator: string;
+            threshold?: number;
+            target_value?: string;
+        };
+        CompanionWatcher: {
+            id: components["schemas"]["ShortResourceID"];
+            space_id: components["schemas"]["ShortResourceID"];
+            actor_id: components["schemas"]["ResourceID"];
+            agent_id: components["schemas"]["ShortResourceID"];
+            primary_session_id: components["schemas"]["ShortResourceID"];
+            name: string;
+            /** @enum {string} */
+            driver: "http_json";
+            interval_seconds: number;
+            active_window?: components["schemas"]["CompanionWatcherActiveWindow"];
+            config: components["schemas"]["CompanionWatcherHTTPJSONConfig"];
+            cursor_state?: {
+                [key: string]: unknown;
+            };
+            topic_key: string;
+            cooldown_seconds: number;
+            wake_prompt_template: string;
+            enabled: boolean;
+            /** Format: date-time */
+            next_check_at: string;
+            active_run_id?: string;
+            last_run_id?: string;
+            consecutive_errors: number;
+            /** Format: date-time */
+            last_checked_at?: string;
+            /** Format: date-time */
+            last_triggered_at?: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        CompanionWebhook: {
+            id: components["schemas"]["ShortResourceID"];
+            space_id: components["schemas"]["ShortResourceID"];
+            actor_id: components["schemas"]["ResourceID"];
+            agent_id: components["schemas"]["ShortResourceID"];
+            primary_session_id: components["schemas"]["ShortResourceID"];
+            name: string;
+            debounce_seconds: number;
+            filter_expr?: {
+                [key: string]: unknown;
+            };
+            wake_prompt_template: string;
+            pending_count: number;
+            /** Format: date-time */
+            pending_flush_at?: string;
+            active_run_id?: string;
+            last_run_id?: string;
+            enabled: boolean;
+            endpoint_template?: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        CompanionWatchersSnapshot: {
+            watchers: components["schemas"]["CompanionWatcher"][];
+            webhooks: components["schemas"]["CompanionWebhook"][];
+        };
+        CompanionWebhookAck: {
+            accepted: boolean;
+            matched: boolean;
+            pending_count: number;
+        };
         RuntimeArtifact: {
             /** Format: uuid */
             id: string;
@@ -2846,6 +3037,7 @@ export interface components {
         OpenAPIToken: {
             id: components["schemas"]["ResourceID"];
             name: string;
+            permissions: ("*" | "catalog" | "sessions" | "companion_webhooks")[];
             /** @enum {string} */
             status: "active" | "expired" | "revoked";
             /** Format: date-time */
@@ -2863,10 +3055,12 @@ export interface components {
             name: string;
             /** Format: date-time */
             expires_at?: string;
+            permissions?: ("*" | "catalog" | "sessions" | "companion_webhooks")[];
         };
         OpenAPITokenCreated: {
             id: components["schemas"]["ResourceID"];
             name: string;
+            permissions: ("*" | "catalog" | "sessions" | "companion_webhooks")[];
             /** @enum {string} */
             status: "active" | "expired" | "revoked";
             /** Format: date-time */

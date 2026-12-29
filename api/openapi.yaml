@@ -3856,6 +3856,73 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/v1/spaces/{space_id}/sessions/{session_id}/companion/watchers:
+    get:
+      summary: List companion watchers and webhooks (read-only)
+      description: Returns active http_json polling watchers (with custom header values redacted) and passive webhook endpoints attached to a companion_primary session.
+      security:
+        - sessionCookie: []
+        - openapiToken: []
+      parameters:
+        - name: space_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+      responses:
+        '200':
+          description: Watchers and webhooks attached to the companion_primary session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompanionWatchersSnapshot'
+        default:
+          description: Request rejected or dependency unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/webhooks/companion/{webhook_id}:
+    post:
+      summary: Push external event into a companion webhook
+      description: Accepts a JSON event payload (<= 128 KiB) for the specified companion webhook. Authenticates using a Space OpenAPI Token with the companion_webhooks permission passed via ?token= query parameter or Authorization Bearer header.
+      parameters:
+        - name: webhook_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ShortResourceID'
+        - name: token
+          in: query
+          required: false
+          description: Space OpenAPI Token carrying companion_webhooks (or '*') permission.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '202':
+          description: Webhook event accepted (filtered or queued for debounce flush).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompanionWebhookAck'
+        default:
+          description: Request rejected or dependency unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/v1/spaces/{space_id}/sessions/{session_id}/runs:
     post:
       operationId: submitRun
@@ -7119,6 +7186,201 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/CompanionSchedule'
+    CompanionWatcherActiveWindow:
+      type: object
+      additionalProperties: false
+      properties:
+        timezone:
+          type: string
+        days:
+          type: array
+          items:
+            type: integer
+        ranges:
+          type: array
+          items:
+            type: string
+    CompanionWatcherHTTPJSONConfig:
+      type: object
+      additionalProperties: false
+      required:
+        - url
+        - operator
+      properties:
+        url:
+          type: string
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+        extract_path:
+          type: string
+        operator:
+          type: string
+        threshold:
+          type: number
+        target_value:
+          type: string
+    CompanionWatcher:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - space_id
+        - actor_id
+        - agent_id
+        - primary_session_id
+        - name
+        - driver
+        - interval_seconds
+        - config
+        - topic_key
+        - cooldown_seconds
+        - wake_prompt_template
+        - enabled
+        - next_check_at
+        - consecutive_errors
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: '#/components/schemas/ShortResourceID'
+        space_id:
+          $ref: '#/components/schemas/ShortResourceID'
+        actor_id:
+          $ref: '#/components/schemas/ResourceID'
+        agent_id:
+          $ref: '#/components/schemas/ShortResourceID'
+        primary_session_id:
+          $ref: '#/components/schemas/ShortResourceID'
+        name:
+          type: string
+        driver:
+          type: string
+          enum:
+            - http_json
+        interval_seconds:
+          type: integer
+        active_window:
+          $ref: '#/components/schemas/CompanionWatcherActiveWindow'
+        config:
+          $ref: '#/components/schemas/CompanionWatcherHTTPJSONConfig'
+        cursor_state:
+          type: object
+          additionalProperties: true
+        topic_key:
+          type: string
+        cooldown_seconds:
+          type: integer
+        wake_prompt_template:
+          type: string
+        enabled:
+          type: boolean
+        next_check_at:
+          type: string
+          format: date-time
+        active_run_id:
+          type: string
+        last_run_id:
+          type: string
+        consecutive_errors:
+          type: integer
+        last_checked_at:
+          type: string
+          format: date-time
+        last_triggered_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    CompanionWebhook:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - space_id
+        - actor_id
+        - agent_id
+        - primary_session_id
+        - name
+        - debounce_seconds
+        - wake_prompt_template
+        - pending_count
+        - enabled
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: '#/components/schemas/ShortResourceID'
+        space_id:
+          $ref: '#/components/schemas/ShortResourceID'
+        actor_id:
+          $ref: '#/components/schemas/ResourceID'
+        agent_id:
+          $ref: '#/components/schemas/ShortResourceID'
+        primary_session_id:
+          $ref: '#/components/schemas/ShortResourceID'
+        name:
+          type: string
+        debounce_seconds:
+          type: integer
+        filter_expr:
+          type: object
+          additionalProperties: true
+        wake_prompt_template:
+          type: string
+        pending_count:
+          type: integer
+        pending_flush_at:
+          type: string
+          format: date-time
+        active_run_id:
+          type: string
+        last_run_id:
+          type: string
+        enabled:
+          type: boolean
+        endpoint_template:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    CompanionWatchersSnapshot:
+      type: object
+      additionalProperties: false
+      required:
+        - watchers
+        - webhooks
+      properties:
+        watchers:
+          type: array
+          items:
+            $ref: '#/components/schemas/CompanionWatcher'
+        webhooks:
+          type: array
+          items:
+            $ref: '#/components/schemas/CompanionWebhook'
+    CompanionWebhookAck:
+      type: object
+      additionalProperties: false
+      required:
+        - accepted
+        - matched
+        - pending_count
+      properties:
+        accepted:
+          type: boolean
+        matched:
+          type: boolean
+        pending_count:
+          type: integer
     RuntimeArtifact:
       type: object
       additionalProperties: false
@@ -8212,6 +8474,7 @@ components:
       required:
         - id
         - name
+        - permissions
         - status
         - created_at
         - expires_at
@@ -8223,6 +8486,15 @@ components:
           type: string
           minLength: 1
           maxLength: 100
+        permissions:
+          type: array
+          items:
+            type: string
+            enum:
+              - '*'
+              - catalog
+              - sessions
+              - companion_webhooks
         status:
           type: string
           enum:
@@ -8268,12 +8540,22 @@ components:
         expires_at:
           type: string
           format: date-time
+        permissions:
+          type: array
+          items:
+            type: string
+            enum:
+              - '*'
+              - catalog
+              - sessions
+              - companion_webhooks
     OpenAPITokenCreated:
       type: object
       additionalProperties: false
       required:
         - id
         - name
+        - permissions
         - status
         - created_at
         - expires_at
@@ -8286,6 +8568,15 @@ components:
           type: string
           minLength: 1
           maxLength: 100
+        permissions:
+          type: array
+          items:
+            type: string
+            enum:
+              - '*'
+              - catalog
+              - sessions
+              - companion_webhooks
         status:
           type: string
           enum:

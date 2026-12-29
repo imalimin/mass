@@ -314,6 +314,7 @@ type Snapshot struct {
 	ParentSessionKind string `json:"parent_session_kind,omitempty"`
 	ScheduleID        string `json:"schedule_id,omitempty"`
 	ConsumeDigest     bool   `json:"consume_digest,omitempty"`
+	Autonomous        bool   `json:"-"`
 	Hide              bool   `json:"-"`
 	StepsCompleted    int    `json:"-"`
 }

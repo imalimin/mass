@@ -654,6 +654,8 @@ func (r *Runtime) DeliverUpdate(ctx context.Context, snap run.Snapshot, in run.D
 		if capsule.TriggerKind == "" {
 			if snap.ScheduleID != "" {
 				capsule.TriggerKind = "schedule"
+			} else if kind := r.autonomousWatcherOrWebhookKind(ctx, snap.ID); kind != "" {
+				capsule.TriggerKind = kind
 			} else {
 				capsule.TriggerKind = "delegated_task"
 			}

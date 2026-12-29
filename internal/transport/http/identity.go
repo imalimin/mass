@@ -122,6 +122,7 @@ func apiError(w http.ResponseWriter, err error, logger *slog.Logger) {
 		{errPublishModelLocked, 409, "The publish plan already pins another model"},
 		{run.ErrState, 409, "Run state conflict"}, {run.ErrCancelled, 409, "Run cancelled"}, {run.ErrBudget, 400, "Run budget exceeded"}, {run.ErrOverflow, 400, "Context capacity exceeded"}, {run.ErrUnavailable, 503, "Runtime unavailable"}, {run.ErrTool, 400, "Tool not available in this stage"}, {run.ErrProtocol, 502, "Model response incomplete or invalid"}, {run.ErrOutputTruncated, 502, "Model output truncated at token limit"}, {run.ErrCursor, 400, "Invalid stream cursor"},
 		{run.ErrNotCompanionSession, 400, "Session is not a companion primary session"}, {run.ErrScheduleLimitExceeded, 409, "Maximum enabled schedules reached"}, {run.ErrInvalidScheduleSpec, 400, "Invalid schedule specification"}, {run.ErrCronIntervalTooShort, 400, "Cron schedule interval must be at least 5 minutes"},
+		{run.ErrWatcherLimitExceeded, 409, "Maximum enabled watchers reached"}, {run.ErrWebhookLimitExceeded, 409, "Maximum webhooks reached"}, {run.ErrInvalidWatcherConfig, 400, "Invalid watcher or webhook configuration"}, {run.ErrForbiddenTargetHost, 400, "Target host is not allowed"},
 		{storage.ErrConflict, 409, "Storage fact conflict"}, {storage.ErrSchema, 400, "Unsupported event schema"}, {storage.ErrInvalid, 400, "Invalid storage request"}, {storage.ErrIntegrity, 503, "Content unavailable"}, {storage.ErrWorkspace, 409, "Workspace unavailable"}, {storage.ErrActive, 409, "Session has an active run"},
 		{identity.ErrUnauthenticated, 401, "Please sign in"}, {identity.ErrForbidden, 403, "Access denied"}, {identity.ErrNotFound, 404, "Resource not found"}, {identity.ErrConflict, 409, "Resource changed or already exists"}, {identity.ErrInvalid, 400, "Invalid request"}, {identity.ErrCapability, 400, "Unsupported model capability or endpoint"},
 		{evaluation.ErrImageFetch, 400, "Unable to fetch a valid image from the provided URL"},
@@ -238,7 +239,7 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 	register := func(pattern string, auth bool, fn endpoint) {
 		registerMedia(pattern, auth, "application/json", fn)
 	}
-	registerBearerScoped := func(pattern string, scopes []string, timeout time.Duration, fn endpoint) {
+	registerBearerScoped := func(pattern string, scopes []string, requiredPerm string, timeout time.Duration, fn endpoint) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 			ctx, cancel := context.WithTimeout(r.Context(), timeout)
@@ -254,6 +255,10 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 				principal, err := svc.AuthenticateBearer(ctx, bearer, r.PathValue("space_id"), scopes...)
 				if err != nil {
 					apiError(w, err, logger)
+					return
+				}
+				if !principal.HasPermission(requiredPerm) {
+					apiError(w, identity.ErrForbidden, logger)
 					return
 				}
 				if r.Method != "GET" && r.Method != "HEAD" && !checkContentType(w, r, "application/json") {
@@ -283,13 +288,13 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 		})
 	}
 	registerOpenAPIBearerWithTimeout := func(pattern string, timeout time.Duration, fn endpoint) {
-		registerBearerScoped(pattern, []string{identity.BearerScopeOpenAPI}, timeout, fn)
+		registerBearerScoped(pattern, []string{identity.BearerScopeOpenAPI}, identity.OpenAPIPermissionSessions, timeout, fn)
 	}
 	registerOpenAPIBearer := func(pattern string, fn endpoint) {
 		registerOpenAPIBearerWithTimeout(pattern, defaultBearerTimeout, fn)
 	}
 	registerResourceBearer := func(pattern string, fn endpoint) {
-		registerBearerScoped(pattern, []string{identity.BearerScopeOpenAPI, identity.BearerScopeRunRead}, defaultBearerTimeout, fn)
+		registerBearerScoped(pattern, []string{identity.BearerScopeOpenAPI, identity.BearerScopeRunRead}, identity.OpenAPIPermissionCatalog, defaultBearerTimeout, fn)
 	}
 	register("POST /api/v1/auth/login", false, func(w http.ResponseWriter, r *http.Request, _ identity.User) error {
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
@@ -414,8 +419,9 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 			return
 		}
 		writeJSON(w, 200, map[string]any{
-			"space_id": principal.SpaceID,
-			"user":     principal.User,
+			"space_id":    principal.SpaceID,
+			"user":        principal.User,
+			"permissions": principal.Permissions,
 		})
 	})
 	register("GET /api/v1/spaces/{space_id}/openapi/tokens", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
@@ -432,8 +438,9 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 	})
 	register("POST /api/v1/spaces/{space_id}/openapi/tokens", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		var b struct {
-			Name      string  `json:"name"`
-			ExpiresAt *string `json:"expires_at"`
+			Name        string   `json:"name"`
+			ExpiresAt   *string  `json:"expires_at"`
+			Permissions []string `json:"permissions"`
 		}
 		if err := decodeBody(w, r, &b); err != nil {
 			return err
@@ -446,7 +453,7 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 			}
 			expiresAt = &parsed
 		}
-		created, err := svc.CreateOpenAPIToken(r.Context(), u.ID, r.PathValue("space_id"), b.Name, expiresAt)
+		created, err := svc.CreateOpenAPIToken(r.Context(), u.ID, r.PathValue("space_id"), b.Name, expiresAt, b.Permissions...)
 		if err != nil {
 			return err
 		}
@@ -658,6 +665,9 @@ func registerIdentity(mux *http.ServeMux, options IdentityOptions, logger *slog.
 				principal, err = svc.AuthenticateBearer(r.Context(), bearer, space, identity.BearerScopeOpenAPI)
 				if err != nil {
 					return err
+				}
+				if !principal.HasPermission(identity.OpenAPIPermissionSessions) {
+					return identity.ErrForbidden
 				}
 				ctx, release, err = svc.WatchBearerAccess(r.Context(), bearer, space, principal)
 				if err != nil {

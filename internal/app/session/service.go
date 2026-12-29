@@ -47,6 +47,8 @@ type Service struct {
 	Content             *resource.ContentStore
 	Workspaces          *resource.RunWorkspaces
 	EmailSender         notify.EmailSender
+	PublicURL           string
+	WatcherPreflight    func(ctx context.Context, cfg run.HTTPJSONWatcherConfig) (run.WatcherCursorState, error)
 	Build               string
 	Ready               func(context.Context) error
 	Notify              func()
