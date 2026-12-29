@@ -697,3 +697,44 @@ func TestProjectorToolImagesDefaultDisabledAndOptInEviction(t *testing.T) {
 		t.Fatalf("eviction meta = (epoch=%d, reason=%q), want (epoch=%d, tool_images_evicted)", p4.Meta.Epoch, p4.Meta.PrefixChangeReason, p3.Meta.Epoch+1)
 	}
 }
+
+func TestAvailableSkillsProgressiveDisclosure(t *testing.T) {
+	req := core.RunRequest{
+		PlatformPrompt: "platform",
+		SystemPrompt:   "system",
+		Skills: []core.SkillMeta{
+			{
+				ID:          "sk-1",
+				Name:        "afinn-fosun",
+				Version:     "v1",
+				Description: "Brokerage market and portfolio CLI.",
+				Resources: []core.SkillResourceMeta{
+					{Path: "scripts/fosun.py", Size: 12000},
+					{Path: "references/trade.openapi.yaml", Size: 117331},
+				},
+			},
+		},
+	}
+
+	fullTools := []core.ToolSpec{{Name: "read_file"}, {Name: "glob"}, {Name: "grep"}, {Name: "run_command"}}
+	prompt := buildSystemPrompt(req, fullTools)
+	if !strings.Contains(prompt, `entry="$MASS_SKILLS_DIR/afinn-fosun/SKILL.md"`) {
+		t.Fatalf("expected skill entry path in system prompt, got:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "description: Brokerage market and portfolio CLI.") {
+		t.Fatalf("expected skill description in system prompt, got:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, `glob/grep to discover files under "$MASS_SKILLS_DIR/<skill>"`) {
+		t.Fatalf("expected glob/grep discovery guidance, got:\n%s", prompt)
+	}
+	for _, forbidden := range []string{"resources:", "scripts/fosun.py", "references/trade.openapi.yaml"} {
+		if strings.Contains(prompt, forbidden) {
+			t.Fatalf("system prompt must not expand skill resource %q upfront, got:\n%s", forbidden, prompt)
+		}
+	}
+
+	minimalPrompt := buildSystemPrompt(req, []core.ToolSpec{{Name: "read_file"}, {Name: "run_command"}})
+	if strings.Contains(minimalPrompt, "glob") || strings.Contains(minimalPrompt, "grep") {
+		t.Fatalf("minimal toolset prompt should not mention unavailable glob/grep tools, got:\n%s", minimalPrompt)
+	}
+}

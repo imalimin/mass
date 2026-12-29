@@ -205,12 +205,16 @@ func isIgnoredSkillImportPath(name string) bool {
 	if trimmed == "" {
 		return false
 	}
-	for _, segment := range strings.Split(trimmed, "/") {
+	segments := strings.Split(trimmed, "/")
+	for _, segment := range segments {
 		if segment == "__MACOSX" {
 			return true
 		}
 	}
-	return false
+	base := segments[len(segments)-1]
+	return strings.EqualFold(base, ".DS_Store") ||
+		strings.EqualFold(base, "Thumbs.db") ||
+		(len(base) > 2 && strings.HasPrefix(base, "._"))
 }
 
 func importedSkillName(markdown, filename, id string) string {

@@ -60,7 +60,7 @@ func TestImportSkillIgnoresMacOSXEntries(t *testing.T) {
 	addFile("scripts/run.py", "print('ok')\n", 0o644)
 	addFile("__MACOSX_notes/readme.txt", "keep me\n", 0o644)
 
-	// macOS Finder archive metadata that must be filtered out.
+	// macOS Finder / Windows Explorer OS metadata that must be filtered out.
 	addDir("__MACOSX/")
 	addFile("__MACOSX/._SKILL.md", "appledouble", 0o644)
 	addDir("./__MACOSX/scripts/")
@@ -68,6 +68,10 @@ func TestImportSkillIgnoresMacOSXEntries(t *testing.T) {
 	addDir("scripts/__MACOSX/")
 	addFile("scripts/__MACOSX/._nested", "appledouble", 0o644)
 	addFile("__MACOSX/._link", "target", fs.ModeSymlink|0o777)
+	addFile(".DS_Store", "finder", 0o644)
+	addFile("scripts/.DS_Store", "finder", 0o644)
+	addFile("scripts/._run.py", "appledouble", 0o644)
+	addFile("Thumbs.db", "thumbs", 0o644)
 
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)

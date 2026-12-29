@@ -515,18 +515,23 @@ func buildSystemPrompt(req core.RunRequest, tools []core.ToolSpec) string {
 	if len(req.Skills) > 0 {
 		names := core.SkillMountNames(req.Skills)
 		var b strings.Builder
-		b.WriteString("\n\n<available_skills>\nUse read_file to read a skill's SKILL.md or resources on demand, and run_command to execute skill scripts. Bound skill directories are read-only.")
+		b.WriteString("\n\n<available_skills>\nUse read_file to read a skill's SKILL.md on demand")
+		hasGlob := hasTool(tools, "glob")
+		hasGrep := hasTool(tools, "grep")
+		switch {
+		case hasGlob && hasGrep:
+			fmt.Fprintf(&b, ", glob/grep to discover files under \"$%s/<skill>\"", core.SkillsDirEnv)
+		case hasGlob:
+			fmt.Fprintf(&b, ", glob to discover files under \"$%s/<skill>\"", core.SkillsDirEnv)
+		case hasGrep:
+			fmt.Fprintf(&b, ", grep to search files under \"$%s/<skill>\"", core.SkillsDirEnv)
+		}
+		b.WriteString(", and run_command to execute skill scripts. Bound skill directories are read-only.")
 		for i, skill := range req.Skills {
 			mount := names[i]
 			fmt.Fprintf(&b, "\n- name=%q version=%q entry=\"$%s/%s/%s\"", mount, skill.Version, core.SkillsDirEnv, mount, core.SkillDocumentPath)
 			if skill.Description != "" {
 				fmt.Fprintf(&b, "\n  description: %s", skill.Description)
-			}
-			if len(skill.Resources) > 0 {
-				b.WriteString("\n  resources:")
-				for _, res := range skill.Resources {
-					fmt.Fprintf(&b, "\n  - $%s/%s/%s (%d bytes)", core.SkillsDirEnv, mount, res.Path, res.Size)
-				}
 			}
 		}
 		b.WriteString("\n</available_skills>")

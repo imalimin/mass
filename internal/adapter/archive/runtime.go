@@ -792,13 +792,6 @@ func formatBuiltinSkillUpgradeReminder(upgrades []run.BuiltinSkillUpgrade) strin
 		} else {
 			fmt.Fprintf(&b, "Built-in skill %q has been updated.\n", u.Name)
 		}
-		if len(u.Resources) > 0 {
-			b.WriteString("Updated resources:")
-			for _, res := range u.Resources {
-				fmt.Fprintf(&b, "\n- $%s/%s/%s (%d bytes)", run.SkillsDirEnv, u.Name, res.Path, res.Size)
-			}
-			b.WriteByte('\n')
-		}
 		fmt.Fprintf(&b, "If this task uses %q, re-read \"$%s/%s/SKILL.md\" with read_file before using it.\n", u.Name, run.SkillsDirEnv, u.Name)
 	}
 	b.WriteString("</system-reminder>")

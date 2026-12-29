@@ -195,6 +195,9 @@ func TestBuiltinSkillUpgradePersistsSystemReminderOnceAndPreservesPrefixCache(t 
 	if !strings.Contains(reminders[0].Content, "<system-reminder>") || !strings.Contains(reminders[0].Content, "1.0.0 to 1.0.1") {
 		t.Fatalf("unexpected reminder content: %s", reminders[0].Content)
 	}
+	if strings.Contains(reminders[0].Content, "Updated resources:") || strings.Contains(reminders[0].Content, "scripts/notify.sh") {
+		t.Fatalf("upgrade reminder must not expand resource list upfront: %s", reminders[0].Content)
+	}
 	run2Snap := conv.runs[run2].view.Snapshot
 	run2Def := conv.definition
 	conv.Unlock()
