@@ -17,7 +17,8 @@ func TestValidateCompanionEpisodeModelAndBackgroundTaskTool(t *testing.T) {
 		"name":           "companion-agent",
 		"model":          mainModel,
 		"companion": map[string]any{
-			"episode_model": epModel,
+			"episode_model":            epModel,
+			"max_daily_ambient_tokens": 2000000,
 		},
 		"skills": []any{},
 		"tools":  []string{"read_file", run.BackgroundTaskTool},
@@ -40,6 +41,29 @@ func TestValidateCompanionEpisodeModelAndBackgroundTaskTool(t *testing.T) {
 	}
 	if parsed.Companion == nil || parsed.Companion.EpisodeModel != epModel {
 		t.Fatalf("expected episode_model %q, got %+v", epModel, parsed.Companion)
+	}
+	if parsed.Companion.MaxDailyAmbientTokens == nil || *parsed.Companion.MaxDailyAmbientTokens != 2000000 {
+		t.Fatalf("expected max_daily_ambient_tokens 2000000, got %+v", parsed.Companion.MaxDailyAmbientTokens)
+	}
+
+	// Reject max_daily_ambient_tokens above 1_000_000_000.
+	overQuotaCfg, _ := json.Marshal(map[string]any{
+		"schema_version": 1,
+		"name":           "companion-agent",
+		"model":          mainModel,
+		"companion": map[string]any{
+			"max_daily_ambient_tokens": MaxDailyAmbientTokensLimit + 1,
+		},
+		"skills":  []any{},
+		"tools":   []string{"read_file"},
+		"context": map[string]any{"max_input_tokens": 32000, "max_tokens": 4096, "compression": "summary"},
+		"limits":  map[string]any{"max_steps": 32, "timeout_seconds": 300},
+	})
+	if _, err := ValidateDocument("agent", "companion-agent", Document{
+		Markdown:   "# Companion Agent",
+		ConfigYAML: string(overQuotaCfg),
+	}, true); err == nil {
+		t.Fatal("expected over-limit companion.max_daily_ambient_tokens to be rejected")
 	}
 
 	// Reject invalid non-UUID episode_model.

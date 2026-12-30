@@ -126,8 +126,11 @@ func (c *ContextConfig) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+const MaxDailyAmbientTokensLimit uint64 = 1000000000
+
 type CompanionConfig struct {
-	EpisodeModel string `json:"episode_model,omitempty"`
+	EpisodeModel          string  `json:"episode_model,omitempty"`
+	MaxDailyAmbientTokens *uint64 `json:"max_daily_ambient_tokens,omitempty"`
 }
 
 type Config struct {

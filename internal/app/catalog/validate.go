@@ -139,8 +139,13 @@ func uniqueJSONKeys(dec *json.Decoder, open json.Delim, depth int) bool {
 }
 
 func validateConfig(c Config, allowLatest bool) (*Config, error) {
-	if c.Companion != nil && c.Companion.EpisodeModel != "" && !storage.ValidID(c.Companion.EpisodeModel) {
-		return nil, ErrConfig
+	if c.Companion != nil {
+		if c.Companion.EpisodeModel != "" && !storage.ValidID(c.Companion.EpisodeModel) {
+			return nil, ErrConfig
+		}
+		if c.Companion.MaxDailyAmbientTokens != nil && *c.Companion.MaxDailyAmbientTokens > MaxDailyAmbientTokensLimit {
+			return nil, ErrConfig
+		}
 	}
 	ids := map[string]bool{}
 	for _, r := range c.Skills {

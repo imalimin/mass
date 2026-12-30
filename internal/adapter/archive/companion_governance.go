@@ -99,11 +99,39 @@ func (r *Runtime) lookupCompanionPrimaryMeta(ctx context.Context, actor, space, 
 // when the policy row is inserted for the very first time (so deleting all
 // schedules later will never re-seed them).
 func (r *Runtime) EnsureCompanionInitialized(ctx context.Context, space, actor, agentID, primarySessionID string) (run.CompanionPolicy, error) {
+	return r.ensureCompanionInitialized(ctx, space, actor, agentID, primarySessionID, nil)
+}
+
+// EnsureCompanionInitializedWithLimit creates the companion_policies row if
+// missing, seeding max_daily_ambient_tokens from defaultMaxTokens when set.
+func (r *Runtime) EnsureCompanionInitializedWithLimit(ctx context.Context, space, actor, agentID, primarySessionID string, defaultMaxTokens *uint64) (run.CompanionPolicy, error) {
+	return r.ensureCompanionInitialized(ctx, space, actor, agentID, primarySessionID, defaultMaxTokens)
+}
+
+// SyncAgentMaxDailyAmbientTokens updates max_daily_ambient_tokens on existing
+// companion_policies rows for (space, agentID) when an Agent version with an
+// explicit companion.max_daily_ambient_tokens threshold is published.
+func (r *Runtime) SyncAgentMaxDailyAmbientTokens(ctx context.Context, space, agentID string, maxTokens uint64) error {
+	if r == nil || r.DB == nil || r.DB.DB == nil || maxTokens > 1000000000 {
+		return nil
+	}
+	_, err := r.DB.DB.ExecContext(ctx,
+		"UPDATE companion_policies SET max_daily_ambient_tokens=?, updated_at=? WHERE space_id=? AND agent_id=?",
+		maxTokens, time.Now().UTC().Truncate(time.Microsecond), space, agentID,
+	)
+	return err
+}
+
+func (r *Runtime) ensureCompanionInitialized(ctx context.Context, space, actor, agentID, primarySessionID string, defaultMaxTokens *uint64) (run.CompanionPolicy, error) {
 	if r == nil || r.DB == nil || r.DB.DB == nil {
 		return run.CompanionPolicy{}, run.ErrUnavailable
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	today := run.CompanionBudgetDay(now, run.DefaultCompanionTimezone)
+	maxTokens := run.DefaultMaxDailyAmbientTokens
+	if defaultMaxTokens != nil && *defaultMaxTokens <= 1000000000 {
+		maxTokens = *defaultMaxTokens
+	}
 	res, err := r.DB.DB.ExecContext(ctx,
 		`INSERT IGNORE INTO companion_policies
 		 (space_id, actor_id, agent_id, paused, timezone, quiet_hours_start, quiet_hours_end,
@@ -112,7 +140,7 @@ func (r *Runtime) EnsureCompanionInitialized(ctx context.Context, space, actor, 
 		space, actor, agentID,
 		run.DefaultCompanionTimezone,
 		run.DefaultMaxDailyAmbientRuns,
-		run.DefaultMaxDailyAmbientTokens,
+		maxTokens,
 		today,
 		now,
 	)
@@ -305,7 +333,7 @@ func (r *Runtime) ListCompanionSchedules(ctx context.Context, actor, space, prim
 	}
 	rows, err := r.DB.DB.QueryContext(ctx,
 		`SELECT id, space_id, actor_id, agent_id, primary_session_id, name, kind, spec, task_prompt,
-		        consume_digest, enabled, next_fire_at, active_run_id, consecutive_failures,
+		        consume_digest, subagent, enabled, next_fire_at, active_run_id, consecutive_failures,
 		        last_fired_at, last_status, created_at, updated_at
 		 FROM companion_schedules
 		 WHERE space_id=? AND primary_session_id=?
@@ -324,15 +352,16 @@ func scanCompanionSchedules(rows *sql.Rows) ([]run.CompanionSchedule, error) {
 	for rows.Next() {
 		var s run.CompanionSchedule
 		var nextFire, lastFired sql.NullTime
-		var activeRun sql.NullString
+		var subagent, activeRun sql.NullString
 		if err := rows.Scan(
 			&s.ID, &s.SpaceID, &s.ActorID, &s.AgentID, &s.PrimarySessionID,
 			&s.Name, &s.Kind, &s.Spec, &s.TaskPrompt,
-			&s.ConsumeDigest, &s.Enabled, &nextFire, &activeRun, &s.ConsecutiveFailures,
+			&s.ConsumeDigest, &subagent, &s.Enabled, &nextFire, &activeRun, &s.ConsecutiveFailures,
 			&lastFired, &s.LastStatus, &s.CreatedAt, &s.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
+		s.Subagent = subagent.String
 		if nextFire.Valid {
 			t := nextFire.Time.UTC()
 			s.NextFireAt = &t
@@ -371,6 +400,10 @@ func (r *Runtime) CreateCompanionSchedule(ctx context.Context, actor, space, pri
 	if prompt == "" || len(prompt) > maxSchedulePromptBytes || !utf8.ValidString(prompt) {
 		return run.CompanionSchedule{}, identity.ErrInvalid
 	}
+	subagent := strings.TrimSpace(in.Subagent)
+	if subagent != "" && !run.ValidSubagentAlias(subagent) {
+		return run.CompanionSchedule{}, identity.ErrInvalid
+	}
 	enabled := true
 	if in.Enabled != nil {
 		enabled = *in.Enabled
@@ -400,11 +433,11 @@ func (r *Runtime) CreateCompanionSchedule(ctx context.Context, actor, space, pri
 	_, err = r.DB.DB.ExecContext(ctx,
 		`INSERT INTO companion_schedules
 		 (id, space_id, actor_id, agent_id, primary_session_id, name, kind, spec, task_prompt,
-		  consume_digest, enabled, next_fire_at, active_run_id, consecutive_failures, last_fired_at, last_status, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, '', ?, ?)`,
+		  consume_digest, subagent, enabled, next_fire_at, active_run_id, consecutive_failures, last_fired_at, last_status, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, '', ?, ?)`,
 		id, space, sessionActor, agentID, primarySessionID,
 		name, kind, spec, prompt,
-		in.ConsumeDigest, enabled, nextFireArg, now, now,
+		in.ConsumeDigest, nullableString(subagent), enabled, nextFireArg, now, now,
 	)
 	if err != nil {
 		return run.CompanionSchedule{}, err
@@ -420,6 +453,7 @@ func (r *Runtime) CreateCompanionSchedule(ctx context.Context, actor, space, pri
 		Spec:             spec,
 		TaskPrompt:       prompt,
 		ConsumeDigest:    in.ConsumeDigest,
+		Subagent:         subagent,
 		Enabled:          enabled,
 		CreatedAt:        now,
 		UpdatedAt:        now,
@@ -445,7 +479,7 @@ func (r *Runtime) UpdateCompanionSchedule(ctx context.Context, actor, space, pri
 	}
 	rows, err := r.DB.DB.QueryContext(ctx,
 		`SELECT id, space_id, actor_id, agent_id, primary_session_id, name, kind, spec, task_prompt,
-		        consume_digest, enabled, next_fire_at, active_run_id, consecutive_failures,
+		        consume_digest, subagent, enabled, next_fire_at, active_run_id, consecutive_failures,
 		        last_fired_at, last_status, created_at, updated_at
 		 FROM companion_schedules
 		 WHERE id=? AND space_id=? AND primary_session_id=?`,
@@ -482,6 +516,13 @@ func (r *Runtime) UpdateCompanionSchedule(ctx context.Context, actor, space, pri
 	}
 	if patch.ConsumeDigest != nil {
 		cur.ConsumeDigest = *patch.ConsumeDigest
+	}
+	if patch.Subagent != nil {
+		sub := strings.TrimSpace(*patch.Subagent)
+		if sub != "" && !run.ValidSubagentAlias(sub) {
+			return run.CompanionSchedule{}, identity.ErrInvalid
+		}
+		cur.Subagent = sub
 	}
 	if patch.Spec != nil {
 		cur.Spec = strings.TrimSpace(*patch.Spec)
@@ -523,9 +564,9 @@ func (r *Runtime) UpdateCompanionSchedule(ctx context.Context, actor, space, pri
 	}
 	_, err = r.DB.DB.ExecContext(ctx,
 		`UPDATE companion_schedules
-		 SET name=?, spec=?, task_prompt=?, consume_digest=?, enabled=?, next_fire_at=?, consecutive_failures=?, updated_at=?
+		 SET name=?, spec=?, task_prompt=?, consume_digest=?, subagent=?, enabled=?, next_fire_at=?, consecutive_failures=?, updated_at=?
 		 WHERE id=? AND space_id=? AND primary_session_id=?`,
-		cur.Name, cur.Spec, cur.TaskPrompt, cur.ConsumeDigest, cur.Enabled, nextFireArg, cur.ConsecutiveFailures, now,
+		cur.Name, cur.Spec, cur.TaskPrompt, cur.ConsumeDigest, nullableString(cur.Subagent), cur.Enabled, nextFireArg, cur.ConsecutiveFailures, now,
 		scheduleID, space, primarySessionID,
 	)
 	if err != nil {
@@ -990,7 +1031,7 @@ func (r *Runtime) DueCompanionSchedules(ctx context.Context, now time.Time, limi
 	}
 	rows, err := r.DB.DB.QueryContext(ctx,
 		`SELECT id, space_id, actor_id, agent_id, primary_session_id, name, kind, spec, task_prompt,
-		        consume_digest, enabled, next_fire_at, active_run_id, consecutive_failures,
+		        consume_digest, subagent, enabled, next_fire_at, active_run_id, consecutive_failures,
 		        last_fired_at, last_status, created_at, updated_at
 		 FROM companion_schedules
 		 WHERE enabled=TRUE AND next_fire_at IS NOT NULL AND next_fire_at <= ?
@@ -1154,7 +1195,7 @@ func (r *Runtime) CheckAndReserveAmbientBudget(ctx context.Context, space, actor
 func (r *Runtime) SettleActiveSchedules(ctx context.Context, now time.Time) ([]SettledSchedule, error) {
 	rows, err := r.DB.DB.QueryContext(ctx,
 		`SELECT cs.id, cs.space_id, cs.actor_id, cs.agent_id, cs.primary_session_id,
-		        cs.name, cs.kind, cs.spec, cs.task_prompt, cs.consume_digest, cs.enabled,
+		        cs.name, cs.kind, cs.spec, cs.task_prompt, cs.consume_digest, cs.subagent, cs.enabled,
 		        cs.next_fire_at, cs.active_run_id, cs.consecutive_failures, cs.last_fired_at,
 		        cs.last_status, cs.created_at, cs.updated_at,
 		        r.status, r.error_code, r.total_tokens
@@ -1177,10 +1218,10 @@ func (r *Runtime) SettleActiveSchedules(ctx context.Context, now time.Time) ([]S
 	for rows.Next() {
 		var c candidate
 		var nextFire, lastFired sql.NullTime
-		var activeRun sql.NullString
+		var subagent, activeRun sql.NullString
 		if err := rows.Scan(
 			&c.sched.ID, &c.sched.SpaceID, &c.sched.ActorID, &c.sched.AgentID, &c.sched.PrimarySessionID,
-			&c.sched.Name, &c.sched.Kind, &c.sched.Spec, &c.sched.TaskPrompt, &c.sched.ConsumeDigest, &c.sched.Enabled,
+			&c.sched.Name, &c.sched.Kind, &c.sched.Spec, &c.sched.TaskPrompt, &c.sched.ConsumeDigest, &subagent, &c.sched.Enabled,
 			&nextFire, &activeRun, &c.sched.ConsecutiveFailures, &lastFired,
 			&c.sched.LastStatus, &c.sched.CreatedAt, &c.sched.UpdatedAt,
 			&c.runStatus, &c.runError, &c.totalTokens,
@@ -1188,6 +1229,7 @@ func (r *Runtime) SettleActiveSchedules(ctx context.Context, now time.Time) ([]S
 			rows.Close()
 			return nil, err
 		}
+		c.sched.Subagent = subagent.String
 		if nextFire.Valid {
 			t := nextFire.Time.UTC()
 			c.sched.NextFireAt = &t

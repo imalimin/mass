@@ -31,6 +31,31 @@ const limitFields = Object.keys(agentLimits) as Limit[]
 const validLimit = (key: Limit, value: string) =>
   Number.isInteger(Number(value)) && Number(value) >= 1 && Number(value) <= agentLimits[key].max
 
+type CompanionCfg = {
+  episode_model?: string
+  max_daily_ambient_tokens?: number
+}
+const MAX_DAILY_AMBIENT_TOKENS = 1_000_000_000
+const DEFAULT_DAILY_AMBIENT_TOKENS = 500_000
+const ambientTokenPresets = [
+  { label: '500K', value: '' },
+  { label: '2M', value: '2000000' },
+  { label: '5M', value: '5000000' },
+  { label: '不限', value: '0' },
+] as const
+const validAmbientTokens = (value: string) => {
+  const trimmed = value.trim()
+  if (!trimmed) return true
+  const n = Number(trimmed)
+  return Number.isInteger(n) && n >= 0 && n <= MAX_DAILY_AMBIENT_TOKENS
+}
+const getCompanionCfg = (cfg: Schema['DefinitionConfig'] | undefined): CompanionCfg | undefined =>
+  (cfg as { companion?: CompanionCfg } | undefined)?.companion
+const companionTokensStr = (cfg: Schema['DefinitionConfig'] | undefined): string => {
+  const v = getCompanionCfg(cfg)?.max_daily_ambient_tokens
+  return typeof v === 'number' && Number.isFinite(v) ? String(v) : ''
+}
+
 const toolCatalog = [
   { id: 'read_file', desc: '读取工作区与 Skill 文件' },
   { id: 'write_file', desc: '创建或覆盖工作区文件' },
@@ -148,6 +173,8 @@ export function AgentEditor({
 
 type Selection = {
   model: string
+  episodeModel: string
+  maxDailyAmbientTokens: string
   skills: Record<string, string>
   subagents: SubagentRef[]
   tools: string[]
@@ -157,6 +184,8 @@ type Selection = {
 
 type Overrides = {
   model?: string
+  episodeModel?: string
+  maxDailyAmbientTokens?: string
   skills?: Record<string, string>
   subagents?: SubagentRef[]
   tools?: string[]
@@ -301,6 +330,12 @@ function AgentEditorStudio({
     const raw = existing
     const result: Overrides = {}
     if (sel.model !== undefined && (before?.model ?? '') === (raw?.model ?? '')) result.model = sel.model
+    if (sel.episodeModel !== undefined && (getCompanionCfg(before)?.episode_model ?? '') === (getCompanionCfg(raw)?.episode_model ?? '')) {
+      result.episodeModel = sel.episodeModel
+    }
+    if (sel.maxDailyAmbientTokens !== undefined && companionTokensStr(before) === companionTokensStr(raw)) {
+      result.maxDailyAmbientTokens = sel.maxDailyAmbientTokens
+    }
     if (sel.skills) {
       const changed: Record<string, string> = {}
       for (const [skillId, version] of Object.entries(sel.skills)) {
@@ -332,6 +367,8 @@ function AgentEditorStudio({
   const { limits: editedLimits, ...configEdits } = overrides ?? {}
   const state: Selection = {
     model: existing?.model ?? '',
+    episodeModel: getCompanionCfg(existing)?.episode_model ?? '',
+    maxDailyAmbientTokens: companionTokensStr(existing),
     skills: Object.fromEntries(
       Array.isArray(existing?.skills)
         ? existing.skills.filter(skill => skill?.id).map(skill => [skill.id, skill.version])
@@ -366,8 +403,10 @@ function AgentEditorStudio({
     : { base: doc.config_yaml, selection: { ...change } })
 
   const selectedModel = models.data?.find(m => m.id === state.model)
+  const selectedEpisodeModel = models.data?.find(m => m.id === state.episodeModel)
   const configValid = !doc.config_yaml.trim() || !!existing
   const limitsValid = limitFields.every(key => validLimit(key, state.limits[key]))
+  const ambientTokensValid = validAmbientTokens(state.maxDailyAmbientTokens)
   const subagentAliasCounts = new Map<string, number>()
   for (const sub of state.subagents) {
     const alias = sub.alias.trim()
@@ -391,7 +430,7 @@ function AgentEditorStudio({
   const builderPending = !!overrides && Object.keys(overrides).length > 0
   const documentChanged = JSON.stringify(doc) !== JSON.stringify(draft.document)
   const changed = documentChanged || builderPending || credentialChanged
-  const canSave = limitsValid && subagentsValid && configValid && !webCredentialMissing && (!builderPending || !!selectedModel)
+  const canSave = limitsValid && ambientTokensValid && subagentsValid && configValid && !webCredentialMissing && (!builderPending || !!selectedModel)
   const canPublish = canSave && (builderPending || !!doc.config_yaml.trim())
 
   const materializeConfig = (): string => {
@@ -408,12 +447,14 @@ function AgentEditorStudio({
       version: sub.version.trim(),
       ...(sub.description?.trim() ? { description: sub.description.trim() } : {}),
     }))
-    const existingCompanion = (existing as { companion?: { episode_model?: string } } | undefined)?.companion
+    const companionObj: CompanionCfg = {}
+    if (state.episodeModel.trim()) companionObj.episode_model = state.episodeModel.trim()
+    if (state.maxDailyAmbientTokens.trim() !== '') companionObj.max_daily_ambient_tokens = Number(state.maxDailyAmbientTokens.trim())
     return JSON.stringify({
       schema_version: 1,
       name: draft.name,
       model: state.model,
-      ...(existingCompanion?.episode_model ? { companion: existingCompanion } : {}),
+      ...(Object.keys(companionObj).length > 0 ? { companion: companionObj } : {}),
       skills: Object.entries(state.skills)
         .filter(([, version]) => version)
         .map(([skillId, version]) => ({ id: skillId, version })),
@@ -923,6 +964,79 @@ function AgentEditorStudio({
                     </label>
                   )
                 })}
+              </div>
+            </section>
+
+            {/* Card 1B: Personal Assistant Background Settings */}
+            <section className="agent-config-card">
+              <div className="agent-card-head">
+                <span className="agent-card-title"><Icon name="clock" size={15} />个人助理</span>
+                <span className="agent-card-sub">定时 · 探针 · 异步</span>
+              </div>
+
+              <div className="agent-companion-grid">
+                <label>
+                  <span className="agent-field-label-row">
+                    <span>后台模型</span>
+                    {selectedEpisodeModel && (
+                      <span className="agent-field-hint">
+                        {formatK(selectedEpisodeModel.context_window)} · 输出 {formatK(selectedEpisodeModel.max_output_tokens)}
+                      </span>
+                    )}
+                  </span>
+                  <select
+                    aria-label="后台模型"
+                    disabled={builderDisabled}
+                    value={state.episodeModel}
+                    onChange={e => updateSelection({ episodeModel: e.target.value })}
+                  >
+                    <option value="">跟随主模型</option>
+                    {models.data?.map(m => (
+                      <option value={m.id} key={m.id}>{m.name}</option>
+                    ))}
+                  </select>
+                  <small>留空沿用主模型</small>
+                </label>
+
+                <label>
+                  <span className="agent-field-label-row">
+                    <span>每日 Token 上限</span>
+                    <span className="agent-preset-links">
+                      {ambientTokenPresets.map(p => {
+                        const active = state.maxDailyAmbientTokens.trim() === p.value
+                        return (
+                          <button
+                            key={p.label}
+                            type="button"
+                            className={`agent-preset-link${active ? ' is-active' : ''}`}
+                            disabled={builderDisabled}
+                            onClick={() => updateSelection({ maxDailyAmbientTokens: p.value })}
+                          >
+                            {p.label}
+                          </button>
+                        )
+                      })}
+                    </span>
+                  </span>
+                  <input
+                    id="max_daily_ambient_tokens"
+                    aria-label="每日 Token 上限"
+                    aria-invalid={!ambientTokensValid}
+                    disabled={builderDisabled}
+                    type="number"
+                    min={0}
+                    max={MAX_DAILY_AMBIENT_TOKENS}
+                    step={100000}
+                    placeholder={String(DEFAULT_DAILY_AMBIENT_TOKENS)}
+                    value={state.maxDailyAmbientTokens}
+                    onChange={e => updateSelection({ maxDailyAmbientTokens: e.target.value })}
+                  />
+                  <small role={!ambientTokensValid ? 'alert' : undefined}>
+                    {!ambientTokensValid
+                      ? `请输入 0–${MAX_DAILY_AMBIENT_TOKENS.toLocaleString()} 的整数`
+                      : '默认 500K · 0 不限 · 含缓存累计'}
+                  </small>
+                </label>
               </div>
             </section>
 

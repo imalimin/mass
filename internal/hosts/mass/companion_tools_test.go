@@ -11,10 +11,11 @@ import (
 )
 
 type stubScheduleService struct {
-	listed  bool
-	created []run.CompanionScheduleCreateInput
-	updated []string
-	deleted []string
+	listed         bool
+	created        []run.CompanionScheduleCreateInput
+	updated        []string
+	updatedPatches []run.CompanionSchedulePatch
+	deleted        []string
 }
 
 func (s *stubScheduleService) List(_ context.Context, _ run.Snapshot) ([]run.CompanionSchedule, error) {
@@ -25,8 +26,9 @@ func (s *stubScheduleService) Create(_ context.Context, _ run.Snapshot, in run.C
 	s.created = append(s.created, in)
 	return run.CompanionSchedule{ID: "sc22222222222222", Name: in.Name, Kind: in.Kind, Spec: in.Spec, Enabled: true}, nil
 }
-func (s *stubScheduleService) Update(_ context.Context, _ run.Snapshot, scheduleID string, _ run.CompanionSchedulePatch) (run.CompanionSchedule, error) {
+func (s *stubScheduleService) Update(_ context.Context, _ run.Snapshot, scheduleID string, patch run.CompanionSchedulePatch) (run.CompanionSchedule, error) {
 	s.updated = append(s.updated, scheduleID)
+	s.updatedPatches = append(s.updatedPatches, patch)
 	return run.CompanionSchedule{ID: scheduleID, Name: "Updated"}, nil
 }
 func (s *stubScheduleService) Delete(_ context.Context, _ run.Snapshot, scheduleID string) error {
@@ -129,15 +131,15 @@ func TestScheduleToolCRUD(t *testing.T) {
 		t.Fatalf("list failed: res=%+v err=%v", res, err)
 	}
 	res, err = tool.Execute(context.Background(), harness.ToolCall{ID: "c2"}, map[string]any{
-		"action": "create", "name": "晚报", "kind": "cron", "spec": "0 20 * * *", "task_prompt": "summarize", "consume_digest": true,
+		"action": "create", "name": "晚报", "kind": "cron", "spec": "0 20 * * *", "task_prompt": "summarize", "consume_digest": true, "subagent": "brief-worker",
 	})
-	if err != nil || res.Status != "completed" || len(svc.created) != 1 || !svc.created[0].ConsumeDigest {
+	if err != nil || res.Status != "completed" || len(svc.created) != 1 || !svc.created[0].ConsumeDigest || svc.created[0].Subagent != "brief-worker" {
 		t.Fatalf("create failed: res=%+v err=%v", res, err)
 	}
 	res, err = tool.Execute(context.Background(), harness.ToolCall{ID: "c3"}, map[string]any{
-		"action": "update", "schedule_id": "sc11111111111111", "spec": "0 9 * * *",
+		"action": "update", "schedule_id": "sc11111111111111", "spec": "0 9 * * *", "subagent": "lite-worker",
 	})
-	if err != nil || res.Status != "completed" || len(svc.updated) != 1 {
+	if err != nil || res.Status != "completed" || len(svc.updated) != 1 || len(svc.updatedPatches) != 1 || svc.updatedPatches[0].Subagent == nil || *svc.updatedPatches[0].Subagent != "lite-worker" {
 		t.Fatalf("update failed: res=%+v err=%v", res, err)
 	}
 	res, err = tool.Execute(context.Background(), harness.ToolCall{ID: "c4"}, map[string]any{

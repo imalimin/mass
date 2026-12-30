@@ -430,6 +430,7 @@ func (e *WatcherEngine) processWatcher(ctx context.Context, w run.CompanionWatch
 	ep, err := e.Spawner.SpawnBackgroundEpisode(ctx, w.ActorID, w.SpaceID, w.PrimarySessionID, sessionapp.SpawnEpisodeInput{
 		Title:      title,
 		Task:       buildWatcherWakePrompt(w, probeRes.Signal, now),
+		Subagent:   w.Subagent,
 		Autonomous: true,
 	})
 	if err != nil {
@@ -482,6 +483,7 @@ func (e *WatcherEngine) processWebhookFlush(ctx context.Context, wh run.Companio
 	ep, err := e.Spawner.SpawnBackgroundEpisode(ctx, wh.ActorID, wh.SpaceID, wh.PrimarySessionID, sessionapp.SpawnEpisodeInput{
 		Title:      title,
 		Task:       buildWebhookWakePrompt(wh, events, now),
+		Subagent:   wh.Subagent,
 		Autonomous: true,
 	})
 	if err != nil {

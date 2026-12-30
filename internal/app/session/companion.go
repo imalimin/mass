@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -56,6 +57,7 @@ type companionRepo interface {
 
 type companionGovernanceRepo interface {
 	EnsureCompanionInitialized(ctx context.Context, space, actor, agentID, primarySessionID string) (run.CompanionPolicy, error)
+	EnsureCompanionInitializedWithLimit(ctx context.Context, space, actor, agentID, primarySessionID string, defaultMaxTokens *uint64) (run.CompanionPolicy, error)
 	GetCompanionPolicy(ctx context.Context, actor, space, sessionID string) (run.CompanionPolicy, error)
 	PatchCompanionPolicy(ctx context.Context, actor, space, sessionID string, patch run.CompanionPolicyPatch) (run.CompanionPolicy, error)
 	ListCompanionSchedules(ctx context.Context, actor, space, primarySessionID string) ([]run.CompanionSchedule, error)
@@ -92,7 +94,7 @@ func (s *Service) GetOrCreateCompanionSession(ctx context.Context, actor, space 
 			return run.Session{}, err
 		}
 		if gov, ok := s.Repo.(companionGovernanceRepo); ok {
-			_, _ = gov.EnsureCompanionInitialized(ctx, space, actor, in.AgentID, sess.ID)
+			_, _ = gov.EnsureCompanionInitializedWithLimit(ctx, space, actor, in.AgentID, sess.ID, s.resolveAgentMaxDailyAmbientTokens(ctx, actor, space, sess))
 		}
 		return sess, nil
 	}
@@ -110,9 +112,20 @@ func (s *Service) GetOrCreateCompanionSession(ctx context.Context, actor, space 
 		return run.Session{}, err
 	}
 	if gov, ok := s.Repo.(companionGovernanceRepo); ok {
-		_, _ = gov.EnsureCompanionInitialized(ctx, space, actor, in.AgentID, sess.ID)
+		_, _ = gov.EnsureCompanionInitializedWithLimit(ctx, space, actor, in.AgentID, sess.ID, s.resolveAgentMaxDailyAmbientTokens(ctx, actor, space, sess))
 	}
 	return sess, nil
+}
+
+func (s *Service) resolveAgentMaxDailyAmbientTokens(ctx context.Context, actor, space string, sess run.Session) *uint64 {
+	if s == nil || s.Catalog == nil || sess.AgentSourceSpaceID != "" || sess.DefinitionID == "" || sess.VersionID == "" {
+		return nil
+	}
+	ver, err := s.Catalog.Version(ctx, actor, space, "agent", sess.DefinitionID, sess.VersionID)
+	if err != nil || ver.Bundle.Config == nil || ver.Bundle.Config.Companion == nil {
+		return nil
+	}
+	return ver.Bundle.Config.Companion.MaxDailyAmbientTokens
 }
 
 // GetCompanionPolicy returns the governance policy and daily ambient budget
@@ -430,15 +443,41 @@ func (s *Service) SpawnBackgroundEpisode(ctx context.Context, actor, space, pare
 		epDef.Model = *parentDef.EpisodeModel
 	}
 
-	// Prune foreground-only / recursive tools from background_episode.
+	// Prune foreground-only / governance / recursive tools from background_episode
+	// and normalize ordering for deterministic cross-episode prefix caching.
+	epDef.Subagents = nil
 	pruned := make([]run.ToolSpec, 0, len(epDef.Tools))
 	for _, t := range epDef.Tools {
-		if t.Name == run.BackgroundTaskTool || t.Name == run.AskUserTool || t.Name == run.ScheduleTool {
+		switch t.Name {
+		case run.BackgroundTaskTool, run.AskUserTool, run.ScheduleTool, run.WatcherTool, run.SubagentTool, "update_plan":
 			continue
 		}
 		pruned = append(pruned, t)
 	}
+	slices.SortFunc(pruned, func(a, b run.ToolSpec) int {
+		return strings.Compare(a.Name, b.Name)
+	})
 	epDef.Tools = pruned
+	if len(epDef.Skills) > 1 {
+		mountNames := run.SkillMountNames(epDef.Skills)
+		type skillEntry struct {
+			mount string
+			skill run.Skill
+		}
+		entries := make([]skillEntry, len(epDef.Skills))
+		for i, sk := range epDef.Skills {
+			entries[i] = skillEntry{mount: mountNames[i], skill: sk}
+		}
+		slices.SortFunc(entries, func(a, b skillEntry) int {
+			if c := strings.Compare(a.mount, b.mount); c != 0 {
+				return c
+			}
+			return strings.Compare(a.skill.ID, b.skill.ID)
+		})
+		for i, e := range entries {
+			epDef.Skills[i] = e.skill
+		}
+	}
 	if in.ScheduleID != "" || in.Autonomous {
 		epDef.Platform = epDef.Platform + scheduledEpisodePlatformSuffix
 	} else {

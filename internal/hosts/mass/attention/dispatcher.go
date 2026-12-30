@@ -230,6 +230,7 @@ func (d *ScheduleDispatcher) processDueSchedule(ctx context.Context, sched run.C
 	ep, err := d.Spawner.SpawnBackgroundEpisode(ctx, sched.ActorID, sched.SpaceID, sched.PrimarySessionID, sessionapp.SpawnEpisodeInput{
 		Title:         sched.Name,
 		Task:          sb.String(),
+		Subagent:      sched.Subagent,
 		ScheduleID:    sched.ID,
 		ConsumeDigest: sched.ConsumeDigest,
 	})

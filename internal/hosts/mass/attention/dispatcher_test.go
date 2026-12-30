@@ -14,20 +14,20 @@ import (
 )
 
 type fakeStore struct {
-	due             []run.CompanionSchedule
-	settled         []archive.SettledSchedule
-	activeRuns      map[string]bool
-	budgetAllowed   bool
-	budgetReason    string
-	transcript      string
-	transcriptNew   bool
-	digestItems     []run.CompanionDigestItem
-	policy          run.CompanionPolicy
-	claimedIDs      []string
-	skipped         map[string]string
-	activeBound     map[string]string
-	disabledSpaces  []string
-	deliveries      []sessionlog.Delivery
+	due            []run.CompanionSchedule
+	settled        []archive.SettledSchedule
+	activeRuns     map[string]bool
+	budgetAllowed  bool
+	budgetReason   string
+	transcript     string
+	transcriptNew  bool
+	digestItems    []run.CompanionDigestItem
+	policy         run.CompanionPolicy
+	claimedIDs     []string
+	skipped        map[string]string
+	activeBound    map[string]string
+	disabledSpaces []string
+	deliveries     []sessionlog.Delivery
 }
 
 func (f *fakeStore) DueCompanionSchedules(_ context.Context, _ time.Time, _ int) ([]run.CompanionSchedule, error) {
@@ -147,7 +147,7 @@ func TestDispatcherConsolidationIdleSkipAndDigestBriefing(t *testing.T) {
 			{
 				ID: "sc_brief11111111", SpaceID: "sp11111111111111", ActorID: "u1", AgentID: "ag11111111111111",
 				PrimarySessionID: "ps11111111111111", Name: "早间简报", Kind: run.ScheduleKindCron,
-				Spec: "30 8 * * *", TaskPrompt: "briefing", ConsumeDigest: true, Enabled: true, NextFireAt: &now,
+				Spec: "30 8 * * *", TaskPrompt: "briefing", ConsumeDigest: true, Subagent: "briefing-bot", Enabled: true, NextFireAt: &now,
 			},
 		},
 	}
@@ -161,8 +161,8 @@ func TestDispatcherConsolidationIdleSkipAndDigestBriefing(t *testing.T) {
 	if len(sp.spawned) != 1 {
 		t.Fatalf("expected 1 briefing spawn, got %d", len(sp.spawned))
 	}
-	if !strings.Contains(sp.spawned[0].Task, "Go GC note") || !sp.spawned[0].ConsumeDigest || sp.spawned[0].ScheduleID != "sc_brief11111111" {
-		t.Fatalf("expected digest items injected into briefing task, got %+v", sp.spawned[0])
+	if !strings.Contains(sp.spawned[0].Task, "Go GC note") || !sp.spawned[0].ConsumeDigest || sp.spawned[0].ScheduleID != "sc_brief11111111" || sp.spawned[0].Subagent != "briefing-bot" {
+		t.Fatalf("expected digest items and subagent injected into briefing task, got %+v", sp.spawned[0])
 	}
 }
 

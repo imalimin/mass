@@ -103,7 +103,7 @@ func (r *Runtime) listCompanionWatchersByPrimary(ctx context.Context, primarySes
 	rows, err := r.DB.DB.QueryContext(ctx,
 		`SELECT id, space_id, actor_id, agent_id, primary_session_id, name, driver,
 		        interval_seconds, active_window_json, config_json, cursor_state_json,
-		        topic_key, cooldown_seconds, wake_prompt_template, enabled, next_check_at,
+		        topic_key, cooldown_seconds, wake_prompt_template, subagent, enabled, next_check_at,
 		        active_run_id, last_run_id, consecutive_errors, last_checked_at,
 		        last_triggered_at, created_at, updated_at
 		 FROM companion_watchers
@@ -131,18 +131,19 @@ func scanCompanionWatchers(rows *sql.Rows) ([]run.CompanionWatcher, error) {
 	items := []run.CompanionWatcher{}
 	for rows.Next() {
 		var w run.CompanionWatcher
-		var activeWinRaw, cursorRaw, activeRun, lastRun sql.NullString
+		var activeWinRaw, cursorRaw, subagent, activeRun, lastRun sql.NullString
 		var configRaw string
 		var lastChecked, lastTriggered sql.NullTime
 		if err := rows.Scan(
 			&w.ID, &w.SpaceID, &w.ActorID, &w.AgentID, &w.PrimarySessionID,
 			&w.Name, &w.Driver, &w.IntervalSeconds, &activeWinRaw, &configRaw, &cursorRaw,
-			&w.TopicKey, &w.CooldownSeconds, &w.WakePromptTemplate, &w.Enabled, &w.NextCheckAt,
+			&w.TopicKey, &w.CooldownSeconds, &w.WakePromptTemplate, &subagent, &w.Enabled, &w.NextCheckAt,
 			&activeRun, &lastRun, &w.ConsecutiveErrors, &lastChecked, &lastTriggered,
 			&w.CreatedAt, &w.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
+		w.Subagent = subagent.String
 		if activeWinRaw.Valid && strings.TrimSpace(activeWinRaw.String) != "" && strings.TrimSpace(activeWinRaw.String) != "null" {
 			var win run.WatcherActiveWindow
 			if json.Unmarshal([]byte(activeWinRaw.String), &win) == nil {
@@ -207,6 +208,10 @@ func (r *Runtime) UpsertCompanionWatcher(ctx context.Context, actor, space, sess
 		}
 		cooldown = *in.CooldownSeconds
 	}
+	subagent := strings.TrimSpace(in.Subagent)
+	if subagent != "" && !run.ValidSubagentAlias(subagent) {
+		return run.CompanionWatcher{}, fmt.Errorf("%w: invalid subagent alias", run.ErrInvalidWatcherConfig)
+	}
 	enabled := true
 	if in.Enabled != nil {
 		enabled = *in.Enabled
@@ -262,11 +267,11 @@ func (r *Runtime) UpsertCompanionWatcher(ctx context.Context, actor, space, sess
 		_, err = r.DB.DB.ExecContext(ctx,
 			`UPDATE companion_watchers
 			 SET name=?, interval_seconds=?, active_window_json=?, config_json=?, cursor_state_json=COALESCE(?, cursor_state_json),
-			     topic_key=?, cooldown_seconds=?, wake_prompt_template=?, enabled=?, next_check_at=?,
+			     topic_key=?, cooldown_seconds=?, wake_prompt_template=?, subagent=?, enabled=?, next_check_at=?,
 			     consecutive_errors=0, updated_at=?
 			 WHERE id=? AND primary_session_id=?`,
 			name, in.IntervalSeconds, activeWinArg, string(cfgRaw), cursorArg,
-			topicKey, cooldown, prompt, enabled, nextCheck, now,
+			topicKey, cooldown, prompt, nullableString(subagent), enabled, nextCheck, now,
 			watcherID, primaryID,
 		)
 		if err != nil {
@@ -292,13 +297,13 @@ func (r *Runtime) UpsertCompanionWatcher(ctx context.Context, actor, space, sess
 		`INSERT INTO companion_watchers
 		 (id, space_id, actor_id, agent_id, primary_session_id, name, driver,
 		  interval_seconds, active_window_json, config_json, cursor_state_json,
-		  topic_key, cooldown_seconds, wake_prompt_template, enabled, next_check_at,
+		  topic_key, cooldown_seconds, wake_prompt_template, subagent, enabled, next_check_at,
 		  active_run_id, last_run_id, consecutive_errors, last_checked_at, last_triggered_at,
 		  created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, NULL, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, NULL, ?, ?)`,
 		watcherID, space, actor, agentID, primaryID, name, run.WatcherDriverHTTPJSON,
 		in.IntervalSeconds, activeWinArg, string(cfgRaw), cursorArg,
-		topicKey, cooldown, prompt, enabled, nextCheck, now, now,
+		topicKey, cooldown, prompt, nullableString(subagent), enabled, nextCheck, now, now,
 	)
 	if err != nil {
 		return run.CompanionWatcher{}, err
@@ -318,6 +323,7 @@ func (r *Runtime) UpsertCompanionWatcher(ctx context.Context, actor, space, sess
 		TopicKey:           topicKey,
 		CooldownSeconds:    cooldown,
 		WakePromptTemplate: prompt,
+		Subagent:           subagent,
 		Enabled:            enabled,
 		NextCheckAt:        nextCheck,
 		CreatedAt:          now,
@@ -343,7 +349,7 @@ func (r *Runtime) getCompanionWatcherByID(ctx context.Context, watcherID, primar
 	rows, err := r.DB.DB.QueryContext(ctx,
 		`SELECT id, space_id, actor_id, agent_id, primary_session_id, name, driver,
 		        interval_seconds, active_window_json, config_json, cursor_state_json,
-		        topic_key, cooldown_seconds, wake_prompt_template, enabled, next_check_at,
+		        topic_key, cooldown_seconds, wake_prompt_template, subagent, enabled, next_check_at,
 		        active_run_id, last_run_id, consecutive_errors, last_checked_at,
 		        last_triggered_at, created_at, updated_at
 		 FROM companion_watchers
@@ -423,7 +429,7 @@ func (r *Runtime) ListCompanionWebhooks(ctx context.Context, actor, space, sessi
 func (r *Runtime) listCompanionWebhooksByPrimary(ctx context.Context, primarySessionID, publicURL string) ([]run.CompanionWebhook, error) {
 	rows, err := r.DB.DB.QueryContext(ctx,
 		`SELECT id, space_id, actor_id, agent_id, primary_session_id, name,
-		        debounce_seconds, filter_expr, wake_prompt_template,
+		        debounce_seconds, filter_expr, wake_prompt_template, subagent,
 		        pending_events_json, pending_flush_at, active_run_id, last_run_id,
 		        enabled, created_at, updated_at
 		 FROM companion_webhooks
@@ -442,16 +448,17 @@ func scanCompanionWebhooks(rows *sql.Rows, publicURL string) ([]run.CompanionWeb
 	items := []run.CompanionWebhook{}
 	for rows.Next() {
 		var wh run.CompanionWebhook
-		var filterRaw, pendingRaw, activeRun, lastRun sql.NullString
+		var filterRaw, subagent, pendingRaw, activeRun, lastRun sql.NullString
 		var pendingFlush sql.NullTime
 		if err := rows.Scan(
 			&wh.ID, &wh.SpaceID, &wh.ActorID, &wh.AgentID, &wh.PrimarySessionID,
-			&wh.Name, &wh.DebounceSeconds, &filterRaw, &wh.WakePromptTemplate,
+			&wh.Name, &wh.DebounceSeconds, &filterRaw, &wh.WakePromptTemplate, &subagent,
 			&pendingRaw, &pendingFlush, &activeRun, &lastRun,
 			&wh.Enabled, &wh.CreatedAt, &wh.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
+		wh.Subagent = subagent.String
 		if filterRaw.Valid && strings.TrimSpace(filterRaw.String) != "" && strings.TrimSpace(filterRaw.String) != "null" {
 			var f map[string]any
 			if json.Unmarshal([]byte(filterRaw.String), &f) == nil {
@@ -502,6 +509,10 @@ func (r *Runtime) CreateCompanionWebhook(ctx context.Context, actor, space, sess
 		}
 		debounce = *in.DebounceSeconds
 	}
+	subagent := strings.TrimSpace(in.Subagent)
+	if subagent != "" && !run.ValidSubagentAlias(subagent) {
+		return run.CompanionWebhook{}, fmt.Errorf("%w: invalid subagent alias", run.ErrInvalidWatcherConfig)
+	}
 	enabled := true
 	if in.Enabled != nil {
 		enabled = *in.Enabled
@@ -532,12 +543,12 @@ func (r *Runtime) CreateCompanionWebhook(ctx context.Context, actor, space, sess
 	_, err = r.DB.DB.ExecContext(ctx,
 		`INSERT INTO companion_webhooks
 		 (id, space_id, actor_id, agent_id, primary_session_id, name,
-		  debounce_seconds, filter_expr, wake_prompt_template,
+		  debounce_seconds, filter_expr, wake_prompt_template, subagent,
 		  pending_events_json, pending_flush_at, active_run_id, last_run_id,
 		  enabled, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?)`,
 		id, space, actor, agentID, primaryID, name,
-		debounce, filterArg, prompt, enabled, now, now,
+		debounce, filterArg, prompt, nullableString(subagent), enabled, now, now,
 	)
 	if err != nil {
 		return run.CompanionWebhook{}, err
@@ -552,6 +563,7 @@ func (r *Runtime) CreateCompanionWebhook(ctx context.Context, actor, space, sess
 		DebounceSeconds:    debounce,
 		FilterExpr:         in.FilterExpr,
 		WakePromptTemplate: prompt,
+		Subagent:           subagent,
 		Enabled:            enabled,
 		EndpointTemplate:   formatWebhookEndpointTemplate(publicURL, id),
 		CreatedAt:          now,
@@ -702,7 +714,7 @@ func (r *Runtime) DueCompanionWatchers(ctx context.Context, now time.Time, limit
 	rows, err := r.DB.DB.QueryContext(ctx,
 		`SELECT id, space_id, actor_id, agent_id, primary_session_id, name, driver,
 		        interval_seconds, active_window_json, config_json, cursor_state_json,
-		        topic_key, cooldown_seconds, wake_prompt_template, enabled, next_check_at,
+		        topic_key, cooldown_seconds, wake_prompt_template, subagent, enabled, next_check_at,
 		        active_run_id, last_run_id, consecutive_errors, last_checked_at,
 		        last_triggered_at, created_at, updated_at
 		 FROM companion_watchers
@@ -848,7 +860,7 @@ func (r *Runtime) DueCompanionWebhooks(ctx context.Context, now time.Time, limit
 	}
 	rows, err := r.DB.DB.QueryContext(ctx,
 		`SELECT id, space_id, actor_id, agent_id, primary_session_id, name,
-		        debounce_seconds, filter_expr, wake_prompt_template,
+		        debounce_seconds, filter_expr, wake_prompt_template, subagent,
 		        pending_events_json, pending_flush_at, active_run_id, last_run_id,
 		        enabled, created_at, updated_at
 		 FROM companion_webhooks

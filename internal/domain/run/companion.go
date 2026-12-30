@@ -78,6 +78,7 @@ type CompanionSchedule struct {
 	Spec                string     `json:"spec"`
 	TaskPrompt          string     `json:"task_prompt"`
 	ConsumeDigest       bool       `json:"consume_digest"`
+	Subagent            string     `json:"subagent,omitempty"`
 	Enabled             bool       `json:"enabled"`
 	NextFireAt          *time.Time `json:"next_fire_at,omitempty"`
 	ActiveRunID         string     `json:"active_run_id,omitempty"`
@@ -95,6 +96,7 @@ type CompanionScheduleCreateInput struct {
 	Spec          string `json:"spec"`
 	TaskPrompt    string `json:"task_prompt"`
 	ConsumeDigest bool   `json:"consume_digest,omitempty"`
+	Subagent      string `json:"subagent,omitempty"`
 	Enabled       *bool  `json:"enabled,omitempty"`
 }
 
@@ -104,7 +106,26 @@ type CompanionSchedulePatch struct {
 	Spec          *string `json:"spec,omitempty"`
 	TaskPrompt    *string `json:"task_prompt,omitempty"`
 	ConsumeDigest *bool   `json:"consume_digest,omitempty"`
+	Subagent      *string `json:"subagent,omitempty"`
 	Enabled       *bool   `json:"enabled,omitempty"`
+}
+
+// ValidSubagentAlias checks whether alias matches ^[a-z][a-z0-9_-]{0,63}$.
+func ValidSubagentAlias(alias string) bool {
+	if len(alias) == 0 || len(alias) > 64 {
+		return false
+	}
+	if alias[0] < 'a' || alias[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(alias); i++ {
+		c := alias[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // CompanionDigestItem represents a buffered non-urgent finding waiting to be

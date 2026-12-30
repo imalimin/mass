@@ -60,14 +60,24 @@ func TestWatcherToolInjectionGating(t *testing.T) {
 		t.Fatalf("expected watcher tool in companion_primary, got %v", reqPrimary.Tools)
 	}
 
-	// 2. Scheduled background_episode of companion_primary -> watcher injected (for pre-market refresh).
+	// 2. Scheduled background_episode of companion_primary -> watcher NOT injected.
 	reqSched := buildRunRequest(run.Snapshot{
 		SessionKind:       run.SessionKindBackgroundEpisode,
 		ParentSessionKind: run.SessionKindCompanionPrimary,
 		ScheduleID:        "sc00000000000001",
+		Definition: run.Definition{
+			Tools: []run.ToolSpec{
+				{Name: "read_file"},
+				{Name: "update_plan"},
+				{Name: run.SubagentTool},
+				{Name: run.WatcherTool},
+			},
+		},
 	}, def, cfg)
-	if !slices.Contains(reqSched.Tools, run.WatcherTool) {
-		t.Fatalf("expected watcher tool in scheduled companion episode, got %v", reqSched.Tools)
+	for _, forbidden := range []string{run.WatcherTool, "update_plan", run.SubagentTool} {
+		if slices.Contains(reqSched.Tools, forbidden) {
+			t.Fatalf("did not expect %s tool in scheduled companion episode, got %v", forbidden, reqSched.Tools)
+		}
 	}
 
 	// 3. Standard session -> NOT injected.

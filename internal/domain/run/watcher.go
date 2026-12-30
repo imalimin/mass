@@ -32,19 +32,19 @@ const (
 	MinWatcherIntervalSeconds     uint32 = 10
 	MaxWatcherIntervalSeconds     uint32 = 86400
 	DefaultWatcherCooldownSeconds uint32 = 1800
-	MaxWatchersPerCompanion               = 30
-	MaxWebhooksPerCompanion               = 20
-	MaxWatcherConsecutiveErrors    uint16 = 10
-	MaxWatcherAuthErrors           uint16 = 3
-	WatcherAuthAlertCooldownSec           = 3600
-	MaxWebhookDebounceSeconds      uint32 = 300
-	DefaultWebhookDebounceSeconds  uint32 = 15
-	MaxWebhookPendingEvents               = 50
-	MaxWatcherResponseBytes               = 512 << 10
-	MaxWatcherRequestBodyBytes            = 16 << 10
-	MaxWebhookPayloadBytes                = 128 << 10
-	MaxWatcherNameBytes                   = 100
-	MaxWatcherPromptBytes                 = 16384
+	MaxWatchersPerCompanion              = 30
+	MaxWebhooksPerCompanion              = 20
+	MaxWatcherConsecutiveErrors   uint16 = 10
+	MaxWatcherAuthErrors          uint16 = 3
+	WatcherAuthAlertCooldownSec          = 3600
+	MaxWebhookDebounceSeconds     uint32 = 300
+	DefaultWebhookDebounceSeconds uint32 = 15
+	MaxWebhookPendingEvents              = 50
+	MaxWatcherResponseBytes              = 512 << 10
+	MaxWatcherRequestBodyBytes           = 16 << 10
+	MaxWebhookPayloadBytes               = 128 << 10
+	MaxWatcherNameBytes                  = 100
+	MaxWatcherPromptBytes                = 16384
 )
 
 var (
@@ -112,6 +112,7 @@ type CompanionWatcher struct {
 	TopicKey           string                `json:"topic_key"`
 	CooldownSeconds    uint32                `json:"cooldown_seconds"`
 	WakePromptTemplate string                `json:"wake_prompt_template"`
+	Subagent           string                `json:"subagent,omitempty"`
 	Enabled            bool                  `json:"enabled"`
 	NextCheckAt        time.Time             `json:"next_check_at"`
 	ActiveRunID        string                `json:"active_run_id,omitempty"`
@@ -147,6 +148,7 @@ type CompanionWatcherUpsertInput struct {
 	TopicKey           string                `json:"topic_key,omitempty"`
 	CooldownSeconds    *uint32               `json:"cooldown_seconds,omitempty"`
 	WakePromptTemplate string                `json:"wake_prompt_template"`
+	Subagent           string                `json:"subagent,omitempty"`
 	Enabled            *bool                 `json:"enabled,omitempty"`
 }
 
@@ -168,6 +170,7 @@ type CompanionWebhook struct {
 	DebounceSeconds    uint32                `json:"debounce_seconds"`
 	FilterExpr         map[string]any        `json:"filter_expr,omitempty"`
 	WakePromptTemplate string                `json:"wake_prompt_template"`
+	Subagent           string                `json:"subagent,omitempty"`
 	PendingCount       int                   `json:"pending_count"`
 	PendingEvents      []WebhookPendingEvent `json:"-"`
 	PendingFlushAt     *time.Time            `json:"pending_flush_at,omitempty"`
@@ -185,6 +188,7 @@ type CompanionWebhookCreateInput struct {
 	DebounceSeconds    *uint32        `json:"debounce_seconds,omitempty"`
 	FilterExpr         map[string]any `json:"filter_expr,omitempty"`
 	WakePromptTemplate string         `json:"wake_prompt_template"`
+	Subagent           string         `json:"subagent,omitempty"`
 	Enabled            *bool          `json:"enabled,omitempty"`
 }
 

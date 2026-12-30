@@ -492,6 +492,62 @@
   font-size: 11px;
 }
 
+.agent-companion-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.agent-companion-grid label {
+  gap: 6px;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.agent-companion-grid select,
+.agent-companion-grid input {
+  padding: 8px 10px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-companion-grid small {
+  margin-top: 2px;
+  font-size: 11px;
+}
+
+.agent-preset-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-preset-link {
+  all: unset;
+  font-size: 11.5px;
+  line-height: 1.2;
+  color: var(--subtle);
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: color .15s ease;
+}
+
+.agent-preset-link:hover:not(:disabled) {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.agent-preset-link.is-active {
+  color: var(--accent-text);
+  font-weight: 500;
+}
+
+.agent-preset-link:disabled {
+  opacity: .5;
+  cursor: default;
+}
+
 /* Tool Toggle Cards */
 .agent-tools-grid {
   display: grid;
@@ -1204,7 +1260,8 @@
   .agent-pane-title small {
     display: none;
   }
-  .agent-limits-grid {
+  .agent-limits-grid,
+  .agent-companion-grid {
     grid-template-columns: minmax(0, 1fr);
   }
   .agent-tools-grid {

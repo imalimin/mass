@@ -19,14 +19,15 @@ import (
 )
 
 type Catalog struct {
-	Blobs       storage.BlobStore
-	Prefix      string
-	Objects     *Objects
-	Content     *resource.ContentStore
-	Model       func(context.Context, string, string, string) (identity.Model, error)
-	Audit       func(context.Context, string, string, string, string) error
-	UpdateTimes func(context.Context, string, string, []string) (map[string]time.Time, error)
-	locks       sync.Map
+	Blobs               storage.BlobStore
+	Prefix              string
+	Objects             *Objects
+	Content             *resource.ContentStore
+	Model               func(context.Context, string, string, string) (identity.Model, error)
+	Audit               func(context.Context, string, string, string, string) error
+	UpdateTimes         func(context.Context, string, string, []string) (map[string]time.Time, error)
+	SyncCompanionTokens func(context.Context, string, string, uint64) error
+	locks               sync.Map
 }
 
 type catalogIndex map[string]*definition
@@ -462,7 +463,13 @@ func (c *Catalog) publish(ctx context.Context, actor, space string, input *catal
 	if input.Debug {
 		action = "definition.snapshot.created"
 	}
-	return c.save(ctx, actor, space, action, input.ID, index)
+	if err := c.save(ctx, actor, space, action, input.ID, index); err != nil {
+		return err
+	}
+	if !input.Debug && b.Kind == "agent" && b.Config != nil && b.Config.Companion != nil && b.Config.Companion.MaxDailyAmbientTokens != nil && c.SyncCompanionTokens != nil {
+		_ = c.SyncCompanionTokens(ctx, space, input.DefinitionID, *b.Config.Companion.MaxDailyAmbientTokens)
+	}
+	return nil
 }
 
 func findVersion(d *definition, id string) (*version, error) {

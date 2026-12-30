@@ -213,7 +213,7 @@ func buildRunRequest(s run.Snapshot, def run.Definition, cfg RunnerConfig) harne
 		if t.Name == run.BackgroundTaskTool && (cfg.BackgroundTasks == nil || s.SessionKind == run.SessionKindBackgroundEpisode) {
 			continue
 		}
-		if t.Name == run.AskUserTool && s.SessionKind == run.SessionKindBackgroundEpisode {
+		if (t.Name == run.AskUserTool || t.Name == run.SubagentTool || t.Name == "update_plan") && s.SessionKind == run.SessionKindBackgroundEpisode {
 			continue
 		}
 		if t.Name == run.ScheduleTool && (cfg.CompanionSchedules == nil || s.SessionKind != run.SessionKindCompanionPrimary || s.Hide) {
@@ -364,12 +364,7 @@ If the Agent instructions above already define domain-specific sections or maint
    - In autonomous scheduled/watcher/webhook background runs, respect the user's attention: exit quietly with deliver_update(level="silent") when nothing new warrants action; fold non-urgent findings into deliver_update(level="digest"); use level="normal" for briefings or notable updates, and reserve level="urgent" strictly for time-critical alerts.`
 
 func canUseWatcherTool(s run.Snapshot) bool {
-	if s.SessionKind == run.SessionKindCompanionPrimary && !s.Hide {
-		return true
-	}
-	return s.SessionKind == run.SessionKindBackgroundEpisode &&
-		s.ParentSessionKind == run.SessionKindCompanionPrimary &&
-		s.ScheduleID != ""
+	return s.SessionKind == run.SessionKindCompanionPrimary && !s.Hide
 }
 
 func isCompanionFamily(s run.Snapshot) bool {

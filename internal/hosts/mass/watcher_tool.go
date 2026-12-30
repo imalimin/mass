@@ -152,6 +152,11 @@ func (t *watcherTool) Spec() harness.ToolSpec {
 				"maxLength":   run.MaxWatcherPromptBytes,
 				"description": "Background wake instructions (upsert/webhook_create).",
 			},
+			"subagent": map[string]any{
+				"type":        "string",
+				"pattern":     "^[a-z][a-z0-9_-]{0,63}$",
+				"description": "Alias from <available_subagents>.",
+			},
 			"enabled": map[string]any{
 				"type":        "boolean",
 				"description": "Default true.",
@@ -265,6 +270,7 @@ func (t *watcherTool) Execute(ctx context.Context, call harness.ToolCall, args m
 		if en, ok := boolField(args, "enabled"); ok {
 			in.Enabled = &en
 		}
+		in.Subagent = strings.TrimSpace(strField(args, "subagent"))
 		if rawWin, ok := args["active_window"].(map[string]any); ok && len(rawWin) > 0 {
 			winBytes, _ := json.Marshal(rawWin)
 			var win run.WatcherActiveWindow
@@ -308,6 +314,7 @@ func (t *watcherTool) Execute(ctx context.Context, call harness.ToolCall, args m
 		in := run.CompanionWebhookCreateInput{
 			Name:               name,
 			WakePromptTemplate: prompt,
+			Subagent:           strings.TrimSpace(strField(args, "subagent")),
 		}
 		if db, ok := intField(args, "debounce_seconds"); ok && db >= 0 {
 			u := uint32(db)
@@ -324,7 +331,7 @@ func (t *watcherTool) Execute(ctx context.Context, call harness.ToolCall, args m
 			return fail(errCode(err), err.Error()), nil
 		}
 		raw, _ := json.Marshal(map[string]any{
-			"webhook": created,
+			"webhook":    created,
 			"setup_note": "Replace <YOUR_OPENAPI_TOKEN> in endpoint_template with a Space OpenAPI Token that has the 'companion_webhooks' permission (from Space Settings -> OpenAPI) before pasting the URL into your external platform.",
 		})
 		return harness.ToolResult{CallID: call.ID, Status: "completed", Data: raw, SideEffect: "mutated", Complete: true}, nil

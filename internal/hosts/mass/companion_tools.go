@@ -75,6 +75,11 @@ func (t *scheduleTool) Spec() harness.ToolSpec {
 				"type":        "boolean",
 				"description": "Inject pending digest items (default false).",
 			},
+			"subagent": map[string]any{
+				"type":        "string",
+				"pattern":     "^[a-z][a-z0-9_-]{0,63}$",
+				"description": "Alias from <available_subagents>.",
+			},
 			"enabled": map[string]any{
 				"type": "boolean",
 			},
@@ -130,6 +135,7 @@ func (t *scheduleTool) Execute(ctx context.Context, call harness.ToolCall, args 
 			Spec:          spec,
 			TaskPrompt:    prompt,
 			ConsumeDigest: consumeDigest,
+			Subagent:      strings.TrimSpace(strField(args, "subagent")),
 			Enabled:       enabledPtr,
 		})
 		if err != nil {
@@ -155,6 +161,9 @@ func (t *scheduleTool) Execute(ctx context.Context, call harness.ToolCall, args 
 		}
 		if v, ok := args["consume_digest"].(bool); ok {
 			patch.ConsumeDigest = &v
+		}
+		if v, ok := args["subagent"].(string); ok {
+			patch.Subagent = &v
 		}
 		if v, ok := args["enabled"].(bool); ok {
 			patch.Enabled = &v
