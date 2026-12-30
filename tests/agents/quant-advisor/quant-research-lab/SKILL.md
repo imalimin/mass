@@ -82,3 +82,7 @@ python3 "$MASS_SKILLS_DIR/quant-research-lab/scripts/duckdb_lab.py" \
 ```
 
 若 `out_of_sample.passed_benchmark` 为 `false`，应在 `KNOWLEDGE.md` 的 `## Agenda` 中将该假设标记为 `falsified`（设 `recheck_after = +30d`）并静默退出，禁止强行包装为买入理由。
+
+## 3. 个人助理节律与探针规程
+
+首次初始化（Bootstrap）、盘前/盘后/闲时研究/夜间整固执行规程以及盘中 0-Token 探针配置细则，见 [个人助理执行规程](references/companion-playbooks.md)。
