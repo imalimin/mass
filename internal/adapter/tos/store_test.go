@@ -525,3 +525,126 @@ func TestPutMultipartAbortsOnPartFailureAndFailsFastOn412(t *testing.T) {
 		}
 	})
 }
+
+func TestDeletePrefixPaginatedAndValidation(t *testing.T) {
+	t.Run("rejects unsafe prefixes", func(t *testing.T) {
+		store := newTestStore(t, DefaultOptions(), roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			t.Fatalf("unexpected network call for invalid prefix: %s %s", r.Method, r.URL.String())
+			return nil, nil
+		}))
+		for _, bad := range []string{"", "/", "mass/sp/sessions/sid", "mass/../sessions/sid/", "mass//sessions/sid/"} {
+			if err := store.DeletePrefix(context.Background(), bad); !errors.Is(err, storage.ErrInvalid) {
+				t.Fatalf("DeletePrefix(%q) = %v, want storage.ErrInvalid", bad, err)
+			}
+		}
+	})
+
+	t.Run("paginates ListObjectsType2 and batch-deletes all matching keys", func(t *testing.T) {
+		var listCalls int
+		var deletedKeys []string
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			q := r.URL.Query()
+			switch {
+			case r.Method == http.MethodGet && q.Get("list-type") == "2":
+				listCalls++
+				if got := q.Get("prefix"); got != "mass/sp1/sessions/sess1/" {
+					t.Fatalf("prefix = %q", got)
+				}
+				if listCalls == 1 {
+					return makeResponse(200, `{
+						"Name":"test-bucket",
+						"Prefix":"mass/sp1/sessions/sess1/",
+						"IsTruncated":true,
+						"NextContinuationToken":"tok-2",
+						"Contents":[
+							{"Key":"mass/sp1/sessions/sess1/session.jsonl"},
+							{"Key":"mass/sp1/sessions/sess1/knowledge/MEMORY.md"}
+						]
+					}`, nil), nil
+				}
+				if got := q.Get("continuation-token"); got != "tok-2" {
+					t.Fatalf("continuation-token = %q, want tok-2", got)
+				}
+				return makeResponse(200, `{
+					"Name":"test-bucket",
+					"Prefix":"mass/sp1/sessions/sess1/",
+					"IsTruncated":false,
+					"Contents":[
+						{"Key":"mass/sp1/sessions/sess1/workspace/snap1.tar.gz"}
+					]
+				}`, nil), nil
+			case r.Method == http.MethodPost && q.Has("delete"):
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					return nil, err
+				}
+				var req struct {
+					Objects []struct {
+						Key string `json:"Key"`
+					} `json:"Objects"`
+					Quiet bool `json:"Quiet"`
+				}
+				if err := json.Unmarshal(body, &req); err != nil {
+					t.Fatalf("decode delete body: %v", err)
+				}
+				if !req.Quiet {
+					t.Fatalf("expected Quiet=true on DeleteMultiObjects")
+				}
+				for _, o := range req.Objects {
+					deletedKeys = append(deletedKeys, o.Key)
+				}
+				return makeResponse(200, `{}`, nil), nil
+			default:
+				t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
+				return nil, nil
+			}
+		})
+		opts := DefaultOptions()
+		opts.MaxRetries = 0
+		store := newTestStore(t, opts, rt)
+		store.appendPoints.Store("mass/sp1/sessions/sess1/session.jsonl", appendPoint{offset: 128, crc: 42})
+		store.appendPoints.Store("mass/sp1/sessions/other/session.jsonl", appendPoint{offset: 64, crc: 9})
+
+		if err := store.DeletePrefix(context.Background(), "mass/sp1/sessions/sess1/"); err != nil {
+			t.Fatalf("DeletePrefix failed: %v", err)
+		}
+		if listCalls != 2 {
+			t.Fatalf("listCalls = %d, want 2", listCalls)
+		}
+		want := []string{
+			"mass/sp1/sessions/sess1/session.jsonl",
+			"mass/sp1/sessions/sess1/knowledge/MEMORY.md",
+			"mass/sp1/sessions/sess1/workspace/snap1.tar.gz",
+		}
+		if fmt.Sprint(deletedKeys) != fmt.Sprint(want) {
+			t.Fatalf("deletedKeys = %v, want %v", deletedKeys, want)
+		}
+		if _, ok := store.appendPoints.Load("mass/sp1/sessions/sess1/session.jsonl"); ok {
+			t.Fatalf("expected deleted session appendPoint to be evicted")
+		}
+		if _, ok := store.appendPoints.Load("mass/sp1/sessions/other/session.jsonl"); !ok {
+			t.Fatalf("unrelated session appendPoint should remain cached")
+		}
+	})
+
+	t.Run("surfaces DeleteMultiObjects item errors", func(t *testing.T) {
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			q := r.URL.Query()
+			if r.Method == http.MethodGet && q.Get("list-type") == "2" {
+				return makeResponse(200, `{"IsTruncated":false,"Contents":[{"Key":"mass/sp1/sessions/sess1/session.jsonl"}]}`, nil), nil
+			}
+			if r.Method == http.MethodPost && q.Has("delete") {
+				return makeResponse(200, `{"Error":[{"Key":"mass/sp1/sessions/sess1/session.jsonl","Code":"AccessDenied","Message":"denied"}]}`, nil), nil
+			}
+			return makeResponse(500, "unexpected", nil), nil
+		})
+		opts := DefaultOptions()
+		opts.MaxRetries = 0
+		store := newTestStore(t, opts, rt)
+
+		err := store.DeletePrefix(context.Background(), "mass/sp1/sessions/sess1/")
+		if err == nil || !strings.Contains(err.Error(), "AccessDenied") {
+			t.Fatalf("DeletePrefix err = %v, want AccessDenied", err)
+		}
+	})
+}

@@ -551,6 +551,85 @@ func (s *Store) Append(ctx context.Context, key string, offset int64, data []byt
 	return out.NextAppendOffset, nil
 }
 
+// DeletePrefix deletes all objects whose keys begin with prefix using paginated
+// ListObjectsType2 + DeleteMultiObjects calls. The prefix must be non-empty,
+// end with "/", and contain no relative path segments.
+func (s *Store) DeletePrefix(ctx context.Context, prefix string) error {
+	cleaned := strings.TrimPrefix(prefix, "/")
+	if cleaned == "" || !strings.HasSuffix(cleaned, "/") || strings.Contains(cleaned, "..") {
+		return storage.ErrInvalid
+	}
+	for _, seg := range strings.Split(strings.TrimSuffix(cleaned, "/"), "/") {
+		if seg == "" {
+			return storage.ErrInvalid
+		}
+	}
+	timeout := s.uploadTimeout
+	if timeout < 2*time.Minute {
+		timeout = 2 * time.Minute
+	}
+	opCtx, cancel := withDefaultTimeout(ctx, timeout)
+	defer cancel()
+
+	var token string
+	for {
+		if err := opCtx.Err(); err != nil {
+			return err
+		}
+		listOut, err := s.Client.ListObjectsType2(opCtx, &sdk.ListObjectsType2Input{
+			Bucket:            s.Bucket,
+			Prefix:            cleaned,
+			ContinuationToken: token,
+			MaxKeys:           1000,
+		})
+		if err != nil {
+			if sdk.StatusCode(err) == 404 {
+				break
+			}
+			return safeError(opCtx, "list_objects", err)
+		}
+		if len(listOut.Contents) > 0 {
+			objs := make([]sdk.ObjectTobeDeleted, 0, len(listOut.Contents))
+			for _, obj := range listOut.Contents {
+				if !strings.HasPrefix(obj.Key, cleaned) {
+					continue
+				}
+				objs = append(objs, sdk.ObjectTobeDeleted{Key: obj.Key})
+			}
+			if len(objs) > 0 {
+				delOut, err := s.Client.DeleteMultiObjects(opCtx, &sdk.DeleteMultiObjectsInput{
+					Bucket:  s.Bucket,
+					Objects: objs,
+					Quiet:   true,
+				})
+				if err != nil {
+					return safeError(opCtx, "delete_multi_objects", err)
+				}
+				for _, obj := range objs {
+					s.appendPoints.Delete(obj.Key)
+				}
+				for _, itemErr := range delOut.Error {
+					if strings.EqualFold(itemErr.Code, "NoSuchKey") {
+						continue
+					}
+					return &Error{Operation: "delete_multi_objects", Cause: itemErr.Code}
+				}
+			}
+		}
+		if !listOut.IsTruncated || listOut.NextContinuationToken == "" {
+			break
+		}
+		token = listOut.NextContinuationToken
+	}
+	s.appendPoints.Range(func(k, _ any) bool {
+		if key, ok := k.(string); ok && strings.HasPrefix(key, cleaned) {
+			s.appendPoints.Delete(key)
+		}
+		return true
+	})
+	return nil
+}
+
 // TOS returns a checksum of the entire object, including the prefix already uploaded.
 func (s *Store) appendPrefixCRC(ctx context.Context, key string, offset int64) (uint64, error) {
 	if offset == 0 {

@@ -91,6 +91,10 @@ type sessionRunAcceptor interface {
 	AcceptSessionRun(context.Context, string, string, string, string, journal.Batch) (run.Session, run.View, error)
 }
 
+type sessionDeleter interface {
+	DeleteRuntimeSession(context.Context, string, string, string) ([]string, error)
+}
+
 type modelWithSecretReader interface {
 	ModelWithSecret(context.Context, string, string, string) (identity.Model, error)
 }
@@ -895,4 +899,27 @@ func (s *Service) Answer(ctx context.Context, actor, space, runID string, in run
 		s.Notify()
 	}
 	return v, nil
+}
+
+func (s *Service) Delete(ctx context.Context, actor, space, sessionID string) error {
+	if !storage.ValidShortID(space) || !storage.ValidShortID(sessionID) {
+		return storage.ErrInvalid
+	}
+	if err := s.ready(ctx); err != nil {
+		return err
+	}
+	deleter, ok := s.Repo.(sessionDeleter)
+	if !ok {
+		return run.ErrUnavailable
+	}
+	deletedIDs, err := deleter.DeleteRuntimeSession(ctx, actor, space, sessionID)
+	if err != nil {
+		return err
+	}
+	if s.Workspaces != nil {
+		for _, id := range deletedIDs {
+			_ = s.Workspaces.RemoveLocal(space, id)
+		}
+	}
+	return nil
 }

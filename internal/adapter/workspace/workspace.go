@@ -591,3 +591,15 @@ func (m *Manager) Exists(space, session string) bool {
 	info, err := m.root.Lstat(space + "_" + session)
 	return err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0
 }
+
+func (m *Manager) Remove(space, session string) error {
+	if !storage.ValidShortID(space) || !storage.ValidShortID(session) {
+		return storage.ErrInvalid
+	}
+	name := space + "_" + session
+	err := m.root.RemoveAll(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}

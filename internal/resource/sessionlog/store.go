@@ -44,6 +44,41 @@ func Key(prefix, space, session string) string {
 	return strings.TrimSuffix(prefix, "/") + "/" + key
 }
 
+// SessionPrefix returns the validated TOS object prefix covering all objects
+// stored for a session: <prefix>/<space>/sessions/<session>/.
+func SessionPrefix(prefix, space, session string) (string, error) {
+	if !storage.ValidShortID(space) || !storage.ValidShortID(session) {
+		return "", storage.ErrInvalid
+	}
+	p := space + "/sessions/" + session + "/"
+	clean := strings.Trim(strings.TrimSpace(prefix), "/")
+	if clean == "" {
+		return p, nil
+	}
+	return clean + "/" + p, nil
+}
+
+// DeleteLocal removes cached append offsets and the local host session directory.
+func (s *Store) DeleteLocal(space, session string) error {
+	if s == nil {
+		return nil
+	}
+	local, remote, err := s.paths(space, session)
+	if err != nil {
+		return err
+	}
+	s.offsets.Delete(remote)
+	s.pending.Delete(remote)
+	if s.Root == "" {
+		return nil
+	}
+	err = os.RemoveAll(filepath.Dir(local))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 func (s *Store) paths(space, session string) (local, remote string, err error) {
 	if !storage.ValidShortID(space) || !storage.ValidShortID(session) {
 		return "", "", storage.ErrInvalid

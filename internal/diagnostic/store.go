@@ -102,6 +102,24 @@ func (s *Store) Write(space, session, runID, level, event, msg string) {
 
 func (s *Store) local(key string) string { return filepath.Join(s.root, filepath.FromSlash(key)) }
 
+// Forget drops pending upload tracking and deletes local diagnostic files for
+// a deleted session so the background uploader will not re-upload deleted logs.
+func (s *Store) Forget(space, session string) {
+	if s == nil || !storage.ValidShortID(space) || !storage.ValidShortID(session) {
+		return
+	}
+	key := s.key(space, session)
+	s.mu.Lock()
+	delete(s.pending, key)
+	s.mu.Unlock()
+	if s.root == "" {
+		return
+	}
+	local := s.local(key)
+	_ = os.Remove(local)
+	_ = os.Remove(local + ".upload")
+}
+
 func appendLocal(name string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
 		return err

@@ -104,7 +104,7 @@ func (s *Service) GetOrCreateCompanionSession(ctx context.Context, actor, space 
 		AgentID:            in.AgentID,
 		AgentSourceSpaceID: in.AgentSourceSpaceID,
 		VersionID:          in.VersionID,
-		Title:              in.Title,
+		Title:              "个人助理",
 		Kind:               run.SessionKindCompanionPrimary,
 	}
 	sess, err := s.Create(ctx, actor, space, createIn)

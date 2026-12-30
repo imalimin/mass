@@ -231,6 +231,18 @@ func (k *KnowledgeStore) cacheDelete(key string) {
 	}
 }
 
+// ForgetSession evicts cached knowledge files and local lock entries for a
+// deleted session.
+func (k *KnowledgeStore) ForgetSession(space, rootSessionID string) {
+	if k == nil || space == "" || rootSessionID == "" {
+		return
+	}
+	for _, name := range fixedKnowledgeFiles {
+		k.cacheDelete(k.Key(space, rootSessionID, name))
+		k.locks.Delete(rootSessionID + "/" + name)
+	}
+}
+
 // Read returns the authoritative content of a fixed knowledge file.
 // When the underlying BlobStore supports ObjectChecksum (HEAD size + CRC64),
 // reads validate the small process-local LRU cache first to avoid re-downloading

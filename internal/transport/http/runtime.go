@@ -149,6 +149,7 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 	writeGuard, _ := runtime.Repo.(sessionWriteGuard)
 	base := "/api/v1/spaces/{space_id}"
 	const sessionReadTimeout = time.Minute
+	const sessionDeleteTimeout = 3 * time.Minute
 	registerBearer := func(pattern string, fn endpoint) {
 		registerBearerWithTimeout(pattern, defaultBearerTimeout, fn)
 	}
@@ -427,6 +428,13 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 			v.VersionLabel, v.VersionDebug = svc.Catalog.AgentVersionLabel(r.Context(), u.ID, v.SpaceID, v.AgentSourceSpaceID, v.DefinitionID, v.VersionID)
 		}
 		writeJSON(w, 200, runtime.sessionResponse(v))
+		return nil
+	})
+	registerBearerWithTimeout("DELETE "+base+"/sessions/{session_id}", sessionDeleteTimeout, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+		if err := svc.Delete(r.Context(), u.ID, r.PathValue("space_id"), r.PathValue("session_id")); err != nil {
+			return err
+		}
+		w.WriteHeader(http.StatusNoContent)
 		return nil
 	})
 	register("GET "+base+"/sessions/{session_id}/workspace/files", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {

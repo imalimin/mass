@@ -16,6 +16,7 @@ import (
 )
 
 type workspaceExistence interface{ Exists(string, string) bool }
+type workspaceRemover interface{ Remove(string, string) error }
 type runBaseSnapshotReader interface {
 	RunBaseSnapshot(context.Context, run.Snapshot) (storage.Snapshot, error)
 }
@@ -46,6 +47,16 @@ func (w *RunWorkspaces) Forget(space, session string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	delete(w.ready, w.key(space, session))
+}
+func (w *RunWorkspaces) RemoveLocal(space, session string) error {
+	if w == nil {
+		return nil
+	}
+	w.Forget(space, session)
+	if r, ok := w.Workspaces.(workspaceRemover); ok {
+		return r.Remove(space, session)
+	}
+	return nil
 }
 func (w *RunWorkspaces) Mark(space, session string) {
 	w.mu.Lock()
