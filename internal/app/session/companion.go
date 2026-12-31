@@ -386,6 +386,7 @@ func (s *Service) SpawnBackgroundEpisode(ctx context.Context, actor, space, pare
 	if parent.Kind == run.SessionKindBackgroundEpisode {
 		return run.EpisodeView{}, ErrNestedEpisode
 	}
+	parent = s.syncCompanionDefinitionIfNeeded(ctx, actor, space, parent)
 	activeCount, err := crepo.ActiveEpisodeCount(ctx, space, parentSessionID)
 	if err != nil {
 		return run.EpisodeView{}, err

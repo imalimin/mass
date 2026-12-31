@@ -676,6 +676,12 @@ func (r *Runtime) rehydrate(s *conversation, records []json.RawMessage) error {
 				return err
 			}
 			r.restoreCoreMemorySync(s, d)
+		case sessionlog.DefinitionUpdated:
+			var d sessionlog.DefinitionUpdate
+			if err := json.Unmarshal(raw, &d); err != nil {
+				return err
+			}
+			r.restoreDefinitionUpdated(s, d)
 		}
 	}
 	return nil
@@ -724,6 +730,83 @@ func (r *Runtime) restoreCreated(s *conversation, d sessionlog.Created) {
 		DefinitionID: d.AgentID, VersionID: d.VersionID, VersionLabel: d.VersionLabel, Title: d.Title}, ref)
 	e.EventID, e.OccurredAt = d.EventID, d.CreatedAt
 	s.append(e)
+}
+
+func (r *Runtime) restoreDefinitionUpdated(s *conversation, d sessionlog.DefinitionUpdate) {
+	s.definition = d.Definition.Runtime(d.AgentID, d.VersionID)
+	if s.effectiveBuiltinSkills == nil {
+		s.effectiveBuiltinSkills = make(map[string]builtinSkillState)
+	}
+	for _, sk := range s.definition.Skills {
+		if sk.ObjectID == "" && sk.ID != "" {
+			s.effectiveBuiltinSkills[sk.ID] = builtinSkillState{Version: sk.Version, SHA256: sk.SHA256}
+		}
+	}
+	ref := r.rememberFor(s, s.session.SpaceID, stable(d.EventID, "definition"), "session.definition", s.definition)
+	ref.Role = "definition"
+	s.session.DefinitionID = d.AgentID
+	s.session.VersionID = d.VersionID
+	s.session.VersionLabel = d.VersionLabel
+	s.session.VersionDebug = d.Definition.Debug
+	s.session.DefinitionRef = ref
+	if d.AgentName != "" {
+		s.session.AgentName = d.AgentName
+	}
+}
+
+func detectSpaceSkillUpgrades(prevSkills, nextSkills []run.Skill) []run.BuiltinSkillUpgrade {
+	if len(prevSkills) == 0 || len(nextSkills) == 0 {
+		return nil
+	}
+	prevByID := make(map[string]run.Skill, len(prevSkills))
+	for _, sk := range prevSkills {
+		if sk.ObjectID != "" && sk.ID != "" {
+			prevByID[sk.ID] = sk
+		}
+	}
+	if len(prevByID) == 0 {
+		return nil
+	}
+	names := run.SkillMountNames(nextSkills)
+	var upgrades []run.BuiltinSkillUpgrade
+	for i, sk := range nextSkills {
+		if sk.ObjectID == "" || sk.ID == "" || sk.SHA256 == "" {
+			continue
+		}
+		old, existed := prevByID[sk.ID]
+		if !existed || old.SHA256 == sk.SHA256 {
+			continue
+		}
+		upgrades = append(upgrades, run.BuiltinSkillUpgrade{
+			ID:          sk.ID,
+			Name:        names[i],
+			FromVersion: old.Version,
+			Version:     sk.Version,
+			SHA256:      sk.SHA256,
+			Resources:   slices.Clone(sk.Resources),
+		})
+	}
+	return upgrades
+}
+
+func formatSpaceSkillUpgradeReminder(upgrades []run.BuiltinSkillUpgrade) string {
+	var b strings.Builder
+	b.WriteString("<system-reminder>\n")
+	for i, u := range upgrades {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		if u.FromVersion != "" && u.Version != "" && u.FromVersion != u.Version {
+			fmt.Fprintf(&b, "Skill %q has been upgraded from %s to %s.\n", u.Name, u.FromVersion, u.Version)
+		} else if u.Version != "" {
+			fmt.Fprintf(&b, "Skill %q has been updated (version %s).\n", u.Name, u.Version)
+		} else {
+			fmt.Fprintf(&b, "Skill %q has been updated.\n", u.Name)
+		}
+		fmt.Fprintf(&b, "If this task uses %q, re-read \"$%s/%s/SKILL.md\" with read_file before using it.\n", u.Name, run.SkillsDirEnv, u.Name)
+	}
+	b.WriteString("</system-reminder>")
+	return b.String()
 }
 
 func (r *Runtime) restoreSystemReminder(s *conversation, d sessionlog.Reminder) {

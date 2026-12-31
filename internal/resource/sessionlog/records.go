@@ -27,6 +27,7 @@ const (
 	PublishCompleted          = "creativity_publish_completed"
 	ProactiveDelivery         = "proactive_delivery"
 	CoreMemorySync            = "core_memory_sync"
+	DefinitionUpdated         = "definition_updated"
 )
 
 type Header struct {
@@ -322,13 +323,26 @@ type MemorySync struct {
 	Content  string    `json:"content"`
 }
 
+// DefinitionUpdate records an append-only Agent/Skill definition upgrade on a
+// long-lived companion session without mutating earlier session.jsonl lines.
+type DefinitionUpdate struct {
+	Header
+	EventID      string     `json:"event_id"`
+	OccurredAt   time.Time  `json:"occurred_at"`
+	AgentID      string     `json:"agent_id"`
+	VersionID    string     `json:"version_id"`
+	VersionLabel string     `json:"version_label,omitempty"`
+	AgentName    string     `json:"agent_name,omitempty"`
+	Definition   Definition `json:"definition"`
+}
+
 func (r Header) valid() bool {
 	if r.Type == InteractionAnswered {
 		return (r.Role == "user" || r.Role == "system") && storage.ValidShortID(r.RunID)
 	}
 	var role string
 	switch r.Type {
-	case SessionCreated, SubagentRun, RunWaiting, RunFinished, WorkspaceSnapshotAttached, AttachmentAdded, WorkspaceRestored, PublishPlanned, PublishCompleted, CoreMemorySync:
+	case SessionCreated, SubagentRun, RunWaiting, RunFinished, WorkspaceSnapshotAttached, AttachmentAdded, WorkspaceRestored, PublishPlanned, PublishCompleted, CoreMemorySync, DefinitionUpdated:
 		role = "system"
 	case RunAccepted, SystemReminder:
 		role = "user"
@@ -338,7 +352,7 @@ func (r Header) valid() bool {
 		return false
 	}
 	switch r.Type {
-	case SessionCreated, AttachmentAdded, PublishPlanned, PublishCompleted, ProactiveDelivery:
+	case SessionCreated, AttachmentAdded, PublishPlanned, PublishCompleted, ProactiveDelivery, DefinitionUpdated:
 		return r.Role == role && r.RunID == ""
 	case WorkspaceRestored, SystemReminder, CoreMemorySync:
 		return r.Role == role && (r.RunID == "" || storage.ValidShortID(r.RunID))

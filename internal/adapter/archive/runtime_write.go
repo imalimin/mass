@@ -270,6 +270,72 @@ func (r *Runtime) AcceptSessionRun(ctx context.Context, actor, space, key, diges
 	return s.session, state.view, nil
 }
 
+func (r *Runtime) UpdateSessionDefinition(ctx context.Context, actor, space, sessionID string, def run.Definition, versionLabel, agentName string) (run.Session, error) {
+	if !storage.ValidShortID(space) || !storage.ValidShortID(sessionID) || def.VersionID == "" {
+		return run.Session{}, storage.ErrInvalid
+	}
+	if err := r.access(ctx, actor, space); err != nil {
+		return run.Session{}, err
+	}
+	if _, err := r.authorizeSessionAccessByID(ctx, actor, space, sessionID); err != nil {
+		return run.Session{}, err
+	}
+	var updated run.Session
+	err := r.withSessionLock(ctx, sessionID, func(ctx context.Context) error {
+		s, err := r.lock(ctx, space, sessionID)
+		if err != nil {
+			return err
+		}
+		defer s.Unlock()
+		if s.session.VersionID == def.VersionID {
+			updated = s.session
+			return nil
+		}
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		nextSeq := int64(len(s.records)) + 1
+		defUpdate := sessionlog.DefinitionUpdate{
+			Header:       sessionlog.Header{Seq: nextSeq, Type: sessionlog.DefinitionUpdated, Role: "system"},
+			EventID:      uuid.NewString(),
+			OccurredAt:   now,
+			AgentID:      def.AgentID,
+			VersionID:    def.VersionID,
+			VersionLabel: versionLabel,
+			AgentName:    agentName,
+			Definition:   sessionlog.FixedDefinition(def),
+		}
+		commitBatch := make([]any, 0, 2)
+		commitBatch = append(commitBatch, defUpdate)
+		lastSeq := defUpdate.Seq
+		var reminder *sessionlog.Reminder
+		if skillUpgrades := detectSpaceSkillUpgrades(s.definition.Skills, def.Skills); len(skillUpgrades) > 0 {
+			rem := sessionlog.Reminder{
+				Header:     sessionlog.Header{Seq: nextSeq + 1, Type: sessionlog.SystemReminder, Role: "user"},
+				EventID:    uuid.NewString(),
+				OccurredAt: now,
+				Kind:       "skill_upgraded",
+				Content:    formatSpaceSkillUpgradeReminder(skillUpgrades),
+				Skills:     skillUpgrades,
+			}
+			reminder = &rem
+			commitBatch = append(commitBatch, rem)
+			lastSeq = rem.Seq
+		}
+		err = r.commit(ctx, s, "", commitBatch...)
+		if int64(len(s.records)) == lastSeq {
+			r.restoreDefinitionUpdated(s, defUpdate)
+			if reminder != nil {
+				r.restoreSystemReminder(s, *reminder)
+			}
+			updated = s.session
+		}
+		return err
+	})
+	if err != nil {
+		return run.Session{}, err
+	}
+	return updated, nil
+}
+
 func (r *Runtime) AcceptRuntimeRequest(ctx context.Context, actor, space, operation, key, digest string, batch journal.Batch) (string, string, error) {
 	if operation == "session_run" {
 		sess, view, err := r.AcceptSessionRun(ctx, actor, space, key, digest, batch)

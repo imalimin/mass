@@ -790,11 +790,62 @@ func (s *Service) validateRunModelAndTools(ctx context.Context, actor, space, ag
 	return nil
 }
 
+type sessionDefinitionUpdater interface {
+	UpdateSessionDefinition(ctx context.Context, actor, space, sessionID string, def run.Definition, versionLabel, agentName string) (run.Session, error)
+}
+
+func (s *Service) syncCompanionDefinitionIfNeeded(ctx context.Context, actor, space string, session run.Session) run.Session {
+	if run.NormalizeSessionKind(session.Kind) != run.SessionKindCompanionPrimary ||
+		session.VersionDebug || session.DraftRevision > 0 || session.Hide ||
+		session.DefinitionID == "" || s.Catalog == nil {
+		return session
+	}
+	updater, ok := s.Repo.(sessionDefinitionUpdater)
+	if !ok {
+		return session
+	}
+	shared := session.AgentSourceSpaceID != "" && session.AgentSourceSpaceID != space
+	if !shared {
+		if s.Catalog.Repo == nil {
+			return session
+		}
+		draft, err := s.Catalog.Repo.CatalogDraft(ctx, actor, space, "agent", session.DefinitionID)
+		if err != nil || draft.Archived {
+			return session
+		}
+		latest, found, err := s.Catalog.Repo.LatestFormalVersion(ctx, actor, space, "agent", session.DefinitionID)
+		if err != nil || !found || latest.ID == "" || latest.ID == session.VersionID {
+			return session
+		}
+	}
+	in := CreateInput{
+		AgentID:            session.DefinitionID,
+		AgentSourceSpaceID: session.AgentSourceSpaceID,
+	}
+	resolved, err := s.resolveCreateDefinition(ctx, actor, space, &in, shared, false)
+	if err != nil {
+		return session
+	}
+	if resolved.definition.VersionID == "" || resolved.definition.VersionID == session.VersionID || resolved.definition.Debug {
+		return session
+	}
+	runDef := cloneRunDefinition(resolved.definition)
+	if err := s.validateRunModelAndTools(ctx, actor, space, session.AgentSourceSpaceID, &runDef); err != nil {
+		return session
+	}
+	updated, err := updater.UpdateSessionDefinition(ctx, actor, space, session.ID, resolved.definition, resolved.versionLabel, resolved.agentName)
+	if err != nil {
+		return session
+	}
+	return updated
+}
+
 func (s *Service) submitNewRun(ctx context.Context, actor string, session run.Session, in SubmitInput, digest string, workspaceCleanup bool) (run.View, error) {
 	space, sessionID := session.SpaceID, session.ID
 	if workspaceCleanup && !s.Workspaces.LocalExists(space, sessionID) {
 		return run.View{}, storage.ErrWorkspace
 	}
+	session = s.syncCompanionDefinitionIfNeeded(ctx, actor, space, session)
 	definition, err := s.Definition(ctx, actor, space, session.DefinitionRef)
 	if err != nil {
 		return run.View{}, err
