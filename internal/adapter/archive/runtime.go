@@ -32,6 +32,7 @@ import (
 type Runtime struct {
 	DB                 *mariadb.Store
 	Lease              *mariadb.RuntimeLease
+	Cipher             identity.Cipher
 	Objects            *Objects
 	Log                *sessionlog.Store
 	Knowledge          *resource.KnowledgeStore

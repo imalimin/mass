@@ -127,6 +127,73 @@ func (r *Runtime) listCompanionWatchersByPrimary(ctx context.Context, primarySes
 	return items, nil
 }
 
+type storedEncryptedHeaders struct {
+	KeyID      string `json:"key_id"`
+	Ciphertext []byte `json:"ciphertext"`
+}
+
+type storedHTTPJSONWatcherConfig struct {
+	run.HTTPJSONWatcherConfig
+	EncryptedHeaders *storedEncryptedHeaders `json:"encrypted_headers,omitempty"`
+}
+
+func encodeWatcherConfig(cipher identity.Cipher, space, watcherID string, cfg run.HTTPJSONWatcherConfig) ([]byte, error) {
+	stored := storedHTTPJSONWatcherConfig{HTTPJSONWatcherConfig: cfg}
+	if len(cfg.Headers) > 0 {
+		if cipher == nil {
+			return nil, fmt.Errorf("%w: credential cipher unavailable", run.ErrUnavailable)
+		}
+		rawHeaders, err := json.Marshal(cfg.Headers)
+		if err != nil {
+			return nil, err
+		}
+		keyID, ciphertext, err := cipher.Seal(space, watcherID, rawHeaders)
+		if err != nil {
+			return nil, err
+		}
+		stored.EncryptedHeaders = &storedEncryptedHeaders{
+			KeyID:      keyID,
+			Ciphertext: ciphertext,
+		}
+		redacted := make(map[string]string, len(cfg.Headers))
+		for k := range cfg.Headers {
+			redacted[k] = "***"
+		}
+		stored.Headers = redacted
+	} else {
+		stored.Headers = nil
+		stored.EncryptedHeaders = nil
+	}
+	return json.Marshal(stored)
+}
+
+func decodeWatcherConfig(raw string) (run.HTTPJSONWatcherConfig, string, []byte) {
+	var stored storedHTTPJSONWatcherConfig
+	_ = json.Unmarshal([]byte(raw), &stored)
+	if stored.EncryptedHeaders != nil {
+		return stored.HTTPJSONWatcherConfig, stored.EncryptedHeaders.KeyID, stored.EncryptedHeaders.Ciphertext
+	}
+	return stored.HTTPJSONWatcherConfig, "", nil
+}
+
+func decryptWatcherHeaders(cipher identity.Cipher, space, watcherID, keyID string, ciphertext []byte) (map[string]string, error) {
+	if len(ciphertext) == 0 {
+		return nil, nil
+	}
+	if cipher == nil {
+		return nil, fmt.Errorf("%w: credential cipher unavailable", run.ErrWatcherAuthFailed)
+	}
+	plain, err := cipher.Open(space, watcherID, keyID, ciphertext)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", run.ErrWatcherAuthFailed, err)
+	}
+	var headers map[string]string
+	if err := json.Unmarshal(plain, &headers); err != nil {
+		return nil, fmt.Errorf("%w: invalid encrypted watcher headers", run.ErrWatcherAuthFailed)
+	}
+	return headers, nil
+}
+
 func scanCompanionWatchers(rows *sql.Rows) ([]run.CompanionWatcher, error) {
 	items := []run.CompanionWatcher{}
 	for rows.Next() {
@@ -150,7 +217,7 @@ func scanCompanionWatchers(rows *sql.Rows) ([]run.CompanionWatcher, error) {
 				w.ActiveWindow = &win
 			}
 		}
-		_ = json.Unmarshal([]byte(configRaw), &w.Config)
+		w.Config, w.HeadersKeyID, w.HeadersCiphertext = decodeWatcherConfig(configRaw)
 		if cursorRaw.Valid && strings.TrimSpace(cursorRaw.String) != "" && strings.TrimSpace(cursorRaw.String) != "null" {
 			_ = json.Unmarshal([]byte(cursorRaw.String), &w.CursorState)
 		}
@@ -225,10 +292,6 @@ func (r *Runtime) UpsertCompanionWatcher(ctx context.Context, actor, space, sess
 		}
 		activeWinArg = string(raw)
 	}
-	cfgRaw, err := json.Marshal(in.Config)
-	if err != nil {
-		return run.CompanionWatcher{}, err
-	}
 	var cursorArg any
 	var cursorVal run.WatcherCursorState
 	if in.CursorState != nil {
@@ -264,6 +327,10 @@ func (r *Runtime) UpsertCompanionWatcher(ctx context.Context, actor, space, sess
 				return run.CompanionWatcher{}, err
 			}
 		}
+		cfgRaw, err := encodeWatcherConfig(r.Cipher, space, watcherID, in.Config)
+		if err != nil {
+			return run.CompanionWatcher{}, err
+		}
 		_, err = r.DB.DB.ExecContext(ctx,
 			`UPDATE companion_watchers
 			 SET name=?, interval_seconds=?, active_window_json=?, config_json=?, cursor_state_json=COALESCE(?, cursor_state_json),
@@ -292,6 +359,10 @@ func (r *Runtime) UpsertCompanionWatcher(ctx context.Context, actor, space, sess
 	watcherID = storage.NewShortID()
 	if topicKey == "" {
 		topicKey = "watcher:" + watcherID
+	}
+	cfgRaw, err := encodeWatcherConfig(r.Cipher, space, watcherID, in.Config)
+	if err != nil {
+		return run.CompanionWatcher{}, err
 	}
 	_, err = r.DB.DB.ExecContext(ctx,
 		`INSERT INTO companion_watchers
@@ -370,9 +441,10 @@ func (r *Runtime) getCompanionWatcherByID(ctx context.Context, watcherID, primar
 	return items[0], nil
 }
 
-// GetCompanionWatcherRawTarget loads the unredacted URL and HTTP headers of an
-// existing watcher strictly inside server memory so UpsertCompanionWatcher can
-// preserve redacted ("***") or omitted headers without leaking secrets outward.
+// GetCompanionWatcherRawTarget loads the unredacted URL and decrypted HTTP
+// headers of an existing watcher strictly inside server memory so
+// UpsertCompanionWatcher can preserve redacted ("***") or omitted headers
+// without leaking secrets outward.
 func (r *Runtime) GetCompanionWatcherRawTarget(ctx context.Context, actor, space, sessionID, watcherID string) (string, map[string]string, error) {
 	primaryID, _, _, err := r.resolveCompanionWatcherScope(ctx, actor, space, sessionID, true)
 	if err != nil {
@@ -385,12 +457,9 @@ func (r *Runtime) GetCompanionWatcherRawTarget(ctx context.Context, actor, space
 	if err != nil {
 		return "", nil, err
 	}
-	var headers map[string]string
-	if len(w.Config.Headers) > 0 {
-		headers = make(map[string]string, len(w.Config.Headers))
-		for k, v := range w.Config.Headers {
-			headers[k] = v
-		}
+	headers, err := decryptWatcherHeaders(r.Cipher, w.SpaceID, w.ID, w.HeadersKeyID, w.HeadersCiphertext)
+	if err != nil {
+		return "", nil, err
 	}
 	return w.Config.URL, headers, nil
 }

@@ -74,7 +74,7 @@ func Serve(ctx context.Context, c Config, version string, logger *slog.Logger) e
 	}
 	defer workspaces.Close()
 	objects := &archive.Objects{Authorize: store.CheckAccess}
-	sessions := &archive.Runtime{DB: store, Objects: objects, SessionIdleTTL: c.Runtime.SessionIdleTTL, Log: &sessionlog.Store{
+	sessions := &archive.Runtime{DB: store, Cipher: cipher, Objects: objects, SessionIdleTTL: c.Runtime.SessionIdleTTL, Log: &sessionlog.Store{
 		Root: filepath.Join(workspaces.LocalPath(), ".sessions"), Prefix: c.TOS.Prefix, Blobs: blobs}}
 	sessions.DiagnosticLog = diagnostic.NewStore(sessions.Log.Root, sessions.Log.Prefix, blobs, logger)
 	content := &resource.ContentStore{Repo: objects, Blobs: blobs, Prefix: c.TOS.Prefix, MaxBytes: storage.MaxContentObjectBytes, Inline: sessions}

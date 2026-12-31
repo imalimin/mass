@@ -30,10 +30,6 @@ const (
 	watcherHTTPTimeout         = 5 * time.Second
 )
 
-// WorkspaceFileReader reads a relative file inside the companion primary
-// session's workspace (used to resolve header_refs without exposing secrets).
-type WorkspaceFileReader func(ctx context.Context, actor, space, primarySessionID, relPath string) ([]byte, error)
-
 // WatcherStore captures persistence operations required by WatcherEngine.
 type WatcherStore interface {
 	DueCompanionWatchers(ctx context.Context, now time.Time, limit int) ([]run.CompanionWatcher, error)
@@ -75,9 +71,8 @@ func DefaultSafeWatcherHTTPClient() *http.Client {
 }
 
 // ExecuteHTTPJSONProbe performs an SSRF-validated HTTP GET/POST against cfg.URL,
-// optionally resolving header_refs from the companion primary workspace, enforces
-// the 512 KiB response limit, and evaluates the deterministic rule.
-func ExecuteHTTPJSONProbe(ctx context.Context, client *http.Client, cfg run.HTTPJSONWatcherConfig, prev run.WatcherCursorState, isBaseline bool, skipURLValidation bool, resolveFile func(ctx context.Context, relPath string) ([]byte, error)) (ProbeResult, error) {
+// enforces the 512 KiB response limit, and evaluates the deterministic rule.
+func ExecuteHTTPJSONProbe(ctx context.Context, client *http.Client, cfg run.HTTPJSONWatcherConfig, prev run.WatcherCursorState, isBaseline bool, skipURLValidation bool) (ProbeResult, error) {
 	if err := run.ValidateHTTPJSONWatcherConfig(cfg); err != nil {
 		return ProbeResult{}, err
 	}
@@ -115,32 +110,6 @@ func ExecuteHTTPJSONProbe(ctx context.Context, client *http.Client, cfg run.HTTP
 			continue
 		}
 		req.Header.Set(k, v)
-	}
-	for k, ref := range cfg.HeaderRefs {
-		lk := strings.ToLower(strings.TrimSpace(k))
-		if lk == "" || lk == "host" || lk == "content-length" || lk == "transfer-encoding" {
-			continue
-		}
-		if resolveFile == nil {
-			return ProbeResult{}, fmt.Errorf("%w: workspace file reader unavailable for header_ref %q", run.ErrWatcherAuthFailed, k)
-		}
-		raw, err := resolveFile(reqCtx, ref.WorkspaceJSONFile)
-		if err != nil {
-			return ProbeResult{}, fmt.Errorf("%w: failed reading workspace credential file %q: %v", run.ErrWatcherAuthFailed, ref.WorkspaceJSONFile, err)
-		}
-		var doc any
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return ProbeResult{}, fmt.Errorf("%w: workspace credential file %q is not valid JSON", run.ErrWatcherAuthFailed, ref.WorkspaceJSONFile)
-		}
-		val, ok := run.ExtractJSONPath(doc, ref.JSONPath)
-		if !ok {
-			return ProbeResult{}, fmt.Errorf("%w: json_path %q not found in %q", run.ErrWatcherAuthFailed, ref.JSONPath, ref.WorkspaceJSONFile)
-		}
-		strVal, ok := val.(string)
-		if !ok || strings.TrimSpace(strVal) == "" || strings.ContainsAny(strVal, "\r\n\x00") {
-			return ProbeResult{}, fmt.Errorf("%w: credential value at %q in %q is empty or invalid", run.ErrWatcherAuthFailed, ref.JSONPath, ref.WorkspaceJSONFile)
-		}
-		req.Header.Set(k, ref.Prefix+strings.TrimSpace(strVal))
 	}
 	if !isBaseline && method == http.MethodGet {
 		if prev.ETag != "" {
@@ -202,8 +171,8 @@ func ExecuteHTTPJSONProbe(ctx context.Context, client *http.Client, cfg run.HTTP
 
 // PreflightHTTPJSONWatcher validates SSRF, connectivity, JSON parsing, and
 // extract_path before persisting a watcher, returning the initial cursor state.
-func PreflightHTTPJSONWatcher(ctx context.Context, client *http.Client, cfg run.HTTPJSONWatcherConfig, resolveFile func(ctx context.Context, relPath string) ([]byte, error)) (run.WatcherCursorState, error) {
-	res, err := ExecuteHTTPJSONProbe(ctx, client, cfg, run.WatcherCursorState{}, true, false, resolveFile)
+func PreflightHTTPJSONWatcher(ctx context.Context, client *http.Client, cfg run.HTTPJSONWatcherConfig) (run.WatcherCursorState, error) {
+	res, err := ExecuteHTTPJSONProbe(ctx, client, cfg, run.WatcherCursorState{}, true, false)
 	if err != nil {
 		return run.WatcherCursorState{}, err
 	}
@@ -217,7 +186,7 @@ type WatcherEngine struct {
 	Store               WatcherStore
 	Access              AccessChecker
 	Spawner             EpisodeSpawner
-	ReadWorkspaceFile   WorkspaceFileReader
+	Cipher              identity.Cipher
 	HTTPClient          *http.Client
 	SkipURLValidation   bool // Test-only override for httptest loopback servers.
 	MaxConcurrentProbes int
@@ -372,14 +341,20 @@ func (e *WatcherEngine) processWatcher(ctx context.Context, w run.CompanionWatch
 		}
 	}
 
-	// 4. Execute 0-token http_json probe.
-	var resolveFile func(ctx context.Context, relPath string) ([]byte, error)
-	if e.ReadWorkspaceFile != nil {
-		resolveFile = func(rctx context.Context, relPath string) ([]byte, error) {
-			return e.ReadWorkspaceFile(rctx, w.ActorID, w.SpaceID, w.PrimarySessionID, relPath)
+	// 4. Decrypt headers (if stored encrypted) and execute 0-token http_json probe.
+	probeCfg := w.Config
+	if len(w.HeadersCiphertext) > 0 {
+		headers, decErr := decryptWatcherHeaders(e.Cipher, w.SpaceID, w.ID, w.HeadersKeyID, w.HeadersCiphertext)
+		if decErr != nil {
+			tripped, errs, recErr := e.Store.RecordWatcherError(ctx, w.ID, run.MaxWatcherAuthErrors, now)
+			if recErr == nil && tripped {
+				e.deliverWatcherCircuitTripped(ctx, w, errs, decErr, true, now)
+			}
+			return
 		}
+		probeCfg.Headers = headers
 	}
-	probeRes, err := ExecuteHTTPJSONProbe(ctx, e.httpClient(), w.Config, w.CursorState, false, e.SkipURLValidation, resolveFile)
+	probeRes, err := ExecuteHTTPJSONProbe(ctx, e.httpClient(), probeCfg, w.CursorState, false, e.SkipURLValidation)
 	if err != nil {
 		isAuthErr := errors.Is(err, run.ErrWatcherAuthFailed)
 		maxErrors := run.MaxWatcherConsecutiveErrors
@@ -534,6 +509,24 @@ func (e *WatcherEngine) deliverWatcherCircuitTripped(ctx context.Context, w run.
 	}
 	idem := fmt.Sprintf("watcher_circuit:%s:%d", w.ID, now.Unix())
 	_, _ = e.Store.DeliverToParent(ctx, w.SpaceID, w.PrimarySessionID, delivery, idem)
+}
+
+func decryptWatcherHeaders(cipher identity.Cipher, space, watcherID, keyID string, ciphertext []byte) (map[string]string, error) {
+	if len(ciphertext) == 0 {
+		return nil, nil
+	}
+	if cipher == nil {
+		return nil, fmt.Errorf("%w: credential cipher unavailable", run.ErrWatcherAuthFailed)
+	}
+	plain, err := cipher.Open(space, watcherID, keyID, ciphertext)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", run.ErrWatcherAuthFailed, err)
+	}
+	var headers map[string]string
+	if err := json.Unmarshal(plain, &headers); err != nil {
+		return nil, fmt.Errorf("%w: invalid encrypted watcher headers", run.ErrWatcherAuthFailed)
+	}
+	return headers, nil
 }
 
 func watcherURLHost(raw string) string {

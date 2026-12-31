@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/imalimin/mass/internal/adapter/secrets"
 	"github.com/imalimin/mass/internal/app/identity"
 	sessionapp "github.com/imalimin/mass/internal/app/session"
 	"github.com/imalimin/mass/internal/domain/run"
@@ -405,13 +406,29 @@ func TestExecuteHTTPJSONProbeBlocksSSRF(t *testing.T) {
 		ExtractPath: "price",
 		Operator:    run.WatcherOpLT,
 		Threshold:   &th,
-	}, nil)
+	})
 	if !errors.Is(err, run.ErrForbiddenTargetHost) {
 		t.Fatalf("expected ErrForbiddenTargetHost for loopback URL, got %v", err)
 	}
 }
 
-func TestWatcherEnginePostHeaderRefsAuthFastStopAndHostDedup(t *testing.T) {
+func TestWatcherEngineEncryptedHeadersAuthFastStopAndHostDedup(t *testing.T) {
+	cipher, err := secrets.New(bytes.Repeat([]byte{0x17}, 32))
+	if err != nil {
+		t.Fatalf("secrets.New: %v", err)
+	}
+	sealHeaders := func(spaceID, watcherID string, headers map[string]string) (string, []byte) {
+		raw, err := json.Marshal(headers)
+		if err != nil {
+			t.Fatalf("marshal headers: %v", err)
+		}
+		keyID, ct, err := cipher.Seal(spaceID, watcherID, raw)
+		if err != nil {
+			t.Fatalf("cipher.Seal: %v", err)
+		}
+		return keyID, ct
+	}
+
 	var authExpired atomic.Bool
 	var lastMethod string
 	var lastAuth string
@@ -443,13 +460,8 @@ func TestWatcherEnginePostHeaderRefsAuthFastStopAndHostDedup(t *testing.T) {
 
 	th := 390.0
 	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
-	headerRefs := map[string]run.WatcherHeaderRef{
-		"Authorization": {
-			Prefix:            "Bearer ",
-			WorkspaceJSONFile: ".config/afinn-fosun/read.json",
-			JSONPath:          "token",
-		},
-	}
+	k1, ct1 := sealHeaders("sp00000000000001", "w000000000000011", map[string]string{"Authorization": "Bearer fresh-read-token-123"})
+	k2, ct2 := sealHeaders("sp00000000000001", "w000000000000012", map[string]string{"Authorization": "Bearer fresh-read-token-123"})
 	store := &fakeWatcherStore{
 		budgetAllowed: true,
 		policy:        run.CompanionPolicy{Timezone: "UTC"},
@@ -466,12 +478,14 @@ func TestWatcherEnginePostHeaderRefsAuthFastStopAndHostDedup(t *testing.T) {
 				Config: run.HTTPJSONWatcherConfig{
 					Method:      "POST",
 					URL:         "https://fosun.afinn.cn/api/v1/market/quote",
-					HeaderRefs:  headerRefs,
+					Headers:     map[string]string{"Authorization": "***"},
 					Body:        json.RawMessage(`{"symbols":["00700.HK"]}`),
 					ExtractPath: "data.quotes[0].lastPrice",
 					Operator:    run.WatcherOpLT,
 					Threshold:   &th,
 				},
+				HeadersKeyID:       k1,
+				HeadersCiphertext:  ct1,
 				TopicKey:           "hk-00700",
 				CooldownSeconds:    600,
 				WakePromptTemplate: "Check 00700 drop",
@@ -490,12 +504,14 @@ func TestWatcherEnginePostHeaderRefsAuthFastStopAndHostDedup(t *testing.T) {
 				Config: run.HTTPJSONWatcherConfig{
 					Method:      "POST",
 					URL:         "https://fosun.afinn.cn/api/v1/market/quote",
-					HeaderRefs:  headerRefs,
+					Headers:     map[string]string{"Authorization": "***"},
 					Body:        json.RawMessage(`{"symbols":["09988.HK"]}`),
 					ExtractPath: "data.quotes[0].lastPrice",
 					Operator:    run.WatcherOpLT,
 					Threshold:   &th,
 				},
+				HeadersKeyID:       k2,
+				HeadersCiphertext:  ct2,
 				TopicKey:           "hk-09988",
 				CooldownSeconds:    600,
 				WakePromptTemplate: "Check 09988 drop",
@@ -508,17 +524,12 @@ func TestWatcherEnginePostHeaderRefsAuthFastStopAndHostDedup(t *testing.T) {
 	eng := &WatcherEngine{
 		Store:      store,
 		Spawner:    spawner,
+		Cipher:     cipher,
 		HTTPClient: client,
 		Now:        func() time.Time { return now },
-		ReadWorkspaceFile: func(_ context.Context, _, _, primarySessionID, relPath string) ([]byte, error) {
-			if primarySessionID != "ps00000000000001" || relPath != ".config/afinn-fosun/read.json" {
-				return nil, errors.New("unexpected workspace read")
-			}
-			return []byte(`{"token":"fresh-read-token-123"}`), nil
-		},
 	}
 
-	// 1. POST + JSON body + header_refs dynamically resolves token from workspace and triggers.
+	// 1. POST + JSON body + encrypted headers decrypts token at probe time and triggers.
 	eng.Tick(context.Background())
 	if lastMethod != http.MethodPost || lastAuth != "Bearer fresh-read-token-123" || !strings.Contains(lastBody, "00700.HK") {
 		t.Fatalf("unexpected POST probe request: method=%q auth=%q body=%q", lastMethod, lastAuth, lastBody)
@@ -555,5 +566,44 @@ func TestWatcherEnginePostHeaderRefsAuthFastStopAndHostDedup(t *testing.T) {
 	}
 	if len(store.deliveries) != 1 {
 		t.Fatalf("expected per-host 1h cooldown to deduplicate 2nd auth alert, got %d deliveries", len(store.deliveries))
+	}
+
+	// 4. Decryption failure (wrong key / corrupted ciphertext) fast-trips as auth failure without hitting upstream.
+	otherCipher, _ := secrets.New(bytes.Repeat([]byte{0x29}, 32))
+	eng.Cipher = otherCipher
+	var upstreamHits atomic.Int32
+	eng.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			upstreamHits.Add(1)
+			return nil, errors.New("should not call upstream when decrypt fails")
+		}),
+	}
+	store.watchers = []run.CompanionWatcher{
+		{
+			ID:                "w000000000000013",
+			SpaceID:           "sp00000000000001",
+			ActorID:           "actor-1",
+			AgentID:           "ag00000000000001",
+			PrimarySessionID:  "ps00000000000001",
+			Name:              "Decrypt Fail Watcher",
+			Driver:            run.WatcherDriverHTTPJSON,
+			IntervalSeconds:   10,
+			Config:            run.HTTPJSONWatcherConfig{Method: "GET", URL: "https://other.example.com/api", Headers: map[string]string{"Authorization": "***"}, Operator: run.WatcherOpChanged},
+			HeadersKeyID:      k1,
+			HeadersCiphertext: ct1,
+			TopicKey:          "other-topic",
+			Enabled:           true,
+			NextCheckAt:       now,
+		},
+	}
+	for i := 0; i < int(run.MaxWatcherAuthErrors); i++ {
+		eng.Tick(context.Background())
+		now = now.Add(10 * time.Second)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("expected 0 upstream HTTP calls when header decrypt fails, got %d", upstreamHits.Load())
+	}
+	if store.watchers[0].Enabled || store.watchers[0].ConsecutiveErrors != run.MaxWatcherAuthErrors {
+		t.Fatalf("expected watcher to fast-trip after %d decrypt failures, got enabled=%v errs=%d", run.MaxWatcherAuthErrors, store.watchers[0].Enabled, store.watchers[0].ConsecutiveErrors)
 	}
 }

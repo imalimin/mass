@@ -7252,20 +7252,6 @@ components:
           type: object
           additionalProperties:
             type: string
-        header_refs:
-          type: object
-          additionalProperties:
-            type: object
-            required:
-              - workspace_json_file
-              - json_path
-            properties:
-              prefix:
-                type: string
-              workspace_json_file:
-                type: string
-              json_path:
-                type: string
         extract_path:
           type: string
         operator:

@@ -63,27 +63,17 @@ type WatcherActiveWindow struct {
 	Ranges   []string `json:"ranges,omitempty"` // e.g. ["09:25-11:35", "12:55-15:05"]
 }
 
-// WatcherHeaderRef dynamically resolves a request header value at probe time
-// from a JSON file stored inside the companion primary session's workspace,
-// keeping plaintext credentials out of LLM context, session.jsonl, and DB.
-type WatcherHeaderRef struct {
-	Prefix            string `json:"prefix,omitempty"`
-	WorkspaceJSONFile string `json:"workspace_json_file"`
-	JSONPath          string `json:"json_path"`
-}
-
 // HTTPJSONWatcherConfig defines the declarative http_json probe target and
 // deterministic trigger rule.
 type HTTPJSONWatcherConfig struct {
-	Method      string                      `json:"method,omitempty"` // "GET" (default) or "POST"
-	URL         string                      `json:"url"`
-	Headers     map[string]string           `json:"headers,omitempty"`
-	HeaderRefs  map[string]WatcherHeaderRef `json:"header_refs,omitempty"`
-	Body        json.RawMessage             `json:"body,omitempty"` // Optional JSON body for POST
-	ExtractPath string                      `json:"extract_path,omitempty"`
-	Operator    string                      `json:"operator"`
-	Threshold   *float64                    `json:"threshold,omitempty"`
-	TargetValue string                      `json:"target_value,omitempty"`
+	Method      string            `json:"method,omitempty"` // "GET" (default) or "POST"
+	URL         string            `json:"url"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	Body        json.RawMessage   `json:"body,omitempty"` // Optional JSON body for POST
+	ExtractPath string            `json:"extract_path,omitempty"`
+	Operator    string            `json:"operator"`
+	Threshold   *float64          `json:"threshold,omitempty"`
+	TargetValue string            `json:"target_value,omitempty"`
 }
 
 // WatcherCursorState stores cross-poll baseline state for change / pct_change
@@ -108,6 +98,8 @@ type CompanionWatcher struct {
 	IntervalSeconds    uint32                `json:"interval_seconds"`
 	ActiveWindow       *WatcherActiveWindow  `json:"active_window,omitempty"`
 	Config             HTTPJSONWatcherConfig `json:"config"`
+	HeadersKeyID       string                `json:"-"`
+	HeadersCiphertext  []byte                `json:"-"`
 	CursorState        WatcherCursorState    `json:"cursor_state,omitempty"`
 	TopicKey           string                `json:"topic_key"`
 	CooldownSeconds    uint32                `json:"cooldown_seconds"`
@@ -125,7 +117,7 @@ type CompanionWatcher struct {
 }
 
 // Redacted returns a copy safe for read-only HTTP responses with sensitive
-// custom HTTP header values replaced by "***".
+// custom HTTP header values replaced by "***" and encrypted bytes cleared.
 func (w CompanionWatcher) Redacted() CompanionWatcher {
 	if len(w.Config.Headers) > 0 {
 		redacted := make(map[string]string, len(w.Config.Headers))
@@ -134,6 +126,8 @@ func (w CompanionWatcher) Redacted() CompanionWatcher {
 		}
 		w.Config.Headers = redacted
 	}
+	w.HeadersKeyID = ""
+	w.HeadersCiphertext = nil
 	return w
 }
 
@@ -198,7 +192,7 @@ type CompanionWatchersSnapshot struct {
 	Webhooks []CompanionWebhook `json:"webhooks"`
 }
 
-// ValidateHTTPJSONWatcherConfig checks method, body, header_refs, operator, threshold/value, and header syntax.
+// ValidateHTTPJSONWatcherConfig checks method, body, operator, threshold/value, and header syntax.
 func ValidateHTTPJSONWatcherConfig(cfg HTTPJSONWatcherConfig) error {
 	method := strings.ToUpper(strings.TrimSpace(cfg.Method))
 	if method == "" {
@@ -221,27 +215,13 @@ func ValidateHTTPJSONWatcherConfig(cfg HTTPJSONWatcherConfig) error {
 	if len(cfg.ExtractPath) > 256 || !utf8.ValidString(cfg.ExtractPath) {
 		return fmt.Errorf("%w: invalid extract_path", ErrInvalidWatcherConfig)
 	}
-	if len(cfg.Headers)+len(cfg.HeaderRefs) > 16 {
-		return fmt.Errorf("%w: at most 16 custom headers/header_refs are allowed", ErrInvalidWatcherConfig)
+	if len(cfg.Headers) > 16 {
+		return fmt.Errorf("%w: at most 16 custom headers are allowed", ErrInvalidWatcherConfig)
 	}
 	for k, v := range cfg.Headers {
 		k = strings.TrimSpace(k)
 		if k == "" || len(k) > 128 || len(v) > 2048 || strings.ContainsAny(k+v, "\r\n\x00") {
 			return fmt.Errorf("%w: invalid header %q", ErrInvalidWatcherConfig, k)
-		}
-	}
-	for k, ref := range cfg.HeaderRefs {
-		k = strings.TrimSpace(k)
-		file := strings.TrimSpace(ref.WorkspaceJSONFile)
-		jp := strings.TrimSpace(ref.JSONPath)
-		if k == "" || len(k) > 128 || strings.ContainsAny(k+ref.Prefix, "\r\n\x00") || len(ref.Prefix) > 64 {
-			return fmt.Errorf("%w: invalid header_ref %q", ErrInvalidWatcherConfig, k)
-		}
-		if file == "" || len(file) > 256 || strings.HasPrefix(file, "/") || strings.Contains(file, "\\") || strings.Contains(file, "..") || strings.ContainsAny(file, "\r\n\x00") {
-			return fmt.Errorf("%w: invalid workspace_json_file in header_ref %q", ErrInvalidWatcherConfig, k)
-		}
-		if jp == "" || len(jp) > 256 {
-			return fmt.Errorf("%w: json_path is required in header_ref %q", ErrInvalidWatcherConfig, k)
 		}
 	}
 	switch cfg.Operator {

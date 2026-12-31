@@ -2601,13 +2601,6 @@ export interface components {
             headers?: {
                 [key: string]: string;
             };
-            header_refs?: {
-                [key: string]: {
-                    prefix?: string;
-                    workspace_json_file: string;
-                    json_path: string;
-                };
-            };
             extract_path?: string;
             operator: string;
             threshold?: number;

@@ -110,25 +110,21 @@ func TestMatchWebhookFilter(t *testing.T) {
 	}
 }
 
-func TestValidateHTTPJSONWatcherConfigMethodBodyAndHeaderRefs(t *testing.T) {
-	// Valid POST with JSON body and workspace header_refs
+func TestValidateHTTPJSONWatcherConfigMethodBodyAndHeaders(t *testing.T) {
+	// Valid POST with JSON body and auth headers
 	valid := HTTPJSONWatcherConfig{
 		Method: "POST",
 		URL:    "https://fosun.afinn.cn/api/v1/market/quote",
 		Body:   []byte(`{"symbols":["00700.HK"]}`),
-		HeaderRefs: map[string]WatcherHeaderRef{
-			"Authorization": {
-				Prefix:            "Bearer ",
-				WorkspaceJSONFile: ".config/afinn-fosun/read.json",
-				JSONPath:          "token",
-			},
+		Headers: map[string]string{
+			"Authorization": "Bearer test-read-token",
 		},
 		ExtractPath: "data.quotes[0].lastPrice",
 		Operator:    WatcherOpLT,
 		Threshold:   fptr(390),
 	}
 	if err := ValidateHTTPJSONWatcherConfig(valid); err != nil {
-		t.Fatalf("expected valid POST+header_refs config, got %v", err)
+		t.Fatalf("expected valid POST+headers config, got %v", err)
 	}
 
 	// Unsupported HTTP method rejected
@@ -145,14 +141,23 @@ func TestValidateHTTPJSONWatcherConfigMethodBodyAndHeaderRefs(t *testing.T) {
 		t.Fatal("expected GET with body to be rejected")
 	}
 
-	// Path traversal in header_refs rejected
-	for _, badPath := range []string{"../secret.json", "/etc/passwd", `a\b.json`, ""} {
-		badRef := valid
-		badRef.HeaderRefs = map[string]WatcherHeaderRef{
-			"Authorization": {WorkspaceJSONFile: badPath, JSONPath: "token"},
-		}
-		if err := ValidateHTTPJSONWatcherConfig(badRef); err == nil {
-			t.Fatalf("expected workspace_json_file %q to be rejected", badPath)
-		}
+	// Header injection characters rejected
+	badHdr := valid
+	badHdr.Headers = map[string]string{"Authorization": "Bearer bad\r\nX-Injected: 1"}
+	if err := ValidateHTTPJSONWatcherConfig(badHdr); err == nil {
+		t.Fatal("expected CRLF header value to be rejected")
+	}
+
+	// Redacted masks header values and strips encrypted header bytes
+	w := CompanionWatcher{
+		Config:            valid,
+		HeadersKeyID:      "key-1",
+		HeadersCiphertext: []byte("secret-bytes"),
+	}.Redacted()
+	if w.Config.Headers["Authorization"] != "***" {
+		t.Fatalf("expected redacted header value ***, got %q", w.Config.Headers["Authorization"])
+	}
+	if w.HeadersKeyID != "" || len(w.HeadersCiphertext) != 0 {
+		t.Fatalf("expected encrypted fields cleared after Redacted(), got key=%q len=%d", w.HeadersKeyID, len(w.HeadersCiphertext))
 	}
 }

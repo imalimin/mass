@@ -74,20 +74,7 @@ func (t *watcherTool) Spec() harness.ToolSpec {
 			"headers": map[string]any{
 				"type":                 "object",
 				"additionalProperties": map[string]any{"type": "string"},
-				"description":          "Static HTTP headers.",
-			},
-			"header_refs": map[string]any{
-				"type": "object",
-				"additionalProperties": map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"prefix":              map[string]any{"type": "string", "description": "e.g. 'Bearer '."},
-						"workspace_json_file": map[string]any{"type": "string", "description": "Primary workspace relative JSON path."},
-						"json_path":           map[string]any{"type": "string", "description": "e.g. 'token'."},
-					},
-					"required": []string{"workspace_json_file", "json_path"},
-				},
-				"description": "Host-resolved secret headers from primary workspace JSON files (avoids plaintext tokens).",
+				"description":          "Custom HTTP headers (including auth tokens such as Authorization: Bearer <token>; encrypted at rest and redacted in responses).",
 			},
 			"extract_path": map[string]any{
 				"type":        "string",
@@ -247,18 +234,6 @@ func (t *watcherTool) Execute(ctx context.Context, call harness.ToolCall, args m
 				}
 			}
 			in.Config.Headers = headers
-		}
-		if rawRefs, ok := args["header_refs"].(map[string]any); ok && len(rawRefs) > 0 {
-			refs := make(map[string]run.WatcherHeaderRef, len(rawRefs))
-			for k, v := range rawRefs {
-				rawBytes, _ := json.Marshal(v)
-				var ref run.WatcherHeaderRef
-				if err := json.Unmarshal(rawBytes, &ref); err != nil {
-					return fail("invalid_tool_input", "invalid header_refs entry for "+k), nil
-				}
-				refs[k] = ref
-			}
-			in.Config.HeaderRefs = refs
 		}
 		if th, ok := floatField(args, "threshold"); ok {
 			in.Config.Threshold = &th

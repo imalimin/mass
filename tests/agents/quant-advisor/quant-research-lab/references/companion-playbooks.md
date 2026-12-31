@@ -64,6 +64,6 @@
    - 设置合理 `cooldown_seconds`（推荐 `600`～`1800`）。
 2. **只读凭证安全边界**：
    - 探针访问复星只读接口（如 `POST https://fosun.afinn.cn/api/v1/market/quote` 或 `GET https://fosun.afinn.cn/api/v1/portfolio/assets`）时，**仅限使用 `read` 只读凭证，严禁使用 `trade` 交易凭证**。
-   - 可直接复用工作区只读 Token 填入 `headers`（`Authorization: Bearer <token>`），或通过 `header_refs` 引用工作区中的只读凭证 JSON（`.config/afinn-fosun/<sha256>/read.json`）。
+   - 直接将只读 Token 填入 `headers`（如 `Authorization: Bearer <token>`），服务端会加密存储并在只读返回中脱敏。
 3. **鉴权失效恢复**：
    - 收到系统投递的探针鉴权失效合并告警（连续 3 次 `401`/`403` 自动暂停）时，主动提醒用户重新完成 `read` 只读授权；用户续签后，按需更新受影响探针的只读凭证并重新启用。

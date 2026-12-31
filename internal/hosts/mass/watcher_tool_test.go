@@ -119,7 +119,7 @@ func TestWatcherToolExecuteActions(t *testing.T) {
 		t.Fatalf("upsert failed: status=%s err=%v data=%s", res.Status, err, string(res.Data))
 	}
 
-	// POST + body + header_refs pass-through
+	// POST + body + plaintext headers pass-through
 	res, err = tool.Execute(context.Background(), harness.ToolCall{ID: "c1b"}, map[string]any{
 		"action":           "upsert",
 		"name":             "Fosun 00700 Quote",
@@ -127,12 +127,8 @@ func TestWatcherToolExecuteActions(t *testing.T) {
 		"method":           "POST",
 		"url":              "https://fosun.afinn.cn/api/v1/market/quote",
 		"body":             map[string]any{"symbols": []any{"00700.HK"}},
-		"header_refs": map[string]any{
-			"Authorization": map[string]any{
-				"prefix":              "Bearer ",
-				"workspace_json_file": ".config/afinn-fosun/read.json",
-				"json_path":           "token",
-			},
+		"headers": map[string]any{
+			"Authorization": "Bearer read-token-xyz",
 		},
 		"extract_path":         "data.quotes[0].lastPrice",
 		"operator":             "lt",
@@ -142,8 +138,8 @@ func TestWatcherToolExecuteActions(t *testing.T) {
 	if err != nil || res.Status != "completed" {
 		t.Fatalf("POST upsert failed: status=%s err=%v data=%s", res.Status, err, string(res.Data))
 	}
-	if got := svc.watchers[len(svc.watchers)-1].Config; got.Method != "POST" || len(got.Body) == 0 || got.HeaderRefs["Authorization"].WorkspaceJSONFile != ".config/afinn-fosun/read.json" {
-		t.Fatalf("unexpected saved POST+header_refs config: %+v", got)
+	if got := svc.watchers[len(svc.watchers)-1].Config; got.Method != "POST" || len(got.Body) == 0 || got.Headers["Authorization"] != "Bearer read-token-xyz" {
+		t.Fatalf("unexpected saved POST+headers config: %+v", got)
 	}
 
 	res, err = tool.Execute(context.Background(), harness.ToolCall{ID: "c2"}, map[string]any{
