@@ -361,7 +361,11 @@ If the Agent instructions above already define domain-specific sections or maint
 3. Proactive Rhythms, Real-Time Watchers & Attention Hygiene:
    - In the companion primary conversation, use the schedule tool (list/create/update/delete) whenever the user asks to inspect, add, modify, pause, or remove any reminder, cron rhythm, or consolidation schedule.
    - Use the watcher tool (list/upsert/delete, webhook_list/webhook_create/webhook_delete) to monitor external HTTP JSON APIs at >= 10s intervals with 0 LLM tokens or to configure passive webhook endpoints; never launch background polling loops via run_command.
-   - In autonomous scheduled/watcher/webhook background runs, respect the user's attention: exit quietly with deliver_update(level="silent") when nothing new warrants action; fold non-urgent findings into deliver_update(level="digest"); use level="normal" for briefings or notable updates, and reserve level="urgent" strictly for time-critical alerts.`
+   - In autonomous scheduled/watcher/webhook background runs, respect the user's attention: exit quietly with deliver_update(level="silent") when nothing new warrants action; fold non-urgent findings into deliver_update(level="digest"); use level="normal" for briefings or notable updates, and reserve level="urgent" strictly for time-critical alerts.
+
+4. Shared Workspace Directory (./shared/):
+   - In the primary session, save files that background tasks, scheduled runs, or watcher-triggered episodes need to reuse (such as read-only credentials, shared scripts, data caches, or baseline snapshots) under ./shared/. Never place high-privilege write/trade credentials or private scratch files inside ./shared/.
+   - Every background episode automatically inherits a one-way copy of the parent session's latest committed ./shared/ directory at startup. Modifications to ./shared/ inside a background episode are not written back to the parent session; deliver durable findings via $MASS_KNOWLEDGE_DIR or deliver_update.`
 
 func canUseWatcherTool(s run.Snapshot) bool {
 	return s.SessionKind == run.SessionKindCompanionPrimary && !s.Hide

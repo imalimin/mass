@@ -15,10 +15,18 @@ import (
 	"github.com/imalimin/mass/internal/journal"
 )
 
+// SharedWorkspaceDir is the parent workspace subdirectory automatically
+// inherited (from the parent's latest committed TOS snapshot) by child
+// background_episode sessions when full workspace copy is not requested.
+const SharedWorkspaceDir = "shared"
+
 type workspaceExistence interface{ Exists(string, string) bool }
 type workspaceRemover interface{ Remove(string, string) error }
 type runBaseSnapshotReader interface {
 	RunBaseSnapshot(context.Context, run.Snapshot) (storage.Snapshot, error)
+}
+type latestSessionSnapshotReader interface {
+	LatestSessionSnapshot(context.Context, string, string, string) (storage.Snapshot, error)
 }
 type RunWorkspaces struct {
 	Workspaces Workspaces
@@ -120,6 +128,9 @@ func (w *RunWorkspaces) Ensure(ctx context.Context, s run.Snapshot) ([]string, e
 			if seeded, err := w.seedIteration(ctx, s.ActorID, s.SpaceID, s.SessionID, dir); seeded || err != nil {
 				return err
 			}
+			if seeded, err := w.seedParentShared(ctx, s, dir); seeded || err != nil {
+				return err
+			}
 			if empty, emptyErr := workspaceDirEmpty(dir.Root()); emptyErr == nil && empty {
 				return nil
 			}
@@ -161,6 +172,46 @@ func (w *RunWorkspaces) Ensure(ctx context.Context, s run.Snapshot) ([]string, e
 	}
 	return missing, err
 }
+func manifestHasSubdir(manifest storage.Manifest, prefix string) bool {
+	for _, entry := range manifest.Entries {
+		if entry.Path == prefix && entry.Type == "directory" {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *RunWorkspaces) seedParentShared(ctx context.Context, s run.Snapshot, dir WorkspaceDir) (bool, error) {
+	if s.SessionKind != run.SessionKindBackgroundEpisode || s.ParentSessionID == "" || s.BaseSnapshotID != "" {
+		return false, nil
+	}
+	if w.Content == nil || w.Repo == nil {
+		return false, nil
+	}
+	reader, ok := w.Repo.(latestSessionSnapshotReader)
+	if !ok {
+		return false, nil
+	}
+	parentSnap, err := reader.LatestSessionSnapshot(ctx, s.ActorID, s.SpaceID, s.ParentSessionID)
+	if err != nil {
+		return false, err
+	}
+	if parentSnap.ID == "" {
+		return false, nil
+	}
+	manifest, err := readWorkspaceManifest(ctx, w.Content, s.ActorID, s.SpaceID, parentSnap)
+	if err != nil {
+		return false, err
+	}
+	if !manifestHasSubdir(manifest, SharedWorkspaceDir) {
+		return false, nil
+	}
+	if err := restoreWorkspaceSubdir(ctx, w.Content, s.ActorID, s.SpaceID, dir, parentSnap, manifest, SharedWorkspaceDir); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (w *RunWorkspaces) RestoreIdle(ctx context.Context, actor, space, session string, snapshots *SnapshotStore) error {
 	w.Forget(space, session)
 	if err := snapshots.restore(ctx, actor, space, session, func(ctx context.Context, dir WorkspaceDir) (bool, error) {

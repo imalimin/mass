@@ -354,8 +354,26 @@ func hasFileParent(name string, directories map[string]bool) bool {
 }
 
 func (d *directory) Restore(ctx context.Context, source io.Reader, manifest storage.Manifest) error {
+	return d.restore(ctx, source, manifest, "")
+}
+
+// RestoreSubdir validates the full snapshot archive against manifest, but only
+// materializes entries under prefix (the prefix directory itself and its
+// descendants) into the workspace without writing any other entries to disk.
+func (d *directory) RestoreSubdir(ctx context.Context, source io.Reader, manifest storage.Manifest, prefix string) error {
+	prefix = strings.Trim(strings.TrimSpace(prefix), "/")
+	if !validPath(prefix) {
+		return storage.ErrWorkspace
+	}
+	return d.restore(ctx, source, manifest, prefix)
+}
+
+func (d *directory) restore(ctx context.Context, source io.Reader, manifest storage.Manifest, prefix string) error {
 	if manifest.FormatVersion != 1 {
 		return storage.ErrWorkspace
+	}
+	inPrefix := func(name string) bool {
+		return prefix == "" || name == prefix || strings.HasPrefix(name, prefix+"/")
 	}
 	expected := map[string]storage.Entry{}
 	folded := map[string]storage.Entry{}
@@ -394,17 +412,19 @@ func (d *directory) Restore(ctx context.Context, source io.Reader, manifest stor
 		}
 	}
 	localFiles := map[string]bool{}
-	for _, name := range manifest.LocalFiles {
-		lower := strings.ToLower(name)
-		if _, exists := directories[lower]; !validPath(name) || exists {
-			return storage.ErrWorkspace
+	if prefix == "" {
+		for _, name := range manifest.LocalFiles {
+			lower := strings.ToLower(name)
+			if _, exists := directories[lower]; !validPath(name) || exists {
+				return storage.ErrWorkspace
+			}
+			directories[lower] = false
+			localFiles[name] = true
 		}
-		directories[lower] = false
-		localFiles[name] = true
-	}
-	for name := range localFiles {
-		if hasFileParent(strings.ToLower(name), directories) {
-			return storage.ErrWorkspace
+		for name := range localFiles {
+			if hasFileParent(strings.ToLower(name), directories) {
+				return storage.ErrWorkspace
+			}
 		}
 	}
 	kept, err := d.retained(ctx, localFiles)
@@ -412,6 +432,9 @@ func (d *directory) Restore(ctx context.Context, source io.Reader, manifest stor
 		return err
 	}
 	for name, directory := range kept {
+		if !inPrefix(name) {
+			continue
+		}
 		if entry, exists := folded[strings.ToLower(name)]; exists &&
 			(entry.Path != name || !directory || entry.Type != "directory") {
 			return storage.ErrConflict
@@ -460,19 +483,23 @@ func (d *directory) Restore(ctx context.Context, source io.Reader, manifest stor
 			return storage.ErrWorkspace
 		}
 		if header.Typeflag == tar.TypeDir && entry.Type == "directory" {
-			if e = target.Mkdir(name, 0700); e != nil {
-				return storage.ErrWorkspace
+			if inPrefix(name) {
+				if e = target.Mkdir(name, 0700); e != nil {
+					return storage.ErrWorkspace
+				}
 			}
 		} else if header.Typeflag == tar.TypeReg && entry.Type == "file" {
-			f, e := target.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-			if e != nil {
-				return storage.ErrWorkspace
-			}
-			hash := sha256.New()
-			n, e := io.Copy(io.MultiWriter(f, hash), storage.ContextReader{Context: ctx, Reader: tr})
-			closeErr := f.Close()
-			if e != nil || closeErr != nil || n != entry.Size || hex.EncodeToString(hash.Sum(nil)) != entry.SHA256 {
-				return storage.ErrIntegrity
+			if inPrefix(name) {
+				f, e := target.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+				if e != nil {
+					return storage.ErrWorkspace
+				}
+				hash := sha256.New()
+				n, e := io.Copy(io.MultiWriter(f, hash), storage.ContextReader{Context: ctx, Reader: tr})
+				closeErr := f.Close()
+				if e != nil || closeErr != nil || n != entry.Size || hex.EncodeToString(hash.Sum(nil)) != entry.SHA256 {
+					return storage.ErrIntegrity
+				}
 			}
 		} else {
 			return storage.ErrWorkspace

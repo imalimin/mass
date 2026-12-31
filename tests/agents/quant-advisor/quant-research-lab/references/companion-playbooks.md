@@ -8,14 +8,14 @@
 
 当发现 `$MASS_KNOWLEDGE_DIR/MEMORY.md` 尚未建立或用户要求初始化时，按以下顺序自举：
 
-1. **生成交易日历缓存**：
+1. **生成交易日历缓存**（写入 `./shared/` 以便后台子会话继承）：
    ```sh
-   python3 "$MASS_SKILLS_DIR/quant-research-lab/scripts/sync_calendar.py" sync --output market/calendar.json
+   python3 "$MASS_SKILLS_DIR/quant-research-lab/scripts/sync_calendar.py" sync --output shared/market/calendar.json
    ```
 2. **检查 `afinn-fosun` 只读凭证状态**：
-   - 执行 `python3 "$MASS_SKILLS_DIR/afinn-fosun/scripts/fosun.py" --credentials-dir "$PWD/.config/afinn-fosun" auth status --scope read`；
+   - 执行 `python3 "$MASS_SKILLS_DIR/afinn-fosun/scripts/fosun.py" --credentials-dir "$PWD/shared/creds/afinn-fosun" auth status --scope read`；
    - 已就绪则拉取 `accounts` / `assets` / `holdings` 核对目标子账户（默认模拟盘 `subAccountType=2`）；
-   - 未就绪则记录待授权状态，引导用户通过终端完成一次 `--scope read` 授权（严禁在对话中索要验证码/动态码/Token）。
+   - 未就绪则记录待授权状态，引导用户通过终端完成一次 `--scope read` 授权并保存到 `shared/creds/afinn-fosun`（交易凭证须独立存放于 `.config/afinn-fosun-trade`，严禁放入 `./shared/`；严禁在对话中索要验证码/动态码/Token）。
 3. **初始化持久化记忆骨架**：
    - 创建 `$MASS_KNOWLEDGE_DIR/MEMORY.md`（固定 4 节：`## Mandate`、`## Account & Portfolio Summary`、`## Theses Index`、`## Advisory Prefs`，总量 `< 6 KiB`）；
    - 创建 `$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md`（固定 3 节：`## Theses`、`## Agenda`、`## Review Log`）。
@@ -34,7 +34,7 @@
 
 ### 2.1 盘前备战（`briefing`）
 
-1. 先执行 `sync_calendar.py check --market HK|US --calendar market/calendar.json`（缺失则自动 `sync`）；若今日休市且无昨日待消费 `digest` 与持仓突发事件，直接 `deliver_update(level="silent")` 静默退出。
+1. 先执行 `sync_calendar.py check --market HK|US --calendar shared/market/calendar.json`（缺失则自动 `sync`）；若今日休市且无昨日待消费 `digest` 与持仓突发事件，直接 `deliver_update(level="silent")` 静默退出。
 2. 交易日拉取 `afinn-fosun` 最新 `assets` / `holdings` / `orders` 与关注标的 `quote`，更新 `MEMORY.md` 的 `## Account & Portfolio Summary`。
 3. 结合昨日 `digest` 产出简洁「盘前备战简报」（分币种资金概况、持仓关键价位与今日关注点），完整版写入 `reports/YYYY-MM-DD_<market>_premarket.md`，以 `deliver_update(level="normal")` 投递。
 

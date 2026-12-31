@@ -531,6 +531,26 @@ func (r *Runtime) SessionSnapshot(ctx context.Context, actor, space, sessionID, 
 	return v, nil
 }
 
+// LatestSessionSnapshot returns the latest committed workspace snapshot for
+// sessionID, or a zero storage.Snapshot when the session has no snapshot yet.
+func (r *Runtime) LatestSessionSnapshot(ctx context.Context, actor, space, sessionID string) (storage.Snapshot, error) {
+	s, err := r.memberSession(ctx, actor, space, sessionID)
+	if err != nil {
+		return storage.Snapshot{}, err
+	}
+	latestID := s.session.LatestSnapshotID
+	if latestID == "" {
+		s.Unlock()
+		return storage.Snapshot{}, nil
+	}
+	v, ok := s.snapshots[latestID]
+	s.Unlock()
+	if !ok {
+		return storage.Snapshot{}, identity.ErrNotFound
+	}
+	return v, nil
+}
+
 func (r *Runtime) Snapshot(ctx context.Context, actor, space, id string) (storage.Snapshot, error) {
 	if err := r.access(ctx, actor, space); err != nil {
 		return storage.Snapshot{}, err

@@ -423,3 +423,106 @@ func TestPackAndRestoreHostLocalFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRestoreSubdirOnlyMaterializesPrefix(t *testing.T) {
+	ctx := context.Background()
+	limits := storage.Limits{MaxArchiveFileBytes: 1 << 20, MaxTotalBytes: 4 << 20}
+	srcMgr, err := New(t.TempDir(), limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srcMgr.Close()
+	dstMgr, err := New(t.TempDir(), limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstMgr.Close()
+
+	space, parentID, childID := storage.NewShortID(), storage.NewShortID(), storage.NewShortID()
+	var rawArchive []byte
+	var manifest storage.Manifest
+	if err := srcMgr.With(ctx, space, parentID, func(dir resource.WorkspaceDir) error {
+		root := dir.Root()
+		for _, d := range []string{"shared", "shared/creds", "shared/market", ".config", "shared_other"} {
+			if err := root.Mkdir(d, 0700); err != nil {
+				return err
+			}
+		}
+		files := map[string]string{
+			"shared/creds/read.json": `{"token":"read-only"}`,
+			"shared/market/cal.json": `{"US":252}`,
+			".config/trade.json":     `{"token":"secret-trade"}`,
+			"private.txt":            "private-only",
+			"shared_other/leak.txt":  "must-not-match-prefix",
+		}
+		for p, body := range files {
+			if err := root.WriteFile(p, []byte(body), 0600); err != nil {
+				return err
+			}
+		}
+		f, m, err := dir.Pack(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		rawArchive, err = io.ReadAll(f)
+		manifest = m
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	type subdirRestorer interface {
+		RestoreSubdir(context.Context, io.Reader, storage.Manifest, string) error
+	}
+	if err := dstMgr.With(ctx, space, childID, func(dir resource.WorkspaceDir) error {
+		restorer, ok := dir.(subdirRestorer)
+		if !ok {
+			t.Fatal("directory does not implement RestoreSubdir")
+		}
+		// Invalid prefixes rejected.
+		for _, bad := range []string{"", "../shared", "a/../b"} {
+			if err := restorer.RestoreSubdir(ctx, bytes.NewReader(rawArchive), manifest, bad); err == nil {
+				t.Fatalf("expected invalid prefix %q to fail", bad)
+			}
+		}
+		// Valid prefix restores ONLY shared/... entries.
+		if err := restorer.RestoreSubdir(ctx, bytes.NewReader(rawArchive), manifest, "shared"); err != nil {
+			t.Fatalf("RestoreSubdir: %v", err)
+		}
+		gotRead, err := dir.Root().ReadFile("shared/creds/read.json")
+		if err != nil || string(gotRead) != `{"token":"read-only"}` {
+			t.Fatalf("unexpected shared/creds/read.json: %q err=%v", string(gotRead), err)
+		}
+		gotCal, err := dir.Root().ReadFile("shared/market/cal.json")
+		if err != nil || string(gotCal) != `{"US":252}` {
+			t.Fatalf("unexpected shared/market/cal.json: %q err=%v", string(gotCal), err)
+		}
+		for _, forbidden := range []string{".config", ".config/trade.json", "private.txt", "shared_other", "shared_other/leak.txt"} {
+			if _, err := dir.Root().Lstat(forbidden); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("expected %q not to be materialized, lstat err=%v", forbidden, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tampered manifest digest for a shared file fails with ErrIntegrity.
+	badManifest := manifest
+	badManifest.Entries = append([]storage.Entry(nil), manifest.Entries...)
+	for i := range badManifest.Entries {
+		if badManifest.Entries[i].Path == "shared/creds/read.json" {
+			badManifest.Entries[i].SHA256 = sha("tampered")
+		}
+	}
+	if err := dstMgr.With(ctx, space, storage.NewShortID(), func(dir resource.WorkspaceDir) error {
+		restorer := dir.(subdirRestorer)
+		if err := restorer.RestoreSubdir(ctx, bytes.NewReader(rawArchive), badManifest, "shared"); !errors.Is(err, storage.ErrIntegrity) {
+			t.Fatalf("expected ErrIntegrity on tampered shared file, got %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

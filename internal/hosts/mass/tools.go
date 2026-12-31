@@ -370,7 +370,7 @@ func (t *backgroundTaskTool) Spec() harness.ToolSpec {
 			},
 			"copy_workspace": map[string]any{
 				"type":        "boolean",
-				"description": "Copy latest workspace snapshot (spawn, default false).",
+				"description": "Copy full parent workspace (spawn, default false; parent's committed ./shared directory is inherited automatically).",
 			},
 			"status": map[string]any{
 				"type":        "string",

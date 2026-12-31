@@ -274,3 +274,26 @@ func restoreWorkspace(ctx context.Context, content *ContentStore, actor, space s
 	}
 	return dir.Restore(ctx, archive, manifest)
 }
+
+type subdirWorkspaceRestorer interface {
+	RestoreSubdir(context.Context, io.Reader, storage.Manifest, string) error
+}
+
+func restoreWorkspaceSubdir(ctx context.Context, content *ContentStore, actor, space string, dir WorkspaceDir, snapshot storage.Snapshot, manifest storage.Manifest, prefix string) error {
+	if snapshot.ID == "" {
+		return nil
+	}
+	restorer, ok := dir.(subdirWorkspaceRestorer)
+	if !ok {
+		return storage.ErrWorkspace
+	}
+	object, archive, err := content.ReadInSession(ctx, actor, space, snapshot.SessionID, snapshot.ObjectID)
+	if err != nil {
+		return err
+	}
+	defer archive.Close()
+	if object.SHA256 != snapshot.SHA256 {
+		return storage.ErrIntegrity
+	}
+	return restorer.RestoreSubdir(ctx, archive, manifest, prefix)
+}

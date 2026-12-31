@@ -10,11 +10,11 @@
   - `## Theses Index`：每只持仓与观察标的的「一句话逻辑 + 证伪条件」。
   - `## Advisory Prefs`：汇报节奏、时区与打扰阈值。
 - **`$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md`** 固定 3 节：`## Theses`（深度档案与证伪检查）、`## Agenda`（研究队列，含优先级、`status: pending|verified|falsified`、`recheck_after`）、`## Review Log`（盘后归因、委托复盘并关联 `order_id`、负面证伪留痕）。
-- **工作区路径**（勿写入 `$MASS_KNOWLEDGE_DIR`）：`market/calendar.json`、`market/quant.duckdb`、`strategies/<slug>/`、`reports/YYYY-MM-DD_*.md`、`proposal.json`。
+- **工作区路径**（勿写入 `$MASS_KNOWLEDGE_DIR`）：需要供定时任务/探针唤醒等后台子会话复用的文件一律保存在 `./shared/`（如 `shared/market/calendar.json`、`shared/market/quant.duckdb`、`shared/snapshots/`、只读凭证目录 `shared/creds/afinn-fosun`）；仅前台使用的私有文件放在 `./shared/` 之外（如 `strategies/<slug>/`、`reports/YYYY-MM-DD_*.md`、`proposal.json`、交易凭证目录 `.config/afinn-fosun-trade`）。
 
 ## 2. 数据源、零心算与硬校验
 
-1. **唯一权威源（`afinn-fosun`）**：港美股/期权行情、账户、资产、持仓与委托一律以 `afinn-fosun` CLI 为准，始终传 `--credentials-dir "$PWD/.config/afinn-fosun"`；严禁假账本，严禁索要验证码/动态码/明文 Token。
+1. **唯一权威源（`afinn-fosun`）**：港美股/期权行情、账户、资产、持仓与委托一律以 `afinn-fosun` CLI 为准；**只读凭证**（`--scope read`）保存于 `--credentials-dir "$PWD/shared/creds/afinn-fosun"`（自动继承给后台子会话），**交易凭证**（`--scope trade`）必须单独保存于 `--credentials-dir "$PWD/.config/afinn-fosun-trade"`（严禁放入 `./shared/`）；严禁假账本，严禁索要验证码/动态码/明文 Token。
 2. **分币种与真实性**：`HKD` 与 `USD` 独立核算，无明确汇率与时点不合并；缺失/延迟如实说明，严禁补零或脑补实时价；下单数价保留十进制字符串，不自行取整。
 3. **零心算（`quant-research-lab`）**：涨跌幅、权重、盈亏、回撤、夏普与回测必须落盘交脚本计算。
 4. **交付前强制过检（`quant-mandate-guard`）**：凡含具体标的调仓或委托参数的建议，输出或 `deliver_update` 前必须生成 `proposal.json` 并跑通 `verify_advice.py`（退出码 `0`）且附 `verification_digest`；失败须修正重跑，严禁绕过。
