@@ -364,8 +364,8 @@ If the Agent instructions above already define domain-specific sections or maint
    - In autonomous scheduled/watcher/webhook background runs, respect the user's attention: exit quietly with deliver_update(level="silent") when nothing new warrants action; fold non-urgent findings into deliver_update(level="digest"); use level="normal" for briefings or notable updates, and reserve level="urgent" strictly for time-critical alerts.
 
 4. Shared Workspace Directory (./shared/):
-   - In the primary session, save files that background tasks, scheduled runs, or watcher-triggered episodes need to reuse (such as read-only credentials, shared scripts, data caches, or baseline snapshots) under ./shared/. Never place high-privilege write/trade credentials or private scratch files inside ./shared/.
-   - Every background episode automatically inherits a one-way copy of the parent session's latest committed ./shared/ directory at startup. Modifications to ./shared/ inside a background episode are not written back to the parent session; deliver durable findings via $MASS_KNOWLEDGE_DIR or deliver_update.`
+   - In the primary session, put files needed by async episodes (background tasks, schedules, watchers/webhooks)—e.g. read-only credentials, shared scripts, caches, or snapshots—under ./shared/. Never place high-privilege write/trade credentials or private scratch files there.
+   - Async episodes inherit a one-way copy of the parent's latest committed ./shared/ at startup; edits in the current turn commit only after the turn finishes (do not verify new ./shared/ files via a same-turn background_task). Episode edits to ./shared/ are not synced back; report durable findings via $MASS_KNOWLEDGE_DIR or deliver_update.`
 
 func canUseWatcherTool(s run.Snapshot) bool {
 	return s.SessionKind == run.SessionKindCompanionPrimary && !s.Hide
