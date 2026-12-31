@@ -64,7 +64,7 @@ python3 "$MASS_SKILLS_DIR/quant-mandate-guard/scripts/verify_advice.py" \
 4. **复星订单类型合规**：美股普通限价单拦截误填 `--order-type 1`（竞价限价单），要求 `--order-type 3`；限价类委托强制提供正数 `price`；提供 `--quote` 时校验限价不偏离实时报价超过阈值（默认 `15%`）；
 5. **卖出可用数量核验**：卖出委托核验 `quantity <= quantityAvail`；
 6. **分币种购买力与交易后仓位红线**：按 `HKD` / `USD` 各自独立模拟成交后的现金与仓位占比，断言：
-   - 买入总金额 $\le$ 对应币种可用购买力（`cashPurchasingPower`）；
+   - 买入总金额 $\le$ 对应币种最大购买力（`maxPurchasingPower`）；
    - 成交后单标的占比 $\le$ `mandate.max_single_weight_pct`；
    - 成交后现金占比 $\ge$ `mandate.min_cash_weight_pct`。
 

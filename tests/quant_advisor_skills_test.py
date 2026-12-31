@@ -152,7 +152,7 @@ class QuantAdvisorSkillsTest(unittest.TestCase):
             }), encoding="utf-8")
             assets_usd.write_text(json.dumps({
                 "code": 0,
-                "data": {"summary": {"currency": "USD", "ledgerBalance": "80000.00", "cashPurchasingPower": "80000.00"}},
+                "data": {"summary": {"currency": "USD", "ledgerBalance": "80000.00", "cashPurchasingPower": "0", "maxPurchasingPower": "80000.00"}},
             }), encoding="utf-8")
             holdings.write_text(json.dumps({
                 "code": 0,

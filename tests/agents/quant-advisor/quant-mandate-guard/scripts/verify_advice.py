@@ -95,12 +95,12 @@ def parse_assets(paths: list[str]) -> dict[str, dict[str, Decimal]]:
     def record(ccy: str, item: dict[str, Any]) -> None:
         c = ccy.upper()
         ledger = to_decimal(pick(item, "ledgerBalance", "cashBalance", "cash", "availableCash")) or Decimal("0")
-        cpp = to_decimal(pick(item, "cashPurchasingPower", "buyingPower", "maxPurchasingPower"))
-        if cpp is None:
-            cpp = ledger
+        mpp = to_decimal(pick(item, "maxPurchasingPower", "buyingPower"))
+        if mpp is None:
+            mpp = ledger
         entry = by_ccy.setdefault(c, {})
         entry["ledger_balance"] = ledger
-        entry["cash_purchasing_power"] = cpp
+        entry["max_purchasing_power"] = mpp
 
     for p in paths:
         raw = load_json(p)
@@ -358,11 +358,11 @@ def validate_proposal(
             continue
 
         cash = asset["ledger_balance"]
-        cpp = asset["cash_purchasing_power"]
-        if buy_notional > cpp:
+        mpp = asset["max_purchasing_power"]
+        if buy_notional > mpp:
             add_violation(
                 "EXCEEDS_BUYING_POWER",
-                f"{ccy} buy notional {buy_notional:.2f} exceeds available buying power {cpp:.2f}",
+                f"{ccy} buy notional {buy_notional:.2f} exceeds maxPurchasingPower {mpp:.2f}",
             )
 
         post_cash = cash - buy_notional + sell_notional
@@ -407,7 +407,7 @@ def validate_proposal(
             "currency": ccy,
             "buy_notional": f"{buy_notional:.2f}",
             "sell_notional": f"{sell_notional:.2f}",
-            "available_buying_power": f"{cpp:.2f}",
+            "available_buying_power": f"{mpp:.2f}",
             "post_cash": f"{post_cash:.2f}",
             "post_holdings_value": f"{post_holdings_val:.2f}",
             "post_total_equity": f"{post_equity:.2f}",
