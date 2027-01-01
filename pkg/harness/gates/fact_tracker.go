@@ -16,8 +16,8 @@ const (
 	maxRecentErrorHashes    = 10
 	maxRecentVerifierHashes = 6
 	maxReadFiles            = 30
-	maxChangeRecordBytes    = 2 << 10
-	maxCommandChangeBytes   = 1 << 10
+	maxChangeRecordBytes    = 6 << 10
+	maxCommandChangeBytes   = 2 << 10
 	maxChangeLogBytes       = 16 << 10
 	maxChangeLogRecords     = 40
 )
@@ -55,6 +55,32 @@ func NewFactTracker(maxSteps int, maxContextWindow, maxRunOutputTokens int64, or
 		readSet:   map[string]bool{},
 		sourceSet: map[string]bool{},
 		testSet:   map[string]bool{},
+	}
+}
+
+// SetMaxRunTotalTokens configures an optional cumulative (input+output) token hard cap.
+func (f *FactTracker) SetMaxRunTotalTokens(maxTotal int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if maxTotal > 0 {
+		f.snap.MaxRunTotalTokens = maxTotal
+	}
+}
+
+// SetCanCompactContext records whether the active run exposes compact_context.
+func (f *FactTracker) SetCanCompactContext(enabled bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snap.CanCompactContext = enabled
+}
+
+// SetContextCompactThreshold configures the proactive context-compaction
+// reminder threshold aligned with the agent's context budget settings.
+func (f *FactTracker) SetContextCompactThreshold(threshold int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if threshold > 0 {
+		f.snap.ContextCompactThreshold = threshold
 	}
 }
 
@@ -134,6 +160,7 @@ func (f *FactTracker) OnStepToolsCompleted(step int, facts []ToolExecFact, total
 	f.snap.LastCallID = ""
 	f.snap.StepHadError = false
 	f.snap.StepHadSourceEdit = false
+	f.snap.StepVerifiedAfterEdit = false
 	f.snap.LastStderrHash = ""
 
 	if len(facts) == 0 {
@@ -165,7 +192,7 @@ func (f *FactTracker) OnStepToolsCompleted(step int, facts []ToolExecFact, total
 
 		case core.ReadFileTool:
 			sawReadOnly = true
-			if fact.Status == "completed" && fact.TargetPath != "" {
+			if fact.Status == "completed" && fact.TargetPath != "" && !isExternalMountPath(fact.TargetPath) {
 				f.addReadFileLocked(fact.TargetPath)
 			}
 
@@ -189,48 +216,49 @@ func (f *FactTracker) OnStepToolsCompleted(step int, facts []ToolExecFact, total
 					normPath := f.addSourceFileLocked(fact.TargetPath)
 					f.snap.LastSourceEditStep = stepNum
 					f.snap.StepHadSourceEdit = true
+					f.snap.StepVerifiedAfterEdit = false
 					f.appendToolChangeLocked(stepNum, fact.ToolName, normPath, fact.Args)
 				}
 			}
 
 		case core.CommandTool:
 			cmd := extractCommandString(fact.Args)
-			switch classifyCommand(cmd) {
-			case cmdKindTest:
-				sawNonReadOnly = true
+			eff := analyzeCommandPipeline(cmd, f.sourceSet)
+			if eff.isPureReadOnly() {
+				sawReadOnly = true
+				break
+			}
+			sawNonReadOnly = true
+			if eff.sawSourceWrite && fact.Status == "completed" {
+				f.snap.LastSourceEditStep = stepNum
+				f.snap.StepHadSourceEdit = true
+				f.snap.StepVerifiedAfterEdit = false
+				f.appendChangeRecordLocked(ChangeRecord{
+					Step:    stepNum,
+					Tool:    core.CommandTool,
+					Summary: truncateSummary(strings.TrimSpace(cmd), maxCommandChangeBytes),
+				})
+			}
+			if eff.sawTest {
 				f.snap.LastTestStep = stepNum
-				f.snap.LastVerifyStep = stepNum
 				if fact.ExitCode != nil {
-					code1 := *fact.ExitCode
-					code2 := *fact.ExitCode
-					f.snap.LastTestExitCode = &code1
-					f.snap.LastVerifyExitCode = &code2
+					code := *fact.ExitCode
+					f.snap.LastTestExitCode = &code
 				} else {
 					f.snap.LastTestExitCode = nil
-					f.snap.LastVerifyExitCode = nil
 				}
-			case cmdKindSourceWrite:
-				sawNonReadOnly = true
-				if fact.Status == "completed" {
-					f.snap.LastSourceEditStep = stepNum
-					f.snap.StepHadSourceEdit = true
-					f.appendChangeRecordLocked(ChangeRecord{
-						Step:    stepNum,
-						Tool:    core.CommandTool,
-						Summary: truncateSummary(strings.TrimSpace(cmd), maxCommandChangeBytes),
-					})
-				}
-			case cmdKindOtherExec:
-				sawNonReadOnly = true
+			}
+			if eff.sawVerify {
 				f.snap.LastVerifyStep = stepNum
 				if fact.ExitCode != nil {
 					code := *fact.ExitCode
 					f.snap.LastVerifyExitCode = &code
+					if code == 0 && (!eff.sawSourceWrite || eff.verifiedAfterWrite) {
+						f.snap.StepVerifiedAfterEdit = true
+					}
 				} else {
 					f.snap.LastVerifyExitCode = nil
 				}
-			default:
-				sawReadOnly = true
 			}
 
 		default:
@@ -243,6 +271,37 @@ func (f *FactTracker) OnStepToolsCompleted(step int, facts []ToolExecFact, total
 	} else if sawReadOnly {
 		f.snap.ReadOnlyStreak++
 	}
+}
+
+// PreviewWithStepFacts returns a non-mutating RunSnapshot preview that folds in
+// partial tool facts already completed earlier in the same step (e.g. a verify
+// command batched right before a FinalDelivery tool call).
+func (f *FactTracker) PreviewWithStepFacts(step int, partial []ToolExecFact) RunSnapshot {
+	if len(partial) == 0 {
+		return f.Snapshot()
+	}
+	base := f.Snapshot()
+	f.mu.Lock()
+	sources := make(map[string]bool, len(f.sourceSet))
+	for k, v := range f.sourceSet {
+		sources[k] = v
+	}
+	f.mu.Unlock()
+
+	clone := &FactTracker{
+		snap:      base,
+		readSet:   map[string]bool{},
+		sourceSet: sources,
+		testSet:   map[string]bool{},
+	}
+	for _, p := range base.ReadFiles {
+		clone.readSet[p] = true
+	}
+	for _, p := range base.EditedTestFiles {
+		clone.testSet[p] = true
+	}
+	clone.OnStepToolsCompleted(step, partial, core.Usage{})
+	return clone.Snapshot()
 }
 
 // RecordStopBlock increments both global and per-gate BeforeStop block telemetry
@@ -449,13 +508,44 @@ func NormalizeErrorHash(raw string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// isExternalMountPath reports whether p points to an environment-mounted path
+// outside the workspace root ($PWD / $WORKSPACE), such as $TMPDIR, $HOME, or
+// host-injected virtual directories ($*_DIR). Generic and host-agnostic.
+func isExternalMountPath(p string) bool {
+	trimmed := filepath.ToSlash(strings.TrimSpace(p))
+	if !strings.HasPrefix(trimmed, "$") {
+		return false
+	}
+	rest := trimmed[1:]
+	var varName string
+	if strings.HasPrefix(rest, "{") {
+		if end := strings.IndexByte(rest, '}'); end > 1 {
+			varName = rest[1:end]
+		}
+	} else {
+		end := strings.IndexByte(rest, '/')
+		if end > 0 {
+			varName = rest[:end]
+		} else {
+			varName = rest
+		}
+	}
+	upper := strings.ToUpper(varName)
+	if upper == "" || upper == "PWD" || upper == "WORKSPACE" {
+		return false
+	}
+	return true
+}
+
 func isTestOrTempPath(p string) bool {
+	if isExternalMountPath(p) {
+		return true
+	}
 	norm := strings.ToLower(filepath.ToSlash(strings.TrimSpace(p)))
 	if norm == "" {
 		return false
 	}
-	if strings.HasPrefix(norm, "/tmp/") || strings.HasPrefix(norm, "/var/tmp/") ||
-		strings.HasPrefix(norm, "$tmpdir/") || strings.HasPrefix(norm, "${tmpdir}/") {
+	if strings.HasPrefix(norm, "/tmp/") || strings.HasPrefix(norm, "/var/tmp/") {
 		return true
 	}
 	base := filepath.Base(norm)
@@ -472,6 +562,51 @@ func isTestOrTempPath(p string) bool {
 		}
 	}
 	return false
+}
+
+var codeAndProjectConfigExts = map[string]bool{
+	".go": true, ".py": true, ".pyi": true, ".js": true, ".mjs": true, ".cjs": true,
+	".ts": true, ".tsx": true, ".jsx": true, ".rs": true, ".c": true, ".cc": true,
+	".cpp": true, ".cxx": true, ".h": true, ".hpp": true, ".java": true, ".kt": true,
+	".kts": true, ".scala": true, ".rb": true, ".php": true, ".swift": true, ".cs": true,
+	".lua": true, ".pl": true, ".r": true, ".jl": true, ".zig": true, ".nim": true,
+	".ex": true, ".exs": true, ".erl": true, ".hs": true, ".ml": true, ".clj": true,
+	".sh": true, ".bash": true, ".zsh": true, ".ps1": true, ".sql": true,
+	".html": true, ".htm": true, ".css": true, ".scss": true, ".less": true,
+	".vue": true, ".svelte": true, ".astro": true, ".proto": true, ".graphql": true,
+	".yaml": true, ".yml": true, ".toml": true, ".ini": true, ".cfg": true, ".conf": true,
+	".gradle": true, ".cmake": true, ".mk": true,
+}
+
+var projectConfigFilenames = map[string]bool{
+	"makefile": true, "gnumakefile": true, "dockerfile": true, "containerfile": true,
+	"cmakelists.txt": true, "build.bazel": true, "workspace": true, "justfile": true,
+	"rakefile": true, "gemfile": true, "procfile": true, "vagrantfile": true,
+	"go.mod": true, "go.sum": true, "package.json": true, "tsconfig.json": true,
+	"jsconfig.json": true, "deno.json": true, "biome.json": true, ".eslintrc.json": true,
+	"composer.json": true, "manifest.json": true,
+}
+
+// isCodeOrProjectConfigTarget reports whether a file written via shell redirect
+// or tee is source code, a build/project config file, or an already-tracked source file.
+func isCodeOrProjectConfigTarget(p string, trackedSources map[string]bool) bool {
+	if isTestOrTempPath(p) {
+		return false
+	}
+	rawNorm := filepath.ToSlash(strings.TrimSpace(p))
+	if rawNorm == "" || rawNorm == "/dev/null" {
+		return false
+	}
+	if trackedSources != nil && trackedSources[rawNorm] {
+		return true
+	}
+	lower := strings.ToLower(rawNorm)
+	base := filepath.Base(lower)
+	if projectConfigFilenames[base] {
+		return true
+	}
+	ext := filepath.Ext(base)
+	return codeAndProjectConfigExts[ext]
 }
 
 func extractCommandString(args map[string]any) string {
@@ -498,70 +633,358 @@ const (
 	cmdKindOtherExec
 )
 
+type commandEffect struct {
+	sawTest            bool
+	sawVerify          bool
+	sawSourceWrite     bool
+	verifiedAfterWrite bool
+}
+
+func (e commandEffect) isPureReadOnly() bool {
+	return !e.sawTest && !e.sawVerify && !e.sawSourceWrite
+}
+
+// classifyCommand preserves a single-enum view for unit tests while delegating
+// to the pipeline-aware analyzer.
 func classifyCommand(cmd string) commandKind {
+	eff := analyzeCommandPipeline(cmd, nil)
+	switch {
+	case eff.sawSourceWrite && !eff.verifiedAfterWrite:
+		return cmdKindSourceWrite
+	case eff.sawTest:
+		return cmdKindTest
+	case eff.sawVerify:
+		return cmdKindOtherExec
+	case eff.sawSourceWrite:
+		return cmdKindSourceWrite
+	default:
+		return cmdKindReadOnly
+	}
+}
+
+// analyzeCommandPipeline evaluates sequential shell clauses (;, &&, ||, \n) in
+// execution order so compound commands (e.g. `sed -i ... a.py && pytest` vs
+// `python3 verify.py > out.json 2>err.log`) accurately advance edit and verify facts.
+func analyzeCommandPipeline(cmd string, trackedSources map[string]bool) commandEffect {
 	trimmed := strings.TrimSpace(cmd)
 	if trimmed == "" {
-		return cmdKindReadOnly
+		return commandEffect{}
 	}
-	if isStandardTestRunner(trimmed) {
-		return cmdKindTest
+	stripped := stripShellHeredocs(trimmed)
+	clauses := splitSequentialClauses(stripped)
+	var eff commandEffect
+
+	for _, clause := range clauses {
+		clause = strings.TrimSpace(clause)
+		if clause == "" {
+			continue
+		}
+		if isPureShellStateClause(clause) {
+			continue
+		}
+		cWrite, cTest, cVerify := analyzeSingleClause(clause, trackedSources)
+		if cWrite {
+			eff.sawSourceWrite = true
+			eff.verifiedAfterWrite = false
+		}
+		if cTest {
+			eff.sawTest = true
+			eff.sawVerify = true
+			if !cWrite {
+				eff.verifiedAfterWrite = true
+			}
+		} else if cVerify {
+			eff.sawVerify = true
+			if !cWrite {
+				eff.verifiedAfterWrite = true
+			}
+		}
 	}
-	if ValidateReadOnlyCommand(trimmed) == nil {
-		return cmdKindReadOnly
+	return eff
+}
+
+func isPureShellStateClause(clause string) bool {
+	tokens := splitFieldsQuoted(clause)
+	idx := 0
+	for idx < len(tokens) && isEnvAssignment(tokens[idx]) {
+		idx++
 	}
-	if isWorkspaceSourceWriteCommand(trimmed) {
-		return cmdKindSourceWrite
+	if idx >= len(tokens) {
+		// Pure variable assignment like `D=shared/snapshots/...` or `r1=$?`.
+		return true
 	}
-	return cmdKindOtherExec
+	bin := baseCmdName(tokens[idx])
+	return bin == "cd" || bin == "set" || bin == "export" || bin == "unset" || bin == "true" || bin == ":"
+}
+
+func analyzeSingleClause(clause string, trackedSources map[string]bool) (hasSourceWrite, hasTest, hasVerify bool) {
+	stages := splitPipelineStages(clause)
+	if len(stages) == 0 {
+		return false, false, false
+	}
+
+	firstBin := stagePrimaryBinary(stages[0])
+	isEmitter := firstBin == "cat" || firstBin == "echo" || firstBin == "printf"
+
+	for _, stage := range stages {
+		if isStandardTestRunner(stage) {
+			hasTest = true
+		}
+		tokens := splitFieldsQuoted(stage)
+		idx := 0
+		for idx < len(tokens) && isEnvAssignment(tokens[idx]) {
+			idx++
+		}
+		if idx < len(tokens) {
+			bin := baseCmdName(tokens[idx])
+			rest := tokens[idx+1:]
+			switch bin {
+			case "patch":
+				hasSourceWrite = true
+			case "git":
+				if len(rest) > 0 && (rest[0] == "apply" || rest[0] == "checkout" || rest[0] == "restore" || rest[0] == "reset") {
+					hasSourceWrite = true
+				}
+			case "sed":
+				for _, a := range rest {
+					if a == "-i" || strings.HasPrefix(a, "-i") || strings.HasPrefix(a, "--in-place") {
+						if hasCodeOrNonTempArg(rest, true, trackedSources) {
+							hasSourceWrite = true
+						}
+					}
+				}
+			case "tee":
+				// `cat <<EOF | tee app.py` or `... | tee package.json` writes source/config;
+				// `python3 calc.py | tee attribution.json` captures runtime data output.
+				if hasCodeOrNonTempArg(rest, isEmitter, trackedSources) {
+					hasSourceWrite = true
+				}
+			}
+		}
+		for _, target := range extractStdoutRedirectTargets(stage) {
+			if target == "/dev/null" || isTestOrTempPath(target) {
+				continue
+			}
+			if isEmitter || isCodeOrProjectConfigTarget(target, trackedSources) {
+				hasSourceWrite = true
+			}
+		}
+	}
+
+	if hasTest {
+		hasVerify = true
+		return hasSourceWrite, hasTest, hasVerify
+	}
+	if !hasSourceWrite && ValidateReadOnlyCommand(clause) == nil {
+		return false, false, false
+	}
+	if !hasSourceWrite {
+		hasVerify = true
+	}
+	return hasSourceWrite, hasTest, hasVerify
+}
+
+func stagePrimaryBinary(stage string) string {
+	tokens := splitFieldsQuoted(stage)
+	idx := 0
+	for idx < len(tokens) && isEnvAssignment(tokens[idx]) {
+		idx++
+	}
+	if idx >= len(tokens) {
+		return ""
+	}
+	return strings.ToLower(baseCmdName(tokens[idx]))
+}
+
+func hasCodeOrNonTempArg(args []string, treatAnyNonTempAsSource bool, trackedSources map[string]bool) bool {
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		if a == "/dev/null" || isTestOrTempPath(a) {
+			continue
+		}
+		if treatAnyNonTempAsSource || isCodeOrProjectConfigTarget(a, trackedSources) {
+			return true
+		}
+	}
+	return false
+}
+
+func splitSequentialClauses(cmd string) []string {
+	var clauses []string
+	var cur strings.Builder
+	inSingle, inDouble, escaped := false, false, false
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			clauses = append(clauses, s)
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if escaped {
+			cur.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if inSingle {
+			cur.WriteByte(ch)
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if ch == '\\' {
+			cur.WriteByte(ch)
+			escaped = true
+			continue
+		}
+		if inDouble {
+			cur.WriteByte(ch)
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+			cur.WriteByte(ch)
+		case '"':
+			inDouble = true
+			cur.WriteByte(ch)
+		case ';', '\n':
+			flush()
+		case '&':
+			if i+1 < len(cmd) && cmd[i+1] == '&' {
+				flush()
+				i++
+			} else {
+				cur.WriteByte(ch)
+			}
+		case '|':
+			if i+1 < len(cmd) && cmd[i+1] == '|' {
+				flush()
+				i++
+			} else {
+				cur.WriteByte(ch)
+			}
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	flush()
+	return clauses
+}
+
+func splitPipelineStages(clause string) []string {
+	var stages []string
+	var cur strings.Builder
+	inSingle, inDouble, escaped := false, false, false
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			stages = append(stages, s)
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(clause); i++ {
+		ch := clause[i]
+		if escaped {
+			cur.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if inSingle {
+			cur.WriteByte(ch)
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if ch == '\\' {
+			cur.WriteByte(ch)
+			escaped = true
+			continue
+		}
+		if inDouble {
+			cur.WriteByte(ch)
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+			cur.WriteByte(ch)
+		case '"':
+			inDouble = true
+			cur.WriteByte(ch)
+		case '|':
+			if i > 0 && clause[i-1] == '>' {
+				// `>|` clobber redirect, not a pipe.
+				cur.WriteByte(ch)
+			} else {
+				flush()
+			}
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	flush()
+	return stages
 }
 
 // isStandardTestRunner matches only explicit, unambiguous test runner invocations.
 // Arbitrary python/node/ruby/perl/bash/sh/./ commands are NOT matched here.
 func isStandardTestRunner(cmd string) bool {
-	for _, seg := range splitShellSegments(cmd) {
-		tokens := splitFieldsQuoted(seg)
-		idx := 0
-		for idx < len(tokens) && isEnvAssignment(tokens[idx]) {
-			idx++
-		}
-		if idx >= len(tokens) {
-			continue
-		}
-		bin := strings.ToLower(baseCmdName(tokens[idx]))
-		rest := tokens[idx+1:]
-		switch bin {
-		case "pytest", "py.test", "vitest", "jest", "mocha", "rspec", "phpunit", "ctest", "tox", "nox", "bats", "nose2":
-			return true
-		case "go":
-			if len(rest) > 0 && (rest[0] == "test" || rest[0] == "vet") {
-				return true
+	for _, clause := range splitSequentialClauses(cmd) {
+		for _, seg := range splitPipelineStages(clause) {
+			tokens := splitFieldsQuoted(seg)
+			idx := 0
+			for idx < len(tokens) && isEnvAssignment(tokens[idx]) {
+				idx++
 			}
-		case "cargo":
-			if len(rest) > 0 && (rest[0] == "test" || rest[0] == "check" || rest[0] == "clippy") {
-				return true
+			if idx >= len(tokens) {
+				continue
 			}
-		case "npm", "pnpm", "yarn", "bun":
-			if len(rest) > 0 && (rest[0] == "test" || (rest[0] == "run" && len(rest) > 1 && strings.Contains(strings.ToLower(rest[1]), "test"))) {
+			bin := strings.ToLower(baseCmdName(tokens[idx]))
+			rest := tokens[idx+1:]
+			switch bin {
+			case "pytest", "py.test", "vitest", "jest", "mocha", "rspec", "phpunit", "ctest", "tox", "nox", "bats", "nose2":
 				return true
-			}
-		case "make":
-			if len(rest) > 0 && (rest[0] == "test" || rest[0] == "check") {
-				return true
-			}
-		case "mvn", "gradle", "gradlew":
-			for _, a := range rest {
-				if a == "test" || a == "check" || a == "verify" {
+			case "go":
+				if len(rest) > 0 && (rest[0] == "test" || rest[0] == "vet") {
 					return true
 				}
-			}
-		case "python", "python3":
-			for i := 0; i+1 < len(rest); i++ {
-				if rest[i] == "-m" {
-					mod := strings.ToLower(rest[i+1])
-					if mod == "pytest" || mod == "unittest" || mod == "nose2" {
+			case "cargo":
+				if len(rest) > 0 && (rest[0] == "test" || rest[0] == "check" || rest[0] == "clippy") {
+					return true
+				}
+			case "npm", "pnpm", "yarn", "bun":
+				if len(rest) > 0 && (rest[0] == "test" || (rest[0] == "run" && len(rest) > 1 && strings.Contains(strings.ToLower(rest[1]), "test"))) {
+					return true
+				}
+			case "make":
+				if len(rest) > 0 && (rest[0] == "test" || rest[0] == "check") {
+					return true
+				}
+			case "mvn", "gradle", "gradlew":
+				for _, a := range rest {
+					if a == "test" || a == "check" || a == "verify" {
 						return true
 					}
-					break
+				}
+			case "python", "python3":
+				for i := 0; i+1 < len(rest); i++ {
+					if rest[i] == "-m" {
+						mod := strings.ToLower(rest[i+1])
+						if mod == "pytest" || mod == "unittest" || mod == "nose2" {
+							return true
+						}
+						break
+					}
 				}
 			}
 		}
@@ -569,60 +992,49 @@ func isStandardTestRunner(cmd string) bool {
 	return false
 }
 
-func isWorkspaceSourceWriteCommand(cmd string) bool {
-	for _, seg := range splitShellSegments(cmd) {
-		tokens := splitFieldsQuoted(seg)
-		idx := 0
-		for idx < len(tokens) && isEnvAssignment(tokens[idx]) {
-			idx++
-		}
-		if idx >= len(tokens) {
+// stripShellHeredocs removes heredoc body lines (e.g. python3 - <<'EOF' ... EOF)
+// while keeping the command header lines intact so operators like `>` inside
+// inline scripts are never misread as shell file redirections.
+func stripShellHeredocs(cmd string) string {
+	if !strings.Contains(cmd, "<<") {
+		return cmd
+	}
+	lines := strings.Split(cmd, "\n")
+	var out []string
+	var pending []struct {
+		delim    string
+		stripTab bool
+	}
+
+	for _, line := range lines {
+		if len(pending) > 0 {
+			cur := pending[0]
+			check := strings.TrimSuffix(line, "\r")
+			if cur.stripTab {
+				check = strings.TrimLeft(check, "\t")
+			}
+			if check == cur.delim {
+				pending = pending[1:]
+			}
 			continue
 		}
-		bin := baseCmdName(tokens[idx])
-		rest := tokens[idx+1:]
-		switch bin {
-		case "patch":
-			return true
-		case "git":
-			if len(rest) > 0 && (rest[0] == "apply" || rest[0] == "checkout" || rest[0] == "restore" || rest[0] == "reset") {
-				return true
-			}
-		case "sed":
-			for _, a := range rest {
-				if a == "-i" || strings.HasPrefix(a, "-i") || strings.HasPrefix(a, "--in-place") {
-					return !targetsOnlyTempPath(rest)
-				}
-			}
-		case "tee":
-			return !targetsOnlyTempPath(rest)
-		}
+		out = append(out, line)
+		pending = append(pending, extractLineHeredocs(line)...)
 	}
-	// Check explicit shell file redirection (excluding 2>&1 and /tmp/ targets).
-	if hasNonTempRedirect(cmd) {
-		return true
-	}
-	return false
+	return strings.Join(out, "\n")
 }
 
-func targetsOnlyTempPath(args []string) bool {
-	sawPath := false
-	for _, a := range args {
-		if strings.HasPrefix(a, "-") {
-			continue
-		}
-		sawPath = true
-		if !isTestOrTempPath(a) {
-			return false
-		}
+func extractLineHeredocs(line string) []struct {
+	delim    string
+	stripTab bool
+} {
+	var found []struct {
+		delim    string
+		stripTab bool
 	}
-	return sawPath
-}
-
-func hasNonTempRedirect(cmd string) bool {
 	inSingle, inDouble, escaped := false, false, false
-	for i := 0; i < len(cmd); i++ {
-		ch := cmd[i]
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
 		if escaped {
 			escaped = false
 			continue
@@ -647,7 +1059,122 @@ func hasNonTempRedirect(cmd string) bool {
 			inSingle = true
 		} else if ch == '"' {
 			inDouble = true
-		} else if ch == '>' && !isAllowedFdDup(cmd, i) {
+		} else if ch == '<' && i+1 < len(line) && line[i+1] == '<' {
+			if i+2 < len(line) && line[i+2] == '<' {
+				i += 2
+				continue
+			}
+			j := i + 2
+			stripTab := false
+			if j < len(line) && line[j] == '-' {
+				stripTab = true
+				j++
+			}
+			for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+				j++
+			}
+			if j >= len(line) {
+				break
+			}
+			var delim strings.Builder
+			for j < len(line) {
+				c := line[j]
+				if c == ' ' || c == '\t' || c == ';' || c == '&' || c == '|' || c == ')' || c == '\r' {
+					break
+				}
+				if c == '\'' || c == '"' || c == '\\' {
+					j++
+					continue
+				}
+				delim.WriteByte(c)
+				j++
+			}
+			if d := delim.String(); d != "" {
+				found = append(found, struct {
+					delim    string
+					stripTab bool
+				}{delim: d, stripTab: stripTab})
+			}
+			i = j - 1
+		}
+	}
+	return found
+}
+
+func isStderrRedirect(cmd string, gtIdx int) bool {
+	if gtIdx <= 0 || cmd[gtIdx-1] != '2' {
+		return false
+	}
+	if gtIdx == 1 {
+		return true
+	}
+	prev := cmd[gtIdx-2]
+	return prev == ' ' || prev == '\t' || prev == ';' || prev == '&' || prev == '|' || prev == '\n' || prev == '('
+}
+
+func extractStdoutRedirectTargets(cmd string) []string {
+	var targets []string
+	inSingle, inDouble, escaped := false, false, false
+	inDoubleBracket := false
+	arithDepth := 0
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if inDouble {
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			continue
+		}
+		if ch == '"' {
+			inDouble = true
+			continue
+		}
+		if ch == '[' && i+1 < len(cmd) && cmd[i+1] == '[' {
+			inDoubleBracket = true
+			i++
+			continue
+		}
+		if inDoubleBracket && ch == ']' && i+1 < len(cmd) && cmd[i+1] == ']' {
+			inDoubleBracket = false
+			i++
+			continue
+		}
+		if ch == '$' && i+2 < len(cmd) && cmd[i+1] == '(' && cmd[i+2] == '(' {
+			arithDepth++
+			i += 2
+			continue
+		}
+		if arithDepth > 0 && ch == ')' && i+1 < len(cmd) && cmd[i+1] == ')' {
+			arithDepth--
+			i++
+			continue
+		}
+		if inDoubleBracket || arithDepth > 0 {
+			continue
+		}
+		if ch == '>' && !isAllowedFdDup(cmd, i) {
+			// Stderr capture (2>err.log, 2>>err.log) is never a source-code edit.
+			if isStderrRedirect(cmd, i) {
+				continue
+			}
 			j := i + 1
 			if j < len(cmd) && (cmd[j] == '>' || cmd[j] == '|') {
 				j++
@@ -659,11 +1186,11 @@ func hasNonTempRedirect(cmd string) bool {
 			for end < len(cmd) && !strings.ContainsRune(" \t;|&;\n", rune(cmd[end])) {
 				end++
 			}
-			target := strings.Trim(cmd[j:end], `"'`)
-			if target != "" && target != "/dev/null" && !isTestOrTempPath(target) {
-				return true
+			if target := strings.Trim(cmd[j:end], `"'`); target != "" {
+				targets = append(targets, target)
 			}
+			i = end - 1
 		}
 	}
-	return false
+	return targets
 }

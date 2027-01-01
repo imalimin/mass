@@ -316,10 +316,12 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 	var knowledgeStore *resource.KnowledgeStore
 	if sessions != nil {
 		knowledgeStore = &resource.KnowledgeStore{
-			Prefix:          toolOutputPrefix,
-			Blobs:           toolOutputBlobs,
-			DistributedLock: sessions,
-			OnMemoryUpdated: sessions.NoteMemoryUpdated,
+			Prefix:            toolOutputPrefix,
+			Blobs:             toolOutputBlobs,
+			DistributedLock:   sessions,
+			MemoryMaxBytes:    c.Runtime.Knowledge.MemoryMaxBytes,
+			KnowledgeMaxBytes: c.Runtime.Knowledge.KnowledgeMaxBytes,
+			OnMemoryUpdated:   sessions.NoteMemoryUpdated,
 		}
 		sessions.Knowledge = knowledgeStore
 	}
@@ -465,14 +467,14 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			CompanionSchedules:  compSchedules,
 			CompanionDeliveries: compDeliveries,
 			CompanionWatchers:   compWatchers,
-			SubagentHistory:   historyLoader,
-			ToolResultLookup:  toolResult,
-			Credentials:       credentials,
-			ModelClient:       transport,
-			ModelSource:       modelSource,
-			ModelTimeout:      c.LLM.Timeout,
-			OnDelta:           store.LiveUI.Delta,
-			OnSpill:           onArchive,
+			SubagentHistory:     historyLoader,
+			ToolResultLookup:    toolResult,
+			Credentials:         credentials,
+			ModelClient:         transport,
+			ModelSource:         modelSource,
+			ModelTimeout:        c.LLM.Timeout,
+			OnDelta:             store.LiveUI.Delta,
+			OnSpill:             onArchive,
 			OnWorkspaceMutate: func(mctx context.Context) error {
 				if sessions != nil {
 					return sessions.MarkRunWorkspaceDirty(mctx, s)

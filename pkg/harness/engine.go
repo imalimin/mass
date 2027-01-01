@@ -127,6 +127,10 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (Outcome, error) {
 	if effectiveMaxRunOutput <= 0 && gateCfg.Enabled && gateCfg.Budget.MaxRunOutputTokens > 0 {
 		effectiveMaxRunOutput = gateCfg.Budget.MaxRunOutputTokens
 	}
+	effectiveMaxRunTotal := req.Budget.MaxTotalTokens
+	if effectiveMaxRunTotal <= 0 && gateCfg.Enabled && gateCfg.Budget.MaxRunTotalTokens > 0 {
+		effectiveMaxRunTotal = gateCfg.Budget.MaxRunTotalTokens
+	}
 
 	ctrl := budget.New(budget.Config{
 		SessionID:          req.SessionID,
@@ -137,7 +141,7 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (Outcome, error) {
 		StepsCompleted:     req.StepsCompleted,
 		MaxInputTokens:     req.Budget.MaxInputTokens,
 		MaxOutput:          req.Model.MaxOutputTokens,
-		MaxTotalTokens:     req.Budget.MaxTotalTokens,
+		MaxTotalTokens:     effectiveMaxRunTotal,
 		MaxRunOutputTokens: effectiveMaxRunOutput,
 		Observer:           wrappedObs,
 	})
@@ -251,12 +255,24 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (Outcome, error) {
 		if req.InitialInput != nil {
 			origInstr = req.InitialInput.Text
 		}
+		effectiveContextBudget := int64(hcontext.BudgetTokens(req))
 		factTracker = gates.NewFactTracker(
 			req.Budget.MaxSteps,
-			int64(req.Model.ContextWindow),
+			effectiveContextBudget,
 			effectiveMaxRunOutput,
 			origInstr,
 		)
+		if effectiveMaxRunTotal > 0 {
+			factTracker.SetMaxRunTotalTokens(effectiveMaxRunTotal)
+		}
+		if _, ok := disp.Capabilities(CompactContextTool); ok {
+			factTracker.SetCanCompactContext(true)
+			targetPct := req.Budget.EmergencyTargetPercent
+			if targetPct <= 0 || targetPct >= 100 {
+				targetPct = DefaultEmergencyTargetPercent
+			}
+			factTracker.SetContextCompactThreshold(effectiveContextBudget * int64(targetPct) / 100)
+		}
 		envProbe = gates.NewEnvProbe(e.cfg.Env)
 	}
 

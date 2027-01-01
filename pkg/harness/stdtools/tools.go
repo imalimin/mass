@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/imalimin/mass/pkg/harness/core"
@@ -38,6 +39,14 @@ func (o Options) readPreviewLimit() int {
 	}
 	if limit > 2048 {
 		limit -= 2048
+	}
+	return limit
+}
+
+func (o Options) unrangedReadLimit() int {
+	limit := o.readPreviewLimit()
+	if limit > core.DefaultUnrangedReadBytes {
+		return core.DefaultUnrangedReadBytes
 	}
 	return limit
 }
@@ -94,10 +103,59 @@ func dataResult(v any, effect string) core.ToolResult {
 
 // --- read_file ---
 
+const minReadDedupBytes = 1024
+
+type readDedupKey struct {
+	runID          string
+	subagentID     string
+	summaryThrough int64
+	path           string
+	rangeKey       string
+}
+
+type readDedupEntry struct {
+	sha256    string
+	size      int64
+	complete  bool
+	truncated bool
+}
+
 type readFileTool struct {
-	env   core.Environment
-	store core.RunStore
-	opts  Options
+	env    core.Environment
+	store  core.RunStore
+	opts   Options
+	seenMu sync.Mutex
+	seen   map[readDedupKey]readDedupEntry
+}
+
+func canonicalRangeKey(span *core.Range) string {
+	if span == nil {
+		return "unranged"
+	}
+	if span.StartLine != nil && span.EndLine != nil {
+		return fmt.Sprintf("lines:%d-%d", *span.StartLine, *span.EndLine)
+	}
+	if span.Offset != nil && span.Length != nil {
+		return fmt.Sprintf("bytes:%d+%d", *span.Offset, *span.Length)
+	}
+	return "custom"
+}
+
+func extractInt64Field(m map[string]any, key string) (int64, bool) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case float64:
+		return int64(n), true
+	default:
+		return 0, false
+	}
 }
 
 func (t *readFileTool) Spec() core.ToolSpec {
@@ -151,9 +209,10 @@ func (t *readFileTool) Execute(ctx context.Context, _ core.ToolCall, args map[st
 		}
 	}
 	resp, err := t.env.ReadFile(ctx, core.ReadFileReq{
-		Path:            p,
-		Range:           span,
-		MaxPreviewBytes: t.opts.readPreviewLimit(),
+		Path:             p,
+		Range:            span,
+		MaxPreviewBytes:  t.opts.readPreviewLimit(),
+		UnrangedMaxBytes: t.opts.unrangedReadLimit(),
 	})
 	if err != nil {
 		return core.ToolResult{}, err
@@ -181,6 +240,77 @@ func (t *readFileTool) Execute(ctx context.Context, _ core.ToolCall, args map[st
 		if resp.Length > 0 {
 			view["offset"] = resp.Offset
 			view["length"] = resp.Length
+		}
+		if len(resp.Outline) > 0 {
+			view["outline"] = resp.Outline
+			if resp.OutlineTruncated {
+				view["outline_truncated"] = true
+			}
+		}
+	}
+	if len(resp.PreloadedImages) == 0 {
+		sha, _ := view["sha256"].(string)
+		contentStr, _ := view["content"].(string)
+		sizeVal, _ := extractInt64Field(view, "size")
+		if sha != "" && len(contentStr) >= minReadDedupBytes {
+			scope, _ := core.ToolExecScopeFromContext(ctx)
+			dedupPath, _ := view["path"].(string)
+			if dedupPath == "" {
+				dedupPath = p
+			}
+			key := readDedupKey{
+				runID:          scope.RunID,
+				subagentID:     scope.SubagentID,
+				summaryThrough: scope.SummaryThrough,
+				path:           dedupPath,
+				rangeKey:       canonicalRangeKey(span),
+			}
+			cur := readDedupEntry{
+				sha256:    sha,
+				size:      sizeVal,
+				complete:  resp.Complete,
+				truncated: resp.Truncated,
+			}
+			t.seenMu.Lock()
+			if t.seen == nil {
+				t.seen = map[readDedupKey]readDedupEntry{}
+			}
+			prev, alreadySeen := t.seen[key]
+			dup := alreadySeen && prev == cur
+			if !dup {
+				t.seen[key] = cur
+			}
+			t.seenMu.Unlock()
+			if dup {
+				compact := map[string]any{
+					"path":         dedupPath,
+					"sha256":       sha,
+					"size":         sizeVal,
+					"complete":     resp.Complete,
+					"truncated":    resp.Truncated,
+					"unchanged":    true,
+					"deduplicated": true,
+					"note":         "Identical content (matching sha256) was already returned earlier in this run and remains in your current context; reuse that earlier output or pass a different range.",
+				}
+				for _, field := range []string{"total_lines", "start_line", "end_line", "offset", "length", "next_offset"} {
+					if v, ok := view[field]; ok {
+						compact[field] = v
+					}
+				}
+				res := dataResult(compact, "none")
+				res.Complete = resp.Complete
+				res.Truncated = resp.Truncated
+				return res, nil
+			}
+		}
+	}
+	if span == nil && resp.Truncated {
+		if _, hasTip := view["tip"]; !hasTip {
+			if _, hasOutline := view["outline"]; hasOutline {
+				view["tip"] = "File truncated to preview. Use outline line numbers with read_file(range={start_line, end_line}) or grep to read specific sections."
+			} else {
+				view["tip"] = "File truncated to preview. Use grep or read_file(range={start_line, end_line}) to inspect specific sections."
+			}
 		}
 	}
 	res := dataResult(view, "none")
@@ -289,11 +419,18 @@ func (t *writeFileTool) Execute(ctx context.Context, _ core.ToolCall, args map[s
 	if err != nil {
 		return core.ToolResult{}, err
 	}
-	return dataResult(map[string]any{
+	view := map[string]any{
 		"path":   resp.Path,
 		"sha256": resp.SHA256,
 		"size":   resp.Size,
-	}, "committed"), nil
+	}
+	if resp.LimitBytes > 0 {
+		view["limit_bytes"] = resp.LimitBytes
+	}
+	if resp.SizeWarning != "" {
+		view["size_warning"] = resp.SizeWarning
+	}
+	return dataResult(view, "committed"), nil
 }
 
 // --- edit_file ---
@@ -340,12 +477,19 @@ func (t *editFileTool) Execute(ctx context.Context, _ core.ToolCall, args map[st
 	if err != nil {
 		return core.ToolResult{}, err
 	}
-	return dataResult(map[string]any{
+	view := map[string]any{
 		"path":         resp.Path,
 		"sha256":       resp.SHA256,
 		"size":         resp.Size,
 		"replacements": resp.Replacements,
-	}, "committed"), nil
+	}
+	if resp.LimitBytes > 0 {
+		view["limit_bytes"] = resp.LimitBytes
+	}
+	if resp.SizeWarning != "" {
+		view["size_warning"] = resp.SizeWarning
+	}
+	return dataResult(view, "committed"), nil
 }
 
 // --- glob ---

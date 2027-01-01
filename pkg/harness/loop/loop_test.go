@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/imalimin/mass/pkg/harness/core"
+	"github.com/imalimin/mass/pkg/harness/gates"
 	"github.com/imalimin/mass/pkg/harness/memstore"
 )
 
@@ -257,5 +258,144 @@ func TestLoopDoesNotRecoverOutputTruncatedOnLastStep(t *testing.T) {
 	recs, _ := store.LoadHistory(ctx, "s1")
 	if len(recs) != 0 {
 		t.Fatalf("expected no recovery notice on last step, got %+v", recs)
+	}
+}
+
+type stubGateSpawner struct {
+	calls    int
+	verdicts []string
+}
+
+func (s *stubGateSpawner) SpawnGateSubAgent(_ context.Context, _ string, _ gates.SubAgentRequest) (gates.SubAgentResult, error) {
+	v := s.verdicts[s.calls]
+	s.calls++
+	return gates.SubAgentResult{
+		SubagentID: "rev1",
+		Status:     "succeeded",
+		FinalText:  v,
+		StepsUsed:  2,
+	}, nil
+}
+
+func TestLoopFinalDeliveryInterceptedBeforeSendingUntilVerifiedAndReviewed(t *testing.T) {
+	ctx := context.Background()
+	store := memstore.New()
+	deliveredTexts := []string{}
+
+	disp := &recordDispatcher{
+		caps: map[string]core.ToolCapabilities{
+			core.WriteFileTool: {},
+			core.CommandTool:   {},
+			"publish_report":   {FinalDelivery: true},
+		},
+		fn: func(callCtx context.Context, call core.ToolCall) (core.ToolResult, error) {
+			if pre, rejected := core.RejectPreDelivery(callCtx); rejected {
+				return core.ToolResult{
+					CallID:     call.ID,
+					Status:     "failed",
+					Error:      "pre_delivery_verification_failed",
+					SideEffect: "none",
+					Complete:   true,
+					Data:       []byte(`{"blocked_by_gate":"` + pre.GateName + `"}`),
+				}, nil
+			}
+			switch call.Name {
+			case "publish_report":
+				deliveredTexts = append(deliveredTexts, call.Arguments)
+			case core.CommandTool:
+				return core.ToolResult{
+					CallID:     call.ID,
+					Status:     "completed",
+					SideEffect: "none",
+					Complete:   true,
+					Data:       []byte(`{"exit_code":0}`),
+				}, nil
+			}
+			return core.ToolResult{CallID: call.ID, Status: "completed", SideEffect: "committed", Complete: true}, nil
+		},
+	}
+
+	cfg := gates.DefaultConfig()
+	cfg.DiffReview.MinSteps = 1
+	gateEngine := gates.NewEngine(gates.BuildBuiltinGates(cfg, true), gates.EngineOption{
+		GlobalCooldownSteps: cfg.GlobalCooldownSteps,
+		MaxStopBlocks:       cfg.RedBeforeGreen.MaxStopBlocks,
+		MaxTotalStopBlocks:  cfg.MaxTotalStopBlocks,
+	})
+	facts := gates.NewFactTracker(20, 128_000, 200_000, "compute quarterly report")
+	spawner := &stubGateSpawner{
+		verdicts: []string{`{"verdict":"FAIL","evidence":"missing CAGR calculation"}`},
+	}
+
+	model := &seqModel{
+		replies: []core.ModelReply{
+			// Step 0: write calc.py (unverified) and immediately try to publish_report -> blocked by red_before_green!
+			{
+				ResponseEventID: "r1",
+				FinishReason:    "tool_calls",
+				Message: core.Message{
+					Role: "assistant",
+					ToolCalls: []core.ToolCall{
+						{ID: "c1", Name: core.WriteFileTool, Arguments: `{"path":"calc.py","content":"pass"}`, ResponseEventID: "r1"},
+						{ID: "c2", Name: "publish_report", Arguments: `{"level":"normal","text":"wrong draft"}`, ResponseEventID: "r1"},
+					},
+				},
+			},
+			// Step 1: run verification (exit 0) and try publish_report -> blocked by diff_review FAIL before sending!
+			{
+				ResponseEventID: "r2",
+				FinishReason:    "tool_calls",
+				Message: core.Message{
+					Role: "assistant",
+					ToolCalls: []core.ToolCall{
+						{ID: "c3", Name: core.CommandTool, Arguments: `{"command":"python3 calc.py > out.json"}`, ResponseEventID: "r2"},
+						{ID: "c4", Name: "publish_report", Arguments: `{"level":"normal","text":"still missing CAGR"}`, ResponseEventID: "r2"},
+					},
+				},
+			},
+			// Step 2: fix calc.py, re-verify, and publish corrected report -> succeeds!
+			{
+				ResponseEventID: "r3",
+				FinishReason:    "tool_calls",
+				Message: core.Message{
+					Role: "assistant",
+					ToolCalls: []core.ToolCall{
+						{ID: "c5", Name: core.WriteFileTool, Arguments: `{"path":"calc.py","content":"cagr=0.04"}`, ResponseEventID: "r3"},
+						{ID: "c6", Name: core.CommandTool, Arguments: `{"command":"python3 calc.py > out.json 2>err.log"}`, ResponseEventID: "r3"},
+						{ID: "c7", Name: "publish_report", Arguments: `{"level":"normal","text":"accurate final report"}`, ResponseEventID: "r3"},
+					},
+				},
+			},
+			// Step 3: stop cleanly with zero duplicate diff_review spawn.
+			{
+				ResponseEventID: "r4",
+				FinishReason:    "stop",
+				Message:         core.Message{Role: "assistant", Content: "Done."},
+			},
+		},
+	}
+
+	exec := &Executor{
+		Planner:       stubPreparer{},
+		Model:         model,
+		Tools:         disp,
+		Store:         store,
+		SessionID:     "s1",
+		RunID:         "run1",
+		MaxSteps:      10,
+		Gates:         gateEngine,
+		Facts:         facts,
+		SubAgentSpawn: spawner,
+	}
+
+	out, err := exec.Execute(ctx, 0)
+	if err != nil || out.Status != "succeeded" {
+		t.Fatalf("expected succeeded outcome, got out=%+v err=%v", out, err)
+	}
+	if len(deliveredTexts) != 1 || !strings.Contains(deliveredTexts[0], "accurate final report") {
+		t.Fatalf("expected ONLY the accurate final report to be delivered (no premature wrong deliveries), got %v", deliveredTexts)
+	}
+	if spawner.calls != 1 {
+		t.Fatalf("expected DiffReviewGate subagent to run once (pre-delivery), got %d", spawner.calls)
 	}
 }

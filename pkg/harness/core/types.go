@@ -206,6 +206,7 @@ type ToolCapabilities struct {
 	SubagentAllowed bool `json:"subagent_allowed,omitempty"`
 	SuspendsRun     bool `json:"suspends_run,omitempty"`
 	ParallelSafe    bool `json:"parallel_safe,omitempty"`
+	FinalDelivery   bool `json:"final_delivery,omitempty"`
 }
 
 // ToolSpec defines a callable tool's contract and capabilities.
@@ -762,23 +763,26 @@ type Range struct {
 }
 
 type ReadFileReq struct {
-	Path            string
-	Range           *Range
-	MaxPreviewBytes int
+	Path             string
+	Range            *Range
+	MaxPreviewBytes  int
+	UnrangedMaxBytes int
 }
 
 type ReadFileResp struct {
-	Path       string
-	Content    string
-	SHA256     string
-	Size       int64
-	TotalLines int
-	StartLine  int
-	EndLine    int
-	Offset     int64
-	Length     int64
-	Complete   bool
-	Truncated  bool
+	Path             string
+	Content          string
+	SHA256           string
+	Size             int64
+	TotalLines       int
+	StartLine        int
+	EndLine          int
+	Offset           int64
+	Length           int64
+	Complete         bool
+	Truncated        bool
+	Outline          []string
+	OutlineTruncated bool
 	// RawImage is populated when Range == nil and the environment sniffed a supported image header.
 	IsImage         bool
 	ImageMedia      string
@@ -794,9 +798,11 @@ type WriteFileReq struct {
 }
 
 type WriteFileResp struct {
-	Path   string
-	SHA256 string
-	Size   int64
+	Path        string
+	SHA256      string
+	Size        int64
+	LimitBytes  int64
+	SizeWarning string
 }
 
 type EditSpec struct {
@@ -814,6 +820,8 @@ type EditFileResp struct {
 	SHA256       string
 	Size         int64
 	Replacements int
+	LimitBytes   int64
+	SizeWarning  string
 }
 
 type GlobReq struct {
@@ -940,4 +948,58 @@ func WithRejectSuspend(ctx context.Context) context.Context {
 func RejectSuspend(ctx context.Context) bool {
 	v, _ := ctx.Value(rejectSuspendKey{}).(bool)
 	return v
+}
+
+type PreDeliveryRejection struct {
+	GateName string
+	Detail   string
+}
+
+type rejectPreDeliveryKey struct{}
+
+func WithRejectPreDelivery(ctx context.Context, gateName, detail string) context.Context {
+	return context.WithValue(ctx, rejectPreDeliveryKey{}, PreDeliveryRejection{
+		GateName: gateName,
+		Detail:   detail,
+	})
+}
+
+func RejectPreDelivery(ctx context.Context) (PreDeliveryRejection, bool) {
+	v, ok := ctx.Value(rejectPreDeliveryKey{}).(PreDeliveryRejection)
+	return v, ok
+}
+
+type contextSummaryThroughKey struct{}
+
+// WithContextSummaryThrough attaches the active projection's SummaryThrough
+// sequence to ctx so tool handlers can scope per-run caches safely across compaction.
+func WithContextSummaryThrough(ctx context.Context, through int64) context.Context {
+	return context.WithValue(ctx, contextSummaryThroughKey{}, through)
+}
+
+// ContextSummaryThrough returns the active projection's SummaryThrough sequence.
+func ContextSummaryThrough(ctx context.Context) int64 {
+	v, _ := ctx.Value(contextSummaryThroughKey{}).(int64)
+	return v
+}
+
+// ToolExecScope identifies the execution context of a tool invocation.
+type ToolExecScope struct {
+	SessionID      string
+	RunID          string
+	SubagentID     string
+	SummaryThrough int64
+}
+
+type toolExecScopeKey struct{}
+
+// WithToolExecScope attaches scope to ctx for the duration of a tool execution.
+func WithToolExecScope(ctx context.Context, scope ToolExecScope) context.Context {
+	return context.WithValue(ctx, toolExecScopeKey{}, scope)
+}
+
+// ToolExecScopeFromContext retrieves the active ToolExecScope from ctx.
+func ToolExecScopeFromContext(ctx context.Context) (ToolExecScope, bool) {
+	v, ok := ctx.Value(toolExecScopeKey{}).(ToolExecScope)
+	return v, ok
 }

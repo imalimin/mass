@@ -23,6 +23,7 @@ import (
 	"github.com/imalimin/mass/internal/diagnostic"
 	"github.com/imalimin/mass/internal/domain/run"
 	"github.com/imalimin/mass/internal/domain/storage"
+	"github.com/imalimin/mass/pkg/harness/core"
 )
 
 type FileService struct {
@@ -57,6 +58,21 @@ func (f *FileService) readPreviewLimit() int64 {
 	return PreviewBytes
 }
 
+func (f *FileService) unrangedPreviewLimit(in ReadFileInput) int64 {
+	limit := f.readPreviewLimit()
+	if in.MaxPreviewBytes > 0 && int64(in.MaxPreviewBytes) < limit {
+		limit = int64(in.MaxPreviewBytes)
+	}
+	defaultCap := int64(core.DefaultUnrangedReadBytes)
+	if in.UnrangedMaxBytes > 0 && int64(in.UnrangedMaxBytes) < defaultCap {
+		defaultCap = int64(in.UnrangedMaxBytes)
+	}
+	if limit > defaultCap {
+		limit = defaultCap
+	}
+	return limit
+}
+
 func (f *FileService) inlineLimit() int {
 	if f != nil && f.InlineBytes > 0 {
 		return f.InlineBytes
@@ -65,8 +81,10 @@ func (f *FileService) inlineLimit() int {
 }
 
 type ReadFileInput struct {
-	Path  string     `json:"path"`
-	Range *run.Range `json:"range,omitempty"`
+	Path             string     `json:"path"`
+	Range            *run.Range `json:"range,omitempty"`
+	MaxPreviewBytes  int        `json:"-"`
+	UnrangedMaxBytes int        `json:"-"`
 }
 type WriteFileInput struct {
 	Path      string `json:"path"`
@@ -235,7 +253,7 @@ func (f *FileService) readToolOutputFile(ctx context.Context, s run.Snapshot, in
 		return run.ToolResult{}, err
 	}
 	defer root.Close()
-	view, err := f.readRootRange(ctx, root, filepath.Base(localPath), in.Range)
+	view, err := f.readRootRange(ctx, root, filepath.Base(localPath), in.Range, f.unrangedPreviewLimit(in), in.Range == nil && core.IsMarkdownPath(in.Path))
 	if err != nil {
 		return run.ToolResult{}, err
 	}
@@ -246,7 +264,7 @@ func (f *FileService) readToolOutputFile(ctx context.Context, s run.Snapshot, in
 	return result, nil
 }
 
-func (f *FileService) readRootRange(ctx context.Context, root *os.Root, p string, r *run.Range) (map[string]any, error) {
+func (f *FileService) readRootRange(ctx context.Context, root *os.Root, p string, r *run.Range, defaultLimit int64, includeMarkdownOutline bool) (map[string]any, error) {
 	if !filePath(p) {
 		return nil, storage.ErrInvalid
 	}
@@ -270,7 +288,7 @@ func (f *FileService) readRootRange(ctx context.Context, root *os.Root, p string
 			return nil, err
 		}
 	}
-	view, err := rangeDataFromReader(ctx, file, info.Size(), r, f.readPreviewLimit())
+	view, err := rangeDataFromReaderOpts(ctx, file, info.Size(), r, defaultLimit, includeMarkdownOutline)
 	if err != nil {
 		return nil, err
 	}
@@ -350,7 +368,7 @@ func (f *FileService) readSkillFile(ctx context.Context, s run.Snapshot, in Read
 			return imgResult, imgErr
 		}
 	}
-	view, err := f.readRootRange(ctx, root, rel, in.Range)
+	view, err := f.readRootRange(ctx, root, rel, in.Range, f.unrangedPreviewLimit(in), in.Range == nil && core.IsMarkdownPath(in.Path))
 	if err != nil {
 		return run.ToolResult{}, err
 	}
@@ -521,7 +539,7 @@ func (f *FileService) Read(ctx context.Context, s run.Snapshot, in ReadFileInput
 				return imgErr
 			}
 		}
-		view, err := f.readRootRange(ctx, dir.Root(), in.Path, in.Range)
+		view, err := f.readRootRange(ctx, dir.Root(), in.Path, in.Range, f.unrangedPreviewLimit(in), in.Range == nil && core.IsMarkdownPath(in.Path))
 		if err != nil {
 			return err
 		}

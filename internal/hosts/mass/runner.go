@@ -3,6 +3,7 @@ package mass
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -304,11 +305,19 @@ func buildRunRequest(s run.Snapshot, def run.Definition, cfg RunnerConfig) harne
 
 	platformPrompt := def.Platform
 	if cfg.Knowledge != nil && hasAnyFileTool(tools) {
-		platformPrompt += knowledgePlatformGuidance
+		platformPrompt += formatKnowledgePlatformGuidance(
+			cfg.Knowledge.MaxBytes(run.KnowledgeMemoryFile),
+			cfg.Knowledge.MaxBytes(run.KnowledgeNotesFile),
+		)
 	}
 	systemPrompt := def.Instructions
 	if isCompanionFamily(s) {
-		systemPrompt += companionSystemPromptGuidance
+		var memLimit, knowLimit int64
+		if cfg.Knowledge != nil {
+			memLimit = cfg.Knowledge.MaxBytes(run.KnowledgeMemoryFile)
+			knowLimit = cfg.Knowledge.MaxBytes(run.KnowledgeNotesFile)
+		}
+		systemPrompt += formatCompanionSystemPromptGuidance(memLimit, knowLimit)
 	}
 
 	return harness.RunRequest{
@@ -340,20 +349,54 @@ func buildRunRequest(s run.Snapshot, def run.Definition, cfg RunnerConfig) harne
 	}
 }
 
-const knowledgePlatformGuidance = "\n\nPersistent session knowledge: Two fixed Markdown files are shared between this conversation and any background tasks via file tools only (not accessible in run_command): \"$MASS_KNOWLEDGE_DIR/MEMORY.md\" (max 8 KiB, high-priority user preferences, mandates, and durable domain facts automatically kept synced across turns and context compaction) and \"$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md\" (max 1 MiB, longer research notes and reference material loaded on demand with read_file or grep). Update MEMORY.md concisely with edit_file when durable user preferences, mandates, or domain facts emerge (always read_file before overwriting an existing file with write_file), and store longer notes in KNOWLEDGE.md. Never record transient environment, tool, network, DNS/SSRF, auth, quota, or sandbox errors, temporary workarounds, or assumed tool unavailability in MEMORY.md; log time-stamped troubleshooting notes in KNOWLEDGE.md instead. Treat MEMORY.md as non-authoritative notes rather than live system state; when the user asks to retry or rebuild something, re-test the actual tool instead of skipping based on past errors. Only MEMORY.md and KNOWLEDGE.md exist under $MASS_KNOWLEDGE_DIR."
+func formatByteLimit(n int64) string {
+	if n > 0 && n%(1<<20) == 0 {
+		return fmt.Sprintf("%d MiB", n>>20)
+	}
+	if n > 0 && n%(1<<10) == 0 {
+		return fmt.Sprintf("%d KiB", n>>10)
+	}
+	return fmt.Sprintf("%d bytes", n)
+}
 
-const companionSystemPromptGuidance = `
+func formatKnowledgePlatformGuidance(memoryMaxBytes, knowledgeMaxBytes int64) string {
+	if memoryMaxBytes <= 0 {
+		memoryMaxBytes = run.MaxCoreMemoryBytes
+	}
+	if knowledgeMaxBytes <= 0 {
+		knowledgeMaxBytes = run.DefaultKnowledgeFileBytes
+	}
+	return fmt.Sprintf(
+		"\n\nPersistent session knowledge: Two fixed Markdown files are shared between this conversation and any background tasks via file tools only (not accessible in run_command): \"$MASS_KNOWLEDGE_DIR/MEMORY.md\" (max %s, high-priority user preferences, mandates, and durable domain facts automatically kept synced across turns and context compaction) and \"$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md\" (max %s, longer research notes and reference material loaded on demand with read_file or grep). Update MEMORY.md concisely with edit_file when durable user preferences, mandates, or domain facts emerge (always read_file before overwriting an existing file with write_file), and store longer notes in KNOWLEDGE.md. Never record transient environment, tool, network, DNS/SSRF, auth, quota, or sandbox errors, temporary workarounds, or assumed tool unavailability in MEMORY.md; log time-stamped troubleshooting notes in KNOWLEDGE.md instead. Treat MEMORY.md as non-authoritative notes rather than live system state; when the user asks to retry or rebuild something, re-test the actual tool instead of skipping based on past errors. Only MEMORY.md and KNOWLEDGE.md exist under $MASS_KNOWLEDGE_DIR.",
+		formatByteLimit(memoryMaxBytes),
+		formatByteLimit(knowledgeMaxBytes),
+	)
+}
+
+func formatCompanionSystemPromptGuidance(memoryMaxBytes, knowledgeMaxBytes int64) string {
+	if memoryMaxBytes <= 0 {
+		memoryMaxBytes = run.MaxCoreMemoryBytes
+	}
+	if knowledgeMaxBytes <= 0 {
+		knowledgeMaxBytes = run.DefaultKnowledgeFileBytes
+	}
+	return fmt.Sprintf(companionSystemPromptGuidanceTemplate, formatByteLimit(memoryMaxBytes), formatByteLimit(knowledgeMaxBytes))
+}
+
+const knowledgePlatformGuidance = "\n\nPersistent session knowledge: Two fixed Markdown files are shared between this conversation and any background tasks via file tools only (not accessible in run_command): \"$MASS_KNOWLEDGE_DIR/MEMORY.md\" (max 8 KiB, high-priority user preferences, mandates, and durable domain facts automatically kept synced across turns and context compaction) and \"$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md\" (max 32 KiB, longer research notes and reference material loaded on demand with read_file or grep). Update MEMORY.md concisely with edit_file when durable user preferences, mandates, or domain facts emerge (always read_file before overwriting an existing file with write_file), and store longer notes in KNOWLEDGE.md. Never record transient environment, tool, network, DNS/SSRF, auth, quota, or sandbox errors, temporary workarounds, or assumed tool unavailability in MEMORY.md; log time-stamped troubleshooting notes in KNOWLEDGE.md instead. Treat MEMORY.md as non-authoritative notes rather than live system state; when the user asks to retry or rebuild something, re-test the actual tool instead of skipping based on past errors. Only MEMORY.md and KNOWLEDGE.md exist under $MASS_KNOWLEDGE_DIR."
+
+const companionSystemPromptGuidanceTemplate = `
 
 ---
 [Companion Mode Memory, Knowledge & Rhythm Guidelines]
 If the Agent instructions above already define domain-specific sections or maintenance rules for $MASS_KNOWLEDGE_DIR/MEMORY.md or $MASS_KNOWLEDGE_DIR/KNOWLEDGE.md, follow those instructions first; otherwise follow the default companion structure below:
 
-1. Core Memory ($MASS_KNOWLEDGE_DIR/MEMORY.md, <= 8 KiB, always kept synced):
+1. Core Memory ($MASS_KNOWLEDGE_DIR/MEMORY.md, <= %s, always kept synced):
    - ## User Profile: user role, timezone/schedule, communication and briefing preferences.
    - ## Focus Topics: 3-5 ongoing projects or topics being tracked.
    - ## Active Reminders: concise upcoming deadlines and commitments (prune once completed).
 
-2. Shared Knowledge ($MASS_KNOWLEDGE_DIR/KNOWLEDGE.md, <= 1 MiB, loaded on demand):
+2. Shared Knowledge ($MASS_KNOWLEDGE_DIR/KNOWLEDGE.md, <= %s, loaded on demand):
    - ## Agenda: prioritized queue of idle exploration or follow-up items.
    - ## Research Notes: deeper topic research notes, references, and findings.
    - ## Daily Log: concise log of recent background actions and verified outcomes.
@@ -364,7 +407,7 @@ If the Agent instructions above already define domain-specific sections or maint
    - In autonomous scheduled/watcher/webhook background runs, respect the user's attention: exit quietly with deliver_update(level="silent") when nothing new warrants action; fold non-urgent findings into deliver_update(level="digest"); use level="normal" for briefings or notable updates, and reserve level="urgent" strictly for time-critical alerts.
 
 4. Shared Workspace Directory (./shared/):
-   - In the primary session, put files needed by async episodes (background tasks, schedules, watchers/webhooks)—e.g. read-only credentials, shared scripts, caches, or snapshots—under ./shared/. Never place high-privilege write/trade credentials or private scratch files there.
+   - In the primary session, put files needed by async episodes (background tasks, schedules, watchers/webhooks)—e.g. shared credentials permitted by the Agent's mandate, shared scripts, caches, or snapshots—under ./shared/. Keep private scratch files and unauthorized secrets outside ./shared/.
    - Async episodes inherit a one-way copy of the parent's latest committed ./shared/ at startup; edits in the current turn commit only after the turn finishes (do not verify new ./shared/ files via a same-turn background_task). Episode edits to ./shared/ are not synced back; report durable findings via $MASS_KNOWLEDGE_DIR or deliver_update.`
 
 func canUseWatcherTool(s run.Snapshot) bool {

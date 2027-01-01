@@ -3,6 +3,7 @@ package stdtools
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/png"
@@ -196,5 +197,121 @@ func TestRunCommandAttachesOnlyNewImage(t *testing.T) {
 				t.Fatalf("missing output error: %+v", res)
 			}
 		})
+	}
+}
+
+func TestReadFileSameRunDedupCompactionAndOutlineTip(t *testing.T) {
+	body := strings.Repeat("line of markdown text\n", 100) // > 1024 bytes
+	env := &stubEnv{
+		readResp: core.ReadFileResp{
+			Path:       "docs/notes.md",
+			Content:    body,
+			SHA256:     "sha-v1",
+			Size:       int64(len(body) * 3),
+			TotalLines: 300,
+			Complete:   false,
+			Truncated:  true,
+			Outline:    []string{"L1: # Intro", "L150: ## Details"},
+		},
+	}
+	var reader core.ToolHandler
+	for _, h := range All(env, memstore.New(), Options{}) {
+		if h.Spec().Name == core.ReadFileTool {
+			reader = h
+		}
+	}
+
+	runCtx := core.WithToolExecScope(context.Background(), core.ToolExecScope{
+		SessionID:      "sess-1",
+		RunID:          "run-1",
+		SummaryThrough: 0,
+	})
+
+	// 1. First read returns full content + outline + tip.
+	r1, err := reader.Execute(runCtx, core.ToolCall{ID: "c1"}, map[string]any{"path": "docs/notes.md"})
+	if err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	var m1 map[string]any
+	if err := json.Unmarshal(r1.Data, &m1); err != nil {
+		t.Fatal(err)
+	}
+	if m1["content"] != body || m1["deduplicated"] != nil {
+		t.Fatalf("expected full content on first read, got %v", m1)
+	}
+	if tip, _ := m1["tip"].(string); !strings.Contains(tip, "outline") {
+		t.Fatalf("expected outline tip on truncated unranged read, got %q", tip)
+	}
+
+	// 2. Second identical read in the same run+epoch returns compact deduplicated stub.
+	r2, err := reader.Execute(runCtx, core.ToolCall{ID: "c2"}, map[string]any{"path": "docs/notes.md"})
+	if err != nil {
+		t.Fatalf("second read: %v", err)
+	}
+	var m2 map[string]any
+	if err := json.Unmarshal(r2.Data, &m2); err != nil {
+		t.Fatal(err)
+	}
+	if m2["deduplicated"] != true || m2["unchanged"] != true || m2["content"] != nil {
+		t.Fatalf("expected compact deduplicated result, got %v", m2)
+	}
+
+	// 3. Different range is NOT deduplicated.
+	r3, err := reader.Execute(runCtx, core.ToolCall{ID: "c3"}, map[string]any{
+		"path":  "docs/notes.md",
+		"range": map[string]any{"start_line": float64(150), "end_line": float64(200)},
+	})
+	if err != nil {
+		t.Fatalf("ranged read: %v", err)
+	}
+	var m3 map[string]any
+	_ = json.Unmarshal(r3.Data, &m3)
+	if m3["content"] != body || m3["deduplicated"] != nil {
+		t.Fatalf("expected ranged read to return full content, got %v", m3)
+	}
+
+	// 4. After compaction (SummaryThrough advances), identical read returns full content again.
+	postCompactCtx := core.WithToolExecScope(context.Background(), core.ToolExecScope{
+		SessionID:      "sess-1",
+		RunID:          "run-1",
+		SummaryThrough: 10,
+	})
+	r4, err := reader.Execute(postCompactCtx, core.ToolCall{ID: "c4"}, map[string]any{"path": "docs/notes.md"})
+	if err != nil {
+		t.Fatalf("post-compact read: %v", err)
+	}
+	var m4 map[string]any
+	_ = json.Unmarshal(r4.Data, &m4)
+	if m4["content"] != body || m4["deduplicated"] != nil {
+		t.Fatalf("expected post-compaction read to bypass stale dedup, got %v", m4)
+	}
+
+	// 5. Subagent with different SubagentID is isolated from parent dedup cache.
+	subCtx := core.WithToolExecScope(context.Background(), core.ToolExecScope{
+		SessionID:      "sess-1",
+		RunID:          "sub-1",
+		SubagentID:     "sub-1",
+		SummaryThrough: 0,
+	})
+	r5, err := reader.Execute(subCtx, core.ToolCall{ID: "c5"}, map[string]any{"path": "docs/notes.md"})
+	if err != nil {
+		t.Fatalf("subagent read: %v", err)
+	}
+	var m5 map[string]any
+	_ = json.Unmarshal(r5.Data, &m5)
+	if m5["content"] != body || m5["deduplicated"] != nil {
+		t.Fatalf("expected subagent read to be isolated from parent, got %v", m5)
+	}
+
+	// 6. When file sha256 changes, identical read returns updated content.
+	env.readResp.SHA256 = "sha-v2"
+	r6, err := reader.Execute(runCtx, core.ToolCall{ID: "c6"}, map[string]any{"path": "docs/notes.md"})
+	if err != nil {
+		t.Fatalf("modified read: %v", err)
+	}
+	var m6 map[string]any
+	_ = json.Unmarshal(r6.Data, &m6)
+	if m6["content"] != body || m6["deduplicated"] != nil {
+		t.Fatalf("expected modified sha256 to return fresh content, got %v", m6)
 	}
 }

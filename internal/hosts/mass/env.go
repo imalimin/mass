@@ -56,7 +56,12 @@ func (e *Env) ReadFile(ctx context.Context, req harness.ReadFileReq) (harness.Re
 			EndLine:   req.Range.EndLine,
 		}
 	}
-	res, err := e.Files.Read(ctx, e.Snapshot, resource.ReadFileInput{Path: req.Path, Range: span})
+	res, err := e.Files.Read(ctx, e.Snapshot, resource.ReadFileInput{
+		Path:             req.Path,
+		Range:            span,
+		MaxPreviewBytes:  req.MaxPreviewBytes,
+		UnrangedMaxBytes: req.UnrangedMaxBytes,
+	})
 	if err != nil {
 		return harness.ReadFileResp{}, mapDomainError(err)
 	}
@@ -94,12 +99,20 @@ func (e *Env) WriteFile(ctx context.Context, req harness.WriteFileReq) (harness.
 		return harness.WriteFileResp{}, mapDomainError(err)
 	}
 	var d struct {
-		Path   string `json:"path"`
-		SHA256 string `json:"sha256"`
-		Size   int64  `json:"size"`
+		Path        string `json:"path"`
+		SHA256      string `json:"sha256"`
+		Size        int64  `json:"size"`
+		LimitBytes  int64  `json:"limit_bytes"`
+		SizeWarning string `json:"size_warning"`
 	}
 	_ = json.Unmarshal(res.Data, &d)
-	return harness.WriteFileResp{Path: d.Path, SHA256: d.SHA256, Size: d.Size}, nil
+	return harness.WriteFileResp{
+		Path:        d.Path,
+		SHA256:      d.SHA256,
+		Size:        d.Size,
+		LimitBytes:  d.LimitBytes,
+		SizeWarning: d.SizeWarning,
+	}, nil
 }
 
 func (e *Env) EditFile(ctx context.Context, req harness.EditFileReq) (harness.EditFileResp, error) {
@@ -124,12 +137,21 @@ func (e *Env) EditFile(ctx context.Context, req harness.EditFileReq) (harness.Ed
 		SHA256       string `json:"sha256"`
 		Size         int64  `json:"size"`
 		Replacements int    `json:"replacements"`
+		LimitBytes   int64  `json:"limit_bytes"`
+		SizeWarning  string `json:"size_warning"`
 	}
 	_ = json.Unmarshal(res.Data, &d)
 	if d.Replacements == 0 && len(req.Edits) > 0 {
 		d.Replacements = len(req.Edits)
 	}
-	return harness.EditFileResp{Path: d.Path, SHA256: d.SHA256, Size: d.Size, Replacements: d.Replacements}, nil
+	return harness.EditFileResp{
+		Path:         d.Path,
+		SHA256:       d.SHA256,
+		Size:         d.Size,
+		Replacements: d.Replacements,
+		LimitBytes:   d.LimitBytes,
+		SizeWarning:  d.SizeWarning,
+	}, nil
 }
 
 func (e *Env) Glob(ctx context.Context, req harness.GlobReq) (harness.GlobResp, error) {

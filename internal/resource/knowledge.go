@@ -50,12 +50,14 @@ type knowledgeCacheEntry struct {
 // in TOS with zero extra database tables, dual-layer per-file write locking,
 // implicit sha256 CAS, and CRC64-validated in-memory read caching.
 type KnowledgeStore struct {
-	Prefix          string
-	Blobs           storage.BlobStore
-	DistributedLock KnowledgeLocker
-	CacheMaxBytes   int64
-	IOTimeout       time.Duration
-	OnMemoryUpdated func(ctx context.Context, space, rootSessionID, sourceSessionID, sourceRunID, sha256, content string)
+	Prefix            string
+	Blobs             storage.BlobStore
+	DistributedLock   KnowledgeLocker
+	MemoryMaxBytes    int64
+	KnowledgeMaxBytes int64
+	CacheMaxBytes     int64
+	IOTimeout         time.Duration
+	OnMemoryUpdated   func(ctx context.Context, space, rootSessionID, sourceSessionID, sourceRunID, sha256, content string)
 
 	locks sync.Map // "rootSessionID/name" -> *sync.Mutex
 
@@ -126,11 +128,65 @@ func (k *KnowledgeStore) Key(space, rootSessionID, name string) string {
 	return prefix + "/" + key
 }
 
-func knowledgeMaxBytes(name string) int64 {
+// MaxBytes returns the configured write/edit size ceiling for a fixed knowledge file.
+func (k *KnowledgeStore) MaxBytes(name string) int64 {
 	if name == run.KnowledgeMemoryFile {
+		if k != nil && k.MemoryMaxBytes > 0 {
+			return k.MemoryMaxBytes
+		}
 		return run.MaxCoreMemoryBytes
 	}
-	return run.MaxKnowledgeFileBytes
+	if k != nil && k.KnowledgeMaxBytes > 0 {
+		return k.KnowledgeMaxBytes
+	}
+	return run.DefaultKnowledgeFileBytes
+}
+
+// readSafetyLimit returns a generous read ceiling so legacy files created under
+// a higher previous quota remain readable and shrinkable.
+func (k *KnowledgeStore) readSafetyLimit(name string) int64 {
+	limit := k.MaxBytes(name)
+	if limit < run.MaxKnowledgeFileBytes {
+		return run.MaxKnowledgeFileBytes
+	}
+	return limit
+}
+
+func knowledgeQuotaExceededError(name string, currentBytes, attemptedBytes, limit int64) error {
+	over := attemptedBytes - limit
+	var b strings.Builder
+	fmt.Fprintf(&b, "$%s/%s would be %d bytes, exceeding the %d-byte limit by %d bytes", run.KnowledgeDirEnv, name, attemptedBytes, limit, over)
+	if currentBytes > 0 {
+		fmt.Fprintf(&b, " (current: %d bytes)", currentBytes)
+	}
+	b.WriteString(".\nTips:\n")
+	if name == run.KnowledgeMemoryFile {
+		fmt.Fprintf(&b, "1. Keep %s strictly for compact, durable user preferences, mandates, core rules, and active reminders.\n", run.KnowledgeMemoryFile)
+		fmt.Fprintf(&b, "2. Move detailed reference notes, research findings, or troubleshooting history into $%s/%s or workspace files, leaving only a concise pointer here.\n", run.KnowledgeDirEnv, run.KnowledgeNotesFile)
+		fmt.Fprintf(&b, "3. Remove completed reminders, superseded entries, and redundant wording, then retry edit_file or write_file within %d bytes.", limit)
+	} else {
+		fmt.Fprintf(&b, "1. Keep %s as a compact index of durable conclusions, active agenda items, and file pointers.\n", run.KnowledgeNotesFile)
+		b.WriteString("2. Move verbose logs, raw data dumps, historical snapshots, and long reports into workspace files (or ./shared/ in companion sessions) and reference their file paths here.\n")
+		fmt.Fprintf(&b, "3. Merge duplicate sections, update existing entries in place, and delete resolved or outdated details, then retry edit_file or write_file within %d bytes.", limit)
+	}
+	if currentBytes > limit {
+		fmt.Fprintf(&b, "\nNote: the file is currently over the limit (%d > %d bytes); edits or writes that strictly reduce its total byte size are allowed while you prune it down.", currentBytes, limit)
+	}
+	return run.ToolFailureDetail("knowledge_quota_exceeded", "none", b.String())
+}
+
+func knowledgeSizeWarning(name string, size, limit int64) string {
+	if limit <= 0 {
+		return ""
+	}
+	if size > limit {
+		return fmt.Sprintf("$%s/%s is still %d bytes over the %d-byte limit (%d bytes); continue pruning or move bulky details into workspace files.", run.KnowledgeDirEnv, name, size-limit, limit, size)
+	}
+	pct := size * 100 / limit
+	if pct >= 75 {
+		return fmt.Sprintf("$%s/%s is at %d/%d bytes (%d%% of limit); prune stale entries or offload verbose details to workspace files to avoid hitting knowledge_quota_exceeded.", run.KnowledgeDirEnv, name, size, limit, pct)
+	}
+	return ""
 }
 
 func (k *KnowledgeStore) ioTimeout() time.Duration {
@@ -315,7 +371,7 @@ func (k *KnowledgeStore) readAuthoritative(ctx context.Context, key, name string
 	}
 	defer rc.Close()
 
-	limit := knowledgeMaxBytes(name)
+	limit := k.readSafetyLimit(name)
 	raw, err := io.ReadAll(io.LimitReader(storage.ContextReader{Context: ctx, Reader: rc}, limit+1))
 	if err != nil {
 		return run.KnowledgeFileView{}, err
@@ -348,13 +404,11 @@ func (k *KnowledgeStore) Write(ctx context.Context, space, rootSessionID, source
 	if !utf8.ValidString(content) {
 		return run.KnowledgeFileView{}, storage.ErrInvalid
 	}
-	limit := knowledgeMaxBytes(name)
-	if int64(len(content)) > limit {
-		return run.KnowledgeFileView{}, run.ToolFailureDetail(
-			"knowledge_quota_exceeded",
-			"none",
-			fmt.Sprintf("$%s/%s exceeds the %d-byte limit (%d bytes).", run.KnowledgeDirEnv, name, limit, len(content)),
-		)
+	limit := k.MaxBytes(name)
+	safetyLimit := k.readSafetyLimit(name)
+	newSize := int64(len(content))
+	if newSize > safetyLimit {
+		return run.KnowledgeFileView{}, knowledgeQuotaExceededError(name, 0, newSize, limit)
 	}
 
 	key := k.Key(space, rootSessionID, name)
@@ -374,7 +428,10 @@ func (k *KnowledgeStore) Write(ctx context.Context, space, rootSessionID, source
 				fmt.Sprintf("$%s/%s was modified or has not been read in this run; call read_file on $%s/%s before write_file.", run.KnowledgeDirEnv, name, run.KnowledgeDirEnv, name),
 			)
 		}
-		if _, err := k.Blobs.Overwrite(ioCtx, key, strings.NewReader(content), int64(len(content)), knowledgeMediaType); err != nil {
+		if newSize > limit && !(cur.Exists && cur.Size > limit && newSize < cur.Size) {
+			return knowledgeQuotaExceededError(name, cur.Size, newSize, limit)
+		}
+		if _, err := k.Blobs.Overwrite(ioCtx, key, strings.NewReader(content), newSize, knowledgeMediaType); err != nil {
 			return err
 		}
 		k.cacheDelete(key)
@@ -416,7 +473,8 @@ func (k *KnowledgeStore) Edit(ctx context.Context, space, rootSessionID, sourceS
 	}
 
 	key := k.Key(space, rootSessionID, name)
-	limit := knowledgeMaxBytes(name)
+	limit := k.MaxBytes(name)
+	safetyLimit := k.readSafetyLimit(name)
 	var out run.KnowledgeFileView
 	err := k.withFileLock(ctx, rootSessionID, name, func(lctx context.Context) error {
 		ioCtx, cancel := context.WithTimeout(lctx, k.ioTimeout())
@@ -429,7 +487,7 @@ func (k *KnowledgeStore) Edit(ctx context.Context, space, rootSessionID, sourceS
 		if !cur.Exists {
 			return knowledgeFileNotFoundError(name)
 		}
-		updated, err := applyEdits(cur.Content, edits, limit, name)
+		updated, err := applyEdits(cur.Content, edits, limit, safetyLimit, name)
 		if err != nil {
 			return err
 		}
@@ -460,7 +518,11 @@ func (k *KnowledgeStore) Edit(ctx context.Context, space, rootSessionID, sourceS
 	return out, nil
 }
 
-func applyEdits(source string, inEdits []Edit, limit int64, name string) (string, error) {
+func applyEdits(source string, inEdits []Edit, limit, safetyLimit int64, name string) (string, error) {
+	originalSize := int64(len(source))
+	if safetyLimit < limit {
+		safetyLimit = limit
+	}
 	type interval struct {
 		start, end  int
 		replacement string
@@ -489,13 +551,13 @@ func applyEdits(source string, inEdits []Edit, limit int64, name string) (string
 	for i := len(intervals) - 1; i >= 0; i-- {
 		iv := intervals[i]
 		source = source[:iv.start] + iv.replacement + source[iv.end:]
-		if int64(len(source)) > limit {
-			return "", run.ToolFailureDetail(
-				"knowledge_quota_exceeded",
-				"none",
-				fmt.Sprintf("$%s/%s would exceed the %d-byte limit after edit (%d bytes).", run.KnowledgeDirEnv, name, limit, len(source)),
-			)
+		if int64(len(source)) > safetyLimit {
+			return "", knowledgeQuotaExceededError(name, originalSize, int64(len(source)), limit)
 		}
+	}
+	finalSize := int64(len(source))
+	if finalSize > limit && !(originalSize > limit && finalSize < originalSize) {
+		return "", knowledgeQuotaExceededError(name, originalSize, finalSize, limit)
 	}
 	return source, nil
 }
@@ -535,7 +597,7 @@ func (f *FileService) readKnowledgeFile(ctx context.Context, s run.Snapshot, in 
 		return run.ToolResult{}, knowledgeFileNotFoundError(name)
 	}
 	f.knowledgeReadSHA.Store(name, view.SHA256)
-	data, err := rangeDataFromReader(ctx, bytes.NewReader([]byte(view.Content)), view.Size, in.Range, f.readPreviewLimit())
+	data, err := rangeDataFromReaderOpts(ctx, bytes.NewReader([]byte(view.Content)), view.Size, in.Range, f.unrangedPreviewLimit(in), in.Range == nil)
 	if err != nil {
 		return run.ToolResult{}, err
 	}
@@ -564,7 +626,17 @@ func (f *FileService) writeKnowledgeFile(ctx context.Context, s run.Snapshot, in
 		return run.ToolResult{}, err
 	}
 	f.knowledgeReadSHA.Store(name, view.SHA256)
-	raw, _ := json.Marshal(map[string]any{"path": in.Path, "sha256": view.SHA256, "size": view.Size})
+	limit := f.Knowledge.MaxBytes(name)
+	payload := map[string]any{
+		"path":        in.Path,
+		"sha256":      view.SHA256,
+		"size":        view.Size,
+		"limit_bytes": limit,
+	}
+	if warn := knowledgeSizeWarning(name, view.Size, limit); warn != "" {
+		payload["size_warning"] = warn
+	}
+	raw, _ := json.Marshal(payload)
 	return run.ToolResult{Status: "completed", Data: raw, SideEffect: "committed", Complete: true, SourceRefs: []storage.Ref{}}, nil
 }
 
@@ -581,7 +653,18 @@ func (f *FileService) editKnowledgeFile(ctx context.Context, s run.Snapshot, in 
 		return run.ToolResult{}, err
 	}
 	f.knowledgeReadSHA.Store(name, view.SHA256)
-	raw, _ := json.Marshal(map[string]any{"path": in.Path, "sha256": view.SHA256, "size": view.Size, "replacements": len(in.Edits)})
+	limit := f.Knowledge.MaxBytes(name)
+	payload := map[string]any{
+		"path":         in.Path,
+		"sha256":       view.SHA256,
+		"size":         view.Size,
+		"limit_bytes":  limit,
+		"replacements": len(in.Edits),
+	}
+	if warn := knowledgeSizeWarning(name, view.Size, limit); warn != "" {
+		payload["size_warning"] = warn
+	}
+	raw, _ := json.Marshal(payload)
 	return run.ToolResult{Status: "completed", Data: raw, SideEffect: "committed", Complete: true, SourceRefs: []storage.Ref{}}, nil
 }
 

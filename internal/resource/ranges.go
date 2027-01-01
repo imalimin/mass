@@ -42,11 +42,16 @@ func mapRangeError(err error) error {
 // UTF-8 validity, line count, and the requested byte/line slice (at most
 // PreviewBytes) without loading the entire file into the Go heap.
 func rangeDataFromReader(ctx context.Context, src io.Reader, size int64, r *run.Range, defaultLimit int64) (map[string]any, error) {
+	return rangeDataFromReaderOpts(ctx, src, size, r, defaultLimit, false)
+}
+
+func rangeDataFromReaderOpts(ctx context.Context, src io.Reader, size int64, r *run.Range, defaultLimit int64, includeMarkdownOutline bool) (map[string]any, error) {
 	res, err := core.ReadRangeFromReader(ctx, src, size, toCoreRange(r), core.RangeOptions{
-		DefaultLimit:     defaultLimit,
-		MaxPreviewBytes:  PreviewBytes,
-		MaxLineSpan:      core.DefaultMaxLineSpan,
-		RequireExactSize: true,
+		DefaultLimit:           defaultLimit,
+		MaxPreviewBytes:        PreviewBytes,
+		MaxLineSpan:            core.DefaultMaxLineSpan,
+		RequireExactSize:       true,
+		IncludeMarkdownOutline: includeMarkdownOutline,
 	})
 	if err != nil {
 		return nil, mapRangeError(err)

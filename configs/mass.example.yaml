@@ -41,6 +41,9 @@ runtime:
     emergency_target_percent: 80 # Target context utilization after overflow (10..95).
     reasoning_policy: "cross_turn_strip" # cross_turn_strip (default: strip prior-run reasoning, keep intra-run) | preserve_all.
     max_tool_images: 0 # 0 disables mid-context tool image eviction (default: keep all tool images and let compact_context handle history cleanup); >0 keeps only the N most recent tool images.
+  knowledge:
+    memory_max_bytes: 8192 # Max size of $MASS_KNOWLEDGE_DIR/MEMORY.md (default 8 KiB; 1024..65536).
+    knowledge_max_bytes: 32768 # Max size of $MASS_KNOWLEDGE_DIR/KNOWLEDGE.md (default 32 KiB; 4096..1048576).
   subagent:
     max_depth: 1
     max_summary_tokens: 4000

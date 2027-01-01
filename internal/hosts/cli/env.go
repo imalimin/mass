@@ -252,25 +252,41 @@ func (e *Env) ReadFile(ctx context.Context, req harness.ReadFileReq) (harness.Re
 		}, nil
 	}
 
+	defaultLimit := previewLimit
+	if req.Range == nil {
+		unrangedCap := harness.DefaultUnrangedReadBytes
+		if req.UnrangedMaxBytes > 0 && req.UnrangedMaxBytes < unrangedCap {
+			unrangedCap = req.UnrangedMaxBytes
+		}
+		if defaultLimit > unrangedCap {
+			defaultLimit = unrangedCap
+		}
+	}
+	includeOutline := req.Range == nil && harness.IsMarkdownPath(req.Path) && info.Size() <= harness.DefaultOutlineMaxScanBytes
+	stopEarly := !includeOutline
+
 	rangeRes, err := harness.ReadRangeFromReader(ctx, f, info.Size(), req.Range, harness.RangeOptions{
-		DefaultLimit:    int64(previewLimit),
-		MaxPreviewBytes: int64(previewLimit),
-		MaxLineSpan:     -1,
-		StopEarly:       true,
+		DefaultLimit:           int64(defaultLimit),
+		MaxPreviewBytes:        int64(previewLimit),
+		MaxLineSpan:            -1,
+		StopEarly:              stopEarly,
+		IncludeMarkdownOutline: includeOutline,
 	})
 	if err != nil {
 		return harness.ReadFileResp{}, mapRegularFileError(err, req.Path, harness.DefaultPreviewBytes)
 	}
 	return harness.ReadFileResp{
-		Path:       req.Path,
-		Content:    rangeRes.Content,
-		SHA256:     rangeRes.SHA256,
-		Size:       rangeRes.Size,
-		TotalLines: rangeRes.TotalLines,
-		StartLine:  rangeRes.StartLine,
-		EndLine:    rangeRes.EndLine,
-		Complete:   rangeRes.Complete,
-		Truncated:  rangeRes.Truncated,
+		Path:             req.Path,
+		Content:          rangeRes.Content,
+		SHA256:           rangeRes.SHA256,
+		Size:             rangeRes.Size,
+		TotalLines:       rangeRes.TotalLines,
+		StartLine:        rangeRes.StartLine,
+		EndLine:          rangeRes.EndLine,
+		Complete:         rangeRes.Complete,
+		Truncated:        rangeRes.Truncated,
+		Outline:          rangeRes.Outline,
+		OutlineTruncated: rangeRes.OutlineTruncated,
 	}, nil
 }
 

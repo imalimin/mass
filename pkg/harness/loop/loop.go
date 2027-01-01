@@ -142,8 +142,9 @@ func (e *Executor) Execute(ctx context.Context, stepsCompleted int) (core.Outcom
 			})
 		}
 		var reply core.ModelReply
+		activePrepared := prepared
 		if err == nil {
-			reply, err = e.Model.Call(ctx, prepared)
+			reply, err = e.Model.Call(ctx, activePrepared)
 		}
 		if errors.Is(err, core.ErrOverflow) && e.Compression == core.CompressionSummary {
 			if compactor, ok := e.Planner.(ContextCompactor); ok {
@@ -156,7 +157,8 @@ func (e *Executor) Execute(ctx context.Context, stepsCompleted int) (core.Outcom
 				if compactErr != nil {
 					return core.Outcome{}, compactErr
 				}
-				reply, err = e.Model.Call(ctx, compacted)
+				activePrepared = compacted
+				reply, err = e.Model.Call(ctx, activePrepared)
 			}
 		}
 		if errors.Is(err, core.ErrOutputTruncated) && truncateRecoveries < maxOutputTruncateRecoveries && step+1 < maxSteps {
@@ -216,28 +218,62 @@ func (e *Executor) Execute(ctx context.Context, stepsCompleted int) (core.Outcom
 		}
 
 		totalCalls := len(reply.Message.ToolCalls)
-		var regular, suspendCalls []indexedCall
+		var regular, deliveryCalls, suspendCalls []indexedCall
 		for idx, call := range reply.Message.ToolCalls {
 			if call.ResponseEventID != reply.ResponseEventID {
 				return core.Outcome{}, core.ErrProtocol
 			}
 			ic := indexedCall{call: call, ordinal: idx + 1, total: totalCalls}
 			caps, _ := e.Tools.Capabilities(call.Name)
-			if caps.SuspendsRun {
+			switch {
+			case caps.SuspendsRun:
 				suspendCalls = append(suspendCalls, ic)
-			} else {
+			case caps.FinalDelivery:
+				deliveryCalls = append(deliveryCalls, ic)
+			default:
 				regular = append(regular, ic)
 			}
 		}
 
-		stepFacts, err := e.dispatchRegular(ctx, regular)
+		stepCtx := core.WithContextSummaryThrough(ctx, activePrepared.Meta.SummaryThrough)
+		stepFacts, err := e.dispatchRegular(stepCtx, regular)
 		if err != nil {
 			return core.Outcome{}, err
 		}
 
-		suspendCtx := ctx
+		for _, ic := range deliveryCalls {
+			if e.Control != nil {
+				if err := e.Control.Check(ctx); err != nil {
+					return core.Outcome{}, err
+				}
+			}
+			callCtx := stepCtx
+			if ic.ordinal > core.MaxToolCallsPerStep {
+				callCtx = core.WithRejectToolLimit(stepCtx, ic.ordinal, ic.total, core.MaxToolCallsPerStep)
+			} else if e.gatesActive() && !isSilentDeliveryCall(ic.call) {
+				previewSnap := e.Facts.PreviewWithStepFacts(step, stepFacts)
+				if previewSnap.HasSourceEdits() {
+					blockedAct, termOut, termErr := e.evaluateStopGateAction(ctx, step, &previewSnap)
+					if termErr != nil {
+						return termOut, termErr
+					}
+					if blockedAct != nil {
+						detail := fmt.Sprintf("Final delivery blocked before sending by %s: %s",
+							blockedAct.GateName, strings.TrimSpace(blockedAct.ReminderText))
+						callCtx = core.WithRejectPreDelivery(stepCtx, blockedAct.GateName, detail)
+					}
+				}
+			}
+			res, err := e.Tools.DispatchAndRecord(callCtx, ic.call)
+			if err != nil {
+				return core.Outcome{}, err
+			}
+			stepFacts = append(stepFacts, buildToolExecFact(ic.call, res))
+		}
+
+		suspendCtx := stepCtx
 		if len(suspendCalls) > 1 {
-			suspendCtx = core.WithRejectSuspend(ctx)
+			suspendCtx = core.WithRejectSuspend(stepCtx)
 		}
 		for _, ic := range suspendCalls {
 			if e.Control != nil {
@@ -340,22 +376,35 @@ func (e *Executor) handleAfterStep(ctx context.Context, step int, stepFacts []ga
 	return core.Outcome{}, nil
 }
 
-func (e *Executor) handleBeforeStop(ctx context.Context, step int) (bool, core.Outcome, error) {
-	snap := e.Facts.Snapshot()
-	act, err := e.Gates.Evaluate(ctx, gates.EventBeforeStop, &snap, e.EnvProbe)
+func isSilentDeliveryCall(call core.ToolCall) bool {
+	var payload struct {
+		Level string `json:"level"`
+	}
+	if err := json.Unmarshal([]byte(call.Arguments), &payload); err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(payload.Level), "silent")
+}
+
+// evaluateStopGateAction runs EventBeforeStop gates against snap, executing any
+// verdict sub-agent and recording stop-breaker telemetry. When it returns a non-nil
+// blockedAct, the caller either rejects a pending FinalDelivery tool call or appends
+// a standalone stop-block reminder message.
+func (e *Executor) evaluateStopGateAction(ctx context.Context, step int, snap *gates.RunSnapshot) (*gates.GateAction, core.Outcome, error) {
+	act, err := e.Gates.Evaluate(ctx, gates.EventBeforeStop, snap, e.EnvProbe)
 	if err != nil {
-		return false, core.Outcome{}, err
+		return nil, core.Outcome{}, err
 	}
 
 	if act.Type == gates.ActionSpawnSubAgent {
 		if e.SubAgentSpawn == nil || act.SubAgentSpec == nil {
-			return false, core.Outcome{}, nil
+			return nil, core.Outcome{}, nil
 		}
 		parentCallID := fmt.Sprintf("gate:%s:step-%d", act.GateName, step)
 		res, spawnErr := e.SubAgentSpawn.SpawnGateSubAgent(ctx, parentCallID, *act.SubAgentSpec)
 		e.Facts.SyncUsage(e.currentUsage(core.Usage{}))
 		if res.FatalErr != nil {
-			return false, core.Outcome{}, res.FatalErr
+			return nil, core.Outcome{}, res.FatalErr
 		}
 		meta := cloneMetadata(act.Metadata)
 		meta["subagent_id"] = res.SubagentID
@@ -368,7 +417,7 @@ func (e *Executor) handleBeforeStop(ctx context.Context, step int) (bool, core.O
 			auditAct := act
 			auditAct.Metadata = meta
 			e.emitGateAudit(ctx, step, gates.EventBeforeStop, auditAct)
-			return false, core.Outcome{}, nil
+			return nil, core.Outcome{}, nil
 		}
 
 		verdict := gates.ParseSubAgentVerdict(res.FinalText)
@@ -378,7 +427,7 @@ func (e *Executor) handleBeforeStop(ctx context.Context, step int) (bool, core.O
 			auditAct.Type = gates.ActionNoop
 			auditAct.Metadata = meta
 			e.emitGateAudit(ctx, step, gates.EventBeforeStop, auditAct)
-			return false, core.Outcome{}, nil
+			return nil, core.Outcome{}, nil
 		}
 
 		evidence := strings.TrimSpace(verdict.Evidence)
@@ -394,19 +443,19 @@ func (e *Executor) handleBeforeStop(ctx context.Context, step int) (bool, core.O
 			FailOnStopLimit: act.FailOnStopLimit,
 			Evidence:        evidence,
 			ReminderText: fmt.Sprintf(
-				"Independent verification returned %s: %s\nAddress the issue above, verify with an executable check, and then provide your final response.",
+				"Independent verification returned %s: %s\nApply a minimal, targeted fix for ONLY the blocking defects above (avoid rewriting working code or adding bloated harnesses), run one concise executable verification command exiting 0, and then provide your final response.",
 				verdict.Verdict, evidence,
 			),
 			Metadata: meta,
 		}
-		act = e.Gates.ApplyStopBreaker(blockAct, &snap, vHash)
+		act = e.Gates.ApplyStopBreaker(blockAct, snap, vHash)
 	}
 
 	switch act.Type {
 	case gates.ActionTerminate:
 		e.emitGateAudit(ctx, step, gates.EventBeforeStop, act)
 		out, terr := e.terminateOutcome(step+1, act)
-		return false, out, terr
+		return nil, out, terr
 
 	case gates.ActionBlockStop:
 		vHash := ""
@@ -420,20 +469,32 @@ func (e *Executor) handleBeforeStop(ctx context.Context, step int) (bool, core.O
 		}
 		e.Facts.RecordStopBlock(act.GateName, vHash, act.Evidence)
 		e.emitGateAudit(ctx, step, gates.EventBeforeStop, act)
-		// EventBeforeStop appends a standalone user reminder strictly after text-only assistant.
-		wrapped := fmt.Sprintf("<system-reminder source=%q>\n%s\n</system-reminder>", act.GateName, strings.TrimSpace(act.ReminderText))
-		if err := e.appendGateNotice(ctx, "gate_stop_block", act.GateName, wrapped, ""); err != nil {
-			return false, core.Outcome{}, err
-		}
-		return true, core.Outcome{}, nil
+		return &act, core.Outcome{}, nil
 
 	case gates.ActionNoop:
 		if act.Metadata != nil && act.Metadata["stop_limit_released"] == true {
 			e.emitGateAudit(ctx, step, gates.EventBeforeStop, act)
 		}
-		return false, core.Outcome{}, nil
+		return nil, core.Outcome{}, nil
 	}
 
+	return nil, core.Outcome{}, nil
+}
+
+func (e *Executor) handleBeforeStop(ctx context.Context, step int) (bool, core.Outcome, error) {
+	snap := e.Facts.Snapshot()
+	blockedAct, termOut, termErr := e.evaluateStopGateAction(ctx, step, &snap)
+	if termErr != nil {
+		return false, termOut, termErr
+	}
+	if blockedAct != nil {
+		// EventBeforeStop appends a standalone user reminder strictly after text-only assistant.
+		wrapped := fmt.Sprintf("<system-reminder source=%q>\n%s\n</system-reminder>", blockedAct.GateName, strings.TrimSpace(blockedAct.ReminderText))
+		if err := e.appendGateNotice(ctx, "gate_stop_block", blockedAct.GateName, wrapped, ""); err != nil {
+			return false, core.Outcome{}, err
+		}
+		return true, core.Outcome{}, nil
+	}
 	return false, core.Outcome{}, nil
 }
 

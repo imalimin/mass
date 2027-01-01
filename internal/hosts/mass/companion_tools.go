@@ -252,6 +252,7 @@ func (t *deliverUpdateTool) Spec() harness.ToolSpec {
 		Capabilities: harness.ToolCapabilities{
 			ReadOnly:        false,
 			SubagentAllowed: false,
+			FinalDelivery:   true,
 		},
 	}
 }

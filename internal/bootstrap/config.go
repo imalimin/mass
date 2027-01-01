@@ -77,6 +77,10 @@ type Config struct {
 			ReasoningPolicy        string `yaml:"reasoning_policy"`
 			MaxToolImages          int    `yaml:"max_tool_images"`
 		} `yaml:"context"`
+		Knowledge struct {
+			MemoryMaxBytes    int64 `yaml:"memory_max_bytes"`
+			KnowledgeMaxBytes int64 `yaml:"knowledge_max_bytes"`
+		} `yaml:"knowledge"`
 		Subagent struct {
 			MaxDepth         int `yaml:"max_depth"`
 			MaxSummaryTokens int `yaml:"max_summary_tokens"`
@@ -204,6 +208,8 @@ func ParseConfig(data []byte) (Config, error) {
 	c.Runtime.Context.EmergencyTargetPercent = run.DefaultEmergencyTargetPercent
 	c.Runtime.Context.ReasoningPolicy = run.DefaultReasoningPolicy
 	c.Runtime.Context.MaxToolImages = run.DefaultMaxToolImages
+	c.Runtime.Knowledge.MemoryMaxBytes = run.MaxCoreMemoryBytes
+	c.Runtime.Knowledge.KnowledgeMaxBytes = run.DefaultKnowledgeFileBytes
 	c.Runtime.Subagent.MaxDepth = 1
 	c.Runtime.Subagent.MaxSummaryTokens = run.DefaultSubagentMaxSummaryTokens
 	c.Tools.Output.ContextExcerptBytes = run.DefaultToolContextExcerptBytes
@@ -297,6 +303,12 @@ func (c Config) ValidateService() error {
 	}
 	if c.Runtime.Context.MaxToolImages < 0 {
 		return errors.New("runtime.context.max_tool_images must be >= 0")
+	}
+	if c.Runtime.Knowledge.MemoryMaxBytes < run.MinCoreMemoryBytes || c.Runtime.Knowledge.MemoryMaxBytes > run.MaxConfigurableCoreMemoryBytes {
+		return errors.New("runtime.knowledge.memory_max_bytes must be between 1024 and 65536")
+	}
+	if c.Runtime.Knowledge.KnowledgeMaxBytes < run.MinKnowledgeFileBytes || c.Runtime.Knowledge.KnowledgeMaxBytes > run.MaxKnowledgeFileBytes {
+		return errors.New("runtime.knowledge.knowledge_max_bytes must be between 4096 and 1048576")
 	}
 	if c.Runtime.Subagent.MaxDepth < 1 || c.Runtime.Subagent.MaxDepth > 5 {
 		return errors.New("runtime.subagent.max_depth must be between 1 and 5")

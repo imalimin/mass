@@ -84,6 +84,18 @@ func (d *Dispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) 
 			Complete:   true,
 			Data:       raw,
 		}
+	} else if preReject, rejected := core.RejectPreDelivery(ctx); rejected {
+		raw, _ := json.Marshal(map[string]string{
+			"blocked_by_gate": preReject.GateName,
+			"error_detail":    preReject.Detail,
+		})
+		result = core.ToolResult{
+			Status:     "failed",
+			Error:      "pre_delivery_verification_failed",
+			SideEffect: "none",
+			Complete:   true,
+			Data:       raw,
+		}
 	} else {
 		if d.Budget != nil {
 			if err := d.Budget.Reserve(ctx, call.ID, "tool", 0); err != nil {
@@ -151,7 +163,13 @@ func (d *Dispatcher) DispatchAndRecord(ctx context.Context, call core.ToolCall) 
 					Status:     "running",
 				})
 				startedAt := time.Now()
-				result, actionErr = handler.Execute(ctx, call, argsMap)
+				execCtx := core.WithToolExecScope(ctx, core.ToolExecScope{
+					SessionID:      d.SessionID,
+					RunID:          d.RunID,
+					SubagentID:     d.SubagentID,
+					SummaryThrough: core.ContextSummaryThrough(ctx),
+				})
+				result, actionErr = handler.Execute(execCtx, call, argsMap)
 				ms := time.Since(startedAt).Milliseconds()
 				elapsed = &ms
 			}

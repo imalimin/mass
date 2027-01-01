@@ -44,7 +44,11 @@ const (
 	KnowledgeDirEnv                 = "MASS_KNOWLEDGE_DIR"
 	KnowledgeMemoryFile             = "MEMORY.md"
 	KnowledgeNotesFile              = "KNOWLEDGE.md"
+	MinCoreMemoryBytes              = 1 << 10
 	MaxCoreMemoryBytes              = 8 << 10
+	MaxConfigurableCoreMemoryBytes  = 64 << 10
+	MinKnowledgeFileBytes           = 4 << 10
+	DefaultKnowledgeFileBytes       = 32 << 10
 	MaxKnowledgeFileBytes           = 1 << 20
 	DefaultSubagentMaxSummaryTokens = 4000
 	PlatformVersion                 = "mass-platform-v2"

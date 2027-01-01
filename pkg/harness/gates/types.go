@@ -60,10 +60,12 @@ type ChangeRecord struct {
 // Factual step fields (LastSourceEditStep, LastTestStep, LastVerifyStep) are 1-based;
 // 0 strictly means the event has never occurred in this run.
 type RunSnapshot struct {
-	Step                int
-	MaxSteps            int
-	MaxContextWindow    int64
-	OriginalInstruction string
+	Step                    int
+	MaxSteps                int
+	MaxContextWindow        int64
+	ContextCompactThreshold int64 // derived from agent max_input_tokens * emergency_target_percent (0 = fallback to SoftRatio * MaxContextWindow)
+	CanCompactContext       bool
+	OriginalInstruction     string
 
 	// Token accounting (MainOutputTokens excludes Gate Sub-agent spend to prevent self-triggering).
 	LastPromptTokens   int64
@@ -71,13 +73,15 @@ type RunSnapshot struct {
 	MainOutputTokens   int64
 	TotalOutputTokens  int64 // global output tokens including all sub-agents
 	MaxRunOutputTokens int64 // cumulative run output token hard cap (0 = disabled)
+	MaxRunTotalTokens  int64 // cumulative run total (input+output) token hard cap (0 = disabled)
 
 	// Per-step tool execution summary (populated for EventAfterStep).
-	LastCallID        string
-	StepTools         []ToolExecFact
-	StepHadError      bool
-	StepHadSourceEdit bool
-	LastStderrHash    string
+	LastCallID            string
+	StepTools             []ToolExecFact
+	StepHadError          bool
+	StepHadSourceEdit     bool
+	StepVerifiedAfterEdit bool
+	LastStderrHash        string
 
 	// Deterministic factual state maintained by FactTracker.
 	ReadOnlyStreak     int
@@ -103,6 +107,14 @@ type RunSnapshot struct {
 // via write_file, edit_file, or a source-writing shell command.
 func (s *RunSnapshot) HasSourceEdits() bool {
 	return s != nil && (len(s.EditedSourceFiles) > 0 || s.LastSourceEditStep > 0)
+}
+
+// TotalTokens returns cumulative input + output tokens recorded for the run.
+func (s *RunSnapshot) TotalTokens() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.TotalInputTokens + s.TotalOutputTokens
 }
 
 // ActionType enumerates the actions a Gate may request.

@@ -411,3 +411,133 @@ func TestDiffReviewGateAndPerGateStopBlocks(t *testing.T) {
 		t.Fatalf("expected ActionNoop after MaxReviews=1, got %+v err=%v", act, err)
 	}
 }
+
+func TestCommandClassificationFixesHeredocStderrAndDataRedirects(t *testing.T) {
+	// 1. Read-only inline python heredoc containing `>` and `->` must NOT be classified as source write.
+	heredocCalc := "python3 - <<'EOF'\nfor k, v in {'a': 1}.items():\n    if v>0: print(f'{k} -> {v}')\nEOF"
+	if got := classifyCommand(heredocCalc); got == cmdKindSourceWrite {
+		t.Fatalf("inline heredoc calculation misclassified as cmdKindSourceWrite")
+	}
+
+	// 2. Real emitters writing code, no-extension scripts, or project configs MUST be classified as cmdKindSourceWrite.
+	for _, writeCmd := range []string{
+		"cat <<'EOF' > app.py\nprint('hello')\nEOF",
+		"cat <<'EOF' > bin/mytool\n#!/bin/sh\necho hi\nEOF",
+		`jq '.version="2.0.0"' pkg.tmp > package.json`,
+	} {
+		if got := classifyCommand(writeCmd); got != cmdKindSourceWrite {
+			t.Fatalf("expected %q to be cmdKindSourceWrite, got %v", writeCmd, got)
+		}
+	}
+
+	// 3. Program execution capturing stderr (2>e1) or stdout (even without extension or via tee) is cmdKindOtherExec, NOT cmdKindSourceWrite.
+	for _, execCmd := range []string{
+		`cd "$PWD" && python3 qtr_work/qtr_calc.py "$D" >/dev/null 2>qtr_work/e1 && python3 qtr_work/qtr_verify.py "$D" > qtr_work/verify_report`,
+		`python3 fosun.py assets --account 990000000187 --currency USD > idle0200/assets_usd.json`,
+		"python3 - <<'PY' | tee shared/snapshots/attribution.json\nprint('{}')\nPY",
+	} {
+		if got := classifyCommand(execCmd); got != cmdKindOtherExec {
+			t.Fatalf("expected %q to be cmdKindOtherExec, got %v", execCmd, got)
+		}
+	}
+
+	// 4. Compound sequential clauses: `sed -i ... && pytest` records BOTH source edit AND post-edit verification.
+	ft := NewFactTracker(20, 128_000, 200_000, "edit and test in one compound command")
+	ft.OnStepToolsCompleted(0, []ToolExecFact{
+		{CallID: "c1", ToolName: core.CommandTool, Status: "completed", Args: map[string]any{"command": "sed -i 's/old/new/' app.py && pytest"}, ExitCode: intPtr(0)},
+	}, core.Usage{})
+	snap := ft.Snapshot()
+	if !snap.HasSourceEdits() || !snap.StepVerifiedAfterEdit || snap.LastTestStep != 1 || snap.LastVerifyStep != 1 {
+		t.Fatalf("expected compound sed+pytest to record source edit AND verified state, got %+v", snap)
+	}
+	rbg := NewRedBeforeGreenGate(6)
+	if act, err := rbg.Evaluate(context.Background(), EventBeforeStop, &snap, nil); err != nil || act.Type != ActionNoop {
+		t.Fatalf("expected RedBeforeGreenGate ActionNoop after sed && pytest exit 0, got %+v err=%v", act, err)
+	}
+
+	// 5. Reverse order: `pytest && sed -i ...` leaves trailing edit UNVERIFIED so RedBeforeGreenGate blocks stop!
+	ftUnverified := NewFactTracker(20, 128_000, 200_000, "test then trailing edit")
+	ftUnverified.OnStepToolsCompleted(0, []ToolExecFact{
+		{CallID: "c1", ToolName: core.CommandTool, Status: "completed", Args: map[string]any{"command": "pytest && sed -i 's/old/new/' app.py"}, ExitCode: intPtr(0)},
+	}, core.Usage{})
+	snapUnverified := ftUnverified.Snapshot()
+	if !snapUnverified.HasSourceEdits() || snapUnverified.StepVerifiedAfterEdit {
+		t.Fatalf("expected trailing sed after pytest to remain unverified, got %+v", snapUnverified)
+	}
+	if act, err := rbg.Evaluate(context.Background(), EventBeforeStop, &snapUnverified, nil); err != nil || act.Type != ActionBlockStop {
+		t.Fatalf("expected RedBeforeGreenGate ActionBlockStop for trailing edit after pytest, got %+v err=%v", act, err)
+	}
+}
+
+func TestFullPrecisionDiffReviewAndContextWatermark(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. BudgetWindDownGate fires a one-shot context_watermark notice using the agent-aligned
+	// ContextCompactThreshold (e.g. EmergencyTargetPercent of MaxInputTokens), without consuming
+	// the 80% execution budget wind-down.
+	windDown := NewBudgetWindDownGate(0.80)
+	// Below threshold -> ActionNoop.
+	act, err := windDown.Evaluate(ctx, EventAfterStep, &RunSnapshot{
+		Step:                    4,
+		MaxSteps:                200,
+		MaxContextWindow:        100_000,
+		ContextCompactThreshold: 80_000,
+		LastPromptTokens:        75_000,
+		CanCompactContext:       true,
+		TotalOutputTokens:       10_000,
+		MaxRunOutputTokens:      200_000,
+	}, nil)
+	if err != nil || act.Type != ActionNoop {
+		t.Fatalf("expected ActionNoop below ContextCompactThreshold, got %+v err=%v", act, err)
+	}
+	// At/above agent threshold -> fires context_watermark immediately regardless of step count.
+	act, err = windDown.Evaluate(ctx, EventAfterStep, &RunSnapshot{
+		Step:                    5,
+		MaxSteps:                200,
+		MaxContextWindow:        100_000,
+		ContextCompactThreshold: 80_000,
+		LastPromptTokens:        82_000,
+		CanCompactContext:       true,
+		TotalOutputTokens:       10_000,
+		MaxRunOutputTokens:      200_000,
+	}, nil)
+	if err != nil || act.Type != ActionInjectReminder || act.Metadata["reason"] != "context_watermark" {
+		t.Fatalf("expected context_watermark reminder at ContextCompactThreshold, got %+v err=%v", act, err)
+	}
+	// Subsequent step at 80% step budget STILL fires execution wind-down.
+	act, err = windDown.Evaluate(ctx, EventAfterStep, &RunSnapshot{
+		Step:                    160,
+		MaxSteps:                200,
+		MaxContextWindow:        100_000,
+		ContextCompactThreshold: 80_000,
+		LastPromptTokens:        85_000,
+		CanCompactContext:       true,
+		TotalOutputTokens:       20_000,
+		MaxRunOutputTokens:      200_000,
+	}, nil)
+	if err != nil || act.Type != ActionInjectReminder || act.Metadata["reason"] != "steps" {
+		t.Fatalf("expected execution budget wind-down to remain independent, got %+v err=%v", act, err)
+	}
+
+	// 2. DiffReviewGate preserves full 14-step / 20K output precision, NEVER skips review due to high token spend,
+	// and generically excludes external $VAR/... virtual mounts from ReadFiles.
+	cfg := DefaultConfig()
+	if cfg.DiffReview.SubAgentMaxSteps != 14 || cfg.DiffReview.SubAgentMaxOutput != 20_000 {
+		t.Fatalf("expected full-precision DiffReview defaults (14 / 20000), got %+v", cfg.DiffReview)
+	}
+	diffGate := NewDiffReviewGate(cfg)
+	act, err = diffGate.Evaluate(ctx, EventBeforeStop, &RunSnapshot{
+		Step:               30,
+		EditedSourceFiles:  []string{"calc.py"},
+		LastSourceEditStep: 25,
+		ReadFiles:          []string{"$EXTERNAL_NOTES_DIR/NOTES.md", "calc.py"},
+		TotalInputTokens:   2_500_000,
+		TotalOutputTokens:  60_000,
+	}, nil)
+	if err != nil || act.Type != ActionSpawnSubAgent || act.SubAgentSpec == nil {
+		t.Fatalf("expected DiffReviewGate to always review even at high token spend, got %+v err=%v", act, err)
+	}
+	if strings.Contains(act.SubAgentSpec.Prompt, "NOTES.md") || !strings.Contains(act.SubAgentSpec.Prompt, "calc.py") {
+		t.Fatalf("expected external mount path excluded while workspace file retained, got:\n%s", act.SubAgentSpec.Prompt)
+	}
+}

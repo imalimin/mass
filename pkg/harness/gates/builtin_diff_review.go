@@ -85,11 +85,12 @@ func (g *DiffReviewGate) Evaluate(_ context.Context, _ EventType, snap *RunSnaps
 			Mode: SubAgentVerdict,
 			Role: "independent_diff_reviewer",
 			SystemPrompt: "You are an independent, read-only code reviewer operating in a fresh context window. " +
-				"Review the recorded source changes directly against the original task instruction. Focus strictly on: " +
-				"(1) whether the changes directly address the root cause of the requirement rather than a workaround or unintended refactor; " +
-				"(2) unhandled boundary conditions in modified code and surrounding callers (null/empty values, -1/out-of-bounds indices, state mismatches, truncation, error handling); " +
-				"(3) whether verification genuinely exercised the core behavior. " +
-				"For newly created, overwritten, truncated, or shell-modified files, actively use read_file and grep to inspect the full implementation before deciding. " +
+				"Review the recorded source changes directly against the original task instruction. Focus strictly on blocking defects: " +
+				"(1) whether the changes directly address the root cause of the requirement rather than a dead stub, workaround, or unintended refactor; " +
+				"(2) real bugs or unhandled boundary conditions in modified code and surrounding callers (null/empty values, -1/out-of-bounds indices, state mismatches, truncation, error handling); " +
+				"(3) whether verification genuinely exercised the core behavior and outputs on disk match the latest code. " +
+				"Work efficiently: start from the embedded Recorded Source Changes; when modified files are truncated or surrounding callers need inspection, batch your read_file and grep calls in parallel in a single turn; " +
+				"avoid full-reading large runtime data dumps or external notes. Return FAIL only for genuine blocking defects, never for minor style nitpicks. " +
 				`Respond strictly with a single JSON object: {"verdict": "PASS" | "FAIL", "evidence": "<concise factual justification with file paths and line numbers>"}.`,
 			Prompt:             prompt,
 			MaxSteps:           g.subAgentMaxSteps,
@@ -118,8 +119,8 @@ func buildDiffReviewPrompt(snap *RunSnapshot) string {
 	if len(snap.EditedSourceFiles) > 0 {
 		fmt.Fprintf(&b, "\n## Modified Source Files\n- %s\n", strings.Join(snap.EditedSourceFiles, "\n- "))
 	}
-	if len(snap.ReadFiles) > 0 {
-		fmt.Fprintf(&b, "\n## Files Inspected by Main Agent\n- %s\n", strings.Join(snap.ReadFiles, "\n- "))
+	if sourceReads := filterWorkspaceSourceReads(snap.ReadFiles); len(sourceReads) > 0 {
+		fmt.Fprintf(&b, "\n## Files Inspected by Main Agent\n- %s\n", strings.Join(sourceReads, "\n- "))
 	}
 	if formatted := formatChangeLog(snap.ChangeLog, maxEmbeddedDiffBytes); formatted != "" {
 		fmt.Fprintf(&b, "\n## Recorded Source Changes\n%s\n", formatted)
@@ -127,8 +128,19 @@ func buildDiffReviewPrompt(snap *RunSnapshot) string {
 	if snap.LastVerifyStep > 0 && snap.LastVerifyExitCode != nil {
 		fmt.Fprintf(&b, "\n## Latest Verification Status\nstep=%d exit_code=%d\n", snap.LastVerifyStep, *snap.LastVerifyExitCode)
 	}
-	b.WriteString("\nUse read_file/grep to inspect modified or newly created files as needed, then output strictly {\"verdict\":\"PASS\"|\"FAIL\",\"evidence\":\"...\"}.")
+	b.WriteString("\nUse read_file/grep in parallel to inspect modified or caller files as needed, then output strictly {\"verdict\":\"PASS\"|\"FAIL\",\"evidence\":\"...\"}.")
 	return b.String()
+}
+
+func filterWorkspaceSourceReads(paths []string) []string {
+	var out []string
+	for _, p := range paths {
+		if isExternalMountPath(p) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 func formatChangeLog(records []ChangeRecord, budget int) string {

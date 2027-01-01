@@ -20,6 +20,7 @@ type Config struct {
 
 	Budget struct {
 		MaxRunOutputTokens int64
+		MaxRunTotalTokens  int64
 		SoftRatio          float64
 	}
 

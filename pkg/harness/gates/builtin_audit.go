@@ -133,8 +133,8 @@ func buildAuditPrompt(snap *RunSnapshot, reason string) string {
 		}
 		fmt.Fprintf(&b, "\n## Original Task Instruction\n%s\n", instr)
 	}
-	if len(snap.ReadFiles) > 0 {
-		fmt.Fprintf(&b, "\n## Files Inspected by Main Agent\n- %s\n", strings.Join(snap.ReadFiles, "\n- "))
+	if sourceReads := filterWorkspaceSourceReads(snap.ReadFiles); len(sourceReads) > 0 {
+		fmt.Fprintf(&b, "\n## Files Inspected by Main Agent\n- %s\n", strings.Join(sourceReads, "\n- "))
 	}
 	if len(snap.EditedSourceFiles) > 0 {
 		fmt.Fprintf(&b, "\n## Modified Source Files\n- %s\n", strings.Join(snap.EditedSourceFiles, "\n- "))

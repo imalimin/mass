@@ -507,3 +507,49 @@ func TestNotificationsEmailConfigValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestKnowledgeQuotaConfiguration(t *testing.T) {
+	data := fixtureConfigYAML(t)
+	base, err := ParseConfig(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base.Runtime.Knowledge.MemoryMaxBytes != 8192 || base.Runtime.Knowledge.KnowledgeMaxBytes != 32768 {
+		t.Fatalf("unexpected default runtime.knowledge: %+v", base.Runtime.Knowledge)
+	}
+	if err := base.ValidateService(); err != nil {
+		t.Fatalf("base config validation failed: %v", err)
+	}
+	// Omitting runtime.knowledge preserves defaults.
+	omitted := strings.Replace(string(data), "  knowledge:\n    memory_max_bytes: 8192 # Max size of $MASS_KNOWLEDGE_DIR/MEMORY.md (default 8 KiB; 1024..65536).\n    knowledge_max_bytes: 32768 # Max size of $MASS_KNOWLEDGE_DIR/KNOWLEDGE.md (default 32 KiB; 4096..1048576).\n", "", 1)
+	parsed, err := ParseConfig([]byte(omitted))
+	if err != nil || parsed.Runtime.Knowledge.MemoryMaxBytes != 8192 || parsed.Runtime.Knowledge.KnowledgeMaxBytes != 32768 {
+		t.Fatalf("omitted runtime.knowledge = %+v, err = %v", parsed.Runtime.Knowledge, err)
+	}
+	for _, tc := range []struct {
+		name string
+		mut  func(*Config)
+		ok   bool
+	}{
+		{"custom_valid", func(c *Config) {
+			c.Runtime.Knowledge.MemoryMaxBytes = 16384
+			c.Runtime.Knowledge.KnowledgeMaxBytes = 65536
+		}, true},
+		{"memory_too_small", func(c *Config) { c.Runtime.Knowledge.MemoryMaxBytes = 512 }, false},
+		{"memory_too_large", func(c *Config) { c.Runtime.Knowledge.MemoryMaxBytes = 128 << 10 }, false},
+		{"knowledge_too_small", func(c *Config) { c.Runtime.Knowledge.KnowledgeMaxBytes = 2048 }, false},
+		{"knowledge_too_large", func(c *Config) { c.Runtime.Knowledge.KnowledgeMaxBytes = (1 << 20) + 1 }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			tc.mut(&c)
+			err := c.ValidateService()
+			if tc.ok && err != nil {
+				t.Fatalf("rejected valid config %s: %v", tc.name, err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatalf("accepted invalid config %s", tc.name)
+			}
+		})
+	}
+}

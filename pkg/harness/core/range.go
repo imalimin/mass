@@ -6,13 +6,23 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"io"
+	"strings"
 	"unicode/utf8"
 )
 
 const (
 	// DefaultPreviewBytes is the standard upper bound for a single file preview or range read.
 	DefaultPreviewBytes = 64 << 10
+	// DefaultUnrangedReadBytes caps read_file previews when no explicit range is provided.
+	DefaultUnrangedReadBytes = 6 << 10
+	// DefaultOutlineMaxEntries caps the number of Markdown headings returned in an automatic outline.
+	DefaultOutlineMaxEntries = 60
+	// DefaultOutlineMaxBytes caps total bytes of Markdown outline entries returned on truncated reads.
+	DefaultOutlineMaxBytes = 2048
+	// DefaultOutlineMaxScanBytes caps the file size eligible for full-file outline scanning in stop-early hosts.
+	DefaultOutlineMaxScanBytes = 2 << 20
 	// DefaultMaxLineSpan is the default maximum line span (EndLine - StartLine) allowed in a single line-range read.
 	DefaultMaxLineSpan = 1000
 	// DefaultRangeScanBytes caps how many bytes a stop-early range read may scan when searching for a start line.
@@ -98,24 +108,29 @@ type RangeOptions struct {
 	StopEarly bool
 	// MaxScanBytes limits total bytes scanned when StopEarly is true (0 uses DefaultRangeScanBytes when StopEarly).
 	MaxScanBytes int64
+	// IncludeMarkdownOutline extracts a compact Markdown heading outline (levels 1-3 with 1-based line numbers)
+	// when the returned slice is truncated.
+	IncludeMarkdownOutline bool
 }
 
 // RangeResult holds the bounded slice and metadata produced by ReadRangeFromReader or ReadRangeBytes.
 type RangeResult struct {
-	Content    string
-	Encoding   string // "utf-8" or "base64"
-	Offset     int64
-	Length     int64
-	Size       int64
-	SHA256     string
-	Truncated  bool
-	Complete   bool
-	IsText     bool
-	TotalLines int
-	HasNext    bool
-	NextOffset int64
-	StartLine  int
-	EndLine    int
+	Content          string
+	Encoding         string // "utf-8" or "base64"
+	Offset           int64
+	Length           int64
+	Size             int64
+	SHA256           string
+	Truncated        bool
+	Complete         bool
+	IsText           bool
+	TotalLines       int
+	HasNext          bool
+	NextOffset       int64
+	StartLine        int
+	EndLine          int
+	Outline          []string
+	OutlineTruncated bool
 }
 
 // ToMap formats RangeResult into the canonical MASS range payload map.
@@ -136,6 +151,12 @@ func (r RangeResult) ToMap() map[string]any {
 	}
 	if r.HasNext {
 		out["next_offset"] = r.NextOffset
+	}
+	if len(r.Outline) > 0 {
+		out["outline"] = r.Outline
+		if r.OutlineTruncated {
+			out["outline_truncated"] = true
+		}
 	}
 	return out
 }
@@ -215,6 +236,10 @@ func ReadRangeFromReader(ctx context.Context, src io.Reader, size int64, r *Rang
 	newlines := 0
 	var lastByte byte
 	var totalRead int64
+	var outline *markdownOutlineCollector
+	if opts.IncludeMarkdownOutline {
+		outline = newMarkdownOutlineCollector(DefaultOutlineMaxEntries, DefaultOutlineMaxBytes)
+	}
 
 	line := 1
 	actualEndLine := 0
@@ -251,6 +276,9 @@ func ReadRangeFromReader(ctx context.Context, src io.Reader, size int64, r *Rang
 			utf8Check.Write(chunk)
 			if !hasNUL && bytes.IndexByte(chunk, 0) >= 0 {
 				hasNUL = true
+			}
+			if outline != nil && !hasNUL {
+				outline.Write(chunk)
 			}
 			newlines += bytes.Count(chunk, []byte{'\n'})
 			lastByte = chunk[n-1]
@@ -416,6 +444,13 @@ func ReadRangeFromReader(ctx context.Context, src io.Reader, size int64, r *Rang
 		res.HasNext = true
 		res.NextOffset = end
 	}
+	if outline != nil && text && !hasNUL && !complete {
+		entries, outTrunc := outline.Finish()
+		if len(entries) > 0 {
+			res.Outline = entries
+			res.OutlineTruncated = outTrunc
+		}
+	}
 	return res, nil
 }
 
@@ -539,6 +574,13 @@ func ReadRangeBytes(raw []byte, r *Range, opts RangeOptions) (RangeResult, error
 		res.HasNext = true
 		res.NextOffset = end
 	}
+	if opts.IncludeMarkdownOutline && text && bytes.IndexByte(raw, 0) < 0 && !complete {
+		entries, outTrunc := ExtractMarkdownOutline(raw, DefaultOutlineMaxEntries, DefaultOutlineMaxBytes)
+		if len(entries) > 0 {
+			res.Outline = entries
+			res.OutlineTruncated = outTrunc
+		}
+	}
 	return res, nil
 }
 
@@ -551,4 +593,161 @@ func countTextLines(raw []byte) int {
 		n++
 	}
 	return n
+}
+
+// IsMarkdownPath reports whether p points to a Markdown document (.md / .markdown).
+func IsMarkdownPath(p string) bool {
+	trimmed := strings.TrimSpace(p)
+	lower := strings.ToLower(trimmed)
+	return strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".markdown")
+}
+
+// ExtractMarkdownOutline extracts ATX Markdown headings (levels 1-3) with 1-based
+// line numbers while ignoring headings inside fenced code blocks.
+func ExtractMarkdownOutline(raw []byte, maxEntries, maxBytes int) ([]string, bool) {
+	c := newMarkdownOutlineCollector(maxEntries, maxBytes)
+	c.Write(raw)
+	return c.Finish()
+}
+
+type markdownOutlineCollector struct {
+	maxEntries int
+	maxBytes   int
+	lineNum    int
+	inFence    bool
+	fenceChar  byte
+	fenceLen   int
+	lineBuf    []byte
+	lineFull   bool
+	entries    []string
+	usedBytes  int
+	truncated  bool
+	finished   bool
+}
+
+func newMarkdownOutlineCollector(maxEntries, maxBytes int) *markdownOutlineCollector {
+	if maxEntries <= 0 {
+		maxEntries = DefaultOutlineMaxEntries
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultOutlineMaxBytes
+	}
+	return &markdownOutlineCollector{
+		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
+		lineNum:    1,
+		lineBuf:    make([]byte, 0, 256),
+	}
+}
+
+func (c *markdownOutlineCollector) Write(chunk []byte) {
+	if c.truncated || len(chunk) == 0 {
+		return
+	}
+	const maxLineCapture = 256
+	for len(chunk) > 0 {
+		idx := bytes.IndexByte(chunk, '\n')
+		var seg []byte
+		if idx >= 0 {
+			seg = chunk[:idx]
+			chunk = chunk[idx+1:]
+		} else {
+			seg = chunk
+			chunk = nil
+		}
+		if !c.lineFull && len(seg) > 0 {
+			rem := maxLineCapture - len(c.lineBuf)
+			if len(seg) >= rem {
+				c.lineBuf = append(c.lineBuf, seg[:rem]...)
+				c.lineFull = true
+			} else {
+				c.lineBuf = append(c.lineBuf, seg...)
+			}
+		}
+		if idx >= 0 {
+			c.processLine(c.lineBuf)
+			c.lineBuf = c.lineBuf[:0]
+			c.lineFull = false
+			c.lineNum++
+			if c.truncated {
+				return
+			}
+		}
+	}
+}
+
+func (c *markdownOutlineCollector) Finish() ([]string, bool) {
+	if !c.finished {
+		c.finished = true
+		if !c.truncated && len(c.lineBuf) > 0 {
+			c.processLine(c.lineBuf)
+			c.lineBuf = c.lineBuf[:0]
+		}
+	}
+	return c.entries, c.truncated
+}
+
+func (c *markdownOutlineCollector) processLine(raw []byte) {
+	line := strings.TrimSuffix(string(raw), "\r")
+	// Count up to 3 leading spaces per CommonMark.
+	spaces := 0
+	for spaces < len(line) && spaces < 4 && line[spaces] == ' ' {
+		spaces++
+	}
+	if spaces >= 4 {
+		return
+	}
+	rest := line[spaces:]
+	if len(rest) >= 3 && (rest[0] == '`' || rest[0] == '~') {
+		ch := rest[0]
+		n := 0
+		for n < len(rest) && rest[n] == ch {
+			n++
+		}
+		if n >= 3 {
+			if !c.inFence {
+				if ch == '`' && strings.ContainsRune(rest[n:], '`') {
+					// Backtick info strings cannot contain backticks.
+				} else {
+					c.inFence = true
+					c.fenceChar = ch
+					c.fenceLen = n
+					return
+				}
+			} else if ch == c.fenceChar && n >= c.fenceLen && strings.TrimSpace(rest[n:]) == "" {
+				c.inFence = false
+				c.fenceChar = 0
+				c.fenceLen = 0
+				return
+			}
+		}
+	}
+	if c.inFence || len(rest) < 2 || rest[0] != '#' {
+		return
+	}
+	hashes := 0
+	for hashes < len(rest) && hashes < 4 && rest[hashes] == '#' {
+		hashes++
+	}
+	if hashes < 1 || hashes > 3 || hashes >= len(rest) || (rest[hashes] != ' ' && rest[hashes] != '\t') {
+		return
+	}
+	title := strings.TrimSpace(rest[hashes:])
+	// Strip optional closing ATX hashes preceded by whitespace.
+	if trimmed := strings.TrimRight(title, "#"); len(trimmed) < len(title) && (trimmed == "" || trimmed[len(trimmed)-1] == ' ' || trimmed[len(trimmed)-1] == '\t') {
+		title = strings.TrimSpace(trimmed)
+	}
+	if title == "" {
+		return
+	}
+	if len(title) > 120 {
+		title = TruncateUTF8Prefix(title, 120) + "…"
+	}
+	entry := fmt.Sprintf("L%d: %s %s", c.lineNum, rest[:hashes], title)
+	if len(c.entries) >= c.maxEntries || (len(c.entries) > 0 && c.usedBytes+len(entry)+4 > c.maxBytes) {
+		c.truncated = true
+		return
+	}
+	c.entries = append(c.entries, entry)
+	c.usedBytes += len(entry) + 4
 }

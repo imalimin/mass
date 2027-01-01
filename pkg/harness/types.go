@@ -22,6 +22,8 @@ const (
 	DefaultSubagentMaxOutputTokens  = core.DefaultSubagentMaxOutputTokens
 	DefaultEmergencyTargetPercent   = core.DefaultEmergencyTargetPercent
 	DefaultPreviewBytes             = core.DefaultPreviewBytes
+	DefaultUnrangedReadBytes        = core.DefaultUnrangedReadBytes
+	DefaultOutlineMaxScanBytes      = core.DefaultOutlineMaxScanBytes
 	DefaultCgroupMemoryRatio        = core.DefaultCgroupMemoryRatio
 	DefaultBenchMemoryLimitBytes    = core.DefaultBenchMemoryLimitBytes
 
@@ -179,6 +181,8 @@ var (
 	ReadRegularFileBounded      = core.ReadRegularFileBounded
 	ReadRangeFromReader         = core.ReadRangeFromReader
 	ReadRangeBytes              = core.ReadRangeBytes
+	IsMarkdownPath              = core.IsMarkdownPath
+	ExtractMarkdownOutline      = core.ExtractMarkdownOutline
 	StreamGrepReader            = core.StreamGrepReader
 	TruncateUTF8Line            = core.TruncateUTF8Line
 	ApplyMemoryLimit            = core.ApplyMemoryLimit

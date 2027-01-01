@@ -63,7 +63,8 @@ func (g *RedBeforeGreenGate) Evaluate(_ context.Context, event EventType, snap *
 
 	case EventBeforeStop:
 		if snap.LastSourceEditStep > 0 {
-			unverified := snap.LastVerifyStep <= snap.LastSourceEditStep
+			unverified := snap.LastVerifyStep < snap.LastSourceEditStep ||
+				(snap.LastVerifyStep == snap.LastSourceEditStep && !snap.StepVerifiedAfterEdit)
 			failedOrIncomplete := snap.LastVerifyExitCode == nil || *snap.LastVerifyExitCode != 0
 			if unverified || failedOrIncomplete {
 				filesLabel := strings.Join(snap.EditedSourceFiles, ", ")

@@ -267,3 +267,104 @@ func TestKnowledgeStoreConcurrentImplicitCASGlobAndGrep(t *testing.T) {
 		t.Fatalf("expected file_not_found ToolError with detail for missing MEMORY.md, got %v", err)
 	}
 }
+
+func TestKnowledgeQuotaConfigurableTipsLegacyShrinkAndOutline(t *testing.T) {
+	ctx := context.Background()
+	spaceID := "sp22222222222222"
+	sessionID := "ss22222222222222"
+	blobs := newMemKnowledgeBlobs()
+	ks := &KnowledgeStore{
+		Blobs:             blobs,
+		MemoryMaxBytes:    2048,
+		KnowledgeMaxBytes: 8192,
+	}
+	snap := run.Snapshot{ID: "rn22222222222222", SpaceID: spaceID, SessionID: sessionID, SessionKind: run.SessionKindStandard}
+	fs := &FileService{Knowledge: ks, ReadPreviewBytes: 16384, Check: func(context.Context, run.Snapshot) error { return nil }}
+
+	// 1. MEMORY.md write exceeding configured 2048-byte limit fails with actionable tips.
+	_, err := fs.Write(ctx, snap, WriteFileInput{
+		Path:    "$MASS_KNOWLEDGE_DIR/MEMORY.md",
+		Content: strings.Repeat("m", 2100),
+	})
+	var te *run.ToolError
+	if !errors.As(err, &te) || te.Code != "knowledge_quota_exceeded" || !strings.Contains(te.Detail, "Tips:") || !strings.Contains(te.Detail, "KNOWLEDGE.md") {
+		t.Fatalf("expected MEMORY.md knowledge_quota_exceeded with tips, got %v", err)
+	}
+
+	// 2. MEMORY.md edit pushing size over configured limit also returns tips.
+	if _, err := fs.Write(ctx, snap, WriteFileInput{
+		Path:    "$MASS_KNOWLEDGE_DIR/MEMORY.md",
+		Content: "## Prefs\n" + strings.Repeat("x", 1600) + "\nEND\n",
+	}); err != nil {
+		t.Fatalf("initial MEMORY.md write: %v", err)
+	}
+	_, err = fs.Edit(ctx, snap, EditInput{
+		Path:  "$MASS_KNOWLEDGE_DIR/MEMORY.md",
+		Edits: []Edit{{Old: "END", New: strings.Repeat("y", 600)}},
+	})
+	if !errors.As(err, &te) || te.Code != "knowledge_quota_exceeded" || !strings.Contains(te.Detail, "Tips:") {
+		t.Fatalf("expected MEMORY.md edit knowledge_quota_exceeded with tips, got %v", err)
+	}
+
+	// 3. Seed a legacy oversized KNOWLEDGE.md (12 KiB > 8 KiB configured limit) directly in TOS.
+	var legacy strings.Builder
+	legacy.WriteString("# Knowledge Index\n\n## Section One\n")
+	legacy.WriteString(strings.Repeat("legacy detail line 0123456789\n", 260)) // ~7.8 KiB
+	legacy.WriteString("\n## Old Bulk Log\nOLD_BLOCK_START\n")
+	legacy.WriteString(strings.Repeat("stale log entry 0123456789\n", 180)) // ~4.8 KiB
+	legacy.WriteString("OLD_BLOCK_END\n## Tail\nTAIL_MARKER\n")
+	legacyKey := ks.Key(spaceID, sessionID, run.KnowledgeNotesFile)
+	blobs.objects[legacyKey] = []byte(legacy.String())
+
+	// 4. Legacy oversized KNOWLEDGE.md remains readable, capped at 6 KiB on unranged read, with Markdown outline.
+	readRes, err := fs.Read(ctx, snap, ReadFileInput{Path: "$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md"})
+	if err != nil {
+		t.Fatalf("read legacy oversized KNOWLEDGE.md failed: %v", err)
+	}
+	var readPayload struct {
+		Content   string   `json:"content"`
+		Truncated bool     `json:"truncated"`
+		Outline   []string `json:"outline"`
+	}
+	if err := json.Unmarshal(readRes.Data, &readPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !readPayload.Truncated || len(readPayload.Content) > 6<<10 {
+		t.Fatalf("expected unranged KNOWLEDGE.md read capped at 6 KiB, truncated=%v len=%d", readPayload.Truncated, len(readPayload.Content))
+	}
+	joinedOutline := strings.Join(readPayload.Outline, "\n")
+	if !strings.Contains(joinedOutline, "## Section One") || !strings.Contains(joinedOutline, "## Old Bulk Log") || !strings.Contains(joinedOutline, "## Tail") {
+		t.Fatalf("expected full markdown outline in truncated KNOWLEDGE.md read, got %v", readPayload.Outline)
+	}
+
+	// 5. Growing legacy oversized KNOWLEDGE.md fails with tips + shrink-allowed note.
+	_, err = fs.Edit(ctx, snap, EditInput{
+		Path:  "$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md",
+		Edits: []Edit{{Old: "TAIL_MARKER", New: "TAIL_MARKER\n" + strings.Repeat("extra", 200)}},
+	})
+	if !errors.As(err, &te) || te.Code != "knowledge_quota_exceeded" || !strings.Contains(te.Detail, "Tips:") || !strings.Contains(te.Detail, "strictly reduce") {
+		t.Fatalf("expected KNOWLEDGE.md quota error with tips + shrink note, got %v", err)
+	}
+
+	// 6. Multi-edit batch whose net effect shrinks (even if bottom edit adds bytes and top edit deletes more) succeeds!
+	oldBulk := "OLD_BLOCK_START\n" + strings.Repeat("stale log entry 0123456789\n", 180) + "OLD_BLOCK_END"
+	editRes, err := fs.Edit(ctx, snap, EditInput{
+		Path: "$MASS_KNOWLEDGE_DIR/KNOWLEDGE.md",
+		Edits: []Edit{
+			{Old: oldBulk, New: "archived to shared/log.md"},
+			{Old: "TAIL_MARKER", New: "TAIL_MARKER_UPDATED\n" + strings.Repeat("z", 100)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("net-shrinking multi-edit on oversized KNOWLEDGE.md failed: %v", err)
+	}
+	var editPayload struct {
+		Size        int64  `json:"size"`
+		LimitBytes  int64  `json:"limit_bytes"`
+		SizeWarning string `json:"size_warning"`
+	}
+	_ = json.Unmarshal(editRes.Data, &editPayload)
+	if editPayload.LimitBytes != 8192 || editPayload.Size > 8192 || editPayload.SizeWarning == "" {
+		t.Fatalf("expected size <= 8192 with >=75%% size_warning, got %+v", editPayload)
+	}
+}
