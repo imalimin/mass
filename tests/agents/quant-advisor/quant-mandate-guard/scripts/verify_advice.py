@@ -20,6 +20,15 @@ MARKET_CURRENCY = {
     "sz": "CNH",
 }
 
+MARKET_PRODUCT_TYPE = {
+    "hk": 5,
+    "us": 6,
+    "sh": 7,
+    "sz": 7,
+}
+
+VALID_TIME_IN_FORCE = {0, 2, 4}
+
 LIMIT_ORDER_TYPES = {1, 3, 4, 5, 6, 31, 32}
 VALID_ORDER_TYPES = {1, 2, 3, 4, 5, 6, 9, 31, 32, 33, 35}
 
@@ -217,8 +226,12 @@ def validate_proposal(
     mandate = proposal.get("mandate") or {}
     allowed_markets = {str(m).strip().lower() for m in mandate.get("allowed_markets", ["hk", "us"])}
     allow_options = bool(mandate.get("allow_options", False))
-    max_single_weight = to_decimal(mandate.get("max_single_weight_pct", 20.0)) or Decimal("20")
-    min_cash_weight = to_decimal(mandate.get("min_cash_weight_pct", 15.0)) or Decimal("15")
+    max_single_weight = to_decimal(mandate.get("max_single_weight_pct"))
+    if max_single_weight is None:
+        max_single_weight = Decimal("20")
+    min_cash_weight = to_decimal(mandate.get("min_cash_weight_pct"))
+    if min_cash_weight is None:
+        min_cash_weight = Decimal("15")
     blacklist = {str(b).strip().lower() for b in mandate.get("blacklist", []) if str(b).strip()}
 
     orders = proposal.get("orders")
@@ -267,7 +280,10 @@ def validate_proposal(
         ccy = str(order.get("currency") or "").strip().upper()
         direction = order.get("direction")
         order_type = order.get("order_type")
-        product_type = order.get("product_type", 1)
+        expected_pt = MARKET_PRODUCT_TYPE.get(mc)
+        raw_pt = order.get("product_type")
+        product_type = expected_pt if raw_pt is None else raw_pt
+        time_in_force = order.get("time_in_force")
         qty = to_decimal(order.get("quantity"))
         price = to_decimal(order.get("price"))
 
@@ -279,8 +295,22 @@ def validate_proposal(
         if not sc:
             add_violation("MISSING_STOCK_CODE", "stock_code is required", idx)
 
-        if product_type == 15 and (sub_type == 2 or not allow_options):
-            add_violation("OPTIONS_FORBIDDEN", "options (product_type=15) are forbidden in sim mode or current mandate", idx)
+        if product_type == 15:
+            if sub_type == 2 or not allow_options:
+                add_violation("OPTIONS_FORBIDDEN", "options (product_type=15) are forbidden in sim mode or current mandate", idx)
+        elif expected_pt is not None and product_type != expected_pt:
+            add_violation(
+                "INVALID_PRODUCT_TYPE",
+                f"market {mc!r} stock order requires product_type={expected_pt} (5=hk, 6=us, 7=a-share, 15=option), got {product_type!r}",
+                idx,
+            )
+
+        if time_in_force is not None and time_in_force not in VALID_TIME_IN_FORCE:
+            add_violation(
+                "INVALID_TIME_IN_FORCE",
+                f"unsupported time_in_force {time_in_force!r}; expected one of 0 (day), 2 (us pre/post), 4 (overnight)",
+                idx,
+            )
 
         variants = symbol_variants(mc, sc) if (mc and sc) else set()
         if variants & blacklist:

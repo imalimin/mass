@@ -186,20 +186,57 @@ class QuantAdvisorSkillsTest(unittest.TestCase):
                 "blacklist": ["usTSLA"],
             }
 
-            # 1. Valid US regular limit order (order_type=3, 15% post weight, 65% cash).
+            # 1. Valid US regular limit order with extended-hours time_in_force=2 (product_type=6, 15% post weight, 65% cash).
             rc, res = run_proposal({
                 "sub_account_id": "SIM-001",
                 "sub_account_type": 2,
-                "mandate": base_mandate,
+                "mandate": {**base_mandate, "max_drawdown_pct": 20.0},
                 "orders": [{
                     "market_code": "us", "stock_code": "AAPL", "currency": "USD",
-                    "direction": 1, "order_type": 3, "product_type": 1, "quantity": "75", "price": "200.00",
+                    "direction": 1, "order_type": 3, "product_type": 6, "time_in_force": 2,
+                    "quantity": "75", "price": "200.00",
                 }],
             })
             self.assertEqual(rc, 0, res)
             self.assertTrue(res["passed"])
             self.assertTrue(res["verification_digest"].startswith("sha256:"))
             self.assertEqual(res["post_trade_summary"]["USD"]["post_position_weights_pct"]["usAAPL"], 15.0)
+
+            # 1b. Overnight time_in_force=4 and min_cash_weight_pct=0 (full investment allowed, not overridden to 15%).
+            rc, res = run_proposal({
+                "sub_account_id": "SIM-001",
+                "sub_account_type": 2,
+                "mandate": {
+                    "allowed_markets": ["hk", "us"],
+                    "allow_options": False,
+                    "max_single_weight_pct": 85.0,
+                    "min_cash_weight_pct": 0.0,
+                    "blacklist": [],
+                },
+                "orders": [{
+                    "market_code": "us", "stock_code": "AAPL", "currency": "USD",
+                    "direction": 1, "order_type": 3, "product_type": 6, "time_in_force": 4,
+                    "quantity": "400", "price": "200.00",
+                }],
+            })
+            self.assertEqual(rc, 0, res)
+            self.assertEqual(res["post_trade_summary"]["USD"]["post_cash_weight_pct"], 0.0)
+
+            # 1c. Invalid product_type=1 and invalid time_in_force=99 are caught before hitting Fosun gateway.
+            rc, res = run_proposal({
+                "sub_account_id": "SIM-001",
+                "sub_account_type": 2,
+                "mandate": base_mandate,
+                "orders": [{
+                    "market_code": "us", "stock_code": "AAPL", "currency": "USD",
+                    "direction": 1, "order_type": 3, "product_type": 1, "time_in_force": 99,
+                    "quantity": "10", "price": "200.00",
+                }],
+            })
+            self.assertEqual(rc, 2)
+            codes = {v["code"] for v in res["violations"]}
+            self.assertIn("INVALID_PRODUCT_TYPE", codes)
+            self.assertIn("INVALID_TIME_IN_FORCE", codes)
 
             # 2. Invalid US limit order_type=1 + blacklisted + options + quote deviation.
             rc, res = run_proposal({

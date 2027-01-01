@@ -8,7 +8,7 @@ description: 港美股交易日历同步与休市判断、基于 DuckDB/SQLite �
 以本文件所在目录为基准执行脚本；在其他工作目录调用时使用 `"$MASS_SKILLS_DIR/quant-research-lab/scripts/<脚本名>"`。所有分析结果均以 JSON 输出到 stdout，错误输出到 stderr。
 
 - 当环境安装了 `exchange_calendars` / `duckdb` 时自动使用完整引擎；未安装时自动无缝回退至 Python 标准库内置日历与 `sqlite3`，零额外依赖即可直接运行。
-- 所有缓存文件均保存在当前会话工作区（推荐 `market/calendar.json` 与 `market/quant.duckdb`），不要写入 `$MASS_KNOWLEDGE_DIR`。
+- 所有需要跨后台子会话共享的缓存文件保存在 `./shared/` 下（推荐 `shared/market/calendar.json` 与 `shared/market/quant.duckdb`），不要写入 `$MASS_KNOWLEDGE_DIR`。
 
 ## 1. 交易日历同步与休市判断 (`sync_calendar.py`)
 
@@ -35,11 +35,11 @@ python3 "$MASS_SKILLS_DIR/quant-research-lab/scripts/sync_calendar.py" \
 
 ```sh
 python3 "$MASS_SKILLS_DIR/afinn-fosun/scripts/fosun.py" \
-  --credentials-dir "$PWD/.config/afinn-fosun" \
+  --credentials-dir "$PWD/shared/creds/afinn-fosun" \
   kline --code hk00700 --ktype day --num 240 > /tmp/kline_hk00700.json
 
 python3 "$MASS_SKILLS_DIR/quant-research-lab/scripts/duckdb_lab.py" \
-  ingest-kline --db market/quant.duckdb --code hk00700 --ktype day --input /tmp/kline_hk00700.json
+  ingest-kline --db shared/market/quant.duckdb --code hk00700 --ktype day --input /tmp/kline_hk00700.json
 ```
 
 ### 2.2 确定性技术指标与波动率计算（零心算）

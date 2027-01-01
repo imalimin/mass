@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, 
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { agentSessionsPath } from '../../app/routes'
+import { extractClipboardMarkdown, insertTextareaText } from '../../lib/pasteMarkdown'
 import { Icon } from '../../components/Icon'
 import { useSnackbar } from '../../components/Snackbar'
 import { list, newRequestKey, payloadText, request, type Schema } from '../../lib/api'
@@ -852,17 +853,24 @@ export function Conversation({ space, agent, sessionID, onCreated, initialPrompt
               ? (reusingCompanion ? '输入消息，发送后将续接已有伴随会话…' : '开启伴随模式，发送消息以创建伴随主会话…')
               : '输入任务，或粘贴/拖拽图片…')}
           onPaste={event => {
-            if (submit.isPending || waiting) return
+            if (submit.isPending || answer.isPending) return
             const pastedImages: File[] = []
-            for (const item of Array.from(event.clipboardData?.items ?? [])) {
-              if (item.kind === 'file') {
-                const file = item.getAsFile()
-                if (file) pastedImages.push(file)
+            if (!waiting) {
+              for (const item of Array.from(event.clipboardData?.items ?? [])) {
+                if (item.kind === 'file') {
+                  const file = item.getAsFile()
+                  if (file) pastedImages.push(file)
+                }
               }
             }
+            const markdown = extractClipboardMarkdown(event.clipboardData)
             if (pastedImages.length > 0) {
-              if (!event.clipboardData?.getData('text/plain')) event.preventDefault()
+              if (!markdown && !event.clipboardData?.getData('text/plain')) event.preventDefault()
               addImages(pastedImages)
+            }
+            if (markdown) {
+              event.preventDefault()
+              insertTextareaText(event.currentTarget, markdown, text, setText)
             }
           }}
           onKeyDown={event => {
