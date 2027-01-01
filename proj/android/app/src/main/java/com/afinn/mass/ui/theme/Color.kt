@@ -14,6 +14,8 @@ object MassColors {
     val Accent = Color(0xFF68217A)
     val AccentSoft = Color(0xFF302338)
     val AccentText = Color(0xFFDFB8F3)
+    val UserBubbleBg = Color(0xFF2F2238)
+    val UserBubbleBorder = Color(0x38BF8EE1)
     val Focus = Color(0xFFBF8EE1)
     val Success = Color(0xFFA5D2AF)
     val Warning = Color(0xFFEDBC80)

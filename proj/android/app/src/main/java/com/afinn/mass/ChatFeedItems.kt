@@ -3,6 +3,16 @@ package com.afinn.mass
 import androidx.compose.runtime.Immutable
 
 @Immutable
+internal data class AssistantProcessSheetData(
+    val processKey: String,
+    val processSteps: List<AssistantStep>,
+    val unattached: List<ToolCallState>,
+    val subagents: List<SubagentState>,
+    val reasoningCount: Int,
+    val toolCount: Int
+)
+
+@Immutable
 internal sealed interface ChatFeedItem {
     val key: String
     val turnKey: String
@@ -20,23 +30,14 @@ internal sealed interface ChatFeedItem {
     }
 
     @Immutable
-    data class AssistantHeader(
-        override val key: String,
-        override val turnKey: String,
-        override val topPaddingDp: Int
-    ) : ChatFeedItem {
-        override val contentType: String get() = "asst_header"
-    }
-
-    @Immutable
     data class ProcessToggle(
         override val key: String,
         override val turnKey: String,
         override val topPaddingDp: Int,
         val processKey: String,
-        val expanded: Boolean,
         val reasoningCount: Int,
-        val toolCount: Int
+        val toolCount: Int,
+        val showAssistantIcon: Boolean = false
     ) : ChatFeedItem {
         override val contentType: String get() = "process_toggle"
     }
@@ -48,7 +49,8 @@ internal sealed interface ChatFeedItem {
         override val topPaddingDp: Int,
         val text: String,
         val showCursor: Boolean,
-        val indented: Boolean
+        val indented: Boolean,
+        val showAssistantIcon: Boolean = false
     ) : ChatFeedItem {
         override val contentType: String get() = "asst_live_text"
     }
@@ -59,7 +61,8 @@ internal sealed interface ChatFeedItem {
         override val turnKey: String,
         override val topPaddingDp: Int,
         val block: MdBlock,
-        val indented: Boolean
+        val indented: Boolean,
+        val showAssistantIcon: Boolean = false
     ) : ChatFeedItem {
         override val contentType: String get() = block.contentTypeKey()
     }
@@ -70,7 +73,8 @@ internal sealed interface ChatFeedItem {
         override val turnKey: String,
         override val topPaddingDp: Int,
         val text: String,
-        val indented: Boolean
+        val indented: Boolean,
+        val showAssistantIcon: Boolean = false
     ) : ChatFeedItem {
         override val contentType: String get() = "asst_notice"
     }
@@ -82,7 +86,8 @@ internal sealed interface ChatFeedItem {
         override val topPaddingDp: Int,
         val tools: List<ToolCallState>,
         val subagents: List<SubagentState>,
-        val indented: Boolean
+        val indented: Boolean,
+        val showAssistantIcon: Boolean = false
     ) : ChatFeedItem {
         override val contentType: String get() = "asst_tools"
     }
@@ -100,18 +105,19 @@ internal sealed interface ChatFeedItem {
 
 @Immutable
 internal data class ChatFeedSnapshot(
-    val items: List<ChatFeedItem>
+    val items: List<ChatFeedItem>,
+    val processByKey: Map<String, AssistantProcessSheetData> = emptyMap()
 )
 
-internal fun buildChatFeedItems(
+internal fun buildChatFeedSnapshot(
     turns: List<ConversationTurn>,
     runsById: Map<String, RunSummary>,
     latestRunId: String?,
     liveState: LiveRunState?,
-    episodesByRunId: Map<String, EpisodeSummary>,
-    expandedProcessKeys: Set<String>
-): List<ChatFeedItem> {
+    episodesByRunId: Map<String, EpisodeSummary>
+): ChatFeedSnapshot {
     val out = ArrayList<ChatFeedItem>(turns.size * 4)
+    val processByKey = LinkedHashMap<String, AssistantProcessSheetData>()
 
     fun appendStepItems(
         turnKey: String,
@@ -119,9 +125,17 @@ internal fun buildChatFeedItems(
         step: AssistantStep,
         subagents: List<SubagentState>,
         indented: Boolean,
-        firstTopPaddingDp: Int
-    ) {
+        firstTopPaddingDp: Int,
+        markFirstWithAssistantIcon: Boolean
+    ): Boolean {
         var nextPad = firstTopPaddingDp
+        var iconPending = markFirstWithAssistantIcon
+        fun consumeIcon(): Boolean {
+            if (!iconPending) return false
+            iconPending = false
+            return true
+        }
+
         if (step.text.isNotEmpty()) {
             val isLiveUnclosed = step.live != null && (!step.live.closed || step.live.incomplete)
             if (isLiveUnclosed) {
@@ -133,7 +147,8 @@ internal fun buildChatFeedItems(
                         topPaddingDp = nextPad,
                         text = step.text,
                         showCursor = showCursor,
-                        indented = indented
+                        indented = indented,
+                        showAssistantIcon = consumeIcon()
                     )
                 )
                 nextPad = 6
@@ -146,7 +161,8 @@ internal fun buildChatFeedItems(
                             turnKey = turnKey,
                             topPaddingDp = if (idx == 0) nextPad else 8,
                             block = block,
-                            indented = indented
+                            indented = indented,
+                            showAssistantIcon = consumeIcon()
                         )
                     )
                 }
@@ -162,7 +178,8 @@ internal fun buildChatFeedItems(
                     turnKey = turnKey,
                     topPaddingDp = nextPad,
                     text = "输出未完成",
-                    indented = indented
+                    indented = indented,
+                    showAssistantIcon = consumeIcon()
                 )
             )
             nextPad = 6
@@ -174,7 +191,8 @@ internal fun buildChatFeedItems(
                     turnKey = turnKey,
                     topPaddingDp = nextPad,
                     text = "（内容超过 8192 字节已在历史接口截断）",
-                    indented = indented
+                    indented = indented,
+                    showAssistantIcon = consumeIcon()
                 )
             )
             nextPad = 6
@@ -187,10 +205,12 @@ internal fun buildChatFeedItems(
                     topPaddingDp = nextPad,
                     tools = step.tools,
                     subagents = subagents,
-                    indented = indented
+                    indented = indented,
+                    showAssistantIcon = consumeIcon()
                 )
             )
         }
+        return !iconPending
     }
 
     turns.forEach { turn ->
@@ -215,80 +235,63 @@ internal fun buildChatFeedItems(
 
         if (hasAssistant) {
             val subagents = turnLiveState?.subagents.orEmpty()
-            out.add(
-                ChatFeedItem.AssistantHeader(
-                    key = "ah:${turn.key}",
-                    turnKey = turn.key,
-                    topPaddingDp = if (hasUser) 16 else turnTopGap
-                )
-            )
+            val assistantStartPad = if (hasUser) 16 else turnTopGap
 
             if (assistantTurn.collapseProcess && assistantTurn.finalStep != null) {
                 val processKey = "${turnRun?.id.orEmpty()}:${assistantTurn.finalStep.id}:${turn.key}"
-                val expanded = expandedProcessKeys.contains(processKey)
+                processByKey[processKey] = AssistantProcessSheetData(
+                    processKey = processKey,
+                    processSteps = assistantTurn.processSteps,
+                    unattached = assistantTurn.unattached,
+                    subagents = subagents,
+                    reasoningCount = assistantTurn.reasoningCount,
+                    toolCount = assistantTurn.toolCount
+                )
                 out.add(
                     ChatFeedItem.ProcessToggle(
                         key = "pt:$processKey",
                         turnKey = turn.key,
-                        topPaddingDp = 10,
+                        topPaddingDp = assistantStartPad,
                         processKey = processKey,
-                        expanded = expanded,
                         reasoningCount = assistantTurn.reasoningCount,
-                        toolCount = assistantTurn.toolCount
+                        toolCount = assistantTurn.toolCount,
+                        showAssistantIcon = true
                     )
                 )
-                if (expanded) {
-                    assistantTurn.processSteps.forEachIndexed { stepIdx, step ->
-                        appendStepItems(
-                            turnKey = turn.key,
-                            stepPrefix = "ps:${turn.key}:$stepIdx:${step.id}",
-                            step = step,
-                            subagents = subagents,
-                            indented = true,
-                            firstTopPaddingDp = if (stepIdx == 0) 8 else 10
-                        )
-                    }
-                    if (assistantTurn.unattached.isNotEmpty()) {
-                        out.add(
-                            ChatFeedItem.AssistantTools(
-                                key = "pu:${turn.key}:unattached",
-                                turnKey = turn.key,
-                                topPaddingDp = 10,
-                                tools = assistantTurn.unattached,
-                                subagents = subagents,
-                                indented = true
-                            )
-                        )
-                    }
-                }
                 appendStepItems(
                     turnKey = turn.key,
                     stepPrefix = "fs:${turn.key}:${assistantTurn.finalStep.id}",
                     step = assistantTurn.finalStep,
                     subagents = subagents,
                     indented = false,
-                    firstTopPaddingDp = 12
+                    firstTopPaddingDp = 10,
+                    markFirstWithAssistantIcon = false
                 )
             } else {
+                var iconPlaced = false
                 assistantTurn.steps.forEachIndexed { stepIdx, step ->
-                    appendStepItems(
+                    val stepPad = if (!iconPlaced) assistantStartPad else 12
+                    val placed = appendStepItems(
                         turnKey = turn.key,
                         stepPrefix = "as:${turn.key}:$stepIdx:${step.id}",
                         step = step,
                         subagents = subagents,
                         indented = false,
-                        firstTopPaddingDp = if (stepIdx == 0) 10 else 12
+                        firstTopPaddingDp = stepPad,
+                        markFirstWithAssistantIcon = !iconPlaced
                     )
+                    if (placed) iconPlaced = true
                 }
                 if (assistantTurn.unattached.isNotEmpty()) {
                     out.add(
                         ChatFeedItem.AssistantTools(
                             key = "au:${turn.key}:unattached",
                             turnKey = turn.key,
-                            topPaddingDp = 12,
+                            topPaddingDp = if (!iconPlaced) assistantStartPad else 12,
                             tools = assistantTurn.unattached,
                             subagents = subagents,
-                            indented = false
+                            indented = false,
+                            showAssistantIcon = !iconPlaced
                         )
                     )
                 }
@@ -308,5 +311,19 @@ internal fun buildChatFeedItems(
         }
     }
 
-    return out
+    return ChatFeedSnapshot(items = out, processByKey = processByKey)
 }
+
+internal fun buildChatFeedItems(
+    turns: List<ConversationTurn>,
+    runsById: Map<String, RunSummary>,
+    latestRunId: String?,
+    liveState: LiveRunState?,
+    episodesByRunId: Map<String, EpisodeSummary>
+): List<ChatFeedItem> = buildChatFeedSnapshot(
+    turns = turns,
+    runsById = runsById,
+    latestRunId = latestRunId,
+    liveState = liveState,
+    episodesByRunId = episodesByRunId
+).items

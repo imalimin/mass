@@ -1047,8 +1047,11 @@ function ChatMessage({ role, text, live, attachments, localImages, space, sessio
   </div>
   return <article className={`chat-turn ${role}`}>
     {role === 'assistant' ? <>
-      <div className="assistant-label"><Icon name="bot" size={25} className="assistant-icon" /><strong>助手</strong>{live?.incomplete && <small>输出未完成</small>}</div>
-      {bubble}
+      <span className="assistant-gutter" aria-hidden="true"><Icon name="sparkle" size={18} className="assistant-icon" /></span>
+      <div className="chat-turn-content">
+        {bubble}
+        {live?.incomplete && <small className="assistant-incomplete">输出未完成</small>}
+      </div>
     </> : <div className={`user-message-stack${copied ? ' is-copied' : ''}`}>
       {text && <div className="user-message-actions">
         <button
@@ -1100,27 +1103,156 @@ function AssistantStepView({ space, sessionID, step, subagents }: { space: strin
 function AssistantTurn({ space, sessionID, messages, state, run, isLatest }: {
   space: string; sessionID?: string; messages: Message[]; state: Schema['UIState'] | null; run?: Run; isLatest?: boolean
 }) {
+  const [processOpen, setProcessOpen] = useState(false)
   const { steps, processSteps, finalStep, unattached, collapseProcess, reasoningCount, toolCount } = buildAssistantTurn(messages, state, run, isLatest)
   if (!steps.length && !unattached.length) return null
+  const showCollapsedProcess = collapseProcess && !!finalStep
 
   return <article className="chat-turn assistant">
-    <div className="assistant-label"><Icon name="bot" size={25} className="assistant-icon" /><strong>助手</strong></div>
+    <span className={`assistant-gutter${showCollapsedProcess ? ' is-process-first' : ''}`} aria-hidden="true">
+      <Icon name="sparkle" size={18} className="assistant-icon" />
+    </span>
     <div className="chat-turn-content assistant-steps">
-      {collapseProcess && finalStep ? <>
-        <details className="assistant-process">
-          <summary><Icon name="chevron" size={14} />{processSummaryLabel(reasoningCount, toolCount)}</summary>
-          <div className="assistant-process-body">
-            {processSteps.map(step => <AssistantStepView key={step.id} space={space} sessionID={sessionID} step={step} subagents={state?.subagents} />)}
-            <ToolActivity tools={unattached} subagents={state?.subagents} />
-          </div>
-        </details>
+      {showCollapsedProcess ? <>
+        <button type="button" className="assistant-process-trigger" onClick={() => setProcessOpen(true)}>
+          <span>{processSummaryLabel(reasoningCount, toolCount)}</span>
+          <Icon name="chevron" size={14} className="assistant-process-chevron" />
+        </button>
         <AssistantStepView key={finalStep.id} space={space} sessionID={sessionID} step={finalStep} subagents={state?.subagents} />
+        {processOpen && <AssistantProcessDialog
+          space={space}
+          sessionID={sessionID}
+          processSteps={processSteps}
+          unattached={unattached}
+          subagents={state?.subagents}
+          reasoningCount={reasoningCount}
+          toolCount={toolCount}
+          onClose={() => setProcessOpen(false)}
+        />}
       </> : <>
         {steps.map(step => <AssistantStepView key={step.id} space={space} sessionID={sessionID} step={step} subagents={state?.subagents} />)}
         <ToolActivity tools={unattached} subagents={state?.subagents} />
       </>}
     </div>
   </article>
+}
+
+function summarizeToolArgs(raw?: string): string {
+  if (!raw) return ''
+  const parsed = parseJSONObject(raw)
+  if (parsed) {
+    for (const key of ['command', 'path', 'file_path', 'query', 'pattern', 'url', 'task']) {
+      const value = parsed[key]
+      if (typeof value === 'string' && value.trim()) return value.trim()
+    }
+  }
+  return raw.replace(/\s+/g, ' ').trim()
+}
+
+function ProcessDialogToolList({ tools, subagents }: { tools: Tool[]; subagents?: Schema['UISubagent'][] }) {
+  const [limit, setLimit] = useState(50)
+  if (!tools.length) return null
+  const subByCall = new Map(subagents?.map(s => [s.parent_call_id, s]))
+  return <div className="process-tool-list">
+    {tools.length > limit && <button type="button" className="secondary process-tool-more" onClick={() => setLimit(n => n + 50)}>
+      <Icon name="arrowUp" size={14} />显示更早的工具调用（剩余 {tools.length - limit} 项）
+    </button>}
+    {tools.slice(-limit).map(t => {
+      if (t.name === 'run_subagent') {
+        return <SubagentToolCard key={t.id} tool={t} live={subByCall.get(t.id)} />
+      }
+      const argPreview = t.standard ? summarizeToolArgs(t.arguments) : ''
+      const statusLabel = toolStatuses[t.status] ?? t.status
+      return <details key={t.id} className="process-tool-card" data-status={t.status}>
+        <summary className="process-tool-summary">
+          <Icon name="chevron" size={13} className="process-tool-chevron" />
+          <span className="process-tool-name">{t.name}</span>
+          {argPreview && <span className="process-tool-arg" title={argPreview}>{argPreview}</span>}
+          <span className="process-tool-status" data-status={t.status}>{statusLabel}</span>
+        </summary>
+        <div className="process-tool-detail">
+          {t.standard && t.arguments ? <div className="process-tool-section">
+            <div className="process-tool-label">参数</div>
+            <pre>{t.arguments}</pre>
+          </div> : (!t.standard && <p className="muted">完整参数可在运行详情的 Trace 中查看。</p>)}
+          {t.result && <div className="process-tool-section">
+            <div className="process-tool-label">结果</div>
+            <pre>{t.result}</pre>
+          </div>}
+        </div>
+      </details>
+    })}
+  </div>
+}
+
+function AssistantProcessDialog({ space, sessionID, processSteps, unattached, subagents, reasoningCount, toolCount, onClose }: {
+  space: string
+  sessionID?: string
+  processSteps: AssistantStep[]
+  unattached: Tool[]
+  subagents?: Schema['UISubagent'][]
+  reasoningCount: number
+  toolCount: number
+  onClose: () => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const sessionQuery = sessionID ? `?session_id=${encodeURIComponent(sessionID)}` : ''
+  const title = reasoningCount > 0 && toolCount > 0 ? '思考与工具过程'
+    : toolCount > 0 ? '工具执行过程'
+      : '思考过程'
+  const summaryParts: string[] = []
+  if (reasoningCount > 0) summaryParts.push(`${reasoningCount} 段思考`)
+  if (toolCount > 0) summaryParts.push(`${toolCount} 次工具调用`)
+  const summaryBadge = summaryParts.join(' · ')
+  let thoughtIndex = 0
+
+  useEffect(() => {
+    const node = dialog.current
+    node?.showModal()
+    return () => node?.close()
+  }, [])
+
+  return <dialog
+    className="assistant-process-dialog"
+    ref={dialog}
+    aria-label={title}
+    onCancel={event => { event.preventDefault(); onClose() }}
+    onClick={event => {
+      if (event.target === event.currentTarget) {
+        const rect = event.currentTarget.getBoundingClientRect()
+        if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) {
+          onClose()
+        }
+      }
+    }}
+  >
+    <header className="assistant-process-dialog-header">
+      <div className="assistant-process-dialog-title">
+        <Icon name="sparkle" size={18} className="assistant-icon" />
+        <h2>{title}</h2>
+        {summaryBadge && <span className="assistant-process-dialog-badge">{summaryBadge}</span>}
+      </div>
+      <button type="button" className="icon-button assistant-process-dialog-close" aria-label="关闭" onClick={onClose}>
+        <Icon name="close" size={16} />
+      </button>
+    </header>
+    <div className="assistant-process-dialog-body">
+      {processSteps.map(step => {
+        const hasThought = Boolean(step.text.trim() || step.contentID)
+        const currentThought = hasThought ? ++thoughtIndex : 0
+        return <div key={step.id} className="assistant-process-step">
+          {hasThought && <div className="assistant-process-thought">
+            {reasoningCount > 1 && <div className="assistant-process-thought-label">步骤 {currentThought} · 思考过程</div>}
+            <MessageText text={step.text} live={step.live} />
+            {step.live?.incomplete && <small className="assistant-incomplete">输出未完成</small>}
+            {step.contentID && <a className="attached-file icon-link" href={`/api/v1/spaces/${space}/payloads/${step.contentID}${sessionQuery}`} download><Icon name="download" size={16} />下载完整内容</a>}
+          </div>}
+          <ProcessDialogToolList tools={step.tools} subagents={subagents} />
+        </div>
+      })}
+      <ProcessDialogToolList tools={unattached} subagents={subagents} />
+    </div>
+  </dialog>
 }
 
 function PastRunPlan({ space, runID }: { space: string; runID: string }) {

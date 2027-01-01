@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
@@ -39,19 +40,25 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
@@ -66,9 +73,12 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
@@ -81,6 +91,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.ViewCompat
@@ -397,7 +408,7 @@ fun SessionChatScreen(
     var inspectingEpisode by remember(navKey) { mutableStateOf<EpisodeSummary?>(null) }
     var cancellingEpisodeRunId by remember(navKey) { mutableStateOf("") }
     var prevEpisodeSnapshot by remember(navKey) { mutableStateOf("") }
-    var expandedProcessKeys by remember(navKey) { mutableStateOf(emptySet<String>()) }
+    var activeProcessKey by remember(navKey) { mutableStateOf<String?>(null) }
 
     BackHandler {
         onBack()
@@ -1029,17 +1040,16 @@ fun SessionChatScreen(
 
     val runsById = remember(sortedRuns) { sortedRuns.associateBy { it.id } }
     val episodesByRunId = remember(episodes) { episodes.associateBy { it.runId } }
-    val feedItems = remember(turns, runsById, latestRun?.id, liveState, episodesByRunId, expandedProcessKeys) {
-        buildChatFeedItems(
+    val feedSnapshot = remember(turns, runsById, latestRun?.id, liveState, episodesByRunId) {
+        buildChatFeedSnapshot(
             turns = turns,
             runsById = runsById,
             latestRunId = latestRun?.id,
             liveState = liveState,
-            episodesByRunId = episodesByRunId,
-            expandedProcessKeys = expandedProcessKeys
+            episodesByRunId = episodesByRunId
         )
     }
-    val feedSnapshot = remember(feedItems) { ChatFeedSnapshot(feedItems) }
+    val feedItems = feedSnapshot.items
     val localUriMap = remember(localUriByObjectId) { LocalUriMap(localUriByObjectId) }
 
     val scrollSignature = remember(
@@ -1251,15 +1261,7 @@ fun SessionChatScreen(
 
                 else -> {
                     val onImageClick = remember { { img: LightboxImage -> lightboxImage = img } }
-                    val onToggleProcess = remember {
-                        { processKey: String ->
-                            expandedProcessKeys = if (processKey in expandedProcessKeys) {
-                                expandedProcessKeys - processKey
-                            } else {
-                                expandedProcessKeys + processKey
-                            }
-                        }
-                    }
+                    val onOpenProcess = remember { { processKey: String -> activeProcessKey = processKey } }
                     val onInspectEpisode = remember { { ep: EpisodeSummary -> inspectingEpisode = ep } }
                     val onLoadOlder = remember(session?.id, hasMoreOlder) { { loadOlderMessages() } }
                     val currentPlan = liveState?.plan?.takeIf { it.steps.isNotEmpty() }
@@ -1322,7 +1324,7 @@ fun SessionChatScreen(
                         pendingDraft = pendingDraft,
                         onLoadOlder = onLoadOlder,
                         onImageClick = onImageClick,
-                        onToggleProcess = onToggleProcess,
+                        onOpenProcess = onOpenProcess,
                         onInspectEpisode = onInspectEpisode,
                         onSubmitAnswer = onSubmitAnswer,
                         onSkipAnswer = onSkipAnswer,
@@ -1920,6 +1922,14 @@ fun SessionChatScreen(
         )
     }
 
+    val processToInspect = activeProcessKey?.let { feedSnapshot.processByKey[it] }
+    if (processToInspect != null) {
+        AssistantProcessBottomSheet(
+            data = processToInspect,
+            onDismiss = { activeProcessKey = null }
+        )
+    }
+
     val episodeToInspect = inspectingEpisode
     if (episodeToInspect != null) {
         EpisodeProcessSheet(
@@ -1971,7 +1981,7 @@ private fun SessionMessageFeed(
     pendingDraft: PendingSendDraft?,
     onLoadOlder: () -> Unit,
     onImageClick: (LightboxImage) -> Unit,
-    onToggleProcess: (String) -> Unit,
+    onOpenProcess: (String) -> Unit,
     onInspectEpisode: (EpisodeSummary) -> Unit,
     onSubmitAnswer: (List<InteractionAnswerItem>) -> Unit,
     onSkipAnswer: () -> Unit,
@@ -2027,108 +2037,95 @@ private fun SessionMessageFeed(
                     }
                 }
 
-                is ChatFeedItem.AssistantHeader -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = topPad),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            painter = painterResource(id = R.drawable.ic_mass_bot),
-                            contentDescription = "AI助手",
-                            tint = MassColors.AccentText,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Text(
-                            text = "AI助手",
-                            color = MassColors.Text,
-                            fontSize = MassType.Item,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
-
                 is ChatFeedItem.ProcessToggle -> {
-                    Row(
-                        modifier = Modifier
-                            .padding(top = topPad)
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { onToggleProcess(item.processKey) }
-                            .padding(vertical = 4.dp, horizontal = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    AssistantFeedRow(
+                        showIcon = item.showAssistantIcon,
+                        topPadding = topPad,
+                        iconTopPadding = 6.dp
                     ) {
-                        Text(
-                            text = if (item.expanded) "▾" else "▸",
-                            color = MassColors.Muted,
-                            fontSize = MassType.Meta
-                        )
-                        Text(
-                            text = processSummaryLabel(item.reasoningCount, item.toolCount),
-                            color = MassColors.Muted,
-                            fontSize = MassType.SubBody
+                        ProcessTriggerPill(
+                            label = processSummaryLabel(item.reasoningCount, item.toolCount),
+                            onClick = { onOpenProcess(item.processKey) }
                         )
                     }
                 }
 
                 is ChatFeedItem.AssistantLiveText -> {
-                    val startPad = if (item.indented) 10.dp else 0.dp
-                    SelectionContainer(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = startPad, top = topPad)
+                    AssistantFeedRow(
+                        showIcon = item.showAssistantIcon,
+                        topPadding = topPad
                     ) {
-                        Text(
-                            text = if (item.showCursor) "${item.text} ▍" else item.text,
-                            color = MassColors.Text,
-                            fontSize = MassType.Body,
-                            lineHeight = MassType.BodyLineHeight
-                        )
+                        val startPad = if (item.indented) 10.dp else 0.dp
+                        SelectionContainer(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = startPad)
+                        ) {
+                            Text(
+                                text = if (item.showCursor) "${item.text} ▍" else item.text,
+                                color = MassColors.Text,
+                                fontSize = MassType.Body,
+                                lineHeight = MassType.BodyLineHeight
+                            )
+                        }
                     }
                 }
 
                 is ChatFeedItem.AssistantMarkdownBlock -> {
-                    val startPad = if (item.indented) 10.dp else 0.dp
-                    val blockMod = Modifier
-                        .fillMaxWidth()
-                        .padding(start = startPad, top = topPad)
-                    when (item.block) {
-                        MdBlock.Divider, is MdBlock.Table -> {
-                            MarkdownBlockView(block = item.block, modifier = blockMod)
-                        }
-                        else -> {
-                            SelectionContainer(modifier = blockMod) {
-                                MarkdownBlockView(block = item.block)
+                    AssistantFeedRow(
+                        showIcon = item.showAssistantIcon,
+                        topPadding = topPad
+                    ) {
+                        val startPad = if (item.indented) 10.dp else 0.dp
+                        val blockMod = Modifier
+                            .fillMaxWidth()
+                            .padding(start = startPad)
+                        when (item.block) {
+                            MdBlock.Divider, is MdBlock.Table -> {
+                                MarkdownBlockView(block = item.block, modifier = blockMod)
+                            }
+                            else -> {
+                                SelectionContainer(modifier = blockMod) {
+                                    MarkdownBlockView(block = item.block)
+                                }
                             }
                         }
                     }
                 }
 
                 is ChatFeedItem.AssistantNotice -> {
-                    val startPad = if (item.indented) 10.dp else 0.dp
-                    Text(
-                        text = item.text,
-                        color = MassColors.Warning,
-                        fontSize = MassType.Meta,
-                        modifier = Modifier.padding(start = startPad, top = topPad)
-                    )
+                    AssistantFeedRow(
+                        showIcon = item.showAssistantIcon,
+                        topPadding = topPad
+                    ) {
+                        val startPad = if (item.indented) 10.dp else 0.dp
+                        Text(
+                            text = item.text,
+                            color = MassColors.Warning,
+                            fontSize = MassType.Meta,
+                            modifier = Modifier.padding(start = startPad)
+                        )
+                    }
                 }
 
                 is ChatFeedItem.AssistantTools -> {
-                    val startPad = if (item.indented) 10.dp else 0.dp
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = startPad, top = topPad)
+                    AssistantFeedRow(
+                        showIcon = item.showAssistantIcon,
+                        topPadding = topPad
                     ) {
-                        ToolActivityCollapsible(tools = item.tools, subagents = item.subagents)
+                        val startPad = if (item.indented) 10.dp else 0.dp
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = startPad)
+                        ) {
+                            ToolActivityCollapsible(tools = item.tools, subagents = item.subagents)
+                        }
                     }
                 }
 
                 is ChatFeedItem.ProactiveBar -> {
-                    Box(modifier = Modifier.padding(top = topPad)) {
+                    Box(modifier = Modifier.padding(start = 26.dp, top = topPad)) {
                         ProactiveDeliveryBar(
                             hasEpisode = item.episode != null,
                             onInspect = {
@@ -2227,12 +2224,13 @@ private fun UserMessageBubble(
         horizontalArrangement = Arrangement.End
     ) {
         Surface(
-            color = MassColors.SurfaceRaised,
-            shape = RoundedCornerShape(16.dp),
+            color = MassColors.UserBubbleBg,
+            shape = RoundedCornerShape(18.dp),
+            border = BorderStroke(1.dp, MassColors.UserBubbleBorder),
             modifier = Modifier.widthIn(max = 310.dp)
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 15.dp, vertical = 11.dp),
+                modifier = Modifier.padding(horizontal = 15.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 if (imageAttachments.isNotEmpty()) {
@@ -2321,6 +2319,249 @@ private fun UserMessageBubble(
 }
 
 @Composable
+private fun AssistantFeedRow(
+    showIcon: Boolean,
+    topPadding: Dp,
+    iconTopPadding: Dp = 3.dp,
+    content: @Composable () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = topPadding),
+        verticalAlignment = Alignment.Top
+    ) {
+        Box(
+            modifier = Modifier
+                .width(26.dp)
+                .padding(top = iconTopPadding),
+            contentAlignment = Alignment.TopStart
+        ) {
+            if (showIcon) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_mass_ai_sparkle),
+                    contentDescription = "AI助手",
+                    tint = MassColors.AccentText,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+        Box(modifier = Modifier.weight(1f)) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun ProcessTriggerPill(
+    label: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = MassColors.Surface,
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 11.dp, end = 9.dp, top = 5.dp, bottom = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                text = label,
+                color = MassColors.Muted,
+                fontSize = MassType.SubBody
+            )
+            Icon(
+                painter = painterResource(id = R.drawable.ic_mass_chevron),
+                contentDescription = null,
+                tint = MassColors.Subtle,
+                modifier = Modifier.size(13.dp)
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AssistantProcessBottomSheet(
+    data: AssistantProcessSheetData,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val title = when {
+        data.reasoningCount > 0 && data.toolCount > 0 -> "思考与工具过程"
+        data.toolCount > 0 -> "工具执行过程"
+        else -> "思考过程"
+    }
+    val subtitle = buildList {
+        if (data.reasoningCount > 0) add("${data.reasoningCount} 段思考")
+        if (data.toolCount > 0) add("${data.toolCount} 次工具调用")
+    }.joinToString(" · ")
+    val subByCall = remember(data.subagents) {
+        data.subagents.filter { it.parentCallId.isNotBlank() }.associateBy { it.parentCallId }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MassColors.Surface,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = MassColors.Border) }
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 18.dp, end = 10.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_mass_ai_sparkle),
+                    contentDescription = null,
+                    tint = MassColors.AccentText,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = title,
+                        color = MassColors.Text,
+                        fontSize = MassType.SheetTitle,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (subtitle.isNotBlank()) {
+                        Text(
+                            text = subtitle,
+                            color = MassColors.AccentText,
+                            fontSize = MassType.Meta
+                        )
+                    }
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "关闭",
+                        tint = MassColors.Muted,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            HorizontalDivider(color = MassColors.Border.copy(alpha = 0.6f))
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 160.dp, max = 560.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                var thoughtIndex = 0
+                data.processSteps.forEach { step ->
+                    val hasThought = step.text.trim().isNotEmpty() || step.truncated
+                    if (hasThought) {
+                        thoughtIndex++
+                        val accentBarColor = MassColors.Focus.copy(alpha = 0.5f)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp))
+                                .background(Color.White.copy(alpha = 0.03f))
+                                .drawBehind {
+                                    drawRect(
+                                        color = accentBarColor,
+                                        topLeft = Offset.Zero,
+                                        size = Size(2.dp.toPx(), size.height)
+                                    )
+                                }
+                                .padding(start = 12.dp, end = 12.dp, top = 9.dp, bottom = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (data.reasoningCount > 1) {
+                                Text(
+                                    text = "步骤 $thoughtIndex · 思考过程",
+                                    color = MassColors.AccentText,
+                                    fontSize = MassType.Micro,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            if (step.text.isNotEmpty()) {
+                                val isLiveUnclosed = step.live != null && (!step.live.closed || step.live.incomplete)
+                                if (isLiveUnclosed) {
+                                    SelectionContainer {
+                                        Text(
+                                            text = if (!step.live!!.closed && !step.live.incomplete) "${step.text} ▍" else step.text,
+                                            color = MassColors.Muted,
+                                            fontSize = MassType.SubBody,
+                                            lineHeight = MassType.SubBodyLineHeight
+                                        )
+                                    }
+                                } else {
+                                    MassMarkdown(text = step.text)
+                                }
+                            }
+                            if (step.live?.incomplete == true) {
+                                Text(
+                                    text = "输出未完成",
+                                    color = MassColors.Warning,
+                                    fontSize = MassType.Meta
+                                )
+                            }
+                            if (step.truncated) {
+                                Text(
+                                    text = "（内容超过 8192 字节已在历史接口截断）",
+                                    color = MassColors.Warning,
+                                    fontSize = MassType.Meta
+                                )
+                            }
+                        }
+                    }
+
+                    if (step.tools.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            step.tools.forEach { tool ->
+                                if (tool.name == "run_subagent") {
+                                    SubagentToolCard(tool = tool, live = subByCall[tool.id])
+                                } else {
+                                    SingleToolItem(tool = tool)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (data.unattached.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        data.unattached.forEach { tool ->
+                            if (tool.name == "run_subagent") {
+                                SubagentToolCard(tool = tool, live = subByCall[tool.id])
+                            } else {
+                                SingleToolItem(tool = tool)
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+        }
+    }
+}
+
+@Composable
 internal fun AssistantTurnView(
     messages: List<ChatMessage>,
     liveState: LiveRunState?,
@@ -2332,75 +2573,24 @@ internal fun AssistantTurnView(
     }
     if (turn.steps.isEmpty() && turn.unattached.isEmpty()) return
     val subagents = liveState?.subagents.orEmpty()
+    val showCollapsedProcess = turn.collapseProcess && turn.finalStep != null
+    var processSheetOpen by remember(run?.id, turn.finalStep?.id) { mutableStateOf(false) }
 
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+    AssistantFeedRow(
+        showIcon = true,
+        topPadding = 0.dp,
+        iconTopPadding = if (showCollapsedProcess) 6.dp else 3.dp
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Icon(
-                painter = painterResource(id = R.drawable.ic_mass_bot),
-                contentDescription = "AI助手",
-                tint = MassColors.AccentText,
-                modifier = Modifier.size(22.dp)
-            )
-            Text(
-                text = "AI助手",
-                color = MassColors.Text,
-                fontSize = MassType.Item,
-                fontWeight = FontWeight.SemiBold
-            )
-        }
-
         Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (turn.collapseProcess && turn.finalStep != null) {
-                var processExpanded by remember(run?.id, turn.finalStep.id) { mutableStateOf(false) }
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { processExpanded = !processExpanded }
-                            .padding(vertical = 4.dp, horizontal = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = if (processExpanded) "▾" else "▸",
-                            color = MassColors.Muted,
-                            fontSize = MassType.Meta
-                        )
-                        Text(
-                            text = processSummaryLabel(turn.reasoningCount, turn.toolCount),
-                            color = MassColors.Muted,
-                            fontSize = MassType.SubBody
-                        )
-                    }
-                    if (processExpanded) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            turn.processSteps.forEach { step ->
-                                AssistantStepBlock(step = step, subagents = subagents)
-                            }
-                            if (turn.unattached.isNotEmpty()) {
-                                ToolActivityCollapsible(tools = turn.unattached, subagents = subagents)
-                            }
-                        }
-                    }
-                }
-                AssistantStepBlock(step = turn.finalStep, subagents = subagents)
+            if (showCollapsedProcess) {
+                ProcessTriggerPill(
+                    label = processSummaryLabel(turn.reasoningCount, turn.toolCount),
+                    onClick = { processSheetOpen = true }
+                )
+                AssistantStepBlock(step = turn.finalStep!!, subagents = subagents)
             } else {
                 turn.steps.forEach { step ->
                     AssistantStepBlock(step = step, subagents = subagents)
@@ -2410,6 +2600,20 @@ internal fun AssistantTurnView(
                 }
             }
         }
+    }
+
+    if (processSheetOpen && showCollapsedProcess) {
+        AssistantProcessBottomSheet(
+            data = AssistantProcessSheetData(
+                processKey = "${run?.id.orEmpty()}:${turn.finalStep!!.id}",
+                processSteps = turn.processSteps,
+                unattached = turn.unattached,
+                subagents = subagents,
+                reasoningCount = turn.reasoningCount,
+                toolCount = turn.toolCount
+            ),
+            onDismiss = { processSheetOpen = false }
+        )
     }
 }
 

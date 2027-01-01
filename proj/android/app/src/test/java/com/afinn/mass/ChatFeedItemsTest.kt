@@ -1,13 +1,15 @@
 package com.afinn.mass
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatFeedItemsTest {
 
     @Test
-    fun flattensLongMarkdownReplyIntoTypedReusableItems() {
+    fun flattensLongMarkdownReplyIntoTypedReusableItemsWithFirstLineIcon() {
         val user = ChatMessage(
             id = "m1",
             runId = "r1",
@@ -40,15 +42,13 @@ class ChatFeedItemsTest {
             runsById = emptyMap(),
             latestRunId = null,
             liveState = null,
-            episodesByRunId = emptyMap(),
-            expandedProcessKeys = emptySet()
+            episodesByRunId = emptyMap()
         )
 
         val types = items.map { it.contentType }
         assertEquals(
             listOf(
                 "user_msg",
-                "asst_header",
                 "md_heading",
                 "md_paragraph",
                 "md_list",
@@ -60,10 +60,15 @@ class ChatFeedItemsTest {
         assertEquals(items.size, items.map { it.key }.toSet().size)
         assertEquals(0, items.first().topPaddingDp)
         assertEquals(16, items[1].topPaddingDp)
+
+        val firstBlock = items[1] as ChatFeedItem.AssistantMarkdownBlock
+        val secondBlock = items[2] as ChatFeedItem.AssistantMarkdownBlock
+        assertTrue(firstBlock.showAssistantIcon)
+        assertFalse(secondBlock.showAssistantIcon)
     }
 
     @Test
-    fun collapsedProcessHidesIntermediateStepsUntilExpanded() {
+    fun collapsedProcessExposesSheetDataWithoutInlineExpansion() {
         val step1 = ChatMessage(
             id = "s1",
             runId = "r1",
@@ -88,27 +93,26 @@ class ChatFeedItemsTest {
         )
         val turn = ConversationTurn(key = "r1", runId = "r1", user = null, assistant = listOf(step1, finalMsg))
 
-        val collapsed = buildChatFeedItems(
+        val snapshot = buildChatFeedSnapshot(
             turns = listOf(turn),
             runsById = mapOf("r1" to run),
             latestRunId = "r1",
             liveState = null,
-            episodesByRunId = emptyMap(),
-            expandedProcessKeys = emptySet()
+            episodesByRunId = emptyMap()
         )
-        val toggle = collapsed.filterIsInstance<ChatFeedItem.ProcessToggle>().single()
-        assertEquals(listOf("asst_header", "process_toggle", "md_paragraph"), collapsed.map { it.contentType })
+        assertEquals(listOf("process_toggle", "md_paragraph"), snapshot.items.map { it.contentType })
 
-        val expanded = buildChatFeedItems(
-            turns = listOf(turn),
-            runsById = mapOf("r1" to run),
-            latestRunId = "r1",
-            liveState = null,
-            episodesByRunId = emptyMap(),
-            expandedProcessKeys = setOf(toggle.processKey)
-        )
-        assertTrue(expanded.any { it.contentType == "asst_tools" })
-        assertEquals(5, expanded.size)
+        val toggle = snapshot.items.filterIsInstance<ChatFeedItem.ProcessToggle>().single()
+        assertTrue(toggle.showAssistantIcon)
+        val finalBlock = snapshot.items[1] as ChatFeedItem.AssistantMarkdownBlock
+        assertFalse(finalBlock.showAssistantIcon)
+
+        val sheetData = snapshot.processByKey[toggle.processKey]
+        assertNotNull(sheetData)
+        assertEquals(1, sheetData!!.reasoningCount)
+        assertEquals(1, sheetData.toolCount)
+        assertEquals(1, sheetData.processSteps.size)
+        assertEquals("run_command", sheetData.processSteps.single().tools.single().name)
     }
 
     @Test
