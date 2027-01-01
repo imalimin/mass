@@ -29,14 +29,16 @@ type latestSessionSnapshotReader interface {
 	LatestSessionSnapshot(context.Context, string, string, string) (storage.Snapshot, error)
 }
 type RunWorkspaces struct {
-	Workspaces Workspaces
-	Repo       runBaseSnapshotReader
-	Content    *ContentStore
-	Journal    *journal.Journal
-	Iteration  func(context.Context, string, string, string, func(string, []byte) error) (bool, error)
-	Limits     storage.Limits
-	mu         sync.Mutex
-	ready      map[string]bool
+	Workspaces     Workspaces
+	Repo           runBaseSnapshotReader
+	Content        *ContentStore
+	Journal        *journal.Journal
+	Iteration      func(context.Context, string, string, string, func(string, []byte) error) (bool, error)
+	Limits         storage.Limits
+	mu             sync.Mutex
+	ready          map[string]bool
+	syncedSnapshot map[string]string
+	activeRuns     map[string]int
 }
 
 func (w *RunWorkspaces) key(space, session string) string { return space + ":" + session }
@@ -44,6 +46,18 @@ func (w *RunWorkspaces) Available(space, session string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.ready[w.key(space, session)] && w.LocalExists(space, session)
+}
+func (w *RunWorkspaces) AvailableForSnapshot(space, session, snapshotID string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	k := w.key(space, session)
+	if !w.ready[k] || !w.LocalExists(space, session) {
+		return false
+	}
+	if snapshotID == "" {
+		return true
+	}
+	return w.syncedSnapshot[k] == snapshotID
 }
 func (w *RunWorkspaces) LocalExists(space, session string) bool {
 	if e, ok := w.Workspaces.(workspaceExistence); ok {
@@ -54,7 +68,9 @@ func (w *RunWorkspaces) LocalExists(space, session string) bool {
 func (w *RunWorkspaces) Forget(space, session string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	delete(w.ready, w.key(space, session))
+	k := w.key(space, session)
+	delete(w.ready, k)
+	delete(w.syncedSnapshot, k)
 }
 func (w *RunWorkspaces) RemoveLocal(space, session string) error {
 	if w == nil {
@@ -74,6 +90,58 @@ func (w *RunWorkspaces) Mark(space, session string) {
 	}
 	w.ready[w.key(space, session)] = true
 }
+func (w *RunWorkspaces) MarkSnapshot(space, session, snapshotID string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.ready == nil {
+		w.ready = map[string]bool{}
+	}
+	if w.syncedSnapshot == nil {
+		w.syncedSnapshot = map[string]string{}
+	}
+	k := w.key(space, session)
+	w.ready[k] = true
+	if snapshotID != "" {
+		w.syncedSnapshot[k] = snapshotID
+	} else {
+		delete(w.syncedSnapshot, k)
+	}
+}
+func (w *RunWorkspaces) BeginRun(space, session string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.activeRuns == nil {
+		w.activeRuns = map[string]int{}
+	}
+	w.activeRuns[w.key(space, session)]++
+}
+func (w *RunWorkspaces) EndRun(space, session string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	k := w.key(space, session)
+	if n := w.activeRuns[k]; n <= 1 {
+		delete(w.activeRuns, k)
+	} else {
+		w.activeRuns[k] = n - 1
+	}
+}
+func (w *RunWorkspaces) HasActiveRun(space, session string) bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.activeRuns[w.key(space, session)] > 0
+}
 func workspaceDirEmpty(root *os.Root) (bool, error) {
 	f, err := root.Open(".")
 	if err != nil {
@@ -91,6 +159,14 @@ func workspaceDirEmpty(root *os.Root) (bool, error) {
 }
 
 func (w *RunWorkspaces) Ensure(ctx context.Context, s run.Snapshot) ([]string, error) {
+	var snapshot storage.Snapshot
+	if s.BaseSnapshotID != "" || s.StepsCompleted > 0 {
+		var err error
+		snapshot, err = w.Repo.RunBaseSnapshot(ctx, s)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var ready bool
 	if s.WorkspaceCleanup {
 		// The unsaved directory is the cleanup target. Restoring would replace its contents.
@@ -99,15 +175,7 @@ func (w *RunWorkspaces) Ensure(ctx context.Context, s run.Snapshot) ([]string, e
 		}
 		ready = true
 	} else {
-		ready = w.Available(s.SpaceID, s.SessionID)
-	}
-	var snapshot storage.Snapshot
-	if s.BaseSnapshotID != "" || s.StepsCompleted > 0 {
-		var err error
-		snapshot, err = w.Repo.RunBaseSnapshot(ctx, s)
-		if err != nil {
-			return nil, err
-		}
+		ready = w.AvailableForSnapshot(s.SpaceID, s.SessionID, snapshot.ID)
 	}
 	manifest, err := readWorkspaceManifest(ctx, w.Content, s.ActorID, s.SpaceID, snapshot)
 	if err != nil {
@@ -168,7 +236,11 @@ func (w *RunWorkspaces) Ensure(ctx context.Context, s run.Snapshot) ([]string, e
 		return nil
 	})
 	if err == nil {
-		w.Mark(s.SpaceID, s.SessionID)
+		if s.WorkspaceCleanup || snapshot.ID == "" {
+			w.Mark(s.SpaceID, s.SessionID)
+		} else {
+			w.MarkSnapshot(s.SpaceID, s.SessionID, snapshot.ID)
+		}
 	}
 	return missing, err
 }
@@ -214,12 +286,13 @@ func (w *RunWorkspaces) seedParentShared(ctx context.Context, s run.Snapshot, di
 
 func (w *RunWorkspaces) RestoreIdle(ctx context.Context, actor, space, session string, snapshots *SnapshotStore) error {
 	w.Forget(space, session)
-	if err := snapshots.restore(ctx, actor, space, session, func(ctx context.Context, dir WorkspaceDir) (bool, error) {
+	restoredID, err := snapshots.restore(ctx, actor, space, session, func(ctx context.Context, dir WorkspaceDir) (bool, error) {
 		return w.seedIteration(ctx, actor, space, session, dir)
-	}); err != nil {
+	})
+	if err != nil {
 		return err
 	}
-	w.Mark(space, session)
+	w.MarkSnapshot(space, session, restoredID)
 	return nil
 }
 

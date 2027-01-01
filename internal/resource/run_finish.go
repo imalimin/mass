@@ -25,6 +25,7 @@ type Finisher struct {
 	Scope         func(run.Snapshot) CleanupStore
 	Content       *ContentStore
 	Workspaces    Workspaces
+	RunWorkspaces *RunWorkspaces
 	Timeout       time.Duration
 }
 
@@ -155,8 +156,10 @@ func (f *Finisher) Finish(ctx context.Context, s run.Snapshot, plan run.CleanupP
 		waitReq := SaveForWait(s, plan.Outcome.PendingInteraction.CallID, plan.At, &waiting)
 		waitReq.MissingLocalFiles = plan.MissingLocalFiles
 		if plan.WorkspaceReady {
-			_, err = snapshots.Save(ctx, s.ActorID, waitReq)
+			saved, saveErr := snapshots.Save(ctx, s.ActorID, waitReq)
+			err = saveErr
 			if err == nil {
+				f.RunWorkspaces.MarkSnapshot(s.SpaceID, s.SessionID, saved.ID)
 				return nil
 			}
 			if errors.Is(err, run.ErrCancelled) {
@@ -194,22 +197,24 @@ func (f *Finisher) Finish(ctx context.Context, s run.Snapshot, plan run.CleanupP
 	snapshotAttempted := false
 	if preDecision.SaveSnapshot {
 		snapshotAttempted = true
-		_, err = snapshots.Save(ctx, s.ActorID, request)
+		saved, saveErr := snapshots.Save(ctx, s.ActorID, request)
+		err = saveErr
 		if errors.Is(err, run.ErrCancelled) {
 			plan.Outcome = run.Outcome{Status: "cancelled", Error: "run_cancelled"}
 			repo.SavePlan(ctx, plan)
 			finish.Data, _ = json.Marshal(journal.FinishData{Status: "cancelled", Error: "run_cancelled"})
 			request.Finish = &finish
-			_, err = snapshots.Save(ctx, s.ActorID, request)
+			saved, err = snapshots.Save(ctx, s.ActorID, request)
 		}
 		if errors.Is(err, run.ErrPermission) {
 			plan.Outcome = run.Outcome{Status: "failed", Error: "permission_revoked"}
 			repo.SavePlan(ctx, plan)
 			finish.Data, _ = json.Marshal(journal.FinishData{Status: "failed", Error: "permission_revoked"})
 			request.Finish = &finish
-			_, err = snapshots.Save(ctx, s.ActorID, request)
+			saved, err = snapshots.Save(ctx, s.ActorID, request)
 		}
 		if err == nil {
+			f.RunWorkspaces.MarkSnapshot(s.SpaceID, s.SessionID, saved.ID)
 			return nil
 		}
 	}
@@ -255,5 +260,9 @@ func (f *Finisher) Retry(ctx context.Context, actor string, s run.Snapshot, plan
 	request := SaveForRun(s, plan.At, nil)
 	request.AppendKey = stableID(s.ID, "snapshot.retry")
 	request.MissingLocalFiles = plan.MissingLocalFiles
-	return snapshots.Save(ctx, actor, request)
+	saved, err := snapshots.Save(ctx, actor, request)
+	if err == nil {
+		f.RunWorkspaces.MarkSnapshot(s.SpaceID, s.SessionID, saved.ID)
+	}
+	return saved, err
 }

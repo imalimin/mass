@@ -247,7 +247,7 @@ func StartRuntime(parent context.Context, c Config, store *mariadb.Store, auth *
 			return true, catalogue.RestoreIteration(ctx, actor, space, *session.Creativity, write)
 		}
 	}
-	finisher := &resource.Finisher{Scope: scope, Content: content, Workspaces: workspaces, Timeout: c.Runtime.SnapshotTimeout, DiagnosticLog: diagnosticLog}
+	finisher := &resource.Finisher{Scope: scope, Content: content, Workspaces: workspaces, RunWorkspaces: workspaceService, Timeout: c.Runtime.SnapshotTimeout, DiagnosticLog: diagnosticLog}
 	snapshots.DiagnosticLog = diagnosticLog
 	supervisorService := &orchestrator.Supervisor{Guard: auth, Coordinator: coordinator, Workspaces: workspaceService, Finisher: finisher, CleanupTimeout: c.Runtime.SnapshotTimeout + 5*time.Second, MaxConcurrent: c.Runtime.MaxConcurrentRuns, DiagnosticLog: diagnosticLog}
 	schedulerService := &orchestrator.Scheduler{Repo: coordinator, Launcher: supervisorService, Logger: logger, MaxConcurrent: c.Runtime.MaxConcurrentRuns}

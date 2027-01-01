@@ -201,15 +201,16 @@ func (s *SnapshotStore) commit(ctx context.Context, actor string, r SaveRequest,
 // Restore loads the target session's committed pointer, including a snapshot
 // selected in session.created. It never inherits source conversation events.
 func (s *SnapshotStore) Restore(ctx context.Context, actor, space, session string) (err error) {
-	return s.restore(ctx, actor, space, session, nil)
+	_, err = s.restore(ctx, actor, space, session, nil)
+	return err
 }
 
-func (s *SnapshotStore) restore(ctx context.Context, actor, space, session string, seed func(context.Context, WorkspaceDir) (bool, error)) (err error) {
+func (s *SnapshotStore) restore(ctx context.Context, actor, space, session string, seed func(context.Context, WorkspaceDir) (bool, error)) (restoredID string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, s.Timeout)
 	defer cancel()
 	ctx = diagnostic.WithRun(ctx, s.DiagnosticLog, run.Snapshot{SpaceID: space, SessionID: session})
 	defer func() { err = diagnostic.Failure(ctx, "workspace.operation_failed", err, "stage=restore") }()
-	return s.Workspaces.With(ctx, space, session, func(dir WorkspaceDir) error {
+	err = s.Workspaces.With(ctx, space, session, func(dir WorkspaceDir) error {
 		id, err := s.Repo.SnapshotBase(ctx, actor, space, session, "")
 		if err != nil {
 			return err
@@ -243,8 +244,10 @@ func (s *SnapshotStore) restore(ctx context.Context, actor, space, session strin
 		if err != nil {
 			return errors.Join(err, dir.Clear(ctx, manifest.LocalFiles))
 		}
+		restoredID = id
 		return nil
 	})
+	return restoredID, err
 }
 
 func readWorkspaceManifest(ctx context.Context, content *ContentStore, actor, space string, snapshot storage.Snapshot) (storage.Manifest, error) {

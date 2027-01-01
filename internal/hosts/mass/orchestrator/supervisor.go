@@ -231,6 +231,13 @@ func failureDetail(source, defaultStage string, err, probeErr error, started, fa
 
 func (s *Supervisor) run(parent context.Context, v run.View) {
 	snapshot := v.Snapshot
+	if tracker, ok := s.Workspaces.(interface {
+		BeginRun(string, string)
+		EndRun(string, string)
+	}); ok {
+		tracker.BeginRun(snapshot.SpaceID, snapshot.SessionID)
+		defer tracker.EndRun(snapshot.SpaceID, snapshot.SessionID)
+	}
 	outcome := run.Outcome{Status: "failed", Error: "interrupted"}
 	workspaceReady := false
 	var missingLocalFiles []string

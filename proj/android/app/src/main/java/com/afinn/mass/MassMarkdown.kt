@@ -580,12 +580,11 @@ private fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotatedS
                 pushStyle(
                     SpanStyle(
                         color = MassColors.AccentText,
-                        background = MassColors.SurfaceRaised,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 14.5.sp
                     )
                 )
-                append(" $code ")
+                append(code)
                 pop()
             }
             linkLabel != null && linkUrl != null -> {

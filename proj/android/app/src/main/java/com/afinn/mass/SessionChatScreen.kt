@@ -2049,7 +2049,7 @@ private fun SessionMessageFeed(
                 is ChatFeedItem.ProcessToggle -> {
                     Row(
                         modifier = Modifier
-                            .padding(start = 30.dp, top = topPad)
+                            .padding(top = topPad)
                             .clip(RoundedCornerShape(6.dp))
                             .clickable { onToggleProcess(item.processKey) }
                             .padding(vertical = 4.dp, horizontal = 2.dp),
@@ -2070,7 +2070,7 @@ private fun SessionMessageFeed(
                 }
 
                 is ChatFeedItem.AssistantLiveText -> {
-                    val startPad = if (item.indented) 40.dp else 30.dp
+                    val startPad = if (item.indented) 10.dp else 0.dp
                     SelectionContainer(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2086,7 +2086,7 @@ private fun SessionMessageFeed(
                 }
 
                 is ChatFeedItem.AssistantMarkdownBlock -> {
-                    val startPad = if (item.indented) 40.dp else 30.dp
+                    val startPad = if (item.indented) 10.dp else 0.dp
                     val blockMod = Modifier
                         .fillMaxWidth()
                         .padding(start = startPad, top = topPad)
@@ -2103,7 +2103,7 @@ private fun SessionMessageFeed(
                 }
 
                 is ChatFeedItem.AssistantNotice -> {
-                    val startPad = if (item.indented) 40.dp else 30.dp
+                    val startPad = if (item.indented) 10.dp else 0.dp
                     Text(
                         text = item.text,
                         color = MassColors.Warning,
@@ -2113,7 +2113,7 @@ private fun SessionMessageFeed(
                 }
 
                 is ChatFeedItem.AssistantTools -> {
-                    val startPad = if (item.indented) 40.dp else 30.dp
+                    val startPad = if (item.indented) 10.dp else 0.dp
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2352,9 +2352,7 @@ internal fun AssistantTurnView(
         }
 
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 30.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             if (turn.collapseProcess && turn.finalStep != null) {

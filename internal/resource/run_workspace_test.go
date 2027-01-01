@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/imalimin/mass/internal/adapter/workspace"
@@ -439,5 +440,230 @@ func TestEnsureBackgroundEpisodeInheritsParentSharedFromTOS(t *testing.T) {
 	}
 	if gotPriv, err := os.ReadFile(filepath.Join(baseDir, spaceID+"_"+child3, "private.txt")); err != nil || string(gotPriv) != "do-not-inherit" {
 		t.Fatalf("expected full CopyWorkspace restore to include private.txt, got %q err=%v", string(gotPriv), err)
+	}
+}
+
+type staleSyncSnapshotRepo struct {
+	sharedSnapshotWorkspaceRepo
+	byID map[string]storage.Snapshot
+}
+
+func (r *staleSyncSnapshotRepo) Snapshot(_ context.Context, _, _, id string) (storage.Snapshot, error) {
+	if snap, ok := r.byID[id]; ok {
+		return snap, nil
+	}
+	return storage.Snapshot{}, storage.ErrBlobNotFound
+}
+
+func (r *staleSyncSnapshotRepo) SnapshotBase(_ context.Context, _, _, sessionID, _ string) (string, error) {
+	if snap, ok := r.latestBySession[sessionID]; ok {
+		return snap.ID, nil
+	}
+	return "", nil
+}
+
+func (r *staleSyncSnapshotRepo) SnapshotEvent(_ context.Context, _, _, _, _ string) (storage.Snapshot, bool, error) {
+	return storage.Snapshot{}, false, nil
+}
+
+func TestCrossDeviceStaleWorkspaceSyncOnBrowseAndEnsure(t *testing.T) {
+	ctx := context.Background()
+	limits := storage.Limits{MaxArchiveFileBytes: 1 << 20, MaxTotalBytes: 4 << 20}
+	baseDir := t.TempDir()
+	mgr, err := workspace.New(baseDir, limits)
+	if err != nil {
+		t.Fatalf("workspace.New: %v", err)
+	}
+	defer mgr.Close()
+
+	blobs := &memBlobStore{data: map[string][]byte{}, opens: map[string]int{}}
+	contentRepo := &sharedTestContentRepo{objects: map[string]storage.Object{}}
+	content := &resource.ContentStore{Repo: contentRepo, Blobs: blobs, MaxBytes: 4 << 20}
+
+	makeSnap := func(spaceID, sessionID string, files map[string]string) (storage.Snapshot, string) {
+		tmpMgr, err := workspace.New(t.TempDir(), limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tmpMgr.Close()
+		var archiveBytes []byte
+		var manifest storage.Manifest
+		if err := tmpMgr.With(ctx, spaceID, sessionID, func(dir resource.WorkspaceDir) error {
+			for p, body := range files {
+				parentDir := filepath.Dir(p)
+				if parentDir != "." {
+					cur := ""
+					for _, part := range bytes.Split([]byte(filepath.ToSlash(parentDir)), []byte("/")) {
+						if cur == "" {
+							cur = string(part)
+						} else {
+							cur += "/" + string(part)
+						}
+						_ = dir.Root().Mkdir(cur, 0700)
+					}
+				}
+				if err := dir.Root().WriteFile(p, []byte(body), 0600); err != nil {
+					return err
+				}
+			}
+			f, m, err := dir.Pack(ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			archiveBytes, err = io.ReadAll(f)
+			manifest = m
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		manifestBytes, _ := json.Marshal(manifest)
+		manifestSum := sha256.Sum256(manifestBytes)
+		manifestID := uuid.NewString()
+		manifestKey := "snapshots/" + manifestID + ".manifest.json"
+		blobs.data[manifestKey] = manifestBytes
+		contentRepo.objects[manifestID] = storage.Object{
+			ID: manifestID, SpaceID: spaceID, Kind: "workspace.manifest", MediaType: "application/json",
+			Size: int64(len(manifestBytes)), SHA256: hex.EncodeToString(manifestSum[:]), Key: manifestKey, State: "ready",
+		}
+
+		archiveSum := sha256.Sum256(archiveBytes)
+		archiveID := uuid.NewString()
+		archiveKey := "snapshots/" + archiveID + ".tar.gz"
+		blobs.data[archiveKey] = archiveBytes
+		contentRepo.objects[archiveID] = storage.Object{
+			ID: archiveID, SpaceID: spaceID, Kind: "workspace.archive", MediaType: "application/gzip",
+			Size: int64(len(archiveBytes)), SHA256: hex.EncodeToString(archiveSum[:]), Key: archiveKey, State: "ready",
+		}
+
+		return storage.Snapshot{
+			ID:          uuid.NewString(),
+			SpaceID:     spaceID,
+			SessionID:   sessionID,
+			ObjectID:    archiveID,
+			ManifestRef: manifestID,
+			SHA256:      hex.EncodeToString(archiveSum[:]),
+		}, archiveKey
+	}
+
+	spaceID := storage.NewShortID()
+	sessionID := storage.NewShortID()
+	actorID := uuid.NewString()
+
+	snapOld, archiveOld := makeSnap(spaceID, sessionID, map[string]string{
+		"data/old.txt":   "old-data",
+		"market/cal.txt": "old-market",
+		"proposal.json":  "{}",
+	})
+	snapNew, archiveNew := makeSnap(spaceID, sessionID, map[string]string{
+		"shared/creds.json": `{"ok":true}`,
+		"proposal.json":     `{"v":2}`,
+	})
+
+	repo := &staleSyncSnapshotRepo{
+		sharedSnapshotWorkspaceRepo: sharedSnapshotWorkspaceRepo{
+			latestBySession: map[string]storage.Snapshot{sessionID: snapOld},
+			baseByID: map[string]storage.Snapshot{
+				snapOld.ID: snapOld,
+				snapNew.ID: snapNew,
+			},
+		},
+		byID: map[string]storage.Snapshot{
+			snapOld.ID: snapOld,
+			snapNew.ID: snapNew,
+		},
+	}
+	j := &journal.Journal{Repo: repo}
+	snaps := &resource.SnapshotStore{Repo: repo, Content: content, Journal: j, Workspaces: mgr, Timeout: 5 * time.Second}
+	rw := &resource.RunWorkspaces{Workspaces: mgr, Repo: repo, Content: content, Journal: j, Limits: limits}
+
+	// 1. Node B initially browses old snapshot -> materializes data/, market/, proposal.json.
+	view1, err := rw.Browse(ctx, actorID, run.Session{ID: sessionID, SpaceID: spaceID, LatestSnapshotID: snapOld.ID}, ".", snaps)
+	if err != nil {
+		t.Fatalf("Browse snapOld: %v", err)
+	}
+	if blobs.opens[archiveOld] != 1 {
+		t.Fatalf("expected 1 read of snapOld, got %d", blobs.opens[archiveOld])
+	}
+	if len(view1.Entries) != 3 {
+		t.Fatalf("expected 3 root entries for snapOld, got %+v", view1.Entries)
+	}
+
+	// 2. Another node commits snapNew (deletes data/ & market/, adds shared/).
+	// Node B's local directory ALREADY EXISTS with snapOld, yet Browse must sync to snapNew.
+	repo.latestBySession[sessionID] = snapNew
+	view2, err := rw.Browse(ctx, actorID, run.Session{ID: sessionID, SpaceID: spaceID, LatestSnapshotID: snapNew.ID}, ".", snaps)
+	if err != nil {
+		t.Fatalf("Browse snapNew: %v", err)
+	}
+	if blobs.opens[archiveNew] != 1 {
+		t.Fatalf("expected 1 read of snapNew on stale local dir, got %d", blobs.opens[archiveNew])
+	}
+	names2 := make([]string, 0, len(view2.Entries))
+	for _, e := range view2.Entries {
+		names2 = append(names2, e.Name)
+	}
+	if len(names2) != 2 || names2[0] != "shared" || names2[1] != "proposal.json" {
+		t.Fatalf("expected [shared proposal.json], got %v", names2)
+	}
+
+	// 3. Repeated Browse for the same snapNew hits memory fast-path with zero extra archive reads.
+	if _, err := rw.Browse(ctx, actorID, run.Session{ID: sessionID, SpaceID: spaceID, LatestSnapshotID: snapNew.ID}, ".", snaps); err != nil {
+		t.Fatalf("second Browse snapNew: %v", err)
+	}
+	if blobs.opens[archiveNew] != 1 {
+		t.Fatalf("expected cached Browse not to re-download snapNew, got %d", blobs.opens[archiveNew])
+	}
+
+	// 4. Active local run protects live edits from being overwritten by Browse.
+	rw.BeginRun(spaceID, sessionID)
+	if err := os.WriteFile(filepath.Join(baseDir, spaceID+"_"+sessionID, "live_draft.txt"), []byte("wip"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rw.Forget(spaceID, sessionID) // simulate unconfirmed snapshot while active
+	viewLive, err := rw.Browse(ctx, actorID, run.Session{ID: sessionID, SpaceID: spaceID, LatestSnapshotID: snapNew.ID}, ".", snaps)
+	rw.EndRun(spaceID, sessionID)
+	if err != nil {
+		t.Fatalf("Browse during active run: %v", err)
+	}
+	foundLive := false
+	for _, e := range viewLive.Entries {
+		if e.Name == "live_draft.txt" {
+			foundLive = true
+		}
+	}
+	if !foundLive {
+		t.Fatalf("expected Browse during active run to preserve live_draft.txt, got %+v", viewLive.Entries)
+	}
+
+	// 5. WorkspaceError preserves dirty local directory on Browse instead of overwriting.
+	viewDirty, err := rw.Browse(ctx, actorID, run.Session{ID: sessionID, SpaceID: spaceID, LatestSnapshotID: snapNew.ID, WorkspaceError: "workspace_snapshot_failed"}, ".", snaps)
+	if err != nil {
+		t.Fatalf("Browse with WorkspaceError: %v", err)
+	}
+	foundDirty := false
+	for _, e := range viewDirty.Entries {
+		if e.Name == "live_draft.txt" {
+			foundDirty = true
+		}
+	}
+	if !foundDirty {
+		t.Fatalf("expected Browse with WorkspaceError to preserve live_draft.txt, got %+v", viewDirty.Entries)
+	}
+
+	// 6. Ensure on an online node whose ready state points to snapOld must restore snapNew when BaseSnapshotID advances.
+	rw.MarkSnapshot(spaceID, sessionID, snapOld.ID)
+	opensBeforeEnsure := blobs.opens[archiveNew]
+	if _, err := rw.Ensure(ctx, run.Snapshot{
+		ID: storage.NewShortID(), SpaceID: spaceID, SessionID: sessionID, ActorID: actorID, BaseSnapshotID: snapNew.ID,
+	}); err != nil {
+		t.Fatalf("Ensure snapNew after stale snapOld: %v", err)
+	}
+	if blobs.opens[archiveNew] != opensBeforeEnsure+1 {
+		t.Fatalf("expected Ensure to re-restore snapNew when local synced snapshot was snapOld, opens=%d->%d", opensBeforeEnsure, blobs.opens[archiveNew])
+	}
+	if _, err := os.Stat(filepath.Join(baseDir, spaceID+"_"+sessionID, "live_draft.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale live_draft.txt to be pruned after Ensure restored snapNew")
 	}
 }

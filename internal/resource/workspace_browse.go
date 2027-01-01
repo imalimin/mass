@@ -65,7 +65,55 @@ func (w *RunWorkspaces) restoreMissing(ctx context.Context, actor string, sessio
 		if err := restoreWorkspace(ctx, snapshots.Content, actor, space, dir, snapshot, manifest); err != nil {
 			return err
 		}
-		w.Mark(space, id)
+		w.MarkSnapshot(space, id, snapshot.ID)
+		return nil
+	})
+}
+
+// syncForRead ensures the local workspace directory matches session.LatestSnapshotID
+// before read-only browse or archive operations, while preserving live edits during
+// locally active runs and unsaved dirty workspaces flagged with WorkspaceError.
+func (w *RunWorkspaces) syncForRead(ctx context.Context, actor string, session run.Session, snapshots *SnapshotStore) error {
+	targetID := session.LatestSnapshotID
+	if targetID == "" {
+		return nil
+	}
+	space, id := session.SpaceID, session.ID
+	if w.HasActiveRun(space, id) || session.WorkspaceError != "" {
+		return w.restoreMissing(ctx, actor, session, snapshots)
+	}
+	if w.AvailableForSnapshot(space, id, targetID) {
+		return nil
+	}
+	return w.Workspaces.With(ctx, space, id, func(dir WorkspaceDir) error {
+		if w.HasActiveRun(space, id) || w.AvailableForSnapshot(space, id, targetID) {
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(ctx, snapshots.Timeout)
+		defer cancel()
+		base := targetID
+		if base == "" {
+			var err error
+			base, err = snapshots.Repo.SnapshotBase(ctx, actor, space, id, "")
+			if err != nil {
+				return err
+			}
+			if base == "" {
+				return storage.ErrWorkspace
+			}
+		}
+		snapshot, err := LoadSessionSnapshot(ctx, snapshots.Repo, actor, space, id, base)
+		if err != nil {
+			return err
+		}
+		manifest, err := readWorkspaceManifest(ctx, snapshots.Content, actor, space, snapshot)
+		if err != nil {
+			return err
+		}
+		if err := restoreWorkspace(ctx, snapshots.Content, actor, space, dir, snapshot, manifest); err != nil {
+			return err
+		}
+		w.MarkSnapshot(space, id, snapshot.ID)
 		return nil
 	})
 }
@@ -76,7 +124,7 @@ func (w *RunWorkspaces) Browse(ctx context.Context, actor string, session run.Se
 		return view, storage.ErrInvalid
 	}
 	if session.LatestSnapshotID != "" {
-		if err := w.restoreMissing(ctx, actor, session, snapshots); err != nil {
+		if err := w.syncForRead(ctx, actor, session, snapshots); err != nil {
 			if errors.Is(err, storage.ErrBlobNotFound) {
 				return view, storage.ErrIntegrity
 			}
@@ -174,7 +222,7 @@ func (a *WorkspaceArchive) Close() error {
 // streaming download without holding the workspace lock across network I/O.
 func (w *RunWorkspaces) Archive(ctx context.Context, actor string, session run.Session, snapshots *SnapshotStore) (*WorkspaceArchive, error) {
 	if session.LatestSnapshotID != "" {
-		if err := w.restoreMissing(ctx, actor, session, snapshots); err != nil {
+		if err := w.syncForRead(ctx, actor, session, snapshots); err != nil {
 			if errors.Is(err, storage.ErrBlobNotFound) {
 				return nil, storage.ErrIntegrity
 			}
