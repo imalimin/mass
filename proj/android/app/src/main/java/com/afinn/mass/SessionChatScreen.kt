@@ -1557,7 +1557,7 @@ fun SessionChatScreen(
                         modifier = Modifier.size(14.dp)
                     )
                     Text(
-                        text = "该 Agent 已有专属伴随会话，发送后将自动续接并保留既有版本。",
+                        text = "该 Agent 已有专属个人助理，发送后将自动续接并保留既有版本。",
                         color = MassColors.AccentText,
                         fontSize = 12.sp,
                         lineHeight = 16.sp
@@ -1626,8 +1626,8 @@ fun SessionChatScreen(
                 if (inputText.isEmpty()) {
                     val placeholder = when {
                         waiting -> "也可以直接在这里输入回复，继续当前任务…"
-                        reusingCompanion -> "输入消息，发送后将续接已有伴随会话…"
-                        showCompanionToggle && companionMode -> "开启伴随模式，发送消息以创建伴随主会话…"
+                        reusingCompanion -> "输入消息，发送后将续接已有个人助理…"
+                        showCompanionToggle && companionMode -> "开启个人助理模式，发送消息以创建个人助理…"
                         else -> "输入任务，或添加图片…"
                     }
                     Text(
@@ -1666,7 +1666,7 @@ fun SessionChatScreen(
                     ) {
                         Icon(
                             painter = painterResource(id = R.drawable.ic_mass_sparkle),
-                            contentDescription = if (companionMode) "伴随会话模式已开启" else "开启伴随会话模式",
+                            contentDescription = if (companionMode) "个人助理模式已开启" else "开启个人助理模式",
                             tint = if (companionMode) MassColors.AccentText else MassColors.Muted.copy(alpha = 0.72f),
                             modifier = Modifier.size(18.dp)
                         )

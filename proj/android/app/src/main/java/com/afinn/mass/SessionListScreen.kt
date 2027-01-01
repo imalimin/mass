@@ -280,8 +280,8 @@ fun SessionListScreen(
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
-                        top = 4.dp,
-                        bottom = 92.dp
+                        top = 8.dp,
+                        bottom = 96.dp
                     )
                 ) {
                     if (!backendReady && !config.useRemoteServer) {
@@ -366,22 +366,24 @@ fun SessionListScreen(
                     }
 
                     sections.forEachIndexed { sectionIndex, section ->
-                        item(key = "section-${section.bucket.name}") {
-                            Text(
-                                text = section.bucket.label,
-                                color = SectionLabelColor,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                letterSpacing = 0.2.sp,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(
-                                        start = 22.dp,
-                                        end = 22.dp,
-                                        top = if (sectionIndex == 0) 6.dp else 18.dp,
-                                        bottom = 6.dp
-                                    )
-                            )
+                        if (section.bucket.label.isNotEmpty()) {
+                            item(key = "section-${section.bucket.name}") {
+                                Text(
+                                    text = section.bucket.label,
+                                    color = SectionLabelColor,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    letterSpacing = 0.2.sp,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(
+                                            start = 24.dp,
+                                            end = 24.dp,
+                                            top = if (sectionIndex == 0) 10.dp else 20.dp,
+                                            bottom = 8.dp
+                                        )
+                                )
+                            }
                         }
 
                         items(section.items, key = { it.id }) { item ->
@@ -584,57 +586,43 @@ private fun SessionListItemRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 1.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+            .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 13.dp),
+            .padding(horizontal = 16.dp, vertical = 16.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Row(
             modifier = Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (isCompanion) {
                 Icon(
                     painter = painterResource(id = R.drawable.ic_mass_sparkle),
-                    contentDescription = "伴随会话",
+                    contentDescription = "个人助理",
                     tint = MassColors.AccentText,
-                    modifier = Modifier.size(15.dp)
+                    modifier = Modifier.size(17.dp)
                 )
             }
             Text(
                 text = title,
                 color = RowTitleColor,
-                fontSize = 15.sp,
+                fontSize = 16.5.sp,
+                lineHeight = 23.sp,
                 fontWeight = FontWeight.Normal,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false)
             )
-            if (isCompanion) {
-                Surface(
-                    color = MassColors.AccentSoft,
-                    shape = RoundedCornerShape(999.dp)
-                ) {
-                    Text(
-                        text = "伴随",
-                        color = MassColors.AccentText,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                    )
-                }
-            }
         }
         Spacer(modifier = Modifier.width(12.dp))
         Text(
             text = timeLabel,
             style = TextStyle(
                 color = RowTimeColor,
-                fontSize = 12.sp,
+                fontSize = 13.sp,
                 fontFeatureSettings = "tnum"
             ),
             maxLines = 1

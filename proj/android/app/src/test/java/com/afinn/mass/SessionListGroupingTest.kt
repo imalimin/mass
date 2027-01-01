@@ -10,7 +10,7 @@ class SessionListGroupingTest {
 
     private val tzShanghai = TimeZone.getTimeZone("GMT+08:00")
 
-    private fun sampleSession(id: String, updatedAt: String) = SessionSummary(
+    private fun sampleSession(id: String, updatedAt: String, kind: String = "standard") = SessionSummary(
         id = id,
         spaceId = "sp1",
         title = "Title $id",
@@ -22,7 +22,8 @@ class SessionListGroupingTest {
         lastSequence = "",
         createdAt = updatedAt,
         updatedAt = updatedAt,
-        hide = false
+        hide = false,
+        kind = kind
     )
 
     @Test
@@ -74,5 +75,28 @@ class SessionListGroupingTest {
         assertEquals(1, sections.size)
         assertEquals(SessionTimeBucket.EARLIER, sections[0].bucket)
         assertEquals("invalid-date", formatSessionRowTime(bad.effectiveUpdatedAt, SessionTimeBucket.EARLIER, nowMs, tzShanghai))
+    }
+
+    @Test
+    fun pinsCompanionPrimarySessionsToTopPersonalAssistantSection() {
+        val nowMs = parseIsoTimestampMillis("2026-12-17T22:30:00+08:00", tzShanghai)!!
+        val todayStd = sampleSession("std_today", "2026-12-17T14:18:00Z")
+        val oldCompanion = sampleSession("comp_old", "2026-12-10T03:00:00Z", kind = "companion_primary")
+        val todayCompanion = sampleSession("comp_today", "2026-12-17T13:00:00Z", kind = "companion_primary")
+
+        val sections = groupSessionsByTime(
+            listOf(todayStd, oldCompanion, todayCompanion),
+            nowMillis = nowMs,
+            timeZone = tzShanghai
+        )
+        assertEquals(2, sections.size)
+        assertEquals(SessionTimeBucket.COMPANION, sections[0].bucket)
+        assertEquals("", sections[0].bucket.label)
+        assertEquals(listOf("comp_old", "comp_today"), sections[0].items.map { it.id })
+        assertEquals(SessionTimeBucket.TODAY, sections[1].bucket)
+        assertEquals(listOf("std_today"), sections[1].items.map { it.id })
+
+        assertEquals("12-10", formatSessionRowTime(oldCompanion.effectiveUpdatedAt, SessionTimeBucket.COMPANION, nowMs, tzShanghai))
+        assertEquals("21:00", formatSessionRowTime(todayCompanion.effectiveUpdatedAt, SessionTimeBucket.COMPANION, nowMs, tzShanghai))
     }
 }

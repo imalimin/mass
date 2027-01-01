@@ -419,25 +419,14 @@ private fun SessionWorkspaceScreen(
                         }
                     },
                     title = {
-                        Column {
-                            Text(
-                                text = if (isCompanion) "伴随控制台" else "工作区",
-                                fontSize = 16.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MassColors.Text,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (sessionTitle.isNotBlank()) {
-                                Text(
-                                    text = sessionTitle,
-                                    fontSize = 11.5.sp,
-                                    color = MassColors.Subtle,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
+                        Text(
+                            text = if (isCompanion) "个人助理" else "工作区",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MassColors.Text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     },
                     actions = {
                         IconButton(onClick = { refreshNonce++ }) {

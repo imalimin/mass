@@ -5,6 +5,7 @@ import java.util.Locale
 import java.util.TimeZone
 
 internal enum class SessionTimeBucket(val label: String) {
+    COMPANION(""),
     TODAY("今天"),
     YESTERDAY("昨天"),
     EARLIER("更早")
@@ -88,13 +89,17 @@ internal fun groupSessionsByTime(
     timeZone: TimeZone = TimeZone.getDefault()
 ): List<SessionSection> {
     if (sessions.isEmpty()) return emptyList()
-    val grouped = LinkedHashMap<SessionTimeBucket, MutableList<SessionSummary>>(3)
+    val grouped = LinkedHashMap<SessionTimeBucket, MutableList<SessionSummary>>(SessionTimeBucket.entries.size)
     for (bucket in SessionTimeBucket.entries) {
         grouped[bucket] = mutableListOf()
     }
     for (session in sessions) {
-        val ts = parseIsoTimestampMillis(session.effectiveUpdatedAt, timeZone)
-        val bucket = classifySessionTimeBucket(ts, nowMillis, timeZone)
+        val bucket = if (session.isCompanionPrimary) {
+            SessionTimeBucket.COMPANION
+        } else {
+            val ts = parseIsoTimestampMillis(session.effectiveUpdatedAt, timeZone)
+            classifySessionTimeBucket(ts, nowMillis, timeZone)
+        }
         grouped.getValue(bucket).add(session)
     }
     return SessionTimeBucket.entries.mapNotNull { bucket ->
@@ -110,10 +115,15 @@ internal fun formatSessionRowTime(
     timeZone: TimeZone = TimeZone.getDefault()
 ): String {
     val ts = parseIsoTimestampMillis(iso, timeZone) ?: return formatTimestamp(iso)
+    val effectiveBucket = if (bucket == SessionTimeBucket.COMPANION) {
+        classifySessionTimeBucket(ts, nowMillis, timeZone)
+    } else {
+        bucket
+    }
     val target = Calendar.getInstance(timeZone).apply { timeInMillis = ts }
     val now = Calendar.getInstance(timeZone).apply { timeInMillis = nowMillis }
 
-    return when (bucket) {
+    return when (effectiveBucket) {
         SessionTimeBucket.TODAY, SessionTimeBucket.YESTERDAY -> {
             String.format(
                 Locale.US,
@@ -122,7 +132,7 @@ internal fun formatSessionRowTime(
                 target.get(Calendar.MINUTE)
             )
         }
-        SessionTimeBucket.EARLIER -> {
+        SessionTimeBucket.COMPANION, SessionTimeBucket.EARLIER -> {
             val month = target.get(Calendar.MONTH) + 1
             val day = target.get(Calendar.DAY_OF_MONTH)
             if (target.get(Calendar.YEAR) == now.get(Calendar.YEAR)) {

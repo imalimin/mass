@@ -13,6 +13,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -276,64 +277,38 @@ private fun MassHomeApp(
         modifier = Modifier.fillMaxSize(),
         containerColor = MassColors.Bg,
         topBar = {
-            Column {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MassColors.Bg,
-                        titleContentColor = MassColors.Text,
-                        navigationIconContentColor = MassColors.Text,
-                        actionIconContentColor = MassColors.Muted
-                    ),
-                    navigationIcon = {
-                        if (showSettings) {
+            if (showSettings) {
+                Column {
+                    TopAppBar(
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MassColors.Bg,
+                            titleContentColor = MassColors.Text,
+                            navigationIconContentColor = MassColors.Text,
+                            actionIconContentColor = MassColors.Muted
+                        ),
+                        navigationIcon = {
                             IconButton(onClick = { showSettings = false }) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                             }
-                        }
-                    },
-                    title = {
-                        if (showSettings) {
+                        },
+                        title = {
                             Text(
                                 text = "设置",
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                        } else {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                StatusDot(
-                                    state = when {
-                                        config.configError.isNotBlank() -> MassStatus.STATE_ERROR
-                                        config.useRemoteServer -> MassStatus.STATE_RUNNING
-                                        else -> status.state
-                                    }
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text(
-                                    text = "MASS",
-                                    fontSize = 19.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.6.sp,
-                                    color = MassColors.Text,
-                                    maxLines = 1
+                        },
+                        actions = {
+                            IconButton(onClick = openDiagnostics) {
+                                Icon(
+                                    painter = painterResource(id = R.drawable.ic_mass_activity),
+                                    contentDescription = "诊断信息",
+                                    tint = MassColors.Muted
                                 )
                             }
                         }
-                    },
-                    actions = {
-                        IconButton(onClick = openDiagnostics) {
-                            Icon(
-                                painter = painterResource(id = R.drawable.ic_mass_activity),
-                                contentDescription = "诊断信息",
-                                tint = MassColors.Muted
-                            )
-                        }
-                        IconButton(onClick = { showSettings = !showSettings }) {
-                            Icon(Icons.Default.Settings, contentDescription = "设置")
-                        }
-                    }
-                )
-                if (showSettings) {
+                    )
                     HorizontalDivider(color = MassColors.Border.copy(alpha = 0.4f), thickness = 0.5.dp)
                 }
             }
@@ -387,25 +362,31 @@ private fun MassHomeApp(
                     },
                     onOpenDiagnostics = openDiagnostics
                 )
+
+                Surface(
+                    onClick = { showSettings = true },
+                    shape = CircleShape,
+                    color = MassColors.SurfaceRaised,
+                    contentColor = MassColors.Muted,
+                    border = BorderStroke(1.dp, MassColors.Border.copy(alpha = 0.7f)),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 18.dp, bottom = 20.dp)
+                        .size(52.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "设置",
+                            tint = MassColors.Muted,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
             }
         }
     }
-}
-
-@Composable
-private fun StatusDot(state: String) {
-    val color = when (state) {
-        MassStatus.STATE_RUNNING -> MassColors.Success
-        MassStatus.STATE_STARTING, MassStatus.STATE_STOPPING -> MassColors.Warning
-        MassStatus.STATE_ERROR -> MassColors.Danger
-        else -> MassColors.Subtle
-    }
-    Box(
-        modifier = Modifier
-            .size(8.dp)
-            .clip(CircleShape)
-            .background(color)
-    )
 }
 
 @Composable
