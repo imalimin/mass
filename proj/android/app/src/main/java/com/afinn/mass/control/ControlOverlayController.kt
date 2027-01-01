@@ -553,12 +553,12 @@ object ControlOverlayController {
 
         val appTv = TextView(service).apply {
             setTextColor(Color.parseColor(COLOR_APP_NORMAL))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setShadowLayer(2.5f, 0f, 1f, shadowColor)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(92)
+            maxWidth = dp(96)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -569,7 +569,7 @@ object ControlOverlayController {
         val sepTv = TextView(service).apply {
             text = "·"
             setTextColor(Color.parseColor(COLOR_SEP))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setShadowLayer(2f, 0f, 1f, shadowColor)
             maxLines = 1
             layoutParams = LinearLayout.LayoutParams(
@@ -584,7 +584,7 @@ object ControlOverlayController {
 
         val statusTv = TextView(service).apply {
             setTextColor(Color.parseColor(COLOR_TEXT_NORMAL))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setShadowLayer(2.5f, 0f, 1f, shadowColor)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -634,7 +634,7 @@ object ControlOverlayController {
         val stopLabel = TextView(service).apply {
             text = "停止"
             setTextColor(Color.parseColor("#F5FFFFFF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setShadowLayer(2f, 0f, 1f, shadowColor)
             maxLines = 1

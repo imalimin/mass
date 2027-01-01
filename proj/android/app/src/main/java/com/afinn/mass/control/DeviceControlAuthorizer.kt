@@ -309,7 +309,7 @@ object DeviceControlAuthorizer {
             val titleView = TextView(service).apply {
                 text = "MASS 请求控制应用"
                 setTextColor(Color.parseColor("#F2F2F2"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
                 setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             }
             card.addView(titleView)
@@ -335,7 +335,7 @@ object DeviceControlAuthorizer {
                 TextView(service).apply {
                     text = "目标应用：$targetAppName"
                     setTextColor(Color.parseColor("#DFB8F3"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                     setTypeface(Typeface.DEFAULT, Typeface.BOLD)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
@@ -345,7 +345,7 @@ object DeviceControlAuthorizer {
                 TextView(service).apply {
                     text = targetPackage
                     setTextColor(Color.parseColor("#B2B0B5"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.MIDDLE
                     layoutParams = LinearLayout.LayoutParams(
@@ -362,7 +362,7 @@ object DeviceControlAuthorizer {
             val actionView = TextView(service).apply {
                 text = "本次操作：$actionSummary"
                 setTextColor(Color.parseColor("#F2F2F2"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                 maxLines = 3
                 ellipsize = TextUtils.TruncateAt.END
                 layoutParams = LinearLayout.LayoutParams(
@@ -378,7 +378,7 @@ object DeviceControlAuthorizer {
             countdownView = TextView(service).apply {
                 text = "会话：$shortSession · 切换其他应用时会重新问询 · ${remainingSec}s 后自动拒绝"
                 setTextColor(Color.parseColor("#9E9AA3"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -402,7 +402,7 @@ object DeviceControlAuthorizer {
                     text = label
                     gravity = Gravity.CENTER
                     setTextColor(Color.parseColor(textHex))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                     if (bold) setTypeface(Typeface.DEFAULT, Typeface.BOLD)
                     setPadding(dp(14), dp(12), dp(14), dp(12))
                     background = GradientDrawable().apply {

@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.afinn.mass.ui.theme.MassColors
+import com.afinn.mass.ui.theme.MassType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
@@ -476,7 +477,7 @@ fun RemoteAttachmentThumbnail(
                     Text(
                         text = attachment.name.ifBlank { "图片" },
                         color = MassColors.Muted,
-                        fontSize = 11.sp,
+                        fontSize = MassType.Micro,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -601,7 +602,7 @@ fun ImageLightboxDialog(
                         Text(
                             text = errorText,
                             color = MassColors.Danger,
-                            fontSize = 14.sp
+                            fontSize = MassType.Item
                         )
                     }
                 }
@@ -628,7 +629,7 @@ fun ImageLightboxDialog(
                     Text(
                         text = image.name.ifBlank { "图片预览" },
                         color = Color.White,
-                        fontSize = 14.sp,
+                        fontSize = MassType.Body,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -637,7 +638,7 @@ fun ImageLightboxDialog(
                         Text(
                             text = "${image.width} × ${image.height}",
                             color = MassColors.Muted,
-                            fontSize = 11.5.sp
+                            fontSize = MassType.Meta
                         )
                     }
                 }

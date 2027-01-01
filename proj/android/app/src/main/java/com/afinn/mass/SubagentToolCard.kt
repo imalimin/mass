@@ -35,6 +35,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.afinn.mass.ui.theme.MassColors
+import com.afinn.mass.ui.theme.MassType
 import org.json.JSONObject
 import java.util.Locale
 
@@ -234,7 +235,7 @@ fun SubagentToolCard(
                     Text(
                         text = if (expanded) "▾" else "▸",
                         color = MassColors.Muted,
-                        fontSize = 11.5.sp,
+                        fontSize = MassType.Meta,
                         modifier = Modifier.align(Alignment.CenterVertically)
                     )
                     Icon(
@@ -242,13 +243,13 @@ fun SubagentToolCard(
                         contentDescription = null,
                         tint = MassColors.AccentText,
                         modifier = Modifier
-                            .size(14.dp)
+                            .size(15.dp)
                             .align(Alignment.CenterVertically)
                     )
                     Text(
                         text = display.role,
                         color = MassColors.Text,
-                        fontSize = 13.sp,
+                        fontSize = MassType.Item,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -282,7 +283,7 @@ fun SubagentToolCard(
                 Text(
                     text = display.metaLine,
                     color = statusColor,
-                    fontSize = 11.5.sp,
+                    fontSize = MassType.Meta,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(start = 16.dp)
@@ -306,7 +307,7 @@ fun SubagentToolCard(
                                     Text(
                                         text = "ID: ${display.subagentId}",
                                         color = MassColors.Subtle,
-                                        fontSize = 11.sp,
+                                        fontSize = MassType.Micro,
                                         fontFamily = FontFamily.Monospace
                                     )
                                 }
@@ -314,7 +315,7 @@ fun SubagentToolCard(
                                     Text(
                                         text = "续聊自 ${display.resumedFrom}",
                                         color = MassColors.Subtle,
-                                        fontSize = 11.sp,
+                                        fontSize = MassType.Micro,
                                         fontFamily = FontFamily.Monospace
                                     )
                                 }
@@ -324,13 +325,13 @@ fun SubagentToolCard(
 
                     if (display.task.isNotBlank()) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(text = "委派任务", color = MassColors.Subtle, fontSize = 11.sp)
+                            Text(text = "委派任务", color = MassColors.Subtle, fontSize = MassType.Micro)
                             SelectionContainer {
                                 Text(
                                     text = display.task,
                                     color = MassColors.Text,
-                                    fontSize = 12.5.sp,
-                                    lineHeight = 19.sp
+                                    fontSize = MassType.SubBody,
+                                    lineHeight = MassType.SubBodyLineHeight
                                 )
                             }
                         }
@@ -338,7 +339,7 @@ fun SubagentToolCard(
 
                     if (display.touchedFiles.isNotEmpty()) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(text = "修改文件", color = MassColors.Subtle, fontSize = 11.sp)
+                            Text(text = "修改文件", color = MassColors.Subtle, fontSize = MassType.Micro)
                             SelectionContainer {
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -353,7 +354,7 @@ fun SubagentToolCard(
                                             Text(
                                                 text = file,
                                                 color = MassColors.AccentText,
-                                                fontSize = 11.sp,
+                                                fontSize = MassType.Micro,
                                                 fontFamily = FontFamily.Monospace,
                                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                                             )
@@ -379,8 +380,8 @@ fun SubagentToolCard(
                                         display.errCode
                                     },
                                     color = MassColors.Danger,
-                                    fontSize = 12.sp,
-                                    lineHeight = 18.sp,
+                                    fontSize = MassType.SubBody,
+                                    lineHeight = MassType.SubBodyLineHeight,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                                 )
                             }
@@ -389,7 +390,7 @@ fun SubagentToolCard(
 
                     if (display.summary.isNotBlank()) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(text = "返回结论", color = MassColors.Subtle, fontSize = 11.sp)
+                            Text(text = "返回结论", color = MassColors.Subtle, fontSize = MassType.Micro)
                             MassMarkdown(text = display.summary)
                         }
                     } else if (tool.result.isNotBlank() && display.errCode.isBlank()) {
@@ -405,8 +406,8 @@ fun SubagentToolCard(
                                 Text(
                                     text = tool.result.take(12000),
                                     color = MassColors.Text,
-                                    fontSize = 11.5.sp,
-                                    lineHeight = 18.sp,
+                                    fontSize = MassType.Meta,
+                                    lineHeight = 20.sp,
                                     fontFamily = FontFamily.Monospace
                                 )
                             }
@@ -431,7 +432,7 @@ private fun SubagentBadge(
         Text(
             text = text,
             color = contentColor,
-            fontSize = 10.5.sp,
+            fontSize = MassType.Micro,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)

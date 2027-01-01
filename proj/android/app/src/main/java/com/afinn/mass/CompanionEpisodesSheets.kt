@@ -47,6 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.afinn.mass.ui.theme.MassColors
+import com.afinn.mass.ui.theme.MassType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -107,7 +108,7 @@ internal fun ProactiveDeliveryBar(
             Text(
                 text = "后台任务自动回传",
                 color = MassColors.AccentText,
-                fontSize = 12.sp
+                fontSize = MassType.SubBody
             )
         }
         if (hasEpisode) {
@@ -123,12 +124,12 @@ internal fun ProactiveDeliveryBar(
                     painter = painterResource(id = R.drawable.ic_mass_activity),
                     contentDescription = null,
                     tint = MassColors.AccentText,
-                    modifier = Modifier.size(14.dp)
+                    modifier = Modifier.size(15.dp)
                 )
                 Text(
                     text = "查看执行过程",
                     color = MassColors.AccentText,
-                    fontSize = 12.sp,
+                    fontSize = MassType.SubBody,
                     fontWeight = FontWeight.Medium
                 )
             }
@@ -163,7 +164,7 @@ private fun EpisodeStatusPill(status: String) {
             Text(
                 text = episodeStatusLabel(status),
                 color = fgColor,
-                fontSize = 11.sp,
+                fontSize = MassType.Micro,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1
             )
@@ -285,7 +286,7 @@ internal fun EpisodeProcessSheet(
                     Text(
                         text = episode.displayTitle,
                         color = MassColors.Text,
-                        fontSize = 15.5.sp,
+                        fontSize = MassType.SheetTitle,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -303,7 +304,7 @@ internal fun EpisodeProcessSheet(
                     Text(
                         text = "Run ${episode.runId}",
                         color = MassColors.Subtle,
-                        fontSize = 11.5.sp,
+                        fontSize = MassType.Meta,
                         fontFamily = FontFamily.Monospace,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -316,7 +317,7 @@ internal fun EpisodeProcessSheet(
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             onClick = onOpenDiagnostics
                         ) {
-                            Text("诊断 ID", color = MassColors.AccentText, fontSize = 12.sp)
+                            Text("诊断 ID", color = MassColors.AccentText, fontSize = MassType.SubBody)
                         }
                         if (effectiveStatus == "queued" || effectiveStatus == "running" || effectiveStatus == "waiting_input") {
                             OutlinedButton(
@@ -329,7 +330,7 @@ internal fun EpisodeProcessSheet(
                                 Text(
                                     text = if (cancelling) "取消中…" else "取消任务",
                                     color = MassColors.Danger,
-                                    fontSize = 12.sp
+                                    fontSize = MassType.SubBody
                                 )
                             }
                         }
@@ -359,7 +360,8 @@ internal fun EpisodeProcessSheet(
                         Text(
                             text = effectiveError,
                             color = MassColors.Danger,
-                            fontSize = 12.5.sp,
+                            fontSize = MassType.SubBody,
+                            lineHeight = MassType.SubBodyLineHeight,
                             modifier = Modifier.padding(12.dp)
                         )
                     }
@@ -374,7 +376,8 @@ internal fun EpisodeProcessSheet(
                         Text(
                             text = loadError,
                             color = MassColors.Danger,
-                            fontSize = 12.5.sp,
+                            fontSize = MassType.SubBody,
+                            lineHeight = MassType.SubBodyLineHeight,
                             modifier = Modifier.padding(12.dp)
                         )
                     }
@@ -390,12 +393,12 @@ internal fun EpisodeProcessSheet(
                             modifier = Modifier.padding(11.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Text("任务指令", color = MassColors.Subtle, fontSize = 11.sp)
+                            Text("任务指令", color = MassColors.Subtle, fontSize = MassType.Micro)
                             Text(
                                 text = userPrompt,
                                 color = MassColors.Text,
-                                fontSize = 13.sp,
-                                lineHeight = 19.sp
+                                fontSize = MassType.Item,
+                                lineHeight = MassType.ItemLineHeight
                             )
                         }
                     }
@@ -425,7 +428,7 @@ internal fun EpisodeProcessSheet(
                                 "暂无执行过程输出"
                             },
                             color = MassColors.Muted,
-                            fontSize = 13.sp,
+                            fontSize = MassType.Item,
                             modifier = Modifier.padding(vertical = 12.dp)
                         )
                     }

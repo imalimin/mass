@@ -50,6 +50,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.afinn.mass.ui.theme.MassColors
+import com.afinn.mass.ui.theme.MassType
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -236,7 +237,7 @@ fun AskUserCard(
                                 Text(
                                     text = "/",
                                     color = MassColors.Subtle.copy(alpha = 0.6f),
-                                    fontSize = 11.sp,
+                                    fontSize = MassType.Micro,
                                     modifier = Modifier.padding(horizontal = 2.dp)
                                 )
                             }
@@ -251,7 +252,7 @@ fun AskUserCard(
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(16.dp)
+                                        .size(18.dp)
                                         .clip(CircleShape)
                                         .background(
                                             when {
@@ -269,7 +270,7 @@ fun AskUserCard(
                                             active -> MassColors.AccentText
                                             else -> MassColors.Muted
                                         },
-                                        fontSize = 10.sp,
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold
                                     )
                                 }
@@ -280,7 +281,7 @@ fun AskUserCard(
                                         answered -> MassColors.Muted
                                         else -> MassColors.Subtle
                                     },
-                                    fontSize = 12.sp,
+                                    fontSize = MassType.Meta,
                                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -297,15 +298,15 @@ fun AskUserCard(
                         Text(
                             text = "${safeStep + 1} / $total",
                             color = MassColors.Muted,
-                            fontSize = 11.5.sp,
+                            fontSize = MassType.Meta,
                             fontWeight = FontWeight.Medium
                         )
                         if (remaining.isNotBlank()) {
-                            Text(text = "·", color = MassColors.Subtle, fontSize = 11.5.sp)
+                            Text(text = "·", color = MassColors.Subtle, fontSize = MassType.Meta)
                             Text(
                                 text = remaining,
                                 color = MassColors.Subtle,
-                                fontSize = 11.5.sp
+                                fontSize = MassType.Meta
                             )
                         }
                     }
@@ -329,9 +330,9 @@ fun AskUserCard(
                             Text(
                                 text = currentQuestion.prompt,
                                 color = MassColors.Text,
-                                fontSize = 14.sp,
+                                fontSize = MassType.Body,
                                 fontWeight = FontWeight.Medium,
-                                lineHeight = 20.sp
+                                lineHeight = 24.sp
                             )
                         }
                         if (currentQuestion.type == "multi_select") {
@@ -345,7 +346,7 @@ fun AskUserCard(
                         Text(
                             text = remaining,
                             color = MassColors.Subtle,
-                            fontSize = 11.5.sp
+                            fontSize = MassType.Meta
                         )
                     }
 
@@ -409,16 +410,16 @@ fun AskUserCard(
                                             Text(
                                                 text = opt.label,
                                                 color = if (checked) Color.White else MassColors.Text,
-                                                fontSize = 13.5.sp,
+                                                fontSize = MassType.Item,
                                                 fontWeight = if (checked) FontWeight.Medium else FontWeight.Normal,
-                                                lineHeight = 19.sp
+                                                lineHeight = MassType.ItemLineHeight
                                             )
                                             if (opt.description.isNotBlank()) {
                                                 Text(
                                                     text = opt.description,
                                                     color = MassColors.Muted,
-                                                    fontSize = 12.sp,
-                                                    lineHeight = 17.sp
+                                                    fontSize = MassType.SubBody,
+                                                    lineHeight = MassType.SubBodyLineHeight
                                                 )
                                             }
                                         }
@@ -449,7 +450,7 @@ fun AskUserCard(
                                                 Text(
                                                     text = currentQuestion.placeholder.ifBlank { "其他：直接输入自定义回答…" },
                                                     color = MassColors.Subtle,
-                                                    fontSize = 13.sp
+                                                    fontSize = MassType.Item
                                                 )
                                             }
                                             BasicTextField(
@@ -467,8 +468,8 @@ fun AskUserCard(
                                                 },
                                                 textStyle = TextStyle(
                                                     color = MassColors.Text,
-                                                    fontSize = 13.sp,
-                                                    lineHeight = 19.sp
+                                                    fontSize = MassType.Item,
+                                                    lineHeight = MassType.ItemLineHeight
                                                 ),
                                                 cursorBrush = SolidColor(MassColors.Focus),
                                                 modifier = Modifier.fillMaxWidth()
@@ -494,7 +495,7 @@ fun AskUserCard(
                                 Text(
                                     text = currentQuestion.placeholder.ifBlank { "请输入回答…" },
                                     color = MassColors.Subtle,
-                                    fontSize = 13.sp
+                                    fontSize = MassType.Item
                                 )
                             }
                             BasicTextField(
@@ -506,8 +507,8 @@ fun AskUserCard(
                                 },
                                 textStyle = TextStyle(
                                     color = MassColors.Text,
-                                    fontSize = 13.5.sp,
-                                    lineHeight = 20.sp
+                                    fontSize = MassType.Item,
+                                    lineHeight = MassType.ItemLineHeight
                                 ),
                                 cursorBrush = SolidColor(MassColors.Focus),
                                 modifier = Modifier.fillMaxWidth()
@@ -523,12 +524,12 @@ fun AskUserCard(
                             Text(
                                 text = "还有必填题未完成：",
                                 color = MassColors.Warning,
-                                fontSize = 12.sp
+                                fontSize = MassType.SubBody
                             )
                             Text(
                                 text = "前往第 ${firstMissingIndex + 1} 步",
                                 color = MassColors.AccentText,
-                                fontSize = 12.sp,
+                                fontSize = MassType.SubBody,
                                 fontWeight = FontWeight.Medium,
                                 modifier = Modifier.clickable(enabled = !pending) { goToStep(firstMissingIndex) }
                             )
@@ -539,7 +540,7 @@ fun AskUserCard(
                         Text(
                             text = error,
                             color = MassColors.Danger,
-                            fontSize = 12.sp
+                            fontSize = MassType.SubBody
                         )
                     }
                 }
@@ -561,7 +562,7 @@ fun AskUserCard(
                         onSkip()
                     }
                 ) {
-                    Text("跳过", color = MassColors.Muted, fontSize = 12.5.sp)
+                    Text("跳过", color = MassColors.Muted, fontSize = MassType.SubBody)
                 }
 
                 Spacer(modifier = Modifier.weight(1f))
@@ -576,7 +577,7 @@ fun AskUserCard(
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             onClick = { goToStep(safeStep - 1) }
                         ) {
-                            Text("上一步", color = MassColors.Text, fontSize = 12.5.sp)
+                            Text("上一步", color = MassColors.Text, fontSize = MassType.SubBody)
                         }
                     }
 
@@ -593,7 +594,7 @@ fun AskUserCard(
                             ),
                             onClick = { goToStep(safeStep + 1) }
                         ) {
-                            Text("下一题", fontSize = 12.5.sp)
+                            Text("下一题", fontSize = MassType.SubBody)
                         }
                     } else {
                         Button(
@@ -621,7 +622,7 @@ fun AskUserCard(
                                         .size(13.dp)
                                 )
                             }
-                            Text(if (pending) "提交中…" else "提交", fontSize = 12.5.sp)
+                            Text(if (pending) "提交中…" else "提交", fontSize = MassType.SubBody)
                         }
                     }
                 }
@@ -640,7 +641,7 @@ private fun PromptHintTag(text: String) {
         Text(
             text = text,
             color = MassColors.Muted,
-            fontSize = 10.5.sp,
+            fontSize = MassType.Micro,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
         )
     }
@@ -655,7 +656,7 @@ private fun SelectionIndicator(
     val shape = if (isRadio) CircleShape else RoundedCornerShape(4.dp)
     Box(
         modifier = modifier
-            .size(16.dp)
+            .size(18.dp)
             .clip(shape)
             .background(
                 if (checked && !isRadio) MassColors.Focus else Color.Transparent
@@ -671,7 +672,7 @@ private fun SelectionIndicator(
             if (isRadio) {
                 Box(
                     modifier = Modifier
-                        .size(7.dp)
+                        .size(8.dp)
                         .clip(CircleShape)
                         .background(MassColors.Focus)
                 )
@@ -679,7 +680,7 @@ private fun SelectionIndicator(
                 Text(
                     text = "✓",
                     color = Color.Black,
-                    fontSize = 10.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Bold
                 )
             }

@@ -56,6 +56,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.afinn.mass.ui.theme.MassColors
+import com.afinn.mass.ui.theme.MassType
 
 @Immutable
 internal sealed interface MdBlock {
@@ -143,10 +144,10 @@ internal fun MarkdownBlockView(
     when (block) {
         is MdBlock.Heading -> {
             val size = when (block.level) {
-                1 -> 20.sp
+                1 -> MassType.HeroTitle
                 2 -> 18.sp
-                3 -> 16.5.sp
-                else -> 16.sp
+                3 -> MassType.SheetTitle
+                else -> MassType.Body
             }
             MarkdownInlineText(
                 raw = block.text,
@@ -166,8 +167,8 @@ internal fun MarkdownBlockView(
                 raw = block.text,
                 style = TextStyle(
                     color = MassColors.Text,
-                    fontSize = 16.sp,
-                    lineHeight = 25.sp
+                    fontSize = MassType.Body,
+                    lineHeight = MassType.BodyLineHeight
                 ),
                 onOpenUrl = onOpenUrl,
                 modifier = modifier.fillMaxWidth()
@@ -278,7 +279,7 @@ private fun MarkdownCodeBlock(
                     Text(
                         text = language.ifBlank { "code" },
                         color = MassColors.Muted,
-                        fontSize = 11.5.sp,
+                        fontSize = MassType.Meta,
                         fontFamily = FontFamily.Monospace
                     )
                     TextButton(
@@ -291,7 +292,7 @@ private fun MarkdownCodeBlock(
                         Text(
                             text = if (copied) "已复制" else "复制",
                             color = if (copied) MassColors.Success else MassColors.AccentText,
-                            fontSize = 11.5.sp
+                            fontSize = MassType.Meta
                         )
                     }
                 }
@@ -305,8 +306,8 @@ private fun MarkdownCodeBlock(
                 Text(
                     text = code,
                     color = MassColors.Text,
-                    fontSize = 13.5.sp,
-                    lineHeight = 21.sp,
+                    fontSize = MassType.SubBody,
+                    lineHeight = MassType.SubBodyLineHeight,
                     fontFamily = FontFamily.Monospace
                 )
             }
@@ -342,7 +343,7 @@ private fun MarkdownTable(
                         Text(
                             text = headers.getOrElse(c) { "" },
                             color = MassColors.Text,
-                            fontSize = 13.5.sp,
+                            fontSize = MassType.SubBody,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
@@ -360,8 +361,8 @@ private fun MarkdownTable(
                             Text(
                                 text = row.getOrElse(c) { "" },
                                 color = MassColors.Text,
-                                fontSize = 13.5.sp,
-                                lineHeight = 20.sp
+                                fontSize = MassType.SubBody,
+                                lineHeight = MassType.SubBodyLineHeight
                             )
                         }
                     }

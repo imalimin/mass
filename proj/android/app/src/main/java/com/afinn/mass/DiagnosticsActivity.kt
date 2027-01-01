@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.afinn.mass.ui.theme.MassColors
 import com.afinn.mass.ui.theme.MassTheme
+import com.afinn.mass.ui.theme.MassType
 
 class DiagnosticsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -151,7 +152,7 @@ private fun DiagnosticsScreen(
                     title = {
                         Text(
                             text = "诊断信息",
-                            fontSize = 17.sp,
+                            fontSize = MassType.TopBarTitle,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -225,7 +226,7 @@ private fun DiagnosticsScreen(
                         Text(
                             text = "服务运行状态",
                             color = MassColors.Text,
-                            fontSize = 14.sp,
+                            fontSize = MassType.Body,
                             fontWeight = FontWeight.SemiBold
                         )
                         OutlinedButton(
@@ -249,7 +250,7 @@ private fun DiagnosticsScreen(
                             Text(
                                 text = if (copiedKey == "all") "已复制全部" else "复制全部",
                                 color = if (copiedKey == "all") MassColors.Success else MassColors.AccentText,
-                                fontSize = 12.sp
+                                fontSize = MassType.SubBody
                             )
                         }
                     }
@@ -259,8 +260,8 @@ private fun DiagnosticsScreen(
                             "Local Server: ${status.state} (${status.version.ifBlank { "unknown" }})\n" +
                             "HTTP Live: ${status.httpLive}",
                         color = MassColors.Muted,
-                        fontSize = 12.sp,
-                        lineHeight = 19.sp,
+                        fontSize = MassType.Meta,
+                        lineHeight = 20.sp,
                         fontFamily = FontFamily.Monospace
                     )
 
@@ -268,7 +269,8 @@ private fun DiagnosticsScreen(
                         Text(
                             text = "Error: ${status.error}",
                             color = MassColors.Danger,
-                            fontSize = 12.sp,
+                            fontSize = MassType.Meta,
+                            lineHeight = MassType.MetaLineHeight,
                             fontFamily = FontFamily.Monospace
                         )
                     }
@@ -280,8 +282,8 @@ private fun DiagnosticsScreen(
                                 Text(
                                     text = line,
                                     color = MassColors.Text,
-                                    fontSize = 11.5.sp,
-                                    lineHeight = 17.sp,
+                                    fontSize = MassType.Meta,
+                                    lineHeight = MassType.MetaLineHeight,
                                     fontFamily = FontFamily.Monospace
                                 )
                             }
@@ -321,12 +323,13 @@ private fun CopyableDiagnosticCard(
                 Text(
                     text = label,
                     color = MassColors.Muted,
-                    fontSize = 12.sp
+                    fontSize = MassType.Meta
                 )
                 Text(
                     text = value.ifBlank { emptyText },
                     color = if (value.isBlank()) MassColors.Subtle else MassColors.Text,
-                    fontSize = 14.sp,
+                    fontSize = MassType.Item,
+                    lineHeight = MassType.ItemLineHeight,
                     fontFamily = if (value.isBlank()) FontFamily.Default else FontFamily.Monospace,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
@@ -353,7 +356,7 @@ private fun CopyableDiagnosticCard(
                 Text(
                     text = if (copied) "已复制" else "复制",
                     color = if (copied) MassColors.Success else MassColors.AccentText,
-                    fontSize = 12.sp
+                    fontSize = MassType.SubBody
                 )
             }
         }

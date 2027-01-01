@@ -73,6 +73,7 @@ import com.afinn.mass.control.DeviceControlServer
 import com.afinn.mass.control.MassAccessibilityService
 import com.afinn.mass.ui.theme.MassColors
 import com.afinn.mass.ui.theme.MassTheme
+import com.afinn.mass.ui.theme.MassType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -294,6 +295,7 @@ private fun MassHomeApp(
                         title = {
                             Text(
                                 text = "设置",
+                                fontSize = MassType.TopBarTitle,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -530,8 +532,8 @@ private fun RuntimeSettingsScreen(
                     Text(
                         text = serviceError,
                         color = MassColors.Danger,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
+                        fontSize = MassType.Meta,
+                        lineHeight = MassType.MetaLineHeight,
                         modifier = Modifier.padding(top = 4.dp)
                     )
                 }
@@ -548,7 +550,7 @@ private fun RuntimeSettingsScreen(
                         Text(
                             text = "重启",
                             color = MassColors.AccentText,
-                            fontSize = 13.sp,
+                            fontSize = MassType.SubBody,
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
@@ -582,7 +584,7 @@ private fun RuntimeSettingsScreen(
                         Text(
                             text = "当前 APK 未包含内置 QEMU 运行库",
                             color = MassColors.Warning,
-                            fontSize = 11.5.sp,
+                            fontSize = MassType.Meta,
                             modifier = Modifier.padding(top = 4.dp)
                         )
                     }
@@ -715,7 +717,7 @@ private fun RuntimeSettingsScreen(
                 Text(
                     text = if (configExpanded) "▾" else "▸",
                     color = MassColors.Subtle,
-                    fontSize = 14.sp,
+                    fontSize = MassType.Item,
                     modifier = Modifier.padding(horizontal = 4.dp)
                 )
             }
@@ -767,7 +769,7 @@ private fun SettingsFlatRow(
                 Text(
                     text = title,
                     color = titleColor,
-                    fontSize = 15.sp,
+                    fontSize = MassType.Body,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -776,8 +778,8 @@ private fun SettingsFlatRow(
             Text(
                 text = subtitle,
                 color = subtitleColor,
-                fontSize = if (subtitleMonospace) 12.sp else 12.5.sp,
-                lineHeight = 18.sp,
+                fontSize = if (subtitleMonospace) MassType.Meta else MassType.SubBody,
+                lineHeight = if (subtitleMonospace) MassType.MetaLineHeight else MassType.SubBodyLineHeight,
                 fontFamily = if (subtitleMonospace) FontFamily.Monospace else FontFamily.Default,
                 maxLines = subtitleMaxLines,
                 overflow = TextOverflow.Ellipsis
@@ -798,7 +800,7 @@ private fun SettingsTextAction(
     Text(
         text = label,
         color = color,
-        fontSize = 13.sp,
+        fontSize = MassType.SubBody,
         fontWeight = FontWeight.Medium,
         modifier = Modifier
             .clip(RoundedCornerShape(6.dp))

@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.sp
 import com.afinn.mass.control.DeviceControlAuthorizer
 import com.afinn.mass.ui.theme.MassColors
 import com.afinn.mass.ui.theme.MassTheme
+import com.afinn.mass.ui.theme.MassType
 import org.json.JSONObject
 
 class SessionChatActivity : ComponentActivity() {
@@ -111,7 +112,7 @@ class SessionChatActivity : ComponentActivity() {
                                 title = {
                                     Text(
                                         text = title,
-                                        fontSize = 17.sp,
+                                        fontSize = MassType.TopBarTitle,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MassColors.Text,
                                         maxLines = 1,

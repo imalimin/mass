@@ -91,6 +91,7 @@ import com.afinn.mass.control.ControlOverlayController
 import com.afinn.mass.control.DeviceControlAuthorizer
 import com.afinn.mass.control.MassAccessibilityService
 import com.afinn.mass.ui.theme.MassColors
+import com.afinn.mass.ui.theme.MassType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -1214,7 +1215,7 @@ fun SessionChatScreen(
                             modifier = Modifier.size(28.dp)
                         )
                         Spacer(modifier = Modifier.height(10.dp))
-                        Text("正在读取消息…", color = MassColors.Muted, fontSize = 13.sp)
+                        Text("正在读取消息…", color = MassColors.Muted, fontSize = MassType.Item)
                     }
                 }
 
@@ -1236,14 +1237,14 @@ fun SessionChatScreen(
                         Text(
                             text = "开始对话",
                             color = MassColors.Text,
-                            fontSize = 18.sp,
+                            fontSize = MassType.HeroTitle,
                             fontWeight = FontWeight.SemiBold
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = "发送第一条消息开始对话",
                             color = MassColors.Muted,
-                            fontSize = 13.sp
+                            fontSize = MassType.Item
                         )
                     }
                 }
@@ -1361,7 +1362,7 @@ fun SessionChatScreen(
                             Text(
                                 text = img.name,
                                 color = MassColors.Text,
-                                fontSize = 12.sp,
+                                fontSize = MassType.Meta,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.widthIn(max = 120.dp)
@@ -1403,7 +1404,8 @@ fun SessionChatScreen(
                     Text(
                         text = "原运行实例已离线，当前会话处于锁定状态。",
                         color = MassColors.Danger,
-                        fontSize = 12.5.sp
+                        fontSize = MassType.SubBody,
+                        lineHeight = MassType.SubBodyLineHeight
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
@@ -1442,7 +1444,7 @@ fun SessionChatScreen(
                                 }
                             }
                         ) {
-                            Text(if (cancelling) "正在中断…" else "强制中断并释放", fontSize = 12.5.sp)
+                            Text(if (cancelling) "正在中断…" else "强制中断并释放", fontSize = MassType.SubBody)
                         }
                     }
                 }
@@ -1465,7 +1467,8 @@ fun SessionChatScreen(
                     Text(
                         text = "工作目录尚未确认持久化，已阻止下一轮运行。",
                         color = MassColors.Danger,
-                        fontSize = 12.5.sp,
+                        fontSize = MassType.SubBody,
+                        lineHeight = MassType.SubBodyLineHeight,
                         fontWeight = FontWeight.Medium
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1496,7 +1499,7 @@ fun SessionChatScreen(
                                 }
                             }
                         ) {
-                            Text("仅重试保存文件", fontSize = 12.sp)
+                            Text("仅重试保存文件", fontSize = MassType.SubBody)
                         }
                         Button(
                             enabled = !workspaceActionPending,
@@ -1525,13 +1528,13 @@ fun SessionChatScreen(
                                 }
                             }
                         ) {
-                            Text("恢复最近已提交快照", fontSize = 12.sp)
+                            Text("恢复最近已提交快照", fontSize = MassType.SubBody)
                         }
                     }
                     Text(
                         text = "恢复会丢弃当前未保存文件。",
                         color = MassColors.Muted,
-                        fontSize = 11.5.sp
+                        fontSize = MassType.Meta
                     )
                 }
             }
@@ -1554,13 +1557,13 @@ fun SessionChatScreen(
                         painter = painterResource(id = R.drawable.ic_mass_sparkle),
                         contentDescription = null,
                         tint = MassColors.AccentText,
-                        modifier = Modifier.size(14.dp)
+                        modifier = Modifier.size(15.dp)
                     )
                     Text(
                         text = "该 Agent 已有专属个人助理，发送后将自动续接并保留既有版本。",
                         color = MassColors.AccentText,
-                        fontSize = 12.sp,
-                        lineHeight = 16.sp
+                        fontSize = MassType.SubBody,
+                        lineHeight = MassType.SubBodyLineHeight
                     )
                 }
             }
@@ -1609,7 +1612,7 @@ fun SessionChatScreen(
                         Text(
                             text = "${pendingImages.size}",
                             color = Color.White,
-                            fontSize = 9.5.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 0.5.dp)
                         )
@@ -1633,7 +1636,8 @@ fun SessionChatScreen(
                     Text(
                         text = placeholder,
                         color = MassColors.Subtle,
-                        fontSize = 14.5.sp
+                        fontSize = MassType.Body,
+                        lineHeight = 24.sp
                     )
                 }
                 BasicTextField(
@@ -1641,8 +1645,8 @@ fun SessionChatScreen(
                     onValueChange = { inputText = it },
                     textStyle = TextStyle(
                         color = MassColors.Text,
-                        fontSize = 14.5.sp,
-                        lineHeight = 22.sp
+                        fontSize = MassType.Body,
+                        lineHeight = 24.sp
                     ),
                     cursorBrush = SolidColor(MassColors.Focus),
                     maxLines = 5,
@@ -1704,7 +1708,7 @@ fun SessionChatScreen(
                         }
                     }
                 ) {
-                    Text(if (stopRequested || cancelling) "正在停止" else "停止", fontSize = 13.sp)
+                    Text(if (stopRequested || cancelling) "正在停止" else "停止", fontSize = MassType.SubBody)
                 }
             } else {
                 val canSend = if (waiting) {
@@ -1995,7 +1999,7 @@ private fun SessionMessageFeed(
                         )
                     } else {
                         TextButton(onClick = onLoadOlder) {
-                            Text("加载更早的消息", color = MassColors.AccentText, fontSize = 12.sp)
+                            Text("加载更早的消息", color = MassColors.AccentText, fontSize = MassType.SubBody)
                         }
                     }
                 }
@@ -2040,7 +2044,7 @@ private fun SessionMessageFeed(
                         Text(
                             text = "AI助手",
                             color = MassColors.Text,
-                            fontSize = 14.sp,
+                            fontSize = MassType.Item,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
@@ -2059,12 +2063,12 @@ private fun SessionMessageFeed(
                         Text(
                             text = if (item.expanded) "▾" else "▸",
                             color = MassColors.Muted,
-                            fontSize = 12.sp
+                            fontSize = MassType.Meta
                         )
                         Text(
                             text = processSummaryLabel(item.reasoningCount, item.toolCount),
                             color = MassColors.Muted,
-                            fontSize = 12.5.sp
+                            fontSize = MassType.SubBody
                         )
                     }
                 }
@@ -2079,8 +2083,8 @@ private fun SessionMessageFeed(
                         Text(
                             text = if (item.showCursor) "${item.text} ▍" else item.text,
                             color = MassColors.Text,
-                            fontSize = 16.sp,
-                            lineHeight = 25.sp
+                            fontSize = MassType.Body,
+                            lineHeight = MassType.BodyLineHeight
                         )
                     }
                 }
@@ -2107,7 +2111,7 @@ private fun SessionMessageFeed(
                     Text(
                         text = item.text,
                         color = MassColors.Warning,
-                        fontSize = 12.sp,
+                        fontSize = MassType.Meta,
                         modifier = Modifier.padding(start = startPad, top = topPad)
                     )
                 }
@@ -2286,7 +2290,7 @@ private fun UserMessageBubble(
                                 Text(
                                     text = "📎 ${att.name}",
                                     color = MassColors.AccentText,
-                                    fontSize = 12.sp,
+                                    fontSize = MassType.Meta,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -2299,8 +2303,8 @@ private fun UserMessageBubble(
                         Text(
                             text = message.content.ifEmpty { "(空消息)" },
                             color = MassColors.Text,
-                            fontSize = 16.sp,
-                            lineHeight = 25.sp
+                            fontSize = MassType.Body,
+                            lineHeight = MassType.BodyLineHeight
                         )
                     }
                 }
@@ -2308,7 +2312,7 @@ private fun UserMessageBubble(
                     Text(
                         text = "正在发送…",
                         color = MassColors.Muted,
-                        fontSize = 11.5.sp
+                        fontSize = MassType.Meta
                     )
                 }
             }
@@ -2346,7 +2350,7 @@ internal fun AssistantTurnView(
             Text(
                 text = "AI助手",
                 color = MassColors.Text,
-                fontSize = 14.sp,
+                fontSize = MassType.Item,
                 fontWeight = FontWeight.SemiBold
             )
         }
@@ -2372,12 +2376,12 @@ internal fun AssistantTurnView(
                         Text(
                             text = if (processExpanded) "▾" else "▸",
                             color = MassColors.Muted,
-                            fontSize = 12.sp
+                            fontSize = MassType.Meta
                         )
                         Text(
                             text = processSummaryLabel(turn.reasoningCount, turn.toolCount),
                             color = MassColors.Muted,
-                            fontSize = 12.5.sp
+                            fontSize = MassType.SubBody
                         )
                     }
                     if (processExpanded) {
@@ -2426,8 +2430,8 @@ private fun AssistantStepBlock(
                     Text(
                         text = if (showCursor) "${step.text} ▍" else step.text,
                         color = MassColors.Text,
-                        fontSize = 16.sp,
-                        lineHeight = 25.sp
+                        fontSize = MassType.Body,
+                        lineHeight = MassType.BodyLineHeight
                     )
                 }
             } else {
@@ -2438,14 +2442,14 @@ private fun AssistantStepBlock(
             Text(
                 text = "输出未完成",
                 color = MassColors.Warning,
-                fontSize = 12.sp
+                fontSize = MassType.Meta
             )
         }
         if (step.truncated) {
             Text(
                 text = "（内容超过 8192 字节已在历史接口截断）",
                 color = MassColors.Warning,
-                fontSize = 12.sp
+                fontSize = MassType.Meta
             )
         }
         if (step.tools.isNotEmpty()) {
@@ -2485,12 +2489,12 @@ private fun ToolActivityCollapsible(
             Text(
                 text = if (expanded) "▾" else "▸",
                 color = MassColors.Muted,
-                fontSize = 12.sp
+                fontSize = MassType.Meta
             )
             Text(
                 text = if (runningCount > 0) "工具调用 · ${tools.size}（运行中）" else "工具调用 · ${tools.size}",
                 color = MassColors.Muted,
-                fontSize = 12.5.sp
+                fontSize = MassType.SubBody
             )
         }
 
@@ -2534,19 +2538,19 @@ private fun SingleToolItem(tool: ToolCallState) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable { detailOpen = !detailOpen }
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
                     text = if (detailOpen) "▾" else "▸",
                     color = MassColors.Muted,
-                    fontSize = 11.5.sp
+                    fontSize = MassType.Meta
                 )
                 Text(
                     text = tool.name,
                     color = MassColors.Text,
-                    fontSize = 12.5.sp,
+                    fontSize = MassType.SubBody,
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -2555,7 +2559,7 @@ private fun SingleToolItem(tool: ToolCallState) {
                 Text(
                     text = toolStatusLabel(tool.status),
                     color = statusColor,
-                    fontSize = 11.5.sp
+                    fontSize = MassType.Meta
                 )
             }
 
@@ -2572,7 +2576,7 @@ private fun SingleToolItem(tool: ToolCallState) {
                         Text(
                             text = "完整参数可在运行详情 Trace 中查看。",
                             color = MassColors.Muted,
-                            fontSize = 11.5.sp
+                            fontSize = MassType.Meta
                         )
                     }
                     if (tool.result.isNotBlank()) {
@@ -2587,7 +2591,7 @@ private fun SingleToolItem(tool: ToolCallState) {
 @Composable
 private fun ToolPayloadBox(label: String, content: String) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(text = label, color = MassColors.Subtle, fontSize = 11.sp)
+        Text(text = label, color = MassColors.Subtle, fontSize = MassType.Micro)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2600,8 +2604,8 @@ private fun ToolPayloadBox(label: String, content: String) {
                 Text(
                     text = content.take(12000),
                     color = MassColors.Text,
-                    fontSize = 11.5.sp,
-                    lineHeight = 18.sp,
+                    fontSize = MassType.Meta,
+                    lineHeight = 20.sp,
                     fontFamily = FontFamily.Monospace
                 )
             }
@@ -2649,7 +2653,7 @@ private fun RunPlanCard(plan: RunPlan) {
                 Text(
                     text = "任务计划",
                     color = MassColors.Text,
-                    fontSize = 12.5.sp,
+                    fontSize = MassType.Item,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
@@ -2659,13 +2663,13 @@ private fun RunPlanCard(plan: RunPlan) {
                         active != null -> MassColors.Focus
                         else -> MassColors.Muted
                     },
-                    fontSize = 12.sp
+                    fontSize = MassType.SubBody
                 )
                 if (!open && active != null) {
                     Text(
                         text = "· ${active.title}",
                         color = MassColors.Muted,
-                        fontSize = 12.sp,
+                        fontSize = MassType.SubBody,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
@@ -2676,7 +2680,7 @@ private fun RunPlanCard(plan: RunPlan) {
                 Text(
                     text = if (open) "▾" else "▸",
                     color = MassColors.Muted,
-                    fontSize = 12.sp
+                    fontSize = MassType.Meta
                 )
             }
             if (open) {
@@ -2705,11 +2709,12 @@ private fun RunPlanCard(plan: RunPlan) {
                                 Text(
                                     text = step.title,
                                     color = if (step.status == "skipped") MassColors.Subtle else MassColors.Text,
-                                    fontSize = 12.5.sp
+                                    fontSize = MassType.SubBody,
+                                    lineHeight = MassType.SubBodyLineHeight
                                 )
                             }
                             if (step.status == "in_progress") {
-                                Text("进行中", color = MassColors.Focus, fontSize = 11.sp)
+                                Text("进行中", color = MassColors.Focus, fontSize = MassType.Micro)
                             }
                         }
                     }
@@ -2753,16 +2758,16 @@ private fun RunStatusRow(
                 )
             }
             status == "succeeded" -> {
-                Text("✓", color = MassColors.Success, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                Text("✓", color = MassColors.Success, fontSize = MassType.SubBody, fontWeight = FontWeight.Bold)
             }
             status == "failed" -> {
-                Text("!", color = MassColors.Danger, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                Text("!", color = MassColors.Danger, fontSize = MassType.SubBody, fontWeight = FontWeight.Bold)
             }
         }
         Text(
             text = runStatusLabel(status),
             color = textColor,
-            fontSize = 12.sp,
+            fontSize = MassType.SubBody,
             fontWeight = FontWeight.SemiBold
         )
         val detail = when {
@@ -2777,7 +2782,8 @@ private fun RunStatusRow(
                 Text(
                     text = detail,
                     color = if (status == "failed") MassColors.Danger else MassColors.Muted,
-                    fontSize = 12.sp,
+                    fontSize = MassType.SubBody,
+                    lineHeight = MassType.SubBodyLineHeight,
                     maxLines = 4,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -2789,7 +2795,7 @@ private fun RunStatusRow(
                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                 onClick = onCancelWaiting
             ) {
-                Text(if (stopRequested) "正在停止" else "取消本次运行", color = MassColors.Danger, fontSize = 12.sp)
+                Text(if (stopRequested) "正在停止" else "取消本次运行", color = MassColors.Danger, fontSize = MassType.SubBody)
             }
         }
     }

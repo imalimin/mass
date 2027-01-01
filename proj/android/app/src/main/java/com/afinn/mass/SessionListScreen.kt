@@ -58,6 +58,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.afinn.mass.ui.theme.MassColors
+import com.afinn.mass.ui.theme.MassType
 
 private val SectionLabelColor = Color(0xFF7D7985)
 private val RowTitleColor = Color(0xFFF0EFF2)
@@ -371,7 +372,7 @@ fun SessionListScreen(
                                 Text(
                                     text = section.bucket.label,
                                     color = SectionLabelColor,
-                                    fontSize = 13.sp,
+                                    fontSize = MassType.Meta,
                                     fontWeight = FontWeight.Medium,
                                     letterSpacing = 0.2.sp,
                                     modifier = Modifier
@@ -438,8 +439,8 @@ fun SessionListScreen(
                                         Text(
                                             text = "加载更多会话",
                                             color = Color(0xFF8D8896),
-                                            fontSize = 12.5.sp,
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
+                                            fontSize = MassType.SubBody,
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                                         )
                                     }
                                 }
@@ -475,7 +476,7 @@ fun SessionListScreen(
                 text = {
                     Text(
                         text = "新对话",
-                        fontSize = 14.sp,
+                        fontSize = MassType.Item,
                         fontWeight = FontWeight.Medium
                     )
                 },
@@ -609,8 +610,8 @@ private fun SessionListItemRow(
             Text(
                 text = title,
                 color = RowTitleColor,
-                fontSize = 16.5.sp,
-                lineHeight = 23.sp,
+                fontSize = MassType.Body,
+                lineHeight = 24.sp,
                 fontWeight = FontWeight.Normal,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -622,7 +623,7 @@ private fun SessionListItemRow(
             text = timeLabel,
             style = TextStyle(
                 color = RowTimeColor,
-                fontSize = 13.sp,
+                fontSize = MassType.Meta,
                 fontFeatureSettings = "tnum"
             ),
             maxLines = 1

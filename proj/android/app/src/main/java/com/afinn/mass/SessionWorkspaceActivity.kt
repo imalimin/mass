@@ -78,6 +78,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.afinn.mass.ui.theme.MassColors
 import com.afinn.mass.ui.theme.MassTheme
+import com.afinn.mass.ui.theme.MassType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -421,7 +422,7 @@ private fun SessionWorkspaceScreen(
                     title = {
                         Text(
                             text = if (isCompanion) "个人助理" else "工作区",
-                            fontSize = 17.sp,
+                            fontSize = MassType.TopBarTitle,
                             fontWeight = FontWeight.SemiBold,
                             color = MassColors.Text,
                             maxLines = 1,
@@ -520,7 +521,7 @@ private fun SessionWorkspaceScreen(
                                 Text(
                                     text = tab.label,
                                     color = if (selected) MassColors.Text else MassColors.Muted,
-                                    fontSize = 12.5.sp,
+                                    fontSize = MassType.SubBody,
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                     maxLines = 1
                                 )
@@ -550,7 +551,7 @@ private fun SessionWorkspaceScreen(
                 Text(
                     text = subbarMeta,
                     color = MassColors.Subtle,
-                    fontSize = 12.sp
+                    fontSize = MassType.Meta
                 )
             }
 
@@ -738,13 +739,13 @@ private fun CompanionPolicyBar(
                 Text(
                     text = "主动注意力",
                     color = MassColors.Text,
-                    fontSize = 12.5.sp,
+                    fontSize = MassType.SubBody,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
                     text = if (policy.paused) "已暂停" else "运行中",
                     color = if (policy.paused) MassColors.Subtle else MassColors.Success,
-                    fontSize = 11.5.sp,
+                    fontSize = MassType.Meta,
                     fontWeight = FontWeight.Medium
                 )
             }
@@ -772,12 +773,12 @@ private fun CompanionPolicyBar(
             Text(
                 text = "次数 ${policy.usedDailyRuns}/${policy.maxDailyAmbientRuns}",
                 color = MassColors.Subtle,
-                fontSize = 11.sp
+                fontSize = MassType.Micro
             )
             Text(
                 text = "Token ${formatCompactTokens(policy.usedDailyTokens)}/${formatCompactTokens(policy.maxDailyAmbientTokens)}",
                 color = MassColors.Subtle,
-                fontSize = 11.sp
+                fontSize = MassType.Micro
             )
         }
         Box(
@@ -846,7 +847,7 @@ private fun WorkspaceDirectoryBranch(
             Text(
                 text = err,
                 color = MassColors.Danger,
-                fontSize = 12.sp,
+                fontSize = MassType.SubBody,
                 modifier = Modifier.padding(start = startPad, top = 6.dp, bottom = 6.dp)
             )
         }
@@ -855,7 +856,7 @@ private fun WorkspaceDirectoryBranch(
             Text(
                 text = "正在读取…",
                 color = MassColors.Subtle,
-                fontSize = 12.sp,
+                fontSize = MassType.SubBody,
                 modifier = Modifier.padding(start = startPad, top = 6.dp, bottom = 6.dp)
             )
         }
@@ -864,7 +865,7 @@ private fun WorkspaceDirectoryBranch(
             Text(
                 text = "暂无文件",
                 color = MassColors.Subtle,
-                fontSize = 12.sp,
+                fontSize = MassType.SubBody,
                 modifier = Modifier.padding(start = startPad, top = 6.dp, bottom = 6.dp)
             )
         }
@@ -908,7 +909,7 @@ private fun WorkspaceDirectoryBranch(
                         Text(
                             text = child.name,
                             color = MassColors.Text,
-                            fontSize = 13.sp,
+                            fontSize = MassType.Item,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
@@ -973,7 +974,7 @@ private fun KnowledgePanel(
                 Text(
                     text = name,
                     color = MassColors.Text,
-                    fontSize = 13.sp,
+                    fontSize = MassType.Item,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
@@ -981,7 +982,7 @@ private fun KnowledgePanel(
                 Text(
                     text = meta,
                     color = if (hasErr) MassColors.Danger else MassColors.Subtle,
-                    fontSize = 11.5.sp
+                    fontSize = MassType.Meta
                 )
             }
         }
@@ -1099,14 +1100,14 @@ private fun SchedulesPanel(
                     Text(
                         text = "已过期",
                         color = MassColors.Muted,
-                        fontSize = 12.5.sp,
+                        fontSize = MassType.SubBody,
                         fontWeight = FontWeight.Medium,
                         modifier = Modifier.weight(1f)
                     )
                     Text(
                         text = partitioned.expiredCount.toString(),
                         color = MassColors.Subtle,
-                        fontSize = 11.5.sp
+                        fontSize = MassType.Meta
                     )
                     Icon(
                         painter = painterResource(id = R.drawable.ic_mass_chevron),
@@ -1173,10 +1174,10 @@ private fun CompactEpisodesPanel(
                             Text(
                                 text = statusLabel,
                                 color = if (item.status == "failed") MassColors.Danger else MassColors.Subtle,
-                                fontSize = 11.5.sp
+                                fontSize = MassType.Meta
                             )
                             if (dispositionLabel.isNotBlank()) {
-                                Text(text = "·", color = MassColors.Subtle, fontSize = 11.5.sp)
+                                Text(text = "·", color = MassColors.Subtle, fontSize = MassType.Meta)
                                 Text(
                                     text = dispositionLabel,
                                     color = when (item.deliveryDisposition) {
@@ -1184,15 +1185,15 @@ private fun CompactEpisodesPanel(
                                         "digest" -> MassColors.Warning
                                         else -> MassColors.Subtle
                                     },
-                                    fontSize = 11.5.sp
+                                    fontSize = MassType.Meta
                                 )
                             }
                             if (item.scheduleName.isNotBlank()) {
-                                Text(text = "·", color = MassColors.Subtle, fontSize = 11.5.sp)
+                                Text(text = "·", color = MassColors.Subtle, fontSize = MassType.Meta)
                                 Text(
                                     text = "定时：${item.scheduleName}",
                                     color = MassColors.Subtle,
-                                    fontSize = 11.5.sp,
+                                    fontSize = MassType.Meta,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -1203,10 +1204,10 @@ private fun CompactEpisodesPanel(
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(text = startLabel, color = MassColors.Subtle, fontSize = 11.5.sp)
+                            Text(text = startLabel, color = MassColors.Subtle, fontSize = MassType.Meta)
                             if (duration.isNotBlank()) {
-                                Text(text = "·", color = MassColors.Subtle, fontSize = 11.5.sp)
-                                Text(text = "耗时 $duration", color = MassColors.Subtle, fontSize = 11.5.sp)
+                                Text(text = "·", color = MassColors.Subtle, fontSize = MassType.Meta)
+                                Text(text = "耗时 $duration", color = MassColors.Subtle, fontSize = MassType.Meta)
                             }
                         }
 
@@ -1214,8 +1215,8 @@ private fun CompactEpisodesPanel(
                             Text(
                                 text = item.error,
                                 color = MassColors.Danger,
-                                fontSize = 11.5.sp,
-                                lineHeight = 16.sp
+                                fontSize = MassType.Meta,
+                                lineHeight = MassType.MetaLineHeight
                             )
                         }
 
@@ -1241,7 +1242,7 @@ private fun CompactEpisodesPanel(
                                 Text(
                                     text = "查看过程",
                                     color = MassColors.AccentText,
-                                    fontSize = 12.sp,
+                                    fontSize = MassType.SubBody,
                                     fontWeight = FontWeight.Medium
                                 )
                             }
@@ -1251,7 +1252,7 @@ private fun CompactEpisodesPanel(
                                 Text(
                                     text = if (cancelling) "取消中…" else "取消",
                                     color = MassColors.Danger,
-                                    fontSize = 12.sp,
+                                    fontSize = MassType.SubBody,
                                     fontWeight = FontWeight.Medium,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(4.dp))
@@ -1296,16 +1297,16 @@ private fun PlanScheduleItemRow(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(text = scheduleKindLabel(item.kind), color = MassColors.Subtle, fontSize = 11.5.sp)
-            Text(text = "·", color = MassColors.Subtle, fontSize = 11.5.sp)
+            Text(text = scheduleKindLabel(item.kind), color = MassColors.Subtle, fontSize = MassType.Meta)
+            Text(text = "·", color = MassColors.Subtle, fontSize = MassType.Meta)
             Text(
                 text = item.spec,
                 color = MassColors.Muted,
-                fontSize = 11.5.sp,
+                fontSize = MassType.Meta,
                 fontFamily = FontFamily.Monospace
             )
             if (item.consumeDigest) {
-                Text(text = "· 汇总简报", color = MassColors.AccentText, fontSize = 11.5.sp)
+                Text(text = "· 汇总简报", color = MassColors.AccentText, fontSize = MassType.Meta)
             }
         }
         if (lastStatusText.isNotBlank() || item.lastFiredAt.isNotBlank() || expired) {
@@ -1317,18 +1318,18 @@ private fun PlanScheduleItemRow(
                     Text(
                         text = "最近：$lastStatusText",
                         color = if (st.state == PlanVisualState.TRIPPED) MassColors.Danger else MassColors.Subtle,
-                        fontSize = 11.5.sp
+                        fontSize = MassType.Meta
                     )
                 }
                 if (item.lastFiredAt.isNotBlank()) {
                     Text(
                         text = "${if (lastStatusText.isNotBlank()) "· " else ""}上次：${formatShortDateTime(item.lastFiredAt)}",
                         color = MassColors.Subtle,
-                        fontSize = 11.5.sp
+                        fontSize = MassType.Meta
                     )
                 }
                 if (lastStatusText.isBlank() && item.lastFiredAt.isBlank()) {
-                    Text(text = "状态：${st.label}", color = MassColors.Subtle, fontSize = 11.5.sp)
+                    Text(text = "状态：${st.label}", color = MassColors.Subtle, fontSize = MassType.Meta)
                 }
             }
         }
@@ -1359,14 +1360,14 @@ private fun PlanWatcherItemRow(
         Text(
             text = "HTTP 探针 · 每 ${item.intervalSeconds}s · $condition",
             color = MassColors.Muted,
-            fontSize = 11.5.sp,
+            fontSize = MassType.Meta,
             fontFamily = FontFamily.Monospace,
-            lineHeight = 16.sp
+            lineHeight = MassType.MetaLineHeight
         )
         Text(
             text = "检查：${formatShortDateTime(item.lastCheckedAt)} · 触发：${formatShortDateTime(item.lastTriggeredAt)}",
             color = MassColors.Subtle,
-            fontSize = 11.5.sp
+            fontSize = MassType.Meta
         )
     }
 }
@@ -1400,16 +1401,16 @@ private fun PlanWebhookItemRow(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(text = "Webhook", color = MassColors.AccentText, fontSize = 11.5.sp)
-            Text(text = "·", color = MassColors.Subtle, fontSize = 11.5.sp)
+            Text(text = "Webhook", color = MassColors.AccentText, fontSize = MassType.Meta)
+            Text(text = "·", color = MassColors.Subtle, fontSize = MassType.Meta)
             Text(
                 text = "防抖 ${item.debounceSeconds}s",
                 color = MassColors.Muted,
-                fontSize = 11.5.sp,
+                fontSize = MassType.Meta,
                 fontFamily = FontFamily.Monospace
             )
             if (item.pendingCount > 0) {
-                Text(text = "· 待合批 ${item.pendingCount}", color = MassColors.Subtle, fontSize = 11.5.sp)
+                Text(text = "· 待合批 ${item.pendingCount}", color = MassColors.Subtle, fontSize = MassType.Meta)
             }
         }
         if (item.endpointTemplate.isNotBlank()) {
@@ -1428,7 +1429,7 @@ private fun PlanWebhookItemRow(
                     Text(
                         text = item.endpointTemplate,
                         color = MassColors.Subtle,
-                        fontSize = 11.sp,
+                        fontSize = MassType.Micro,
                         fontFamily = FontFamily.Monospace,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1501,9 +1502,9 @@ private fun CompactExpandableRow(
             Text(
                 text = title,
                 color = MassColors.Text,
-                fontSize = 13.sp,
+                fontSize = MassType.Item,
                 fontWeight = FontWeight.Normal,
-                lineHeight = 18.sp,
+                lineHeight = MassType.ItemLineHeight,
                 maxLines = if (expanded && wrapTitleWhenExpanded) Int.MAX_VALUE else 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
@@ -1511,7 +1512,7 @@ private fun CompactExpandableRow(
             Text(
                 text = rightMeta,
                 color = metaColor,
-                fontSize = 11.5.sp,
+                fontSize = MassType.Meta,
                 maxLines = 1
             )
         }
@@ -1554,13 +1555,13 @@ private fun PlanSectionHeader(title: String, count: Int) {
         Text(
             text = title,
             color = MassColors.Subtle,
-            fontSize = 12.sp,
+            fontSize = MassType.Meta,
             fontWeight = FontWeight.Medium
         )
         Text(
             text = count.toString(),
             color = MassColors.Subtle,
-            fontSize = 11.5.sp
+            fontSize = MassType.Meta
         )
     }
 }
@@ -1570,8 +1571,8 @@ private fun EmptyHintText(text: String) {
     Text(
         text = text,
         color = MassColors.Subtle,
-        fontSize = 12.5.sp,
-        lineHeight = 19.sp,
+        fontSize = MassType.SubBody,
+        lineHeight = MassType.SubBodyLineHeight,
         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
     )
 }
@@ -1588,7 +1589,7 @@ private fun ErrorBanner(message: String) {
         Text(
             text = message,
             color = MassColors.Danger,
-            fontSize = 12.sp,
+            fontSize = MassType.SubBody,
             modifier = Modifier.padding(10.dp)
         )
     }
@@ -1641,13 +1642,13 @@ private fun ExpiredPlansSheet(
                 Text(
                     text = "已过期",
                     color = MassColors.Text,
-                    fontSize = 16.sp,
+                    fontSize = MassType.SheetTitle,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
                     text = "共 $total 项 · 点击条目查看详情",
                     color = MassColors.Subtle,
-                    fontSize = 12.sp
+                    fontSize = MassType.Meta
                 )
             }
             HorizontalDivider(
@@ -1872,7 +1873,7 @@ private fun ReadOnlyPreviewModalSheet(
                 Text(
                     text = title,
                     color = MassColors.Text,
-                    fontSize = 14.sp,
+                    fontSize = MassType.Body,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1895,7 +1896,7 @@ private fun ReadOnlyPreviewModalSheet(
                         Text(
                             text = if (showSource) "渲染" else "原文",
                             color = MassColors.AccentText,
-                            fontSize = 12.sp
+                            fontSize = MassType.SubBody
                         )
                     }
                 }
@@ -1940,8 +1941,8 @@ private fun MonospacePreviewBlock(text: String) {
             Text(
                 text = text,
                 color = MassColors.Text,
-                fontSize = 12.sp,
-                lineHeight = 18.sp,
+                fontSize = MassType.Meta,
+                lineHeight = 20.sp,
                 fontFamily = FontFamily.Monospace
             )
         }
