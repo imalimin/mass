@@ -65,6 +65,32 @@ function formatScheduleTime(iso?: string): string {
   return date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
+function formatEpisodeDuration(startedAt?: string, finishedAt?: string): string {
+  if (!startedAt || !finishedAt) return ''
+  const start = Date.parse(startedAt)
+  const end = Date.parse(finishedAt)
+  if (Number.isNaN(start) || Number.isNaN(end) || end < start) return ''
+  const totalSec = Math.max(1, Math.round((end - start) / 1000))
+  if (totalSec < 60) return `${totalSec}s`
+  const min = Math.floor(totalSec / 60)
+  const sec = totalSec % 60
+  if (min < 60) return sec > 0 ? `${min}m${sec}s` : `${min}m`
+  const hr = Math.floor(min / 60)
+  const remMin = min % 60
+  return remMin > 0 ? `${hr}h${remMin}m` : `${hr}h`
+}
+
+function getEpisodeDotState(status: string): 'enabled' | 'running' | 'waiting' | 'tripped' | 'completed' {
+  switch (status) {
+    case 'succeeded': return 'enabled'
+    case 'running':
+    case 'queued': return 'running'
+    case 'waiting_input': return 'waiting'
+    case 'failed': return 'tripped'
+    default: return 'completed'
+  }
+}
+
 const workspaceDownloadURL = ({ space, sessionID }: WorkspaceScope) =>
   `/api/v1/spaces/${encodeURIComponent(space)}/sessions/${encodeURIComponent(sessionID)}/workspace/download`
 
@@ -211,6 +237,7 @@ function EpisodeTraceModal({ space, episode, onClose }: { space: string; episode
 
 function EpisodesList({ scope, isCompanion }: { scope: WorkspaceScope; isCompanion: boolean }) {
   const client = useQueryClient()
+  const [expandedID, setExpandedID] = useState('')
   const [inspecting, setInspecting] = useState<Episode | null>(null)
   const episodes = useQuery({
     queryKey: ['private', scope.space, scope.sessionID, 'episodes'],
@@ -234,36 +261,74 @@ function EpisodesList({ scope, isCompanion }: { scope: WorkspaceScope; isCompani
   if (episodes.isError) return <p role="alert">{episodes.error.message}</p>
   if (episodes.isPending) return <p role="status">正在读取后台任务…</p>
   const items = episodes.data?.items ?? []
-  if (items.length === 0) return <p className="muted">暂无后台任务</p>
+  if (items.length === 0) return <p className="muted plan-empty-hint">暂无后台任务</p>
+  const toggle = (runID: string) => setExpandedID(cur => (cur === runID ? '' : runID))
   return <>
-    <ul className="episode-list">
-      {items.map(item => <li key={item.run_id} className="episode-card" data-status={item.status}>
-        <div className="episode-card-head">
-          <strong title={item.title || item.run_id}>{item.title || item.run_id}</strong>
-          <span className="episode-status" data-status={item.status}>
-            <span className="episode-status-dot" aria-hidden="true" />
-            {episodeStatusLabels[item.status] ?? item.status}
-          </span>
-        </div>
-        {(item.delivery_disposition || item.schedule_name) && <div className="episode-meta-tags">
-          {item.delivery_disposition && <span className="episode-tag" data-disposition={item.delivery_disposition}>
-            {dispositionLabels[item.delivery_disposition] ?? item.delivery_disposition}
-          </span>}
-          {item.schedule_name && <span className="episode-tag is-schedule" title={`定时计划：${item.schedule_name}`}>
-            <Icon name="clock" size={11} />{item.schedule_name}
-          </span>}
-        </div>}
-        {item.error && <p className="episode-error">{item.error}</p>}
-        <div className="episode-actions">
-          <button type="button" className="text-link episode-action-btn" onClick={() => setInspecting(item)}>
-            <Icon name="activity" size={13} />查看过程
+    <ul className="plan-list">
+      {items.map(item => {
+        const expanded = expandedID === item.run_id
+        const title = item.title || item.run_id
+        const statusLabel = episodeStatusLabels[item.status] ?? item.status
+        const dispositionLabel = item.delivery_disposition
+          ? (dispositionLabels[item.delivery_disposition] ?? item.delivery_disposition)
+          : ''
+        const dotState = getEpisodeDotState(item.status)
+        const rightMeta = item.status === 'succeeded'
+          ? formatScheduleTime(item.finished_at || item.updated_at || item.created_at)
+          : statusLabel
+        const metaState = item.status === 'succeeded' ? undefined : dotState
+        const duration = formatEpisodeDuration(item.started_at, item.finished_at)
+        const tooltip = [title, statusLabel, dispositionLabel].filter(Boolean).join(' · ')
+        return <li key={item.run_id} className="plan-item">
+          <button
+            type="button"
+            className={`plan-row episode-row${expanded ? ' is-expanded' : ''}${item.status === 'cancelled' ? ' is-dim' : ''}`}
+            aria-expanded={expanded}
+            title={tooltip}
+            onClick={() => toggle(item.run_id)}
+          >
+            <span className="plan-dot" data-state={dotState} aria-hidden="true" />
+            <span className="plan-row-name">{title}</span>
+            <span className="plan-row-meta" data-state={metaState}>{rightMeta}</span>
           </button>
-          {isEpisodeActive(item.status) && <button type="button" className="text-link episode-action-btn episode-cancel"
-            disabled={cancelEpisode.isPending} onClick={() => cancelEpisode.mutate(item.run_id)}>
-            <Icon name="stop" size={12} />取消
-          </button>}
-        </div>
-      </li>)}
+          {expanded && (
+            <div className="plan-detail">
+              <div className="plan-detail-line">
+                <span className={item.status === 'failed' ? 'plan-detail-err' : undefined}>{statusLabel}</span>
+                {dispositionLabel && <>
+                  <span>·</span>
+                  <span className={
+                    item.delivery_disposition === 'delivered' ? 'plan-detail-accent'
+                      : item.delivery_disposition === 'digest' ? 'plan-detail-warn'
+                        : undefined
+                  }>{dispositionLabel}</span>
+                </>}
+                {item.schedule_name && <>
+                  <span>·</span>
+                  <span title={`定时计划：${item.schedule_name}`}>定时：{item.schedule_name}</span>
+                </>}
+              </div>
+              <div className="plan-detail-line">
+                <span>{formatScheduleTime(item.started_at || item.created_at)}</span>
+                {duration && <>
+                  <span>·</span>
+                  <span>耗时 {duration}</span>
+                </>}
+              </div>
+              {item.error && <div className="plan-detail-line plan-detail-err">{item.error}</div>}
+              <div className="episode-detail-actions">
+                <button type="button" className="text-link episode-action-btn" onClick={() => setInspecting(item)}>
+                  <Icon name="activity" size={12} />查看过程
+                </button>
+                {isEpisodeActive(item.status) && <button type="button" className="text-link episode-action-btn episode-cancel"
+                  disabled={cancelEpisode.isPending} onClick={() => cancelEpisode.mutate(item.run_id)}>
+                  <Icon name="stop" size={11} />取消
+                </button>}
+              </div>
+            </div>
+          )}
+        </li>
+      })}
     </ul>
     {inspecting && <EpisodeTraceModal space={scope.space} episode={inspecting} onClose={() => setInspecting(null)} />}
   </>
@@ -906,6 +971,11 @@ function WorkspacePanes({ scope, isCompanion, id, open }: { scope: WorkspaceScop
             void client.invalidateQueries({ queryKey: ['private', scope.space, scope.sessionID, 'companion-schedules'] })
             void client.invalidateQueries({ queryKey: ['private', scope.space, scope.sessionID, 'companion-watchers'] })
           }}>
+          <Icon name="refresh" size={13} />刷新
+        </button>}
+        {activeTab === 'episodes' && scope.sessionID && <button type="button" className="workspace-download-link"
+          aria-label="刷新后台任务" title="刷新后台任务记录"
+          onClick={() => void client.invalidateQueries({ queryKey: ['private', scope.space, scope.sessionID, 'episodes'] })}>
           <Icon name="refresh" size={13} />刷新
         </button>}
       </div>

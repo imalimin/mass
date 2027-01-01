@@ -30,12 +30,17 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -52,14 +57,60 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.afinn.mass.ui.theme.MassColors
 
-private sealed interface MdBlock {
+@Immutable
+internal sealed interface MdBlock {
+    @Immutable
     data class Heading(val level: Int, val text: String) : MdBlock
+    @Immutable
     data class Paragraph(val text: String) : MdBlock
+    @Immutable
     data class CodeBlock(val language: String, val code: String) : MdBlock
+    @Immutable
     data class BlockQuote(val lines: List<String>) : MdBlock
+    @Immutable
     data class ListItem(val marker: String, val text: String, val indent: Int) : MdBlock
+    @Immutable
     data class Table(val headers: List<String>, val rows: List<List<String>>) : MdBlock
+    @Immutable
     data object Divider : MdBlock
+}
+
+private class SimpleLruCache<K, V>(private val maxEntries: Int) {
+    private val map = object : LinkedHashMap<K, V>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean =
+            size > maxEntries
+    }
+
+    @Synchronized
+    fun getOrPut(key: K, compute: () -> V): V {
+        map[key]?.let { return it }
+        val created = compute()
+        map[key] = created
+        return created
+    }
+}
+
+private val markdownBlocksCache = SimpleLruCache<String, List<MdBlock>>(256)
+private val inlineMarkdownCache = SimpleLruCache<String, AnnotatedString>(1024)
+
+internal fun parseMarkdownBlocksCached(input: String): List<MdBlock> {
+    if (input.isEmpty()) return emptyList()
+    return markdownBlocksCache.getOrPut(input) { parseMarkdownBlocks(input) }
+}
+
+internal fun parseInlineMarkdownCached(raw: String): AnnotatedString {
+    if (raw.isEmpty()) return AnnotatedString("")
+    return inlineMarkdownCache.getOrPut(raw) { parseInlineMarkdown(raw) }
+}
+
+internal fun MdBlock.contentTypeKey(): String = when (this) {
+    is MdBlock.Heading -> "md_heading"
+    is MdBlock.Paragraph -> "md_paragraph"
+    is MdBlock.CodeBlock -> "md_code"
+    is MdBlock.BlockQuote -> "md_quote"
+    is MdBlock.ListItem -> "md_list"
+    is MdBlock.Table -> "md_table"
+    MdBlock.Divider -> "md_divider"
 }
 
 @Composable
@@ -67,8 +118,7 @@ fun MassMarkdown(
     text: String,
     modifier: Modifier = Modifier
 ) {
-    val blocks = remember(text) { parseMarkdownBlocks(text) }
-    val context = LocalContext.current
+    val blocks = remember(text) { parseMarkdownBlocksCached(text) }
 
     SelectionContainer {
         Column(
@@ -76,113 +126,136 @@ fun MassMarkdown(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             blocks.forEach { block ->
-                when (block) {
-                    is MdBlock.Heading -> {
-                        val size = when (block.level) {
-                            1 -> 20.sp
-                            2 -> 18.sp
-                            3 -> 16.5.sp
-                            else -> 16.sp
-                        }
-                        MarkdownInlineText(
-                            raw = block.text,
-                            style = TextStyle(
-                                color = MassColors.Text,
-                                fontSize = size,
-                                fontWeight = FontWeight.SemiBold,
-                                lineHeight = size * 1.45f
-                            ),
-                            onOpenUrl = { openExternalUrl(context, it) }
-                        )
-                    }
-
-                    is MdBlock.Paragraph -> {
-                        MarkdownInlineText(
-                            raw = block.text,
-                            style = TextStyle(
-                                color = MassColors.Text,
-                                fontSize = 16.sp,
-                                lineHeight = 25.sp
-                            ),
-                            onOpenUrl = { openExternalUrl(context, it) }
-                        )
-                    }
-
-                    is MdBlock.CodeBlock -> {
-                        MarkdownCodeBlock(language = block.language, code = block.code)
-                    }
-
-                    is MdBlock.BlockQuote -> {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(IntrinsicSize.Min)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(3.dp)
-                                    .fillMaxHeight()
-                                    .background(MassColors.Focus.copy(alpha = 0.7f), RoundedCornerShape(2.dp))
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            MarkdownInlineText(
-                                raw = block.lines.joinToString("\n"),
-                                style = TextStyle(
-                                    color = MassColors.Muted,
-                                    fontSize = 15.5.sp,
-                                    lineHeight = 24.sp
-                                ),
-                                onOpenUrl = { openExternalUrl(context, it) }
-                            )
-                        }
-                    }
-
-                    is MdBlock.ListItem -> {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = (block.indent * 12).dp),
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            Text(
-                                text = block.marker,
-                                color = MassColors.AccentText,
-                                fontSize = 15.5.sp,
-                                lineHeight = 24.5.sp,
-                                modifier = Modifier.padding(end = 8.dp)
-                            )
-                            MarkdownInlineText(
-                                raw = block.text,
-                                style = TextStyle(
-                                    color = MassColors.Text,
-                                    fontSize = 16.sp,
-                                    lineHeight = 25.sp
-                                ),
-                                onOpenUrl = { openExternalUrl(context, it) },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-
-                    is MdBlock.Table -> {
-                        MarkdownTable(headers = block.headers, rows = block.rows)
-                    }
-
-                    MdBlock.Divider -> {
-                        HorizontalDivider(
-                            color = MassColors.Border,
-                            thickness = 1.dp,
-                            modifier = Modifier.padding(vertical = 4.dp)
-                        )
-                    }
-                }
+                MarkdownBlockView(block = block)
             }
         }
     }
 }
 
 @Composable
-private fun MarkdownCodeBlock(language: String, code: String) {
+internal fun MarkdownBlockView(
+    block: MdBlock,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val onOpenUrl = remember(context) { { url: String -> openExternalUrl(context, url) } }
+
+    when (block) {
+        is MdBlock.Heading -> {
+            val size = when (block.level) {
+                1 -> 20.sp
+                2 -> 18.sp
+                3 -> 16.5.sp
+                else -> 16.sp
+            }
+            MarkdownInlineText(
+                raw = block.text,
+                style = TextStyle(
+                    color = MassColors.Text,
+                    fontSize = size,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = size * 1.45f
+                ),
+                onOpenUrl = onOpenUrl,
+                modifier = modifier.fillMaxWidth()
+            )
+        }
+
+        is MdBlock.Paragraph -> {
+            MarkdownInlineText(
+                raw = block.text,
+                style = TextStyle(
+                    color = MassColors.Text,
+                    fontSize = 16.sp,
+                    lineHeight = 25.sp
+                ),
+                onOpenUrl = onOpenUrl,
+                modifier = modifier.fillMaxWidth()
+            )
+        }
+
+        is MdBlock.CodeBlock -> {
+            MarkdownCodeBlock(language = block.language, code = block.code, modifier = modifier)
+        }
+
+        is MdBlock.BlockQuote -> {
+            val barColor = MassColors.Focus.copy(alpha = 0.7f)
+            val joined = remember(block) { block.lines.joinToString("\n") }
+            Box(
+                modifier = modifier
+                    .fillMaxWidth()
+                    .drawBehind {
+                        val barWidth = 3.dp.toPx()
+                        val radius = 2.dp.toPx()
+                        drawRoundRect(
+                            color = barColor,
+                            topLeft = Offset.Zero,
+                            size = Size(barWidth, size.height),
+                            cornerRadius = CornerRadius(radius, radius)
+                        )
+                    }
+                    .padding(start = 13.dp)
+            ) {
+                MarkdownInlineText(
+                    raw = joined,
+                    style = TextStyle(
+                        color = MassColors.Muted,
+                        fontSize = 15.5.sp,
+                        lineHeight = 24.sp
+                    ),
+                    onOpenUrl = onOpenUrl,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+
+        is MdBlock.ListItem -> {
+            Row(
+                modifier = modifier
+                    .fillMaxWidth()
+                    .padding(start = (block.indent * 12).dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Text(
+                    text = block.marker,
+                    color = MassColors.AccentText,
+                    fontSize = 15.5.sp,
+                    lineHeight = 24.5.sp,
+                    modifier = Modifier.padding(end = 8.dp)
+                )
+                MarkdownInlineText(
+                    raw = block.text,
+                    style = TextStyle(
+                        color = MassColors.Text,
+                        fontSize = 16.sp,
+                        lineHeight = 25.sp
+                    ),
+                    onOpenUrl = onOpenUrl,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        is MdBlock.Table -> {
+            MarkdownTable(headers = block.headers, rows = block.rows, modifier = modifier)
+        }
+
+        MdBlock.Divider -> {
+            HorizontalDivider(
+                color = MassColors.Border,
+                thickness = 1.dp,
+                modifier = modifier.padding(vertical = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun MarkdownCodeBlock(
+    language: String,
+    code: String,
+    modifier: Modifier = Modifier
+) {
     val context = LocalContext.current
     var copied by remember(code) { mutableStateOf(false) }
 
@@ -190,7 +263,7 @@ private fun MarkdownCodeBlock(language: String, code: String) {
         color = MassColors.SurfaceRaised,
         shape = RoundedCornerShape(10.dp),
         border = BorderStroke(1.dp, MassColors.Border.copy(alpha = 0.7f)),
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             DisableSelection {
@@ -242,7 +315,11 @@ private fun MarkdownCodeBlock(language: String, code: String) {
 }
 
 @Composable
-private fun MarkdownTable(headers: List<String>, rows: List<List<String>>) {
+private fun MarkdownTable(
+    headers: List<String>,
+    rows: List<List<String>>,
+    modifier: Modifier = Modifier
+) {
     val colCount = maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0)
     if (colCount == 0) return
 
@@ -250,7 +327,7 @@ private fun MarkdownTable(headers: List<String>, rows: List<List<String>>) {
         color = MassColors.Surface,
         shape = RoundedCornerShape(8.dp),
         border = BorderStroke(1.dp, MassColors.Border),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState())
     ) {
@@ -301,48 +378,52 @@ private fun MarkdownInlineText(
     onOpenUrl: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val annotated = remember(raw) { parseInlineMarkdown(raw) }
+    val annotated = remember(raw) { parseInlineMarkdownCached(raw) }
     val hasLinks = remember(annotated) {
         annotated.getStringAnnotations(tag = "URL", start = 0, end = annotated.length).isNotEmpty()
     }
-    var layoutResult by remember(annotated) { mutableStateOf<TextLayoutResult?>(null) }
-    val linkModifier = if (hasLinks) {
-        Modifier.pointerInput(annotated) {
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false)
-                val downPos = down.position
-                val downTime = down.uptimeMillis
-                val touchSlop = viewConfiguration.touchSlop
-                val longPressTimeout = viewConfiguration.longPressTimeoutMillis
-                var moved = false
-                while (true) {
-                    val event = awaitPointerEvent()
-                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                    if (change.changedToUp()) {
-                        val elapsed = change.uptimeMillis - downTime
-                        if (!moved && !change.isConsumed && elapsed < longPressTimeout) {
-                            layoutResult?.let { layout ->
-                                val offset = layout.getOffsetForPosition(change.position)
-                                annotated.getStringAnnotations(tag = "URL", start = offset, end = offset)
-                                    .firstOrNull()?.let { onOpenUrl(it.item) }
-                            }
+    if (!hasLinks) {
+        Text(
+            text = annotated,
+            style = style,
+            modifier = modifier
+        )
+        return
+    }
+    val layoutHolder = remember(annotated) { arrayOfNulls<TextLayoutResult>(1) }
+    val linkModifier = Modifier.pointerInput(annotated) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val downPos = down.position
+            val downTime = down.uptimeMillis
+            val touchSlop = viewConfiguration.touchSlop
+            val longPressTimeout = viewConfiguration.longPressTimeoutMillis
+            var moved = false
+            while (true) {
+                val event = awaitPointerEvent()
+                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                if (change.changedToUp()) {
+                    val elapsed = change.uptimeMillis - downTime
+                    if (!moved && !change.isConsumed && elapsed < longPressTimeout) {
+                        layoutHolder[0]?.let { layout ->
+                            val offset = layout.getOffsetForPosition(change.position)
+                            annotated.getStringAnnotations(tag = "URL", start = offset, end = offset)
+                                .firstOrNull()?.let { onOpenUrl(it.item) }
                         }
-                        break
                     }
-                    if (!change.pressed || change.isConsumed) break
-                    if ((change.position - downPos).getDistance() > touchSlop) {
-                        moved = true
-                    }
+                    break
+                }
+                if (!change.pressed || change.isConsumed) break
+                if ((change.position - downPos).getDistance() > touchSlop) {
+                    moved = true
                 }
             }
         }
-    } else {
-        Modifier
     }
     Text(
         text = annotated,
         style = style,
-        onTextLayout = { layoutResult = it },
+        onTextLayout = { layoutHolder[0] = it },
         modifier = modifier.then(linkModifier)
     )
 }

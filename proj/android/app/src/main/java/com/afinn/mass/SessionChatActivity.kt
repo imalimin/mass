@@ -80,7 +80,6 @@ class SessionChatActivity : ComponentActivity() {
                 var latestRunId by remember { mutableStateOf("") }
                 var isCompanionDisplay by remember { mutableStateOf(initialSession?.isCompanionPrimary == true) }
                 var activeEpisodeCount by remember { mutableIntStateOf(0) }
-                var episodesSheetTrigger by remember { mutableIntStateOf(0) }
 
                 LaunchedEffect(currentSessionId) {
                     if (currentSessionId.isNotBlank()) {
@@ -158,10 +157,22 @@ class SessionChatActivity : ComponentActivity() {
                                 actions = {
                                     if (currentSessionId.isNotBlank()) {
                                         Box {
-                                            IconButton(onClick = { episodesSheetTrigger++ }) {
+                                            IconButton(
+                                                onClick = {
+                                                    SessionWorkspaceActivity.start(
+                                                        context = this@SessionChatActivity,
+                                                        baseUrl = baseUrl,
+                                                        spaceId = spaceId,
+                                                        sessionId = currentSessionId,
+                                                        agentId = agentId,
+                                                        sessionTitle = title,
+                                                        isCompanion = isCompanionDisplay
+                                                    )
+                                                }
+                                            ) {
                                                 Icon(
-                                                    painter = painterResource(id = R.drawable.ic_mass_layers),
-                                                    contentDescription = "后台任务",
+                                                    painter = painterResource(id = R.drawable.ic_mass_panel),
+                                                    contentDescription = if (isCompanionDisplay) "伴随控制台" else "工作区",
                                                     tint = if (activeEpisodeCount > 0) MassColors.AccentText else MassColors.Muted
                                                 )
                                             }
@@ -217,7 +228,6 @@ class SessionChatActivity : ComponentActivity() {
                             agentId = agentId,
                             initialSession = initialSession,
                             refreshTrigger = 0,
-                            episodesSheetTrigger = episodesSheetTrigger,
                             onTitleUpdated = { title = it },
                             onSessionUpserted = { updated ->
                                 currentSessionId = updated.id

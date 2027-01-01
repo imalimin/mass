@@ -68,6 +68,9 @@ data class EpisodeSummary(
     val title: String,
     val status: String,
     val error: String = "",
+    val deliveryDisposition: String = "",
+    val scheduleId: String = "",
+    val scheduleName: String = "",
     val createdAt: String = "",
     val startedAt: String = "",
     val finishedAt: String = "",
@@ -76,6 +79,100 @@ data class EpisodeSummary(
     val displayTitle: String get() = title.ifBlank { runId }
     val isActive: Boolean get() = status == "queued" || status == "running" || status == "waiting_input"
 }
+
+data class WorkspaceDirEntry(
+    val name: String,
+    val directory: Boolean
+)
+
+data class WorkspaceEntryView(
+    val directory: Boolean,
+    val entries: List<WorkspaceDirEntry> = emptyList(),
+    val text: String = "",
+    val status: String = ""
+)
+
+data class KnowledgeFileView(
+    val name: String,
+    val exists: Boolean,
+    val sha256: String = "",
+    val size: Long = 0L,
+    val content: String = ""
+)
+
+data class CompanionPolicy(
+    val spaceId: String,
+    val actorId: String = "",
+    val agentId: String = "",
+    val paused: Boolean = false,
+    val timezone: String = "",
+    val quietHoursStart: String = "",
+    val quietHoursEnd: String = "",
+    val maxDailyAmbientRuns: Int = 0,
+    val maxDailyAmbientTokens: Long = 0L,
+    val budgetDay: String = "",
+    val usedDailyRuns: Int = 0,
+    val usedDailyTokens: Long = 0L,
+    val updatedAt: String = ""
+)
+
+data class CompanionSchedule(
+    val id: String,
+    val name: String,
+    val kind: String,
+    val spec: String,
+    val taskPrompt: String = "",
+    val consumeDigest: Boolean = false,
+    val enabled: Boolean = true,
+    val nextFireAt: String = "",
+    val activeRunId: String = "",
+    val consecutiveFailures: Int = 0,
+    val lastFiredAt: String = "",
+    val lastStatus: String = "",
+    val createdAt: String = "",
+    val updatedAt: String = ""
+)
+
+data class CompanionWatcherConfig(
+    val method: String = "GET",
+    val url: String = "",
+    val extractPath: String = "",
+    val operator: String = "",
+    val threshold: Double? = null,
+    val targetValue: String = ""
+)
+
+data class CompanionWatcher(
+    val id: String,
+    val name: String,
+    val driver: String = "http_json",
+    val intervalSeconds: Int = 0,
+    val config: CompanionWatcherConfig = CompanionWatcherConfig(),
+    val topicKey: String = "",
+    val cooldownSeconds: Int = 0,
+    val enabled: Boolean = true,
+    val nextCheckAt: String = "",
+    val activeRunId: String = "",
+    val lastRunId: String = "",
+    val consecutiveErrors: Int = 0,
+    val lastCheckedAt: String = "",
+    val lastTriggeredAt: String = ""
+)
+
+data class CompanionWebhook(
+    val id: String,
+    val name: String,
+    val debounceSeconds: Int = 0,
+    val pendingCount: Int = 0,
+    val pendingFlushAt: String = "",
+    val enabled: Boolean = true,
+    val endpointTemplate: String = ""
+)
+
+data class CompanionWatchersSnapshot(
+    val watchers: List<CompanionWatcher> = emptyList(),
+    val webhooks: List<CompanionWebhook> = emptyList()
+)
 
 data class SessionPage(
     val items: List<SessionSummary>,
@@ -406,6 +503,115 @@ object MassOpenApiClient {
                 parseEpisode(obj)?.let { add(it) }
             }
         }
+    }
+
+    fun getWorkspaceEntry(
+        baseUrl: String,
+        token: String,
+        spaceId: String,
+        sessionId: String,
+        path: String = "."
+    ): WorkspaceEntryView {
+        val cleanPath = path.ifBlank { "." }
+        val json = requestJson(
+            baseUrl = baseUrl,
+            token = token,
+            method = "GET",
+            path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}/workspace/files?path=${enc(cleanPath)}",
+            readTimeoutMs = SESSION_READ_TIMEOUT_MS
+        )
+        return parseWorkspaceEntry(json)
+    }
+
+    fun getKnowledgeFile(
+        baseUrl: String,
+        token: String,
+        spaceId: String,
+        sessionId: String,
+        name: String
+    ): KnowledgeFileView {
+        val json = requestJson(
+            baseUrl = baseUrl,
+            token = token,
+            method = "GET",
+            path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}/knowledge/${enc(name)}",
+            readTimeoutMs = SESSION_READ_TIMEOUT_MS
+        )
+        return parseKnowledgeFile(json, fallbackName = name)
+    }
+
+    fun getCompanionPolicy(
+        baseUrl: String,
+        token: String,
+        spaceId: String,
+        sessionId: String
+    ): CompanionPolicy {
+        val json = requestJson(
+            baseUrl = baseUrl,
+            token = token,
+            method = "GET",
+            path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}/companion/policy",
+            readTimeoutMs = SESSION_READ_TIMEOUT_MS
+        )
+        return parseCompanionPolicy(json)
+    }
+
+    fun patchCompanionPolicy(
+        baseUrl: String,
+        token: String,
+        spaceId: String,
+        sessionId: String,
+        paused: Boolean
+    ): CompanionPolicy {
+        val body = JSONObject().apply {
+            put("paused", paused)
+        }
+        val json = requestJson(
+            baseUrl = baseUrl,
+            token = token,
+            method = "PATCH",
+            path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}/companion/policy",
+            body = body
+        )
+        return parseCompanionPolicy(json)
+    }
+
+    fun listCompanionSchedules(
+        baseUrl: String,
+        token: String,
+        spaceId: String,
+        sessionId: String
+    ): List<CompanionSchedule> {
+        val json = requestJson(
+            baseUrl = baseUrl,
+            token = token,
+            method = "GET",
+            path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}/companion/schedules",
+            readTimeoutMs = SESSION_READ_TIMEOUT_MS
+        )
+        val arr = json.optJSONArray("items") ?: JSONArray()
+        return buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                parseCompanionSchedule(obj)?.let { add(it) }
+            }
+        }
+    }
+
+    fun listCompanionWatchers(
+        baseUrl: String,
+        token: String,
+        spaceId: String,
+        sessionId: String
+    ): CompanionWatchersSnapshot {
+        val json = requestJson(
+            baseUrl = baseUrl,
+            token = token,
+            method = "GET",
+            path = "/api/v1/spaces/${enc(spaceId)}/sessions/${enc(sessionId)}/companion/watchers",
+            readTimeoutMs = SESSION_READ_TIMEOUT_MS
+        )
+        return parseCompanionWatchersSnapshot(json)
     }
 
     fun startSession(
@@ -927,21 +1133,174 @@ object MassOpenApiClient {
 
     internal fun parseEpisode(obj: JSONObject?): EpisodeSummary? {
         if (obj == null) return null
-        val runId = obj.optString("run_id")
-        val sessionId = obj.optString("session_id")
+        val runId = obj.optCleanString("run_id")
+        val sessionId = obj.optCleanString("session_id")
         if (runId.isBlank() && sessionId.isBlank()) return null
         return EpisodeSummary(
             sessionId = sessionId,
-            parentSessionId = obj.optString("parent_session_id"),
+            parentSessionId = obj.optCleanString("parent_session_id"),
             runId = runId,
-            title = obj.optString("title"),
-            status = obj.optString("status"),
-            error = obj.optString("error"),
-            createdAt = obj.optString("created_at"),
-            startedAt = obj.optString("started_at"),
-            finishedAt = obj.optString("finished_at"),
-            updatedAt = obj.optString("updated_at")
+            title = obj.optCleanString("title"),
+            status = obj.optCleanString("status"),
+            error = obj.optCleanString("error"),
+            deliveryDisposition = obj.optCleanString("delivery_disposition"),
+            scheduleId = obj.optCleanString("schedule_id"),
+            scheduleName = obj.optCleanString("schedule_name"),
+            createdAt = obj.optCleanString("created_at"),
+            startedAt = obj.optCleanString("started_at"),
+            finishedAt = obj.optCleanString("finished_at"),
+            updatedAt = obj.optCleanString("updated_at")
         )
+    }
+
+    internal fun parseWorkspaceEntry(obj: JSONObject): WorkspaceEntryView {
+        val arr = obj.optJSONArray("entries")
+        val entries = buildList {
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val name = item.optCleanString("name")
+                    if (name.isBlank()) continue
+                    add(
+                        WorkspaceDirEntry(
+                            name = name,
+                            directory = item.optBoolean("directory", false)
+                        )
+                    )
+                }
+            }
+        }
+        return WorkspaceEntryView(
+            directory = obj.optBoolean("directory", false),
+            entries = entries,
+            text = obj.optCleanString("text"),
+            status = obj.optCleanString("status")
+        )
+    }
+
+    internal fun parseKnowledgeFile(obj: JSONObject, fallbackName: String = ""): KnowledgeFileView {
+        return KnowledgeFileView(
+            name = obj.optCleanString("name").ifBlank { fallbackName },
+            exists = obj.optBoolean("exists", false),
+            sha256 = obj.optCleanString("sha256"),
+            size = obj.optLong("size", 0L),
+            content = obj.optCleanString("content")
+        )
+    }
+
+    internal fun parseCompanionPolicy(obj: JSONObject): CompanionPolicy {
+        return CompanionPolicy(
+            spaceId = obj.optCleanString("space_id"),
+            actorId = obj.optCleanString("actor_id"),
+            agentId = obj.optCleanString("agent_id"),
+            paused = obj.optBoolean("paused", false),
+            timezone = obj.optCleanString("timezone"),
+            quietHoursStart = obj.optCleanString("quiet_hours_start"),
+            quietHoursEnd = obj.optCleanString("quiet_hours_end"),
+            maxDailyAmbientRuns = obj.optInt("max_daily_ambient_runs", 0),
+            maxDailyAmbientTokens = obj.optLong("max_daily_ambient_tokens", 0L),
+            budgetDay = obj.optCleanString("budget_day"),
+            usedDailyRuns = obj.optInt("used_daily_runs", 0),
+            usedDailyTokens = obj.optLong("used_daily_tokens", 0L),
+            updatedAt = obj.optCleanString("updated_at")
+        )
+    }
+
+    internal fun parseCompanionSchedule(obj: JSONObject?): CompanionSchedule? {
+        if (obj == null) return null
+        val id = obj.optCleanString("id")
+        if (id.isBlank()) return null
+        return CompanionSchedule(
+            id = id,
+            name = obj.optCleanString("name").ifBlank { id },
+            kind = obj.optCleanString("kind"),
+            spec = obj.optCleanString("spec"),
+            taskPrompt = obj.optCleanString("task_prompt"),
+            consumeDigest = obj.optBoolean("consume_digest", false),
+            enabled = obj.optBoolean("enabled", false),
+            nextFireAt = obj.optCleanString("next_fire_at"),
+            activeRunId = obj.optCleanString("active_run_id"),
+            consecutiveFailures = obj.optInt("consecutive_failures", 0),
+            lastFiredAt = obj.optCleanString("last_fired_at"),
+            lastStatus = obj.optCleanString("last_status"),
+            createdAt = obj.optCleanString("created_at"),
+            updatedAt = obj.optCleanString("updated_at")
+        )
+    }
+
+    internal fun parseCompanionWatcher(obj: JSONObject?): CompanionWatcher? {
+        if (obj == null) return null
+        val id = obj.optCleanString("id")
+        if (id.isBlank()) return null
+        val cfgObj = obj.optJSONObject("config")
+        val threshold = if (cfgObj != null && cfgObj.has("threshold") && !cfgObj.isNull("threshold")) {
+            cfgObj.optDouble("threshold").takeIf { !it.isNaN() }
+        } else {
+            null
+        }
+        val config = CompanionWatcherConfig(
+            method = cfgObj?.optCleanString("method").orEmpty().ifBlank { "GET" },
+            url = cfgObj?.optCleanString("url").orEmpty(),
+            extractPath = cfgObj?.optCleanString("extract_path").orEmpty(),
+            operator = cfgObj?.optCleanString("operator").orEmpty(),
+            threshold = threshold,
+            targetValue = cfgObj?.optCleanString("target_value").orEmpty()
+        )
+        return CompanionWatcher(
+            id = id,
+            name = obj.optCleanString("name").ifBlank { id },
+            driver = obj.optCleanString("driver").ifBlank { "http_json" },
+            intervalSeconds = obj.optInt("interval_seconds", 0),
+            config = config,
+            topicKey = obj.optCleanString("topic_key"),
+            cooldownSeconds = obj.optInt("cooldown_seconds", 0),
+            enabled = obj.optBoolean("enabled", false),
+            nextCheckAt = obj.optCleanString("next_check_at"),
+            activeRunId = obj.optCleanString("active_run_id"),
+            lastRunId = obj.optCleanString("last_run_id"),
+            consecutiveErrors = obj.optInt("consecutive_errors", 0),
+            lastCheckedAt = obj.optCleanString("last_checked_at"),
+            lastTriggeredAt = obj.optCleanString("last_triggered_at")
+        )
+    }
+
+    internal fun parseCompanionWebhook(obj: JSONObject?): CompanionWebhook? {
+        if (obj == null) return null
+        val id = obj.optCleanString("id")
+        if (id.isBlank()) return null
+        return CompanionWebhook(
+            id = id,
+            name = obj.optCleanString("name").ifBlank { id },
+            debounceSeconds = obj.optInt("debounce_seconds", 0),
+            pendingCount = obj.optInt("pending_count", 0),
+            pendingFlushAt = obj.optCleanString("pending_flush_at"),
+            enabled = obj.optBoolean("enabled", false),
+            endpointTemplate = obj.optCleanString("endpoint_template")
+        )
+    }
+
+    internal fun parseCompanionWatchersSnapshot(obj: JSONObject): CompanionWatchersSnapshot {
+        val watchersArr = obj.optJSONArray("watchers")
+        val watchers = buildList {
+            if (watchersArr != null) {
+                for (i in 0 until watchersArr.length()) {
+                    parseCompanionWatcher(watchersArr.optJSONObject(i))?.let { add(it) }
+                }
+            }
+        }
+        val webhooksArr = obj.optJSONArray("webhooks")
+        val webhooks = buildList {
+            if (webhooksArr != null) {
+                for (i in 0 until webhooksArr.length()) {
+                    parseCompanionWebhook(webhooksArr.optJSONObject(i))?.let { add(it) }
+                }
+            }
+        }
+        return CompanionWatchersSnapshot(watchers = watchers, webhooks = webhooks)
+    }
+
+    private fun JSONObject.optCleanString(key: String): String {
+        return if (!has(key) || isNull(key)) "" else optString(key, "")
     }
 
     private fun parseRun(obj: JSONObject): RunSummary {

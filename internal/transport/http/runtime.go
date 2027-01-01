@@ -437,7 +437,7 @@ func registerRuntime(mux *http.ServeMux, register func(string, bool, endpoint), 
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	})
-	register("GET "+base+"/sessions/{session_id}/workspace/files", true, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
+	registerBearerWithTimeout("GET "+base+"/sessions/{session_id}/workspace/files", sessionReadTimeout, func(w http.ResponseWriter, r *http.Request, u identity.User) error {
 		space, session := r.PathValue("space_id"), r.PathValue("session_id")
 		viewSession, err := svc.Repo.RuntimeSession(r.Context(), u.ID, space, session)
 		if err != nil {

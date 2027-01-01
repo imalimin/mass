@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -53,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -149,7 +151,7 @@ internal data class AssistantTurnModel(
     val toolCount: Int
 )
 
-private data class ConversationTurn(
+internal data class ConversationTurn(
     val key: String,
     val runId: String?,
     val user: ChatMessage? = null,
@@ -337,7 +339,6 @@ fun SessionChatScreen(
     agentId: String,
     initialSession: SessionSummary?,
     refreshTrigger: Int,
-    episodesSheetTrigger: Int = 0,
     onTitleUpdated: (String) -> Unit,
     onSessionUpserted: (SessionSummary) -> Unit,
     onLatestRunChanged: (String) -> Unit = {},
@@ -392,12 +393,10 @@ fun SessionChatScreen(
     }
     var companionMode by remember(navKey) { mutableStateOf(false) }
     var episodes by remember(navKey) { mutableStateOf<List<EpisodeSummary>>(emptyList()) }
-    var episodesLoading by remember(navKey) { mutableStateOf(false) }
-    var episodesError by remember(navKey) { mutableStateOf("") }
-    var showEpisodesSheet by remember(navKey) { mutableStateOf(false) }
     var inspectingEpisode by remember(navKey) { mutableStateOf<EpisodeSummary?>(null) }
     var cancellingEpisodeRunId by remember(navKey) { mutableStateOf("") }
     var prevEpisodeSnapshot by remember(navKey) { mutableStateOf("") }
+    var expandedProcessKeys by remember(navKey) { mutableStateOf(emptySet<String>()) }
 
     BackHandler {
         onBack()
@@ -734,27 +733,22 @@ fun SessionChatScreen(
     val reusingCompanion = showCompanionToggle && companionMode && existingCompanion != null
     val activeEpisodeCount = remember(episodes) { episodes.count { it.isActive } }
 
-    suspend fun refreshEpisodes(targetSessionId: String, showSpinner: Boolean = false) {
+    suspend fun refreshEpisodes(targetSessionId: String) {
         if (targetSessionId.isBlank()) return
-        if (showSpinner) episodesLoading = true
         runCatching {
             withContext(Dispatchers.IO) {
                 MassOpenApiClient.listEpisodes(baseUrl, token, spaceId, targetSessionId, limit = 20)
             }
         }.onSuccess { list ->
-            episodes = list
-            episodesError = ""
+            if (episodes != list) {
+                episodes = list
+            }
             val (nextSig, newlySettled) = detectNewlySettledEpisodes(prevEpisodeSnapshot, list)
             prevEpisodeSnapshot = nextSig
             if (newlySettled) {
                 refreshSessionSnapshot(targetSessionId)
             }
-        }.onFailure { err ->
-            if (showSpinner || episodes.isEmpty()) {
-                episodesError = err.message ?: "读取后台任务失败"
-            }
         }
-        if (showSpinner) episodesLoading = false
     }
 
     fun cancelBackgroundEpisode(episode: EpisodeSummary) {
@@ -762,17 +756,14 @@ fun SessionChatScreen(
         if (cancellingEpisodeRunId.isNotBlank()) return
         scope.launch {
             cancellingEpisodeRunId = episode.runId
-            episodesError = ""
             runCatching {
                 withContext(Dispatchers.IO) {
                     MassOpenApiClient.cancelRun(baseUrl, token, spaceId, episode.runId)
                 }
             }.onSuccess {
                 if (currentSessionId.isNotBlank()) {
-                    refreshEpisodes(currentSessionId, showSpinner = false)
+                    refreshEpisodes(currentSessionId)
                 }
-            }.onFailure { err ->
-                episodesError = err.message ?: "取消后台任务失败"
             }
             cancellingEpisodeRunId = ""
         }
@@ -783,12 +774,6 @@ fun SessionChatScreen(
     }
     LaunchedEffect(activeEpisodeCount) {
         onActiveEpisodesChanged(activeEpisodeCount)
-    }
-    LaunchedEffect(episodesSheetTrigger) {
-        if (episodesSheetTrigger > 0 && session != null) {
-            showEpisodesSheet = true
-            refreshEpisodes(session!!.id, showSpinner = episodes.isEmpty())
-        }
     }
 
     fun submitAnswer(
@@ -929,19 +914,19 @@ fun SessionChatScreen(
         }
     }
 
-    LaunchedEffect(session?.id, isCompanionSession, isActivityResumed, showEpisodesSheet, latestRun?.id, busy) {
+    LaunchedEffect(session?.id, isCompanionSession, isActivityResumed, latestRun?.id, busy) {
         val sid = session?.id.orEmpty()
         if (sid.isBlank()) {
             episodes = emptyList()
             prevEpisodeSnapshot = ""
             return@LaunchedEffect
         }
-        refreshEpisodes(sid, showSpinner = false)
+        refreshEpisodes(sid)
         while (isActive && isActivityResumed) {
-            val shouldPoll = isCompanionSession || episodes.any { it.isActive } || showEpisodesSheet
+            val shouldPoll = isCompanionSession || episodes.any { it.isActive }
             if (!shouldPoll) break
             delay(3_000L)
-            refreshEpisodes(sid, showSpinner = false)
+            refreshEpisodes(sid)
         }
     }
 
@@ -1042,6 +1027,19 @@ fun SessionChatScreen(
     }
 
     val runsById = remember(sortedRuns) { sortedRuns.associateBy { it.id } }
+    val episodesByRunId = remember(episodes) { episodes.associateBy { it.runId } }
+    val feedItems = remember(turns, runsById, latestRun?.id, liveState, episodesByRunId, expandedProcessKeys) {
+        buildChatFeedItems(
+            turns = turns,
+            runsById = runsById,
+            latestRunId = latestRun?.id,
+            liveState = liveState,
+            episodesByRunId = episodesByRunId,
+            expandedProcessKeys = expandedProcessKeys
+        )
+    }
+    val feedSnapshot = remember(feedItems) { ChatFeedSnapshot(feedItems) }
+    val localUriMap = remember(localUriByObjectId) { LocalUriMap(localUriByObjectId) }
 
     val scrollSignature = remember(
         turns.size,
@@ -1076,17 +1074,17 @@ fun SessionChatScreen(
                 val existing = messages.map { it.id }.toSet()
                 val prepended = older.items.filterNot { it.id in existing }
                 if (prepended.isNotEmpty()) {
-                    // Capture the visible anchor right before mutating messages so
+                    // Capture the visible feed item anchor right before mutating messages so
                     // momentum scrolling during network IO does not make it stale.
                     val anchor = run {
-                        val turnKeys = turns.mapTo(HashSet()) { it.key }
-                        val visibleTurn = listState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
-                            (info.key as? String) in turnKeys
+                        val feedKeys = feedItems.mapTo(HashSet()) { it.key }
+                        val visibleItem = listState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
+                            (info.key as? String) in feedKeys
                         }
-                        if (visibleTurn != null) {
-                            (visibleTurn.key as String) to visibleTurn.offset
+                        if (visibleItem != null) {
+                            (visibleItem.key as String) to visibleItem.offset
                         } else {
-                            turns.firstOrNull()?.let { it.key to 0 }
+                            feedItems.firstOrNull()?.let { it.key to 0 }
                         }
                     }
                     skipNextAutoScroll = true
@@ -1114,10 +1112,10 @@ fun SessionChatScreen(
                 if (currentVisible != null && kotlin.math.abs(currentVisible.offset - savedOffset) <= 2) {
                     return@LaunchedEffect
                 }
-                val turnIndex = turns.indexOfFirst { it.key == anchorKey }
-                if (turnIndex >= 0) {
+                val itemIndex = feedItems.indexOfFirst { it.key == anchorKey }
+                if (itemIndex >= 0) {
                     val headerCount = if (hasMoreOlder && session != null) 1 else 0
-                    val targetIndex = headerCount + turnIndex
+                    val targetIndex = headerCount + itemIndex
                     if (savedOffset <= 0) {
                         listState.scrollToItem(targetIndex, -savedOffset)
                     } else {
@@ -1128,9 +1126,9 @@ fun SessionChatScreen(
             }
             return@LaunchedEffect
         }
-        val totalItems = turns.size +
+        val totalItems = feedItems.size +
             (if (hasMoreOlder && session != null) 1 else 0) +
-            (if (liveState?.plan != null) 1 else 0) +
+            (if (liveState?.plan != null && liveState?.plan?.steps?.isNotEmpty() == true) 1 else 0) +
             (if (waiting && pendingInteraction != null) 1 else 0) +
             (if (latestRun != null || liveState != null) 1 else 0) +
             (if (pendingDraft != null) 1 else 0)
@@ -1144,10 +1142,10 @@ fun SessionChatScreen(
 
     LaunchedEffect(navKey, session?.id) {
         snapshotFlow {
-            val nearTop = listState.firstVisibleItemIndex == 0 ||
-                (listState.firstVisibleItemIndex == 1 && listState.firstVisibleItemScrollOffset <= 120)
+            val idx = listState.firstVisibleItemIndex
+            val nearTop = idx <= 1
             val scrollable = listState.canScrollForward
-            Triple(nearTop, scrollable, listState.firstVisibleItemIndex > 1)
+            Triple(nearTop, scrollable, idx > 3)
         }.distinctUntilChanged().collect { (nearTop, scrollable, awayFromTop) ->
             if (awayFromTop) {
                 olderAutoLoadBlocked = false
@@ -1251,151 +1249,84 @@ fun SessionChatScreen(
                 }
 
                 else -> {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(20.dp)
-                    ) {
-                        if (hasMoreOlder && session != null) {
-                            item(key = "load-older") {
-                                Box(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    if (loadingOlder) {
-                                        CircularProgressIndicator(
-                                            color = MassColors.Focus,
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(22.dp)
-                                        )
-                                    } else {
-                                        TextButton(onClick = { loadOlderMessages() }) {
-                                            Text("加载更早的消息", color = MassColors.AccentText, fontSize = 12.sp)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        items(turns, key = { it.key }) { turn ->
-                            val isLatestTurn = turn.runId != null && turn.runId == latestRun?.id
-                            val turnRun = turn.runId?.let { runsById[it] }
-                            val turnLiveState = if (turn.runId != null && turn.runId == liveState?.runId) liveState else null
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(16.dp)
-                            ) {
-                                if (turn.user != null && (turn.user.content.isNotBlank() || turn.user.attachments.isNotEmpty())) {
-                                    UserMessageBubble(
-                                        message = turn.user,
-                                        pending = false,
-                                        baseUrl = baseUrl,
-                                        token = token,
-                                        spaceId = spaceId,
-                                        localUriByObjectId = localUriByObjectId,
-                                        onImageClick = { lightboxImage = it }
-                                    )
-                                }
-                                AssistantTurnView(
-                                    messages = turn.assistant,
-                                    liveState = turnLiveState,
-                                    run = turnRun,
-                                    isLatest = isLatestTurn
-                                )
-                                val proactiveMsg = turn.assistant.firstOrNull {
-                                    it.proactive && it.sourceRunId.isNotBlank()
-                                }
-                                if (proactiveMsg != null) {
-                                    val matchedEp = episodes.firstOrNull { it.runId == proactiveMsg.sourceRunId }
-                                    ProactiveDeliveryBar(
-                                        hasEpisode = matchedEp != null,
-                                        onInspect = {
-                                            if (matchedEp != null) {
-                                                inspectingEpisode = matchedEp
-                                            }
-                                        }
-                                    )
-                                }
-                            }
-                        }
-
-                        val currentPlan = liveState?.plan
-                        if (currentPlan != null && currentPlan.steps.isNotEmpty()) {
-                            item(key = "run-plan-${currentPlan.revision}") {
-                                RunPlanCard(plan = currentPlan)
-                            }
-                        }
-
-                        if (waiting && pendingInteraction != null) {
-                            item(key = "pending-interaction-${pendingInteraction.callId}") {
-                                AskUserCard(
-                                    interaction = pendingInteraction,
-                                    pending = answering,
-                                    error = answerError,
-                                    onSubmit = { items -> submitAnswer(answers = items) },
-                                    onSkip = { submitAnswer(skipped = true) }
-                                )
-                            }
-                        }
-
-                        if (latestRun != null || liveState != null) {
-                            item(key = "run-status") {
-                                val hasLiveText = liveState?.messages?.any { it.text.isNotEmpty() && !it.closed } == true
-                                val statusErr = liveState?.error?.ifBlank { latestRun?.error.orEmpty() }
-                                    ?: latestRun?.error.orEmpty()
-                                RunStatusRow(
-                                    status = effectiveRunStatus,
-                                    busy = busy,
-                                    waiting = waiting,
-                                    stopRequested = stopRequested,
-                                    hasLiveText = hasLiveText,
-                                    error = statusErr,
-                                    onCancelWaiting = if (waiting && latestRun != null) {
-                                        {
-                                            val runToCancel = latestRun.id
-                                            val sid = session?.id.orEmpty()
-                                            scope.launch {
-                                                cancelling = true
-                                                runCatching {
-                                                    withContext(Dispatchers.IO) {
-                                                        MassOpenApiClient.cancelRun(baseUrl, token, spaceId, runToCancel)
-                                                    }
-                                                }.onSuccess { cancelled ->
-                                                    runs = listOf(cancelled) + runs.filterNot { it.id == cancelled.id }
-                                                    if (sid.isNotBlank()) refreshSessionSnapshot(sid, clearLiveForRunId = runToCancel)
-                                                }.onFailure { err ->
-                                                    errorMessage = err.message ?: "取消失败"
-                                                }
-                                                cancelling = false
-                                            }
-                                        }
-                                    } else null
-                                )
-                            }
-                        }
-
-                        val sendingDraft = pendingDraft
-                        if (sendingDraft != null) {
-                            item(key = "pending-user") {
-                                UserMessageBubble(
-                                    message = ChatMessage(
-                                        id = "pending-user",
-                                        runId = "",
-                                        role = "user",
-                                        sequence = "",
-                                        content = sendingDraft.text
-                                    ),
-                                    pending = true,
-                                    baseUrl = baseUrl,
-                                    token = token,
-                                    spaceId = spaceId,
-                                    localImages = sendingDraft.images,
-                                    onImageClick = { lightboxImage = it }
-                                )
+                    val onImageClick = remember { { img: LightboxImage -> lightboxImage = img } }
+                    val onToggleProcess = remember {
+                        { processKey: String ->
+                            expandedProcessKeys = if (processKey in expandedProcessKeys) {
+                                expandedProcessKeys - processKey
+                            } else {
+                                expandedProcessKeys + processKey
                             }
                         }
                     }
+                    val onInspectEpisode = remember { { ep: EpisodeSummary -> inspectingEpisode = ep } }
+                    val onLoadOlder = remember(session?.id, hasMoreOlder) { { loadOlderMessages() } }
+                    val currentPlan = liveState?.plan?.takeIf { it.steps.isNotEmpty() }
+                    val hasRunStatus = latestRun != null || liveState != null
+                    val hasLiveText = liveState?.messages?.any { it.text.isNotEmpty() && !it.closed } == true
+                    val statusErr = liveState?.error?.ifBlank { latestRun?.error.orEmpty() }
+                        ?: latestRun?.error.orEmpty()
+                    val onCancelWaiting: (() -> Unit)? = remember(waiting, latestRun?.id, session?.id, baseUrl, token, spaceId) {
+                        if (waiting && latestRun != null) {
+                            val runToCancel = latestRun.id
+                            val sid = session?.id.orEmpty()
+                            val action: () -> Unit = {
+                                scope.launch {
+                                    cancelling = true
+                                    runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            MassOpenApiClient.cancelRun(baseUrl, token, spaceId, runToCancel)
+                                        }
+                                    }.onSuccess { cancelled ->
+                                        runs = listOf(cancelled) + runs.filterNot { it.id == cancelled.id }
+                                        if (sid.isNotBlank()) refreshSessionSnapshot(sid, clearLiveForRunId = runToCancel)
+                                    }.onFailure { err ->
+                                        errorMessage = err.message ?: "取消失败"
+                                    }
+                                    cancelling = false
+                                }
+                            }
+                            action
+                        } else {
+                            null
+                        }
+                    }
+                    val onSubmitAnswer = remember(latestRun?.id, session?.id, pendingInteraction?.callId) {
+                        { items: List<InteractionAnswerItem> -> submitAnswer(answers = items) }
+                    }
+                    val onSkipAnswer = remember(latestRun?.id, session?.id, pendingInteraction?.callId) {
+                        { submitAnswer(skipped = true) }
+                    }
+
+                    SessionMessageFeed(
+                        listState = listState,
+                        feed = feedSnapshot,
+                        showLoadOlder = hasMoreOlder && session != null,
+                        loadingOlder = loadingOlder,
+                        baseUrl = baseUrl,
+                        token = token,
+                        spaceId = spaceId,
+                        localUriMap = localUriMap,
+                        currentPlan = currentPlan,
+                        waitingInteraction = if (waiting) pendingInteraction else null,
+                        answering = answering,
+                        answerError = answerError,
+                        hasRunStatus = hasRunStatus,
+                        effectiveRunStatus = effectiveRunStatus,
+                        busy = busy,
+                        waiting = waiting,
+                        stopRequested = stopRequested,
+                        hasLiveText = hasLiveText,
+                        statusError = statusErr,
+                        pendingDraft = pendingDraft,
+                        onLoadOlder = onLoadOlder,
+                        onImageClick = onImageClick,
+                        onToggleProcess = onToggleProcess,
+                        onInspectEpisode = onInspectEpisode,
+                        onSubmitAnswer = onSubmitAnswer,
+                        onSkipAnswer = onSkipAnswer,
+                        onCancelWaiting = onCancelWaiting
+                    )
                 }
             }
         }
@@ -1985,27 +1916,6 @@ fun SessionChatScreen(
         )
     }
 
-    if (showEpisodesSheet && session != null) {
-        val currentSessionId = session!!.id
-        BackgroundEpisodesSheet(
-            episodes = episodes,
-            loading = episodesLoading,
-            errorMessage = episodesError,
-            cancellingRunId = cancellingEpisodeRunId,
-            onRefresh = {
-                scope.launch {
-                    refreshEpisodes(currentSessionId, showSpinner = true)
-                }
-            },
-            onInspect = { ep ->
-                showEpisodesSheet = false
-                inspectingEpisode = ep
-            },
-            onCancel = { ep -> cancelBackgroundEpisode(ep) },
-            onDismiss = { showEpisodesSheet = false }
-        )
-    }
-
     val episodeToInspect = inspectingEpisode
     if (episodeToInspect != null) {
         EpisodeProcessSheet(
@@ -2027,6 +1937,264 @@ fun SessionChatScreen(
             },
             onDismiss = { inspectingEpisode = null }
         )
+    }
+}
+
+@Immutable
+private data class LocalUriMap(val map: Map<String, Uri>)
+
+@Composable
+private fun SessionMessageFeed(
+    listState: LazyListState,
+    feed: ChatFeedSnapshot,
+    showLoadOlder: Boolean,
+    loadingOlder: Boolean,
+    baseUrl: String,
+    token: String,
+    spaceId: String,
+    localUriMap: LocalUriMap,
+    currentPlan: RunPlan?,
+    waitingInteraction: PendingInteraction?,
+    answering: Boolean,
+    answerError: String,
+    hasRunStatus: Boolean,
+    effectiveRunStatus: String,
+    busy: Boolean,
+    waiting: Boolean,
+    stopRequested: Boolean,
+    hasLiveText: Boolean,
+    statusError: String,
+    pendingDraft: PendingSendDraft?,
+    onLoadOlder: () -> Unit,
+    onImageClick: (LightboxImage) -> Unit,
+    onToggleProcess: (String) -> Unit,
+    onInspectEpisode: (EpisodeSummary) -> Unit,
+    onSubmitAnswer: (List<InteractionAnswerItem>) -> Unit,
+    onSkipAnswer: () -> Unit,
+    onCancelWaiting: (() -> Unit)?
+) {
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.Top
+    ) {
+        if (showLoadOlder) {
+            item(key = "load-older", contentType = "load_older") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (loadingOlder) {
+                        CircularProgressIndicator(
+                            color = MassColors.Focus,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    } else {
+                        TextButton(onClick = onLoadOlder) {
+                            Text("加载更早的消息", color = MassColors.AccentText, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        items(
+            items = feed.items,
+            key = { it.key },
+            contentType = { it.contentType }
+        ) { item ->
+            val topPad = item.topPaddingDp.dp
+            when (item) {
+                is ChatFeedItem.UserMessage -> {
+                    Box(modifier = Modifier.padding(top = topPad)) {
+                        UserMessageBubble(
+                            message = item.message,
+                            pending = false,
+                            baseUrl = baseUrl,
+                            token = token,
+                            spaceId = spaceId,
+                            localUriByObjectId = localUriMap.map,
+                            onImageClick = onImageClick
+                        )
+                    }
+                }
+
+                is ChatFeedItem.AssistantHeader -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = topPad),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_mass_bot),
+                            contentDescription = "AI助手",
+                            tint = MassColors.AccentText,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Text(
+                            text = "AI助手",
+                            color = MassColors.Text,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                is ChatFeedItem.ProcessToggle -> {
+                    Row(
+                        modifier = Modifier
+                            .padding(start = 30.dp, top = topPad)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onToggleProcess(item.processKey) }
+                            .padding(vertical = 4.dp, horizontal = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (item.expanded) "▾" else "▸",
+                            color = MassColors.Muted,
+                            fontSize = 12.sp
+                        )
+                        Text(
+                            text = processSummaryLabel(item.reasoningCount, item.toolCount),
+                            color = MassColors.Muted,
+                            fontSize = 12.5.sp
+                        )
+                    }
+                }
+
+                is ChatFeedItem.AssistantLiveText -> {
+                    val startPad = if (item.indented) 40.dp else 30.dp
+                    SelectionContainer(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = startPad, top = topPad)
+                    ) {
+                        Text(
+                            text = if (item.showCursor) "${item.text} ▍" else item.text,
+                            color = MassColors.Text,
+                            fontSize = 16.sp,
+                            lineHeight = 25.sp
+                        )
+                    }
+                }
+
+                is ChatFeedItem.AssistantMarkdownBlock -> {
+                    val startPad = if (item.indented) 40.dp else 30.dp
+                    val blockMod = Modifier
+                        .fillMaxWidth()
+                        .padding(start = startPad, top = topPad)
+                    when (item.block) {
+                        MdBlock.Divider, is MdBlock.Table -> {
+                            MarkdownBlockView(block = item.block, modifier = blockMod)
+                        }
+                        else -> {
+                            SelectionContainer(modifier = blockMod) {
+                                MarkdownBlockView(block = item.block)
+                            }
+                        }
+                    }
+                }
+
+                is ChatFeedItem.AssistantNotice -> {
+                    val startPad = if (item.indented) 40.dp else 30.dp
+                    Text(
+                        text = item.text,
+                        color = MassColors.Warning,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(start = startPad, top = topPad)
+                    )
+                }
+
+                is ChatFeedItem.AssistantTools -> {
+                    val startPad = if (item.indented) 40.dp else 30.dp
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = startPad, top = topPad)
+                    ) {
+                        ToolActivityCollapsible(tools = item.tools, subagents = item.subagents)
+                    }
+                }
+
+                is ChatFeedItem.ProactiveBar -> {
+                    Box(modifier = Modifier.padding(top = topPad)) {
+                        ProactiveDeliveryBar(
+                            hasEpisode = item.episode != null,
+                            onInspect = {
+                                item.episode?.let(onInspectEpisode)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        if (currentPlan != null) {
+            item(key = "run-plan-${currentPlan.revision}", contentType = "run_plan") {
+                Box(modifier = Modifier.padding(top = 16.dp)) {
+                    RunPlanCard(plan = currentPlan)
+                }
+            }
+        }
+
+        if (waitingInteraction != null) {
+            item(key = "pending-interaction-${waitingInteraction.callId}", contentType = "pending_interaction") {
+                Box(modifier = Modifier.padding(top = 16.dp)) {
+                    AskUserCard(
+                        interaction = waitingInteraction,
+                        pending = answering,
+                        error = answerError,
+                        onSubmit = onSubmitAnswer,
+                        onSkip = onSkipAnswer
+                    )
+                }
+            }
+        }
+
+        if (hasRunStatus) {
+            item(key = "run-status", contentType = "run_status") {
+                Box(modifier = Modifier.padding(top = 16.dp)) {
+                    RunStatusRow(
+                        status = effectiveRunStatus,
+                        busy = busy,
+                        waiting = waiting,
+                        stopRequested = stopRequested,
+                        hasLiveText = hasLiveText,
+                        error = statusError,
+                        onCancelWaiting = onCancelWaiting
+                    )
+                }
+            }
+        }
+
+        if (pendingDraft != null) {
+            item(key = "pending-user", contentType = "pending_user") {
+                Box(modifier = Modifier.padding(top = 16.dp)) {
+                    UserMessageBubble(
+                        message = ChatMessage(
+                            id = "pending-user",
+                            runId = "",
+                            role = "user",
+                            sequence = "",
+                            content = pendingDraft.text
+                        ),
+                        pending = true,
+                        baseUrl = baseUrl,
+                        token = token,
+                        spaceId = spaceId,
+                        localImages = pendingDraft.images,
+                        onImageClick = onImageClick
+                    )
+                }
+            }
+        }
     }
 }
 
